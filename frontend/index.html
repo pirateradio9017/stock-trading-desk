@@ -1318,9 +1318,9 @@
         }
         if (t.ice_veto) {
           const tip = Array.isArray(t.ice_veto_reasons) ? t.ice_veto_reasons.join("；") : "量价异常";
-          chips.push(`<span class="q-chip warn" title="${esc(tip)}">冰神否决</span>`);
+          chips.push(`<span class="q-chip warn" title="${esc(tip)}">量价否决</span>`);
         } else if (numOrNull(t.vol_ratio) !== null) {
-          chips.push('<span class="q-chip ok">冰神门通过</span>');
+          chips.push('<span class="q-chip ok">量价通过</span>');
         }
         if (t.liquidity_sweep_bull && !t.ice_veto) {
           chips.push('<span class="q-chip ok" title="Wyckoff Spring 下破 20 日低点后放量收回反转">Spring扫损</span>');

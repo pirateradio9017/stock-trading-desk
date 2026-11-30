@@ -122,12 +122,12 @@ def _watch_category(
         if r5 is not None and r20 is not None and r5 <= -5 and r20 <= -15:
             return "avoid", "高波动板块 5 日与 20 日均深度走弱，缺乏稳健估值安全垫，严控风险。"
         if ice_veto:
-            return "avoid", f"高波动板块触发冰神量价否决（{ice_reason}），严控回撤等待放量企稳。"
+            return "avoid", f"高波动板块触发量价否决（{ice_reason}），严控回撤等待放量企稳。"
         return "spec", "所属板块对融资条件或加密波动较敏感，关注回撤和短期动量。"
     if ice_veto and not has_quality_val_cushion and (r5 is not None and r5 <= -2.0):
-        return "avoid", f"触发冰神量价否决（{ice_reason}），短线结构转弱，暂勿左侧抄底。"
+        return "avoid", f"触发量价否决（{ice_reason}），短线结构转弱，暂勿左侧抄底。"
     if has_quality_val_cushion:
-        veto_suffix = f"；但触发冰神量价否决（{ice_reason}），须等放量止跌确认" if ice_veto else ""
+        veto_suffix = f"；但触发量价否决（{ice_reason}），须等放量止跌确认" if ice_veto else ""
         if r5 is not None and r20 is not None and r5 <= -5 and r20 <= -15:
             return "dip", f"距 52 周高点回撤 {drawdown:.1f}%，远期 PE {forward_pe:.1f}x（较历史中位折价 {pe_discount_pct:.0f}%）；美股多日仍弱，盯现货放量止跌{veto_suffix}。"
         return "dip", f"距 52 周高点回撤 {drawdown:.1f}%，远期 PE {forward_pe:.1f}x（较历史中位折价 {pe_discount_pct:.0f}%），具备估值安全垫，观察承接{veto_suffix}。"
@@ -137,12 +137,12 @@ def _watch_category(
         return "avoid", f"逼近近 20 日区间上沿（盈亏比仅 {reward_risk:.1f}:1），且 10Y 美债 {tnx_yield:.2f}% 高位压制按揭需求，不宜追高。"
     if drawdown is not None and drawdown >= 25:
         if ice_veto:
-            return "avoid", f"虽距 52 周高点回撤 {drawdown:.1f}%，但触发冰神量价否决（{ice_reason}），暂不视作健康回撤。"
+            return "avoid", f"虽距 52 周高点回撤 {drawdown:.1f}%，但触发量价否决（{ice_reason}），暂不视作健康回撤。"
         return "dip", "距 52 周高点已回撤至少 25%，观察动量能否企稳及估值比较是否支持。"
     if sym in _DEFENSIVE_REFERENCES:
         return "hedge", "作为防御或行业对照，跟踪它在大盘走弱时的相对表现。"
     if ice_veto:
-        return "watch", f"触发冰神量价否决（{ice_reason}），跟踪能否重新放量站稳关键均线。"
+        return "watch", f"触发量价否决（{ice_reason}），跟踪能否重新放量站稳关键均线。"
     return "watch", "跟踪主线内相对强弱和观察价位。"
 
 

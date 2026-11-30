@@ -301,7 +301,7 @@ def test_p2_quant_guard_detects_cluster_overlap_and_volume_price_conflict() -> N
     # Briefing contains section 4b quant diagnostics
     ctx = build_research_context(bundle, None, decision)
     assert "4b. 量化团队确定性风控与量价门控" in ctx
-    assert "冰神量价否决" in ctx
+    assert "量价否决" in ctx
 
     # Setups populate technicals and risk_guide
     setups = build_setups(audited.mainlines, bundle.market)

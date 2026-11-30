@@ -1032,7 +1032,7 @@ def compute_reference_risk_guide(
             net_reward_risk=net_rr,
             est_cost_bps=roundtrip_cost_bps,
             vol_scaled=vol_scaled,
-            note=f"触发冰神量价否决（{'；'.join(profile.ice_veto_reasons)}），纪律试算暂观望(0%)。",
+            note=f"触发量价否决（{'；'.join(profile.ice_veto_reasons)}），纪律试算暂观望(0%)。",
         )
 
     if category == "avoid":
@@ -1356,7 +1356,7 @@ def evaluate_quant_guard(state: StateResponse, market: MarketSnapshot) -> list[Q
                     severity="high",
                     title=f"量价否决冲突：{m.id} 锚定标的 {sym}",
                     detail=(
-                        f"{m.id} 定调偏进攻（{m.action}），但 {sym} 实测触发冰神量价否决"
+                        f"{m.id} 定调偏进攻（{m.action}），但 {sym} 实测触发量价否决"
                         f"（{'；'.join(prof.ice_veto_reasons)}），须等待放量企稳确认后再看。"
                     ),
                     symbols=[sym],
@@ -1494,7 +1494,7 @@ def format_quant_briefing_lines(
         "IREN", "NBIS", "CRWV", "LMT", "COIN", "MSTR",
     )
     lines.append(
-        "  核心标的因果量化诊断（BBI/MACD/ATR/节奏量比/冰神4规/残差IR/VCP/放飞线V2/SMC&Spring/AVWAP&POC/SEC质量）:"
+        "  核心标的因果量化诊断（BBI/MACD/ATR/节奏量比/量价4规/残差IR/VCP/放飞线V2/SMC&Spring/AVWAP&POC/SEC质量）:"
     )
     for sym in target_syms:
         s = market.series_map.get(sym)
@@ -1536,9 +1536,9 @@ def format_quant_briefing_lines(
                 cost_bits.append(f"POC={p.poc_90d}{ov}")
             parts.append(" ".join(cost_bits))
         if p.ice_veto:
-            parts.append(f"【冰神量价否决: {'；'.join(p.ice_veto_reasons)}】")
+            parts.append(f"【量价否决: {'；'.join(p.ice_veto_reasons)}】")
         elif p.vol_ratio is not None:
-            parts.append("冰神门=通过")
+            parts.append("量价门=通过")
         fund = sec_f.get(sym)
         if fund and fund.get("quality_grade"):
             f_bits = [f"SEC质量={fund['quality_grade']}"]
