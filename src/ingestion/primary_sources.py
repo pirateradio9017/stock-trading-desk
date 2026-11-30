@@ -32,7 +32,7 @@ from src.models.schemas import CalendarEvent, MacroChainId, MacroDimItem
 
 logger = logging.getLogger(__name__)
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
-_SEC_EXCERPT_MAX_BYTES = 65_536
+_SEC_EXCERPT_MAX_BYTES = 98_304
 
 
 def _http_timeout(timeout_sec: float) -> httpx.Timeout:
@@ -45,7 +45,119 @@ def _http_timeout(timeout_sec: float) -> httpx.Timeout:
 
 _HIGH_SIGNAL_FORMS = {"8-K", "10-Q", "10-K", "S-1", "425", "SC 13D", "SC 13G", "6-K"}
 _FRED_SERIES: tuple[str, ...] = ("BAMLH0A0HYM2", "BAMLH0A0HYM2EY", "DGS10", "MORTGAGE30US")
-_SEC_ITEM_START_RE = re.compile(r"\bItem\s+[1-9]\.\d{2}\b", re.IGNORECASE)
+_SEC_ITEM_START_RE = re.compile(r"\bItem\s+([1-9]\.\d{2})\b", re.IGNORECASE)
+_SEC_ITEM_CAPTION_RE = re.compile(
+    r"^Item\s+[1-9]\.\d{2}[\s.\-–—:]+"
+    r"(?:Entry into a Material Definitive Agreement|"
+    r"Termination of a Material Definitive Agreement|"
+    r"Bankruptcy or Receivership|"
+    r"Completion of Acquisition or Disposition of Assets|"
+    r"Results of Operations and Financial Condition|"
+    r"Creation of a Direct Financial Obligation or an Obligation under an Off-Balance Sheet Arrangement of a Registrant|"
+    r"Triggering Events That Accelerate or Increase a Direct Financial Obligation or an Obligation under an Off-Balance Sheet Arrangement|"
+    r"Costs Associated with Exit or Disposal Activities|"
+    r"Material Impairments|"
+    r"Notice of Delisting or Failure to Satisfy a Continued Listing Rule or Standard(?:;\s*Transfer of Listing)?|"
+    r"Unregistered Sales of Equity Securities|"
+    r"Material Modification to Rights of Security Holders|"
+    r"Changes in Registrant['’]s Certifying Accountant|"
+    r"Non-Reliance on Previously Issued Financial Statements or a Related Audit Report or Completed Interim Review|"
+    r"Changes in Control of Registrant|"
+    r"Departure of Directors or Certain Officers(?:;\s*Election of Directors)?(?:;\s*Appointment of Certain Officers)?(?:;\s*Compensatory Arrangements of Certain Officers)?|"
+    r"Amendments to Articles of Incorporation or Bylaws(?:;\s*Change in Fiscal Year)?|"
+    r"Temporary Suspension of Trading Under Registrant['’]s Employee Benefit Plans|"
+    r"Submission of Matters to a Vote of Security Holders|"
+    r"Regulation FD Disclosure|"
+    r"Other Events|"
+    r"Financial Statements and Exhibits)\s*\.?\s*",
+    re.IGNORECASE,
+)
+_SEC_COVER_END_RE = re.compile(
+    r"(?:Indicate by check mark|Regulation S-T Rule 101|Form 20-F\s*[xX☐☑☒oO]|"
+    r"Emerging growth company|Section 13\(a\) of the Exchange Act|"
+    r"Address of Principal Executive Offices)",
+    re.IGNORECASE,
+)
+_SEC_BOILERPLATE_BLOCK_RE = re.compile(
+    r"(?:UNITED STATES SECURITIES AND EXCHANGE COMMISSION|SECURITIES AND EXCHANGE COMMISSION|"
+    r"Washington,\s*D\.?C\.?\s*20549|1934 Act Registration No\.|Commission File Number|"
+    r"REPORT OF FOREIGN PRIVATE ISSUER|PURSUANT TO RULE 13a-16|"
+    r"PURSUANT TO SECTION 13 OR 15\(d\)|THE SECURITIES EXCHANGE ACT OF 1934|"
+    r"For the month of\s+[A-Za-z]+\s+\d{4}|Translation of Registrant|"
+    r"Exact name of registrant|State or other jurisdiction|Address of Principal Executive|"
+    r"Indicate by check mark|Form 20-F|Regulation S-T|Emerging growth company|"
+    r"Securities registered pursuant to Section 12|Check the appropriate box|"
+    r"^(?:FORM\s+)?(?:6-K|8-K|10-Q|10-K)(?:\s+\d+\s+\S+\.htm.*)?$|"
+    r"^Exhibits?$|^Exhibit Number\s+Exhibit Description$|^Table of Contents$)",
+    re.IGNORECASE,
+)
+_SEC_SIGNATURE_START_RE = re.compile(
+    r"(?:^SIGNATURES?$|^Pursuant to the requirements of the Securities Exchange Act)",
+    re.IGNORECASE,
+)
+_SEC_SIGNER_LINE_RE = re.compile(
+    r"(?:^Date\s*:|\bBy\s*:?\s*/s/|\b/s/\s*[A-Z]|"
+    r"\b(?:Chief Financial Officer|Chief Executive Officer|Chief Operating Officer|"
+    r"Chief Accounting Officer|Chief Legal Officer|Senior Vice President|"
+    r"Executive Vice President|Vice President|General Counsel|Corporate Secretary|"
+    r"Authorized Signatory|President|Treasurer|Controller|Director)\b|"
+    r"^Name\s*:|^Title\s*:)",
+    re.IGNORECASE,
+)
+_SEC_SIGNATURES_TAIL_RE = re.compile(
+    r"\bSIGNATURES?\s+Pursuant to the requirements of the Securities Exchange Act\b.*",
+    re.IGNORECASE,
+)
+_SEC_LEAKED_HEADER_RE = re.compile(
+    r"(?:UNITED STATES SECURITIES AND EXCHANGE COMMISSION|"
+    r"1934 Act Registration No\.|REPORT OF FOREIGN PRIVATE ISSUER|"
+    r"Indicate by check mark|Document\s+1934\s+Act|\S+\.htm\b)",
+    re.IGNORECASE,
+)
+
+_SEC_FORM_LABELS: dict[str, str] = {
+    "8-K": "8-K 重大事项公告",
+    "6-K": "6-K 临时公告",
+    "10-Q": "10-Q 季报",
+    "10-K": "10-K 年报",
+    "SC 13D": "SC 13D 举牌/持股公告",
+    "SC 13G": "SC 13G 持股变动公告",
+    "S-1": "S-1 注册申报",
+    "425": "425 并购沟通申报",
+}
+
+_SEC_8K_ITEM_LABELS: dict[str, str] = {
+    "1.01": "重大协议签署",
+    "1.02": "重大协议终止",
+    "2.01": "资产收购或处置",
+    "2.02": "业绩与财务披露",
+    "2.03": "债务与表外融资安排",
+    "2.05": "重组与退出成本",
+    "2.06": "重大资产减值",
+    "3.02": "未注册股权发行",
+    "4.01": "审计机构变更",
+    "4.02": "财报重述提示",
+    "5.02": "高管/董事变动或薪酬",
+    "5.03": "公司章程修订",
+    "5.07": "股东大会表决结果",
+    "7.01": "公平披露 FD",
+    "8.01": "其他重大事项",
+    "9.01": "财务报表与附件",
+}
+
+_SEC_TOPIC_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"adjustment\s+to\s+cash\s+dividend|dividend\s*adjustment", re.I), "每股现金股息调整"),
+    (re.compile(r"cash\s+dividend|quarterly\s+dividend|dividend\s+distribution", re.I), "现金股息披露"),
+    (re.compile(r"monthly\s+revenue|net\s+revenue\s+for\s+[a-z]+\s+\d{4}", re.I), "月度营收公告"),
+    (re.compile(r"consolidated\s+financial\s+statements", re.I), "合并财务报表"),
+    (re.compile(r"changes\s+in\s+the\s+shareholdings|monthend", re.I), "月度持股与资产购置披露"),
+    (re.compile(r"unauthorized\s+access|cybersecurity|personal\s+data", re.I), "信息安全事件声明"),
+    (re.compile(r"share\s+repurchase|buyback", re.I), "股份回购公告"),
+    (re.compile(r"at-the-market\s+offering|\batm\s+update\b", re.I), "ATM 增发进展"),
+    (re.compile(r"floating\s+rate\s+notes|fixed\s+rate\s+notes|senior\s+notes|issuance\s+and\s+sale", re.I), "债券发行融资"),
+    (re.compile(r"quarterly\s+results|financial\s+results|earnings\s+release", re.I), "季度业绩披露"),
+    (re.compile(r"board\s+of\s+directors.*approv", re.I), "董事会决议"),
+)
 
 # Explicitly verified official upcoming events on valid US trading days (auto-gated by date window).
 # Monthly CPI/PCE/NFP releases are never heuristic-guessed here; only official fixed calendars are listed.
@@ -84,6 +196,7 @@ class SecFilingSignal:
     items: str
     url: str
     excerpt: str = ""
+    primary_doc: str = ""
 
 
 @dataclass
@@ -180,6 +293,8 @@ async def _fetch_cik_submissions(
                             excerpt = await _fetch_sec_doc_excerpt(
                                 client,
                                 f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nodash}/{pdoc_str}",
+                                form=form_str,
+                                company=company,
                             )
                         out.append(
                             SecFilingSignal(
@@ -192,6 +307,7 @@ async def _fetch_cik_submissions(
                                 items=items_str,
                                 url=filing_url,
                                 excerpt=excerpt,
+                                primary_doc=pdoc_str,
                             )
                         )
                         if len(out) >= 3:
@@ -206,7 +322,163 @@ async def _fetch_cik_submissions(
     return []
 
 
-async def _fetch_sec_doc_excerpt(client: httpx.AsyncClient, doc_url: str) -> str:
+def _normalize_company_key(text: str) -> str:
+    norm = re.sub(r"\b(?:company|corporation|incorporated|limited|holdings?|group|co|corp|inc|ltd|plc|nv|sa)\b", "", text.lower())
+    return re.sub(r"[^a-z0-9]+", "", norm)
+
+
+def extract_sec_doc_excerpt(
+    raw_head: str,
+    *,
+    form: str = "",
+    company: str = "",
+    max_chars: int = 360,
+) -> str:
+    """Extract substantive filing body text from SEC 8-K/6-K HTML, stripping cover & signature boilerplate."""
+    if not raw_head or not raw_head.strip():
+        return ""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+        soup = BeautifulSoup(raw_head, "lxml")
+
+    for tag in soup.find_all(
+        ["script", "style", "title", "head", "ix:header", "ix:hidden", "ix:references", "ix:resources"]
+    ):
+        tag.decompose()
+    for tag in list(soup.find_all(style=True)):
+        if re.search(r"display\s*:\s*none", str(tag.get("style") or ""), re.IGNORECASE):
+            tag.decompose()
+
+    clean_all = " ".join(soup.get_text(" ").split())
+    if not clean_all:
+        return ""
+
+    # 1) 8-K (or filings with numbered SEC Items): jump straight to first Item X.XX.
+    match = _SEC_ITEM_START_RE.search(clean_all)
+    if match:
+        snippet = clean_all[match.start():]
+        snippet = _SEC_SIGNATURES_TAIL_RE.sub("", snippet)
+        stripped_caption = _SEC_ITEM_CAPTION_RE.sub("", snippet, count=1).strip()
+        if len(stripped_caption) >= 35:
+            snippet = stripped_caption
+        snippet = re.sub(r"\s+([,.;:])", r"\1", re.sub(r"\s+", " ", snippet)).strip()
+        if snippet and not _SEC_LEAKED_HEADER_RE.search(snippet[:140]):
+            return snippet[:max_chars] + ("…" if len(snippet) > max_chars else "")
+
+    # 2) 6-K and non-Item filings: walk leaf text blocks and strip cover sheet + leading SIGNATURES block.
+    blocks = [
+        " ".join(el.get_text(" ").split())
+        for el in soup.find_all(["p", "div", "tr", "h1", "h2", "h3", "h4", "li"])
+        if not el.find(["p", "div", "tr", "h1", "h2", "h3", "h4", "li"])
+    ]
+    if not blocks:
+        blocks = [ln.strip() for ln in clean_all.splitlines() if ln.strip()]
+
+    company_key = _normalize_company_key(company)
+    cover_end_idx = -1
+    for idx, blk in enumerate(blocks[:40]):
+        if _SEC_COVER_END_RE.search(blk):
+            cover_end_idx = idx
+
+    scan_blocks = blocks[cover_end_idx + 1:] if cover_end_idx >= 0 else blocks
+    kept: list[str] = []
+    in_leading_sig = False
+    signer_name_key = ""
+
+    for idx, blk in enumerate(scan_blocks):
+        if not blk or re.fullmatch(r"[_\-\s\d.,:;oOxX☐☑☒|/\\()]+", blk):
+            continue
+        if _SEC_BOILERPLATE_BLOCK_RE.search(blk):
+            continue
+        if _SEC_SIGNATURE_START_RE.search(blk):
+            if kept:
+                break
+            in_leading_sig = True
+            continue
+        if in_leading_sig:
+            by_match = re.search(r"/s/\s*([A-Za-z][A-Za-z .'-]{1,40})", blk)
+            if by_match:
+                signer_name_key = _normalize_company_key(by_match.group(1))
+                continue
+            blk_key = _normalize_company_key(blk)
+            if _SEC_SIGNER_LINE_RE.search(blk):
+                continue
+            if company_key and blk_key and (blk_key == company_key or blk_key.startswith(company_key) or company_key.startswith(blk_key)):
+                continue
+            if signer_name_key and blk_key == signer_name_key:
+                continue
+            next_blk = scan_blocks[idx + 1] if idx + 1 < len(scan_blocks) else ""
+            if len(blk) <= 80 and _SEC_SIGNER_LINE_RE.search(next_blk):
+                continue
+            in_leading_sig = False
+
+        blk_key = _normalize_company_key(blk)
+        if not kept:
+            if company_key and blk_key and (blk_key == company_key or blk_key.startswith(company_key) or company_key.startswith(blk_key)):
+                continue
+            if re.fullmatch(r'\(\s*["\'“]?[A-Z]{2,6}["\'”]?\s*[;:,]\s*(?:NYSE|NASDAQ)\s*:\s*[A-Z]{1,6}\s*\)', blk):
+                continue
+
+        kept.append(blk)
+        if sum(len(x) for x in kept) >= max_chars + 160:
+            break
+
+    if not kept:
+        return ""
+
+    if len(kept) >= 2 and len(kept[0]) <= 80 and not kept[0].endswith((".", "!", "?", "。")) and len(kept[1]) >= 40:
+        snippet = f"{kept[0]} — {' '.join(kept[1:])}"
+    else:
+        snippet = " ".join(kept)
+    snippet = _SEC_SIGNATURES_TAIL_RE.sub("", snippet)
+    snippet = re.sub(r"\s+([,.;:])", r"\1", re.sub(r"\s+", " ", snippet)).strip()
+    if not snippet or _SEC_LEAKED_HEADER_RE.search(snippet[:140]):
+        return ""
+    return snippet[:max_chars] + ("…" if len(snippet) > max_chars else "")
+
+
+def infer_sec_filing_topic(filing: SecFilingSignal) -> str:
+    """Infer a concise Chinese topic label from verified SEC item codes, body excerpt, or document slug."""
+    probe = f"{filing.excerpt} {filing.primary_doc}".strip()
+    topic_from_body = ""
+    if probe:
+        for pat, label in _SEC_TOPIC_HINTS:
+            if pat.search(probe):
+                topic_from_body = label
+                break
+
+    if filing.items:
+        raw_codes = [c.strip() for c in filing.items.split(",") if c.strip()]
+        specific = [c for c in raw_codes if c != "9.01"] or raw_codes
+        # For generic catch-all items (7.01/8.01), prefer a verified concrete topic found in the body.
+        if topic_from_body and set(specific).issubset({"7.01", "8.01", "9.01"}):
+            return topic_from_body
+        labels = [_SEC_8K_ITEM_LABELS[c] for c in specific if c in _SEC_8K_ITEM_LABELS]
+        if labels:
+            return "、".join(dict.fromkeys(labels[:2]))
+
+    return topic_from_body
+
+
+def format_sec_filing_evidence(filing: SecFilingSignal, *, max_excerpt: int = 180) -> str:
+    """Build a clean Chinese-first SEC evidence string without raw EDGAR cover-page noise."""
+    form_cn = _SEC_FORM_LABELS.get(filing.form.upper(), f"{filing.form} 公告")
+    topic = infer_sec_filing_topic(filing)
+    head = f"{filing.sym} 提交 {form_cn}" + (f"（{topic}）" if topic else "") + "。"
+    excerpt = (filing.excerpt or "").strip()
+    if excerpt and not _SEC_LEAKED_HEADER_RE.search(excerpt[:140]):
+        clipped = excerpt[:max_excerpt].rstrip() + ("…" if len(excerpt) > max_excerpt else "")
+        return f"{head}要点：{clipped}"
+    return f"{head}已取得申报索引，详情见 SEC 原文。"
+
+
+async def _fetch_sec_doc_excerpt(
+    client: httpx.AsyncClient,
+    doc_url: str,
+    *,
+    form: str = "",
+    company: str = "",
+) -> str:
     """Fetch a byte-bounded first-hand text excerpt from a recent SEC 8-K/6-K primary document."""
     doc_timeout = httpx.Timeout(connect=3.0, read=5.0, write=4.0, pool=4.0)
 
@@ -235,15 +507,7 @@ async def _fetch_sec_doc_excerpt(client: httpx.AsyncClient, doc_url: str) -> str
 
     try:
         raw_head = await asyncio.wait_for(_read_head(), timeout=6.5)
-        if not raw_head:
-            return ""
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
-            clean = " ".join(BeautifulSoup(raw_head, "lxml").get_text(" ").split())
-        match = _SEC_ITEM_START_RE.search(clean)
-        snippet = clean[match.start():] if match else clean
-        snippet = re.sub(r"\s+", " ", snippet).strip()
-        return snippet[:420] + ("…" if len(snippet) > 420 else "")
+        return extract_sec_doc_excerpt(raw_head, form=form, company=company)
     except Exception as exc:
         logger.debug("SEC document excerpt fetch failed (%s): %s", doc_url, exc)
         return ""
@@ -656,7 +920,9 @@ def build_holiday_safe_calendar(
     if sec_filings:
         latest_sec = sec_filings[0]
         sec_m_tag = "M4" if latest_sec.sym in ("COIN", "MSTR") else ("M5" if latest_sec.sym == "LMT" else "M1")
-        excerpt_hint = f" 正文摘要：{latest_sec.excerpt[:120]}" if latest_sec.excerpt else ""
+        topic_hint = infer_sec_filing_topic(latest_sec)
+        topic_str = topic_hint or (f"Items: {latest_sec.items}" if latest_sec.items else "常规披露")
+        excerpt_hint = f" 要点：{latest_sec.excerpt[:120]}" if latest_sec.excerpt else ""
         _push(
             CalendarEvent(
                 day=check_day.isoformat(),
@@ -664,7 +930,7 @@ def build_holiday_safe_calendar(
                 title=f"SEC 披露跟踪：{latest_sec.sym} {latest_sec.form}（{latest_sec.filing_date}）",
                 tag=f"{sec_m_tag} 一手公告核验",
                 tone="sage",
-                desc=f"最近抓取到 {latest_sec.company} ({latest_sec.sym}) 提交 {latest_sec.form}（Items: {latest_sec.items or '常规披露'}），开盘前后跟踪机构解读与量价承接。{excerpt_hint}",
+                desc=f"最近抓取到 {latest_sec.company} ({latest_sec.sym}) 提交 {latest_sec.form}（{topic_str}），开盘前后跟踪机构解读与量价承接。{excerpt_hint}",
                 source_url=latest_sec.url,
             )
         )

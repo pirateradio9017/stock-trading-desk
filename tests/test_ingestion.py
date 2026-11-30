@@ -360,3 +360,87 @@ def test_us_desk_news_relevance_prioritizes_market_wires() -> None:
     resp = build_chinese_news_response([noise, us_news], now_utc, limit=1)
     assert resp.count == 1
     assert resp.items[0].event_id == "us2222222222"
+
+
+def test_sec_doc_excerpt_strips_6k_cover_and_signatures_and_formats_evidence() -> None:
+    from src.ingestion.primary_sources import extract_sec_doc_excerpt, format_sec_filing_evidence
+
+    raw_6k = """
+    <html><head><title>6-K 1 tsm-dividendadjustmentx202.htm 6-K Document</title></head><body>
+    <p>1934 Act Registration No. 1-14700</p>
+    <p>UNITED STATES SECURITIES AND EXCHANGE COMMISSION</p>
+    <p>Washington, D.C. 20549</p>
+    <p>FORM 6-K</p>
+    <p>REPORT OF FOREIGN PRIVATE ISSUER PURSUANT TO RULE 13a-16 OR 15d-16 UNDER THE SECURITIES EXCHANGE ACT OF 1934</p>
+    <p>Taiwan Semiconductor Manufacturing Company Limited</p>
+    <p>Indicate by check mark whether the registrant files or will file annual reports under cover of Form 20-F or Form 40-F.</p>
+    <p>Form 20-F x Form 40-F o</p>
+    <p>Indicate by check mark if the registrant is submitting the Form 6-K in papers as permitted by Regulation S-T Rule 101(b)(7): o</p>
+    <p>SIGNATURES</p>
+    <p>Pursuant to the requirements of the Securities Exchange Act of 1934, the registrant has duly caused this report to be signed on its behalf.</p>
+    <p>Taiwan Semiconductor Manufacturing Company Limited</p>
+    <p>Date: November 25, 2026 By /s/ Wendell Huang</p>
+    <p>Wendell Huang</p>
+    <p>Senior Vice President and Chief Financial Officer</p>
+    <p>Adjustment to Cash Dividend Per Share</p>
+    <p>TSMC Board of Directors approved NT$181.5 billion cash dividend adjusted to NT$7.00000137 per common share.</p>
+    </body></html>
+    """
+    excerpt = extract_sec_doc_excerpt(raw_6k, form="6-K", company="TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD")
+    assert excerpt.startswith("Adjustment to Cash Dividend Per Share — TSMC Board of Directors")
+    assert "SECURITIES AND EXCHANGE COMMISSION" not in excerpt
+    assert "tsm-dividendadjustment" not in excerpt
+    assert "Wendell Huang" not in excerpt
+
+    sig = SecFilingSignal(
+        sym="TSM",
+        company="TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD",
+        cik="0001046179",
+        form="6-K",
+        filing_date="2026-11-25",
+        accession_number="0001193125-26-123456",
+        items="",
+        url="https://www.sec.gov/Archives/edgar/data/1046179/000119312526123456/0001193125-26-123456-index.htm",
+        excerpt=excerpt,
+        primary_doc="tsm-dividendadjustmentx202.htm",
+    )
+    ev = format_sec_filing_evidence(sig)
+    assert "TSM 提交 6-K 临时公告（每股现金股息调整）。要点：Adjustment to Cash Dividend Per Share" in ev
+
+
+def test_sec_doc_excerpt_strips_8k_ixbrl_caption_and_rejects_cover_only() -> None:
+    from src.ingestion.primary_sources import extract_sec_doc_excerpt, format_sec_filing_evidence
+
+    raw_8k = """
+    <html><body>
+    <div style="display:none">0001730168 false 2026-10-27</div>
+    <p>UNITED STATES SECURITIES AND EXCHANGE COMMISSION Washington, D.C. 20549 FORM 8-K</p>
+    <p>Item 2.03 Creation of a Direct Financial Obligation or an Obligation under an Off-Balance Sheet Arrangement of a Registrant.</p>
+    <p>On October 26, 2026 , Broadcom Inc. arranged for financial partners to take on AI rack agreements.</p>
+    <p>SIGNATURES Pursuant to the requirements of the Securities Exchange Act of 1934...</p>
+    </body></html>
+    """
+    excerpt = extract_sec_doc_excerpt(raw_8k, form="8-K", company="Broadcom Inc.")
+    assert excerpt == "On October 26, 2026, Broadcom Inc. arranged for financial partners to take on AI rack agreements."
+
+    cover_only = """
+    <html><head><title>6-K 1 tsm-dividendadjustmentx202.htm</title></head><body>
+    <p>UNITED STATES SECURITIES AND EXCHANGE COMMISSION Washington, D.C. 20549 FORM 6-K</p>
+    <p>REPORT OF FOREIGN PRIVATE ISSUER PURSUANT TO RULE 13a-16</p>
+    </body></html>
+    """
+    assert extract_sec_doc_excerpt(cover_only, form="6-K", company="TSM") == ""
+
+    sig = SecFilingSignal(
+        sym="TSM",
+        company="TSM",
+        cik="0001046179",
+        form="6-K",
+        filing_date="2026-11-25",
+        accession_number="0001193125-26-123456",
+        items="",
+        url="https://www.sec.gov/Archives/edgar/data/1046179/000119312526123456/0001193125-26-123456-index.htm",
+        excerpt="",
+        primary_doc="tsm-dividendadjustmentx202.htm",
+    )
+    assert format_sec_filing_evidence(sig) == "TSM 提交 6-K 临时公告（每股现金股息调整）。已取得申报索引，详情见 SEC 原文。"

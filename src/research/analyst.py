@@ -28,6 +28,7 @@ from src.config import (
 )
 from src.ingestion import IngestionBundle
 from src.ingestion.market_data import MarketSnapshot
+from src.ingestion.primary_sources import format_sec_filing_evidence
 from src.models.schemas import (
     AnalyticsData,
     CalendarEvent,
@@ -1109,8 +1110,11 @@ def _mainline_evidence(anchor: str, url: str, bundle: IngestionBundle, stocks: s
     for filing in bundle.primary.sec_filings:
         if filing.url == url or filing.sym in members:
             evidence.append(ResearchEvidence(
-                kind="filing", text=f"{filing.sym} 提交 {filing.form}。" + (f" 文件摘录：{filing.excerpt[:200]}" if filing.excerpt else " 已取得申报索引，正文待核。"),
-                source="SEC EDGAR", as_of=str(filing.filing_date), source_url=filing.url,
+                kind="filing",
+                text=format_sec_filing_evidence(filing, max_excerpt=180),
+                source="SEC EDGAR",
+                as_of=str(filing.filing_date),
+                source_url=filing.url,
             ))
             break
     for report in bundle.news.research_items:

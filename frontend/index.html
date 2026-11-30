@@ -270,6 +270,17 @@
       color: var(--sage); background: var(--sage-bg); padding: 1px 6px; border-radius: 5px;
     }
     .chain-node:not(.is-first) .chain-step-tag { color: var(--muted); background: var(--sub); border: 1px solid var(--border); }
+    .ev-body { min-width: 0; flex: 1; }
+    .ev-main { word-break: normal; overflow-wrap: break-word; }
+    .ev-excerpt {
+      margin-top: 4px; padding: 5px 8px; border-radius: 7px;
+      background: var(--sub); border: 1px solid var(--border);
+      font-size: 11.5px; line-height: 1.5; color: var(--muted);
+    }
+    .ev-excerpt-txt {
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+      word-break: normal; overflow-wrap: break-word;
+    }
 
     .stock-row {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -913,6 +924,51 @@
         return { PRE_MARKET: "盘前", INTRADAY: "盘中", AFTER_HOURS: "盘后", HOLIDAY: "休市", OFF_HOURS: "闭市" }[s] || "已同步";
       }
 
+      const SEC_BOILERPLATE_RE = /UNITED STATES SECURITIES AND EXCHANGE COMMISSION|1934 Act Registration No\.|REPORT OF FOREIGN PRIVATE ISSUER|Document\s+1934\s+Act|Indicate by check mark|\b[a-z0-9_-]+\.htm\b/i;
+      const SEC_FORM_CN = {
+        "6-K": "6-K 临时公告", "8-K": "8-K 重大事项公告",
+        "10-Q": "10-Q 季报", "10-K": "10-K 年报",
+        "SC 13D": "SC 13D 持股公告", "SC 13G": "SC 13G 持股变动公告",
+      };
+      const SEC_TOPIC_CN = [
+        [/dividend\s*adjustment|adjustment\s+to\s+cash\s+dividend/i, "每股现金股息调整"],
+        [/cash\s+dividend|quarterly\s+dividend/i, "现金股息披露"],
+        [/monthly\s+revenue|net\s+revenue/i, "月度营收公告"],
+        [/consolidated\s+financial\s+statements/i, "合并财务报表"],
+        [/monthend|changes\s+in\s+the\s+shareholdings/i, "月度持股与资产购置披露"],
+        [/unauthorized\s+access|cybersecurity|statementregardin/i, "专项安全声明"],
+        [/at-the-market\s+offering|\batm\s+update\b/i, "ATM 增发进展"],
+        [/floating\s+rate\s+notes|fixed\s+rate\s+notes|senior\s+notes/i, "债券发行融资"],
+        [/quarterly\s+results|financial\s+results|earnings/i, "季度业绩披露"],
+      ];
+
+      function formatEvidenceText(it) {
+        const raw = String(it?.text || "").trim();
+        if (it?.kind !== "filing") return { head: humanizeCopy(raw), excerpt: "" };
+        const splitMatch = raw.match(/^(.*?)\s*(?:文件摘录|要点)[：:]\s*(.*)$/);
+        let head = splitMatch ? splitMatch[1].trim() : raw;
+        let excerpt = splitMatch ? splitMatch[2].trim() : "";
+
+        if (excerpt && SEC_BOILERPLATE_RE.test(excerpt)) {
+          let topic = "";
+          for (const [re, cn] of SEC_TOPIC_CN) {
+            if (re.test(excerpt)) { topic = cn; break; }
+          }
+          excerpt = "";
+          if (topic && !head.includes("（")) {
+            head = head.replace(/[。.]$/, "") + `（${topic}）。`;
+          }
+        }
+        head = head.replace(/提交\s*(6-K|8-K|10-Q|10-K|SC 13D|SC 13G)(?!\s*(?:临时|重大|季报|年报|持股))/i, (_, f) => {
+          return `提交 ${SEC_FORM_CN[f.toUpperCase()] || f}`;
+        });
+        head = humanizeCopy(head).replace(/([\u4e00-\u9fff])\s+提交/g, "$1提交");
+        if (!excerpt && !/详情见|待核/.test(head)) {
+          head = head.replace(/[。.]?$/, "，详情见 SEC 原文。");
+        }
+        return { head, excerpt };
+      }
+
       /* Sync Status Pill */
       function updateSyncPill() {
         const pill = document.getElementById("liveSyncPill");
@@ -1304,8 +1360,12 @@
             if (Array.isArray(r.evidence) && r.evidence.length) {
               detailsParts.push(`<div class="chain-timeline">${r.evidence.map(it => {
                 const u = safeUrl(it.source_url);
-                const lbl = esc([it.source, it.as_of].filter(Boolean).join(" · "));
-                return `<div class="chain-node"><span class="chain-step-tag">${esc(String(it.as_of || "").slice(0,10))}</span><span>${fmtHtml(it.text)} ${u ? `<a class="src-link" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${lbl} ↗</a>` : lbl}</span></div>`;
+                const dateTag = String(it.as_of || "").slice(0, 10);
+                const lbl = esc(it.source || (dateTag ? "来源" : String(it.as_of || "")));
+                const { head, excerpt } = formatEvidenceText(it);
+                const linkHtml = u ? `<a class="src-link" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${lbl} ↗</a>` : (lbl ? `<span class="muted">${lbl}</span>` : "");
+                const excerptHtml = excerpt ? `<div class="ev-excerpt" title="${esc(excerpt)}"><span class="ev-excerpt-txt">${esc(excerpt)}</span></div>` : "";
+                return `<div class="chain-node"><span class="chain-step-tag">${esc(dateTag)}</span><div class="ev-body"><div class="ev-main">${esc(head)} ${linkHtml}</div>${excerptHtml}</div></div>`;
               }).join("")}</div>`);
             }
           }
