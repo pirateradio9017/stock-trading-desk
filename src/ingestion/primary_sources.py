@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
 import warnings
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import feedparser
@@ -26,6 +28,7 @@ from src.config import (
     get_us_holiday_name,
     is_us_market_holiday,
     is_us_trading_day,
+    load_settings,
 )
 from src.ingestion.market_data import MarketSnapshot
 from src.models.schemas import CalendarEvent, MacroChainId, MacroDimItem
@@ -210,6 +213,362 @@ class PrimarySignals:
     calendar_events: list[CalendarEvent] = field(default_factory=list)
     apac_eu_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
     fred_metrics: dict[str, tuple[str, float]] = field(default_factory=dict)
+    sec_fundamentals: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+_SEC_FUNDAMENTAL_EXTRA_CIKS: dict[str, str] = {
+    "ASML": "0000937966",
+    "COHR": "0000820318",
+    "VST": "0001692819",
+}
+_SEC_XBRL_VALID_FORMS = frozenset({"10-K", "10-Q", "20-F", "10-K/A", "10-Q/A"})
+_SEC_FLOW_TAGS: dict[str, tuple[tuple[str, str], ...]] = {
+    "revenue": (
+        ("us-gaap", "RevenueFromContractWithCustomerExcludingAssessedTax"),
+        ("us-gaap", "Revenues"),
+        ("us-gaap", "SalesRevenueNet"),
+        ("us-gaap", "SalesRevenueGoodsNet"),
+        ("us-gaap", "RevenueFromContractWithCustomerIncludingAssessedTax"),
+        ("ifrs-full", "Revenue"),
+    ),
+    "net_income": (
+        ("us-gaap", "NetIncomeLoss"),
+        ("us-gaap", "ProfitLoss"),
+        ("ifrs-full", "ProfitLoss"),
+    ),
+    "cfo": (
+        ("us-gaap", "NetCashProvidedByUsedInOperatingActivities"),
+        ("us-gaap", "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"),
+        ("ifrs-full", "CashFlowsFromUsedInOperatingActivities"),
+    ),
+    "capex": (
+        ("us-gaap", "PaymentsToAcquirePropertyPlantAndEquipment"),
+        ("us-gaap", "PaymentsToAcquireProductiveAssets"),
+        ("us-gaap", "CapitalExpendituresIncurredButNotYetPaid"),
+        ("ifrs-full", "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"),
+    ),
+}
+_SEC_INSTANT_TAGS: dict[str, tuple[tuple[str, str], ...]] = {
+    "assets": (
+        ("us-gaap", "Assets"),
+        ("ifrs-full", "Assets"),
+    ),
+    "equity": (
+        ("us-gaap", "StockholdersEquity"),
+        ("us-gaap", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"),
+        ("ifrs-full", "Equity"),
+    ),
+}
+_SEC_FUNDAMENTALS_CACHE_TTL_SEC = 86_400
+
+
+def _pick_xbrl_unit(units: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    for pref in ("USD", "EUR", "TWD", "GBP"):
+        if pref in units and isinstance(units[pref], list) and units[pref]:
+            return pref, units[pref]
+    for unit_name, items in units.items():
+        if isinstance(items, list) and items and "/" not in unit_name and unit_name.lower() != "shares":
+            return str(unit_name), items
+    return "", []
+
+
+def _extract_xbrl_flow_series(
+    facts: dict[str, Any],
+    candidates: tuple[tuple[str, str], ...],
+    as_of_date: date | None,
+) -> tuple[str, list[tuple[date, date, float]], list[tuple[date, date, float]]]:
+    """Return (unit, annual_records, quarterly_records) sorted ascending by period end date."""
+    chosen_unit = ""
+    annual_by_end: dict[date, tuple[int, date, float]] = {}
+    qtr_by_end: dict[date, tuple[int, date, float]] = {}
+
+    for prio, (ns, tag) in enumerate(candidates):
+        node = (facts.get(ns) or {}).get(tag)
+        if not isinstance(node, dict):
+            continue
+        unit_name, items = _pick_xbrl_unit(node.get("units") or {})
+        if not unit_name:
+            continue
+        if not chosen_unit:
+            chosen_unit = unit_name
+        elif unit_name != chosen_unit:
+            continue
+
+        for it in items:
+            form = str(it.get("form") or "").strip().upper()
+            if form not in _SEC_XBRL_VALID_FORMS:
+                continue
+            start_s, end_s, filed_s = it.get("start"), it.get("end"), it.get("filed")
+            val_raw = it.get("val")
+            if not (start_s and end_s and filed_s) or val_raw is None:
+                continue
+            try:
+                start_d = date.fromisoformat(str(start_s)[:10])
+                end_d = date.fromisoformat(str(end_s)[:10])
+                filed_d = date.fromisoformat(str(filed_s)[:10])
+                val = float(val_raw)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(val):
+                continue
+            if as_of_date is not None and filed_d > as_of_date:
+                continue
+            dur = (end_d - start_d).days
+            if 330 <= dur <= 390:
+                prev = annual_by_end.get(end_d)
+                if prev is None or (filed_d > prev[1]) or (filed_d == prev[1] and prio < prev[0]):
+                    annual_by_end[end_d] = (prio, filed_d, val)
+            elif 75 <= dur <= 105:
+                prev = qtr_by_end.get(end_d)
+                if prev is None or (filed_d > prev[1]) or (filed_d == prev[1] and prio < prev[0]):
+                    qtr_by_end[end_d] = (prio, filed_d, val)
+
+    annual = [(end_d, rec[1], rec[2]) for end_d, rec in sorted(annual_by_end.items())]
+    quarterly = [(end_d, rec[1], rec[2]) for end_d, rec in sorted(qtr_by_end.items())]
+    return chosen_unit, annual, quarterly
+
+
+def _extract_xbrl_latest_instant(
+    facts: dict[str, Any],
+    candidates: tuple[tuple[str, str], ...],
+    as_of_date: date | None,
+    preferred_unit: str = "",
+) -> tuple[str, date | None, date | None, float | None]:
+    """Return (unit, end_date, filed_date, value) for the latest causal balance-sheet item."""
+    best: tuple[date, date, int, str, float] | None = None
+    for prio, (ns, tag) in enumerate(candidates):
+        node = (facts.get(ns) or {}).get(tag)
+        if not isinstance(node, dict):
+            continue
+        units = node.get("units") or {}
+        if preferred_unit and preferred_unit in units and isinstance(units[preferred_unit], list):
+            unit_name, items = preferred_unit, units[preferred_unit]
+        else:
+            unit_name, items = _pick_xbrl_unit(units)
+        if not unit_name:
+            continue
+        for it in items:
+            form = str(it.get("form") or "").strip().upper()
+            if form not in _SEC_XBRL_VALID_FORMS:
+                continue
+            end_s, filed_s, val_raw = it.get("end"), it.get("filed"), it.get("val")
+            if not (end_s and filed_s) or val_raw is None:
+                continue
+            try:
+                end_d = date.fromisoformat(str(end_s)[:10])
+                filed_d = date.fromisoformat(str(filed_s)[:10])
+                val = float(val_raw)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(val):
+                continue
+            if as_of_date is not None and filed_d > as_of_date:
+                continue
+            cand = (end_d, filed_d, -prio, unit_name, val)
+            if best is None or cand[:3] > best[:3]:
+                best = cand
+    if best is None:
+        return "", None, None, None
+    return best[3], best[0], best[1], best[4]
+
+
+def _resolve_ttm_flow(
+    annual: list[tuple[date, date, float]],
+    quarterly: list[tuple[date, date, float]],
+) -> tuple[float | None, date | None, date | None, bool]:
+    """Return (ttm_value, end_date, latest_filed_date, used_quarterly_ttm)."""
+    latest_annual = annual[-1] if annual else None
+    if len(quarterly) >= 4:
+        last4 = quarterly[-4:]
+        gaps_ok = all(65 <= (last4[i + 1][0] - last4[i][0]).days <= 125 for i in range(3))
+        if gaps_ok and (latest_annual is None or last4[-1][0] > latest_annual[0]):
+            return (
+                sum(x[2] for x in last4),
+                last4[-1][0],
+                max(x[1] for x in last4),
+                True,
+            )
+    if latest_annual is not None:
+        return latest_annual[2], latest_annual[0], latest_annual[1], False
+    return None, None, None, False
+
+
+def parse_sec_companyfacts_quality(
+    payload: dict[str, Any],
+    *,
+    cik: str = "",
+    as_of_date: date | None = None,
+) -> dict[str, Any] | None:
+    """Extract causal L1 SEC EDGAR XBRL quality metrics (ROE, FCF/Assets, Rev YoY, Grade A-D)."""
+    facts = payload.get("facts")
+    if not isinstance(facts, dict):
+        return None
+
+    rev_unit, rev_ann, rev_qtr = _extract_xbrl_flow_series(facts, _SEC_FLOW_TAGS["revenue"], as_of_date)
+    ni_unit, ni_ann, ni_qtr = _extract_xbrl_flow_series(facts, _SEC_FLOW_TAGS["net_income"], as_of_date)
+    cfo_unit, cfo_ann, cfo_qtr = _extract_xbrl_flow_series(facts, _SEC_FLOW_TAGS["cfo"], as_of_date)
+    cap_unit, cap_ann, cap_qtr = _extract_xbrl_flow_series(facts, _SEC_FLOW_TAGS["capex"], as_of_date)
+
+    base_unit = rev_unit or ni_unit or cfo_unit
+    eq_unit, _, eq_filed, equity = _extract_xbrl_latest_instant(facts, _SEC_INSTANT_TAGS["equity"], as_of_date, base_unit)
+    as_unit, _, as_filed, assets = _extract_xbrl_latest_instant(facts, _SEC_INSTANT_TAGS["assets"], as_of_date, base_unit)
+
+    ni_ttm, _, ni_filed, _ = _resolve_ttm_flow(ni_ann, ni_qtr)
+    cfo_ttm, _, cfo_filed, _ = _resolve_ttm_flow(cfo_ann, cfo_qtr)
+    cap_ttm, _, cap_filed, _ = _resolve_ttm_flow(cap_ann, cap_qtr)
+    rev_ttm, _, rev_filed, rev_is_qtr = _resolve_ttm_flow(rev_ann, rev_qtr)
+
+    roe_pct: float | None = None
+    if ni_ttm is not None and equity is not None and equity > 0 and (not ni_unit or not eq_unit or ni_unit == eq_unit):
+        raw_roe = (ni_ttm / equity) * 100.0
+        if math.isfinite(raw_roe):
+            roe_pct = round(max(-300.0, min(300.0, raw_roe)), 1)
+
+    fcf_to_assets_pct: float | None = None
+    if cfo_ttm is not None and assets is not None and assets > 0 and (not cfo_unit or not as_unit or cfo_unit == as_unit):
+        cap_val = abs(cap_ttm) if (cap_ttm is not None and (not cap_unit or cap_unit == cfo_unit)) else 0.0
+        raw_fcf = ((cfo_ttm - cap_val) / assets) * 100.0
+        if math.isfinite(raw_fcf):
+            fcf_to_assets_pct = round(max(-150.0, min(150.0, raw_fcf)), 1)
+
+    rev_yoy_pct: float | None = None
+    if rev_is_qtr and len(rev_qtr) >= 8:
+        prev4 = rev_qtr[-8:-4]
+        gaps_ok = all(65 <= (prev4[i + 1][0] - prev4[i][0]).days <= 125 for i in range(3))
+        prev_sum = sum(x[2] for x in prev4)
+        if gaps_ok and prev_sum > 0 and rev_ttm is not None:
+            rev_yoy_pct = round(max(-100.0, min(500.0, ((rev_ttm / prev_sum) - 1.0) * 100.0)), 1)
+    elif len(rev_ann) >= 2 and rev_ann[-2][2] > 0:
+        span = (rev_ann[-1][0] - rev_ann[-2][0]).days
+        if 300 <= span <= 430:
+            rev_yoy_pct = round(max(-100.0, min(500.0, ((rev_ann[-1][2] / rev_ann[-2][2]) - 1.0) * 100.0)), 1)
+    elif len(rev_qtr) >= 5:
+        latest_q = rev_qtr[-1]
+        for cand in reversed(rev_qtr[:-1]):
+            if 330 <= (latest_q[0] - cand[0]).days <= 400 and cand[2] > 0:
+                rev_yoy_pct = round(max(-100.0, min(500.0, ((latest_q[2] / cand[2]) - 1.0) * 100.0)), 1)
+                break
+
+    if roe_pct is None and fcf_to_assets_pct is None and rev_yoy_pct is None:
+        return None
+
+    # Deterministic institutional quality tier (A/B/C/D)
+    if (
+        (roe_pct is not None and roe_pct >= 15.0)
+        and (fcf_to_assets_pct is None or fcf_to_assets_pct >= 5.0)
+        and (rev_yoy_pct is None or rev_yoy_pct >= 0.0)
+    ):
+        grade = "A"
+    elif (
+        (roe_pct is not None and roe_pct >= 8.0 and (fcf_to_assets_pct is None or fcf_to_assets_pct >= 0.0))
+        or (roe_pct is None and fcf_to_assets_pct is not None and fcf_to_assets_pct >= 5.0)
+    ):
+        grade = "B"
+    elif (roe_pct is not None and roe_pct >= 0.0) or (fcf_to_assets_pct is not None and fcf_to_assets_pct >= -2.0):
+        grade = "C"
+    else:
+        grade = "D"
+
+    filed_dates = [d for d in (ni_filed, cfo_filed, cap_filed, rev_filed, eq_filed, as_filed) if d is not None]
+    latest_filed = max(filed_dates).isoformat() if filed_dates else None
+    cik10 = str(cik).zfill(10) if cik else ""
+    return {
+        "roe_pct": roe_pct,
+        "fcf_to_assets_pct": fcf_to_assets_pct,
+        "rev_yoy_pct": rev_yoy_pct,
+        "quality_grade": grade,
+        "filed_date": latest_filed,
+        "unit": base_unit or eq_unit or as_unit or "USD",
+        "source_url": f"https://www.sec.gov/edgar/browse/?CIK={cik10}" if cik10 else "https://www.sec.gov/edgar/searchedgar/companysearch",
+    }
+
+
+async def fetch_sec_quality_fundamentals(
+    client: httpx.AsyncClient,
+    sem: asyncio.Semaphore,
+    *,
+    as_of_date: date,
+    cache_path: Path | None = None,
+    req_timeout_sec: float = 8.5,
+) -> dict[str, dict[str, Any]]:
+    """Fetch 24h disk-cached L1 SEC EDGAR XBRL fundamental quality for tracked US equities."""
+    target_ciks = {**SEC_TRACKED_CIKS, **_SEC_FUNDAMENTAL_EXTRA_CIKS}
+    cpath = cache_path or (load_settings().data_dir / "sec_fundamentals_cache.json")
+    now_ts = datetime.now(timezone.utc).timestamp()
+
+    cached_entries: dict[str, dict[str, Any]] = {}
+    if cpath.exists():
+        try:
+            raw = json.loads(cpath.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                items = raw.get("items") or {}
+                if isinstance(items, dict):
+                    for sym, entry in items.items():
+                        if isinstance(entry, dict):
+                            cached_entries[sym] = entry
+        except Exception as exc:
+            logger.debug("SEC fundamentals cache unreadable: %s", exc)
+
+    results: dict[str, dict[str, Any]] = {}
+    stale_targets: list[tuple[str, str]] = []
+    for sym, cik in target_ciks.items():
+        entry = cached_entries.get(sym)
+        if (
+            entry
+            and isinstance(entry.get("data"), dict)
+            and isinstance(entry.get("fetched_ts"), (int, float))
+            and (now_ts - float(entry["fetched_ts"])) < _SEC_FUNDAMENTALS_CACHE_TTL_SEC
+        ):
+            results[sym] = entry["data"]
+        else:
+            stale_targets.append((sym, cik))
+
+    if not stale_targets:
+        return results
+
+    async def _fetch_one(sym: str, cik: str) -> tuple[str, dict[str, Any] | None]:
+        cik10 = str(cik).zfill(10)
+        url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json"
+        async with sem:
+            try:
+                resp = await asyncio.wait_for(
+                    client.get(
+                        url,
+                        headers={"User-Agent": SEC_USER_AGENT, "Accept": "application/json"},
+                    ),
+                    timeout=req_timeout_sec,
+                )
+                if resp.status_code == 200:
+                    parsed = parse_sec_companyfacts_quality(resp.json(), cik=cik10, as_of_date=as_of_date)
+                    return sym, parsed
+            except Exception as exc:
+                logger.debug("SEC XBRL companyfacts fetch failed for %s: %s", sym, exc)
+        return sym, None
+
+    fetched = await asyncio.gather(*(_fetch_one(sym, cik) for sym, cik in stale_targets))
+    dirty = False
+    for sym, parsed in fetched:
+        if parsed is not None:
+            results[sym] = parsed
+            cached_entries[sym] = {"fetched_ts": now_ts, "data": parsed}
+            dirty = True
+        elif sym in cached_entries and isinstance(cached_entries[sym].get("data"), dict):
+            # Fall back to last known good SEC quality snapshot when SEC temporarily throttles.
+            results[sym] = cached_entries[sym]["data"]
+
+    if dirty:
+        try:
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cpath.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"updated_ts": now_ts, "items": cached_entries}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp.replace(cpath)
+        except Exception as exc:
+            logger.debug("SEC fundamentals cache write failed: %s", exc)
+
+    return results
 
 
 def _format_metric(val: float | None, suffix: str = "", digits: int = 2) -> str:
@@ -752,14 +1111,35 @@ def build_macro_proxies(
         source_url="https://www.cboe.com/tradable_products/vix/",
     )
 
-    # 4) Compute Infrastructure & Power Chain (price-momentum proxy, not rental rate)
+    def _below_bbi(sym: str) -> bool | None:
+        s = market.series_map.get(sym)
+        if s is None or len(s.closes) < 24:
+            return None
+        closes = s.closes
+        bbi = (
+            sum(closes[-3:]) / 3.0
+            + sum(closes[-6:]) / 6.0
+            + sum(closes[-12:]) / 12.0
+            + sum(closes[-24:]) / 24.0
+        ) / 4.0
+        return closes[-1] < bbi
+
+    # 4) Compute Infrastructure & Power Chain (5D + 20D blended price-momentum proxy with drawdown guard)
     if iren_r5 is None and xlu_r5 is None:
         comp_score, comp_state, comp_wind = 50, "DATA_PENDING", "中性"
     else:
         avg_r5 = ((iren_r5 or 0.0) + (xlu_r5 or 0.0)) / 2.0
-        comp_score = _clamp_score(58 + avg_r5 * 2.5)
-        comp_wind = "顺风" if avg_r5 > 1.0 else ("逆风" if avg_r5 < -2.0 else "中性")
+        has_r20 = iren_r20 is not None or xlu_r20 is not None
+        avg_r20 = ((iren_r20 or 0.0) + (xlu_r20 or 0.0)) / 2.0 if has_r20 else 0.0
+        eff_comp = (0.45 * avg_r5 + 0.55 * (avg_r20 / 2.0)) if has_r20 else avg_r5
+        comp_score = _clamp_score(58 + eff_comp * 2.5)
+        comp_wind = "顺风" if eff_comp > 1.2 else ("逆风" if eff_comp < -2.0 else "中性")
         comp_state = "电算动量扩张" if comp_wind == "顺风" else ("电算高波整固" if comp_wind == "逆风" else "电算分化轮动")
+        # Guard against calling a short-term dead-cat bounce inside a steep 20D drawdown "顺风".
+        if has_r20 and ((iren_r20 is not None and iren_r20 <= -10.0) or avg_r20 <= -8.0) and avg_r5 > 0:
+            comp_score = min(comp_score, 58)
+            comp_wind = "中性"
+            comp_state = "超跌修复/中期承压"
 
     comp_item = MacroDimItem(
         chain_id="compute",
@@ -767,9 +1147,9 @@ def build_macro_proxies(
         state=comp_state,
         wind=comp_wind,
         score=comp_score,
-        feature=f"IREN 5D {_format_chg(iren_r5)} / 20D {_format_chg(iren_r20)}，XLU 公用电力 20D {_format_chg(xlu_r20)}（价格动量代理）",
-        concern="高Beta矿场转算力标的对融资利率敏感，若资本开支节奏放缓将放大回撤。",
-        plain="以 IREN 与公用电力 XLU 的 5 日价格动量差观测电算基建强弱分化（价格代理，非算力租金实测）。",
+        feature=f"IREN 5D {_format_chg(iren_r5)} / 20D {_format_chg(iren_r20)}，XLU 公用电力 5D {_format_chg(xlu_r5)} / 20D {_format_chg(xlu_r20)}（5D/20D复合价格代理）",
+        concern="高Beta矿场转算力标的对融资利率敏感，若中期20日仍处深回撤则短线反弹不可误判为趋势顺风。",
+        plain="以 IREN 与公用电力 XLU 的 5 日与 20 日复合价格动量观测电算基建强弱分化（价格代理，非算力租金实测）。",
         m1_label="新云基建 (IREN)",
         m1_val=_format_metric(iren_p, "$"),
         m1_date=iren_d,
@@ -781,14 +1161,22 @@ def build_macro_proxies(
         source_url="https://www.sec.gov/edgar/searchedgar/companysearch",
     )
 
-    # 5) Semiconductor & AI Hardware Price Momentum (explicitly price proxy, not order book)
+    # 5) Semiconductor & AI Hardware Price Momentum (5D + 20D blended with BBI & drawdown guard)
     if soxx_r5 is None and nvda_r5 is None:
         semi_score, semi_state, semi_wind = 50, "DATA_PENDING", "中性"
     else:
-        semi_avg = ((soxx_r5 or 0.0) + (nvda_r5 or 0.0)) / 2.0
-        semi_score = _clamp_score(60 + semi_avg * 2.5)
-        semi_wind = "顺风" if semi_avg > 0.8 else ("逆风" if semi_avg < -2.0 else "中性")
+        semi_avg_r5 = ((soxx_r5 or 0.0) + (nvda_r5 or 0.0)) / 2.0
+        has_semi_r20 = soxx_r20 is not None or nvda_r20 is not None
+        semi_avg_r20 = ((soxx_r20 or 0.0) + (nvda_r20 or 0.0)) / 2.0 if has_semi_r20 else 0.0
+        eff_semi = (0.45 * semi_avg_r5 + 0.55 * (semi_avg_r20 / 2.0)) if has_semi_r20 else semi_avg_r5
+        semi_score = _clamp_score(60 + eff_semi * 2.5)
+        semi_wind = "顺风" if eff_semi > 1.0 else ("逆风" if eff_semi < -2.0 else "中性")
         semi_state = "芯片动量领涨" if semi_wind == "顺风" else ("高位分歧整固" if semi_wind == "逆风" else "晶圆算力结构分化")
+        nvda_below = _below_bbi("NVDA")
+        if (nvda_below is True or (has_semi_r20 and (semi_avg_r20 <= -8.0 or (nvda_r20 is not None and nvda_r20 <= -10.0)))) and semi_avg_r5 > 0:
+            semi_score = min(semi_score, 58)
+            semi_wind = "中性"
+            semi_state = "超跌反抽/中期承压"
 
     semi_item = MacroDimItem(
         chain_id="semi_demand",
@@ -796,9 +1184,9 @@ def build_macro_proxies(
         state=semi_state,
         wind=semi_wind,
         score=semi_score,
-        feature=f"NVDA 5D {_format_chg(nvda_r5)} / 20D {_format_chg(nvda_r20)}，SOXX 5D {_format_chg(soxx_r5)}（5D价格动量代理）",
-        concern="若龙头财报后出现放量滞涨或亚太晶圆链条走弱，说明短期预期打满。",
-        plain="以 NVDA 与半导体 ETF SOXX 的 5 日价格动量衡量硬件链盘面强弱（价格代理，不代表芯片订单或基本面评分）。",
+        feature=f"NVDA 5D {_format_chg(nvda_r5)} / 20D {_format_chg(nvda_r20)}，SOXX 5D {_format_chg(soxx_r5)} / 20D {_format_chg(soxx_r20)}（5D/20D与BBI校验）",
+        concern="若龙头仍处 BBI 下方或 20 日跌幅较深，短线反抽需等待放量站回关键均线与亚太晶圆链同步验证。",
+        plain="结合 NVDA 与半导体 ETF SOXX 的 5 日/20 日动量及 BBI 均线位置衡量硬件链强弱（价格代理，不代表芯片订单评分）。",
         m1_label="算力核心 (NVDA)",
         m1_val=_format_metric(nvda_p, "$"),
         m1_date=nvda_d,
@@ -967,6 +1355,14 @@ async def fetch_primary_signals(
         ]
         atom_task = asyncio.create_task(_fetch_edgar_current_atom(client))
         fred_task = asyncio.create_task(_fetch_fred_metrics(client, as_of_date=today_et))
+        xbrl_task = asyncio.create_task(
+            fetch_sec_quality_fundamentals(
+                client,
+                sem,
+                as_of_date=today_et,
+                req_timeout_sec=req_budget,
+            )
+        )
         sec_batches = await asyncio.gather(*sec_tasks)
         try:
             edgar_stream = await asyncio.wait_for(atom_task, timeout=10.0)
@@ -978,6 +1374,11 @@ async def fetch_primary_signals(
         except asyncio.TimeoutError:
             logger.debug("FRED metrics timed out; falling back to market proxies")
             fred_metrics = {}
+        try:
+            sec_fundamentals = await asyncio.wait_for(xbrl_task, timeout=12.0)
+        except asyncio.TimeoutError:
+            logger.debug("SEC XBRL fundamentals timed out; continuing without L1 quality metrics")
+            sec_fundamentals = {}
 
     sec_filings = sorted(
         [f for batch in sec_batches for f in batch],
@@ -1013,4 +1414,5 @@ async def fetch_primary_signals(
         calendar_events=calendar_events,
         apac_eu_summary=apac_eu_summary,
         fred_metrics=fred_metrics,
+        sec_fundamentals=sec_fundamentals,
     )

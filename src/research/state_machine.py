@@ -273,7 +273,8 @@ def _refresh_technicals(anchor_sym: str, market: MarketSnapshot) -> QuantTechnic
     s = market.series_map.get(anchor_sym)
     if s is None or len(s.closes) < 5:
         return None
-    return compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc).to_schema()
+    bench_series = market.series_map.get("SPY")
+    return compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc, bench_series=bench_series).to_schema()
 
 
 def _ensure_ruler_levels(
@@ -289,7 +290,7 @@ def _ensure_ruler_levels(
 
     if price is not None:
         s = market.series_map.get(anchor_sym)
-        atr14 = compute_symbol_quant_profile(s).atr14 if s is not None else None
+        atr14 = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc).atr14 if s is not None else None
         fb_a, fb_f = compute_atr_ruler(price, atr14=atr14, r5=q.r5 if q else None)
         if a <= 0 or a < price * 0.6 or a > price * 1.4:
             a = fb_a

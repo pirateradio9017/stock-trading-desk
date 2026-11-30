@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from statistics import median
+from typing import Any
 from urllib.parse import quote as url_quote
 
 from src.config import TZ_ET
@@ -145,7 +146,14 @@ def _watch_category(
     return "watch", "跟踪主线内相对强弱和观察价位。"
 
 
-def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> ResearchSetup:
+def _setup(
+    series: SymbolSeries,
+    mainline_id: str,
+    market: MarketSnapshot,
+    *,
+    macro_budget_pct: int = 100,
+    sec_fundamentals: dict[str, dict[str, Any]] | None = None,
+) -> ResearchSetup:
     sym = series.spec.sym
     market_date = market.fetched_at_utc.astimezone(TZ_ET).date()
     closes = _dates_and_closes(series, market_date)
@@ -156,6 +164,24 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
     high = series.high_52w if has_price else None
     drawdown = round(100 * (1 - price / high), 2) if price and high and price <= high else None
 
+    sec_f = (sec_fundamentals or {}).get(sym) or {}
+    roe_pct = sec_f.get("roe_pct")
+    fcf_assets_pct = sec_f.get("fcf_to_assets_pct")
+    rev_yoy_pct = sec_f.get("rev_yoy_pct")
+    quality_grade = sec_f.get("quality_grade")
+    quality_as_of = sec_f.get("filed_date")
+    sec_url = sec_f.get("source_url", "")
+    sec_bits: list[str] = []
+    if quality_grade:
+        sec_bits.append(f"SEC L1质量 {quality_grade} 级")
+    if roe_pct is not None:
+        sec_bits.append(f"ROE {roe_pct:.1f}%")
+    if fcf_assets_pct is not None:
+        sec_bits.append(f"FCF/资产 {fcf_assets_pct:.1f}%")
+    if rev_yoy_pct is not None:
+        sec_bits.append(f"营收同比 {rev_yoy_pct:+.1f}%")
+    sec_clause = f" SEC 财报实测：{' · '.join(sec_bits)}（申报 {quality_as_of}）。" if (sec_bits and quality_as_of) else (f" SEC 财报实测：{' · '.join(sec_bits)}。" if sec_bits else "")
+
     fund_data = market.valuations.get(sym)
     forward_pe: float | None = None
     discount: float | None = None
@@ -164,22 +190,37 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
         count = len(fund_data.historical_forward_pe)
         reference = round(median(fund_data.historical_forward_pe), 2) if count >= 3 else None
         discount = round(100 * (1 - forward_pe / reference), 2) if forward_pe and reference else None
+        base_note = (
+            f"Yahoo Finance 同一公司最近 {count} 个有效历史快照中位数。估值差随盈利预期变化。"
+            if discount is not None else "缺少正值预期市盈率或足够的历史样本。"
+        )
         valuation = SetupValuation(
             forward_pe=forward_pe,
             reference_forward_pe=reference,
             forward_pe_discount_pct=discount,
             reference_observations=count,
-            note=(
-                f"Yahoo Finance 同一公司最近 {count} 个有效历史快照中位数。估值差随盈利预期变化。"
-                if discount is not None else "缺少正值预期市盈率或足够的历史样本。"
-            ),
+            note=base_note + sec_clause,
             source_url=fund_data.source_url,
+            roe_pct=roe_pct,
+            fcf_to_assets_pct=fcf_assets_pct,
+            rev_yoy_pct=rev_yoy_pct,
+            quality_grade=quality_grade,
+            quality_as_of=quality_as_of,
         )
     else:
-        valuation = SetupValuation(note=(
+        base_note = (
             "暂未取得可用的预期市盈率。" if series.spec.category.startswith("equity_")
             else "ETF 用于价格观察，这里没有适用的单一公司预期市盈率。"
-        ))
+        )
+        valuation = SetupValuation(
+            note=base_note + sec_clause,
+            source_url=sec_url if sec_bits else "",
+            roe_pct=roe_pct,
+            fcf_to_assets_pct=fcf_assets_pct,
+            rev_yoy_pct=rev_yoy_pct,
+            quality_grade=quality_grade,
+            quality_as_of=quality_as_of,
+        )
 
     recent_closes = [closes[day] for day in sorted(closes)[:-1][-20:]]
     low = upper = ratio = None
@@ -197,7 +238,13 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
                 ratio = round(raw_ratio, 2)
                 scenario_note = "区间上下沿为本期之前 20 个交易日收盘价最高与最低值。比值以当前价计算，未计费用和滑点。"
 
-    quant_profile = compute_symbol_quant_profile(series, now_utc=market.fetched_at_utc) if has_price else None
+    smap = getattr(market, "series_map", None) or {}
+    bench_series = smap.get("SPY")
+    quant_profile = (
+        compute_symbol_quant_profile(series, now_utc=market.fetched_at_utc, bench_series=bench_series)
+        if has_price
+        else None
+    )
 
     tnx_q = market.get_quote("^TNX")
     tnx_yield = tnx_q.price if (tnx_q and tnx_q.price is not None) else None
@@ -221,6 +268,7 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
             stop=low,
             target=upper,
             category=category,
+            macro_budget_pct=macro_budget_pct,
         )
         if quant_profile is not None
         else None
@@ -230,9 +278,27 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
             f"区间上下沿为本期之前 20 个交易日收盘价高低值；扣 {risk_guide.est_cost_bps:.0f}bps 双边摩擦后净盈亏比 "
             f"{risk_guide.net_reward_risk:.2f}:1。"
         )
+    if quant_profile is not None:
+        anchor_bits: list[str] = []
+        if quant_profile.avwap_low60 is not None:
+            anchor_bits.append(f"AVWAP60 ${quant_profile.avwap_low60:.2f}")
+        if quant_profile.poc_90d is not None:
+            ov = f"(套牢{quant_profile.overhead_supply_pct:.0f}%)" if quant_profile.overhead_supply_pct is not None else ""
+            anchor_bits.append(f"90日POC ${quant_profile.poc_90d:.2f}{ov}")
+        if quant_profile.chandelier_22 is not None:
+            anchor_bits.append(f"吊灯参考 ${quant_profile.chandelier_22:.2f}")
+        if anchor_bits:
+            scenario_note = f"{scenario_note.rstrip('。')}；机构结构锚点：{' · '.join(anchor_bits)}。"
 
     if has_price:
         cues: list[str] = []
+        if quant_profile is not None and not quant_profile.ice_veto:
+            if quant_profile.liquidity_sweep_bull:
+                cues.append("Spring扫损收回")
+            if quant_profile.vcp_squeeze:
+                cues.append("VCP波动挤压")
+            if quant_profile.fly_overheat or quant_profile.fly_cmf_div:
+                cues.append("放飞线过热忌追高")
         session_prints = _session_print_map(market)
         if sym in session_prints:
             sp_chg, sp_sess = session_prints[sym]
@@ -276,7 +342,13 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
     )
 
 
-def build_setups(mainlines: list[MainlineItem], market: MarketSnapshot) -> list[ResearchSetup]:
+def build_setups(
+    mainlines: list[MainlineItem],
+    market: MarketSnapshot,
+    *,
+    macro_budget_pct: int = 100,
+    sec_fundamentals: dict[str, dict[str, Any]] | None = None,
+) -> list[ResearchSetup]:
     """Cover each mainline and high-signal core equities (e.g. TSM/LMT/ASML/AVGO) up to 10 rows."""
     rosters = [
         (line.id, [series for symbol in _roster(line) if (series := _security_series(market, symbol))])
@@ -295,7 +367,15 @@ def build_setups(mainlines: list[MainlineItem], market: MarketSnapshot) -> list[
         symbol = series.spec.sym
         if symbol in seen or ownership.get(symbol, mainline_id) != mainline_id:
             continue
-        items.append(_setup(series, mainline_id, market))
+        items.append(
+            _setup(
+                series,
+                mainline_id,
+                market,
+                macro_budget_pct=macro_budget_pct,
+                sec_fundamentals=sec_fundamentals,
+            )
+        )
         seen.add(symbol)
         if len(items) == 10:
             return items
@@ -310,7 +390,15 @@ def build_setups(mainlines: list[MainlineItem], market: MarketSnapshot) -> list[
         if series is None:
             continue
         ml_id = ownership.get(symbol, default_ml if default_ml in valid_mainline_ids else (mainlines[0].id if mainlines else "M1"))
-        items.append(_setup(series, ml_id, market))
+        items.append(
+            _setup(
+                series,
+                ml_id,
+                market,
+                macro_budget_pct=macro_budget_pct,
+                sec_fundamentals=sec_fundamentals,
+            )
+        )
         seen.add(symbol)
 
     # Pass 3: Remaining mainline roster depth if slots remain.
@@ -321,7 +409,15 @@ def build_setups(mainlines: list[MainlineItem], market: MarketSnapshot) -> list[
             symbol = series.spec.sym
             if symbol in seen or ownership.get(symbol, mainline_id) != mainline_id:
                 continue
-            items.append(_setup(series, mainline_id, market))
+            items.append(
+                _setup(
+                    series,
+                    mainline_id,
+                    market,
+                    macro_budget_pct=macro_budget_pct,
+                    sec_fundamentals=sec_fundamentals,
+                )
+            )
             seen.add(symbol)
     return items[:10]
 

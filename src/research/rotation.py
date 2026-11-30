@@ -6,6 +6,7 @@ from statistics import mean
 
 from src.config import SYMBOL_NAME_MAP, TZ_ET, is_us_trading_day
 from src.models.schemas import CandidateItem
+from src.research.quant_signals import compute_theme_rrg_map
 
 from src.config import ROTATION_THEMES as THEMES
 
@@ -43,6 +44,7 @@ def ranked_baskets(market):
     base = returns("SPY")
     if base is None:
         return []
+    rrg_map = compute_theme_rrg_map(market)
     rows = []
     for name, members in THEMES.items():
         observations = [returns(sym) for sym in members]
@@ -57,8 +59,12 @@ def ranked_baskets(market):
         elif max(rs1, rs5, r5) < 0:
             tier = "demote"
         score = .4 * rs1 + .45 * rs5 + .15 * rs20
+        rrg = rrg_map.get(name) or {}
         rows.append(dict(name=name, members=members, r5=round(r5, 2), r20=round(r20, 2),
                          tier=tier, score=score, as_of=dates[0], rs5=round(rs5, 2),
+                         rrg_quadrant=rrg.get("quadrant"),
+                         rrg_rs_ratio=rrg.get("rs_ratio"),
+                         rrg_rs_momentum=rrg.get("rs_momentum"),
                          plain=f"1日相对标普 {rs1:+.2f} 个百分点，5日 {rs5:+.2f} 个百分点。{len(members)} 个成员中有 {breadth} 个近5日跑赢。"))
     return sorted(rows, key=lambda row: (-row["score"], row["name"]))
 

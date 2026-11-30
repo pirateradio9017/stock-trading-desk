@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup, SoupStrainer
 
 from src.config import (
     ALL_SYMBOLS,
+    AUXILIARY_BENCHMARK_SYMBOLS,
     BENCHMARK_SYMBOLS,
     CORE_SYMBOLS,
     CORR_LABELS,
@@ -299,6 +300,8 @@ def _parse_yahoo_chart(
         tsUtc=format_utc_iso(ts_dt),
     )
     high_52w = _finite_or_none(meta.get("fiftyTwoWeekHigh"))
+    if (high_52w is None or high_52w <= 0) and len(highs) >= 20:
+        high_52w = max(highs[-252:])
     return SymbolSeries(
         spec=spec,
         dates=dates,
@@ -317,7 +320,7 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
     import yfinance as yf
 
     ticker = yf.Ticker(spec.sym)
-    hist = ticker.history(period="3mo", interval="1d", auto_adjust=False, timeout=timeout_sec)
+    hist = ticker.history(period="1y", interval="1d", auto_adjust=False, timeout=timeout_sec)
     if hist is None or hist.empty or "Close" not in hist:
         raise ValueError(f"Empty yfinance history for {spec.sym}")
 
@@ -360,6 +363,8 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
         else datetime.combine(date.fromisoformat(dates[-1]), datetime.min.time(), tzinfo=TZ_ET)
     )
     high_52w = _finite_or_none(metadata.get("fiftyTwoWeekHigh"))
+    if (high_52w is None or high_52w <= 0) and len(highs) >= 20:
+        high_52w = max(highs[-252:])
     quote = QuoteItem(
         sym=spec.sym,
         name=spec.name,
@@ -455,7 +460,7 @@ async def _fetch_single_symbol(
     """Fetch a single symbol via Yahoo v8 with bounded retry and bounded yfinance fallback."""
     url_tpl = FEED_SOURCES["yahoo_v8"].url
     url = url_tpl.format(symbol=url_quote(spec.sym, safe=""))
-    params = {"range": "3mo", "interval": "1d", "includePrePost": "true"}
+    params = {"range": "1y", "interval": "1d", "includePrePost": "true"}
 
     last_exc: Exception | None = None
     async with sem:
@@ -775,8 +780,8 @@ async def fetch_market_snapshot(
                     volumes=s.volumes,
                 )
 
-    # Keep core symbols first, followed by benchmark symbols.
-    ordered_specs = list(CORE_SYMBOLS) + list(BENCHMARK_SYMBOLS)
+    # Keep core symbols first, followed by benchmark + auxiliary benchmark symbols (SPY, GLD) deduplicated.
+    ordered_specs = list(dict.fromkeys((*CORE_SYMBOLS, *BENCHMARK_SYMBOLS, *AUXILIARY_BENCHMARK_SYMBOLS)))
     quotes: list[QuoteItem] = []
     for spec in ordered_specs:
         s = series_map.get(spec.sym)

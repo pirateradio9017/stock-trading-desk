@@ -1033,7 +1033,16 @@
             const sp = canary.rate_spread_10y_3m;
             metaChips.push(`<span class="q-chip">10Y-3M ${sp >= 0 ? "+" : ""}${sp.toFixed(2)}%</span>`);
           }
-          const detailItems = Array.isArray(canary.details) ? canary.details.filter(Boolean) : [];
+          if (numOrNull(canary.breadth_above_bbi_pct) !== null) {
+            const bBbi = canary.breadth_above_bbi_pct;
+            const bMa50 = numOrNull(canary.breadth_above_ma50_pct);
+            const bCls = bBbi >= 55 ? "ok" : bBbi <= 35 ? "warn" : "mid";
+            const ma50Txt = bMa50 !== null ? ` · MA50 ${bMa50.toFixed(0)}%` : "";
+            metaChips.push(`<span class="q-chip ${bCls}" title="美股跟踪标的站上 BBI 与 MA50 比例">广度 BBI ${bBbi.toFixed(0)}%${ma50Txt}</span>`);
+          }
+          const detailItems = (Array.isArray(canary.details) ? canary.details.filter(Boolean) : [])
+            .filter(raw => /^.+?\s+(绿|红|中性)[：:]/.test(String(raw || "").trim()))
+            .slice(0, 3);
           const lightsHtml = detailItems.length ? `
             <div class="canary-lights">${detailItems.map(raw => {
               const txt = String(raw || "").trim();
@@ -1303,13 +1312,54 @@
           chips.push(`<span class="q-chip ${highVol ? "mid" : ""}">ATR ${t.atr_pct.toFixed(1)}%${ratioStr}</span>`);
         }
         if (numOrNull(t.vol_ratio) !== null) {
-          chips.push(`<span class="q-chip">量比 ${t.vol_ratio.toFixed(2)}x</span>`);
+          const proj = Boolean(t.vol_projected);
+          const vTip = proj ? "盘中按美股 U 型成交曲线推算的全日节奏量比" : "相对前 20 个完整交易日均量的实测量比";
+          chips.push(`<span class="q-chip" title="${vTip}">量比 ${t.vol_ratio.toFixed(2)}x${proj ? " 推算" : ""}</span>`);
         }
         if (t.ice_veto) {
           const tip = Array.isArray(t.ice_veto_reasons) ? t.ice_veto_reasons.join("；") : "量价异常";
           chips.push(`<span class="q-chip warn" title="${esc(tip)}">冰神否决</span>`);
         } else if (numOrNull(t.vol_ratio) !== null) {
           chips.push('<span class="q-chip ok">冰神门通过</span>');
+        }
+        if (t.liquidity_sweep_bull && !t.ice_veto) {
+          chips.push('<span class="q-chip ok" title="Wyckoff Spring 下破 20 日低点后放量收回反转">Spring扫损</span>');
+        }
+        if (t.vcp_squeeze && !t.ice_veto) {
+          const pctTip = numOrNull(t.bb_pct_120) !== null ? `（布林带宽 120 日分位 ${Math.round(t.bb_pct_120 * 100)}%）` : "";
+          chips.push(`<span class="q-chip ok" title="Minervini VCP / TTM 波动收缩挤压${pctTip}">VCP挤压</span>`);
+        }
+        if (t.pocket_pivot && !t.ice_veto) {
+          chips.push('<span class="q-chip ok" title="O\'Neil 口袋支点：放量阳线盖过近 10 日最大阴线成交量">口袋支点</span>');
+        }
+        if (t.fly_overheat || t.fly_cmf_div) {
+          const zTxt = numOrNull(t.zscore35) !== null ? `Z35=${t.zscore35.toFixed(2)}` : "";
+          const cTxt = numOrNull(t.cmf20) !== null ? `CMF20=${t.cmf20.toFixed(2)}` : "";
+          const fTip = [zTxt, cTxt, t.fly_cmf_div ? "高位资金背离" : "短线偏离过热"].filter(Boolean).join(" · ");
+          chips.push(`<span class="q-chip warn" title="放飞线 V2 过热刹车：${esc(fTip)}">放飞过热</span>`);
+        }
+        if (numOrNull(t.resid_ir60) !== null && Math.abs(t.resid_ir60) >= 0.8) {
+          const ir = t.resid_ir60;
+          const r2Txt = numOrNull(t.clenow_r2) !== null ? ` · 趋势R²=${t.clenow_r2.toFixed(2)}` : "";
+          chips.push(`<span class="q-chip ${ir >= 0.8 ? "ok" : "warn"}" title="60日剔除SPY Beta后的独立残差动量信息比${r2Txt}">残差IR ${ir >= 0 ? "+" : ""}${ir.toFixed(1)}</span>`);
+        }
+        if (t.smc_structure && t.smc_structure !== "RANGE_CONSOLIDATION") {
+          const isBull = String(t.smc_structure).startsWith("BULL_");
+          const isBear = String(t.smc_structure).startsWith("BEAR_");
+          if (isBull || isBear) {
+            chips.push(`<span class="q-chip ${isBull ? "ok" : "warn"}" title="SMC 因果日线结构：${esc(t.smc_structure)}">${isBull ? "SMC多头" : "SMC空头"}</span>`);
+          }
+        }
+        if (numOrNull(t.poc_90d) !== null || numOrNull(t.avwap_low60) !== null) {
+          const tipBits = [];
+          if (numOrNull(t.avwap_low60) !== null) tipBits.push(`AVWAP60=$${t.avwap_low60.toFixed(2)}`);
+          if (numOrNull(t.poc_90d) !== null) tipBits.push(`90日POC=$${t.poc_90d.toFixed(2)}`);
+          if (numOrNull(t.overhead_supply_pct) !== null) tipBits.push(`上方套牢筹码≈${Math.round(t.overhead_supply_pct)}%`);
+          if (numOrNull(t.chandelier_22) !== null) tipBits.push(`22日吊灯参考=$${t.chandelier_22.toFixed(2)}`);
+          const lbl = numOrNull(t.poc_90d) !== null
+            ? `POC $${t.poc_90d.toFixed(t.poc_90d < 10 ? 2 : 0)}${numOrNull(t.overhead_supply_pct) !== null ? `·套${Math.round(t.overhead_supply_pct)}%` : ""}`
+            : `AVWAP $${t.avwap_low60.toFixed(t.avwap_low60 < 10 ? 2 : 0)}`;
+          chips.push(`<span class="q-chip" title="OHLCV机构筹码与跟踪止损参考：${esc(tipBits.join(" | "))}">${esc(lbl)}</span>`);
         }
         return chips.length ? `<div class="quant-strip">${chips.join("")}</div>` : "";
       }
@@ -1631,6 +1681,10 @@
           const valParts = [];
           if (pe !== null) valParts.push(`远期 PE ${pe.toFixed(1)}x`);
           if (disc !== null) valParts.push(disc > 0 ? `较历史折价 ${disc.toFixed(0)}%` : `较历史溢价 ${Math.abs(disc).toFixed(0)}%`);
+          if (v.quality_grade) {
+            const roeTxt = numOrNull(v.roe_pct) !== null ? `\u00A0ROE\u00A0${v.roe_pct.toFixed(0)}%` : "";
+            valParts.push(`SEC\u00A0${v.quality_grade}级${roeTxt}`);
+          }
           const valLine = valParts.length ? valParts.join(" · ") : "价格与区间观察锚";
 
           let pinPct = 50;
@@ -1890,8 +1944,27 @@
         const all = STORE.state?.candidates || [];
         const comparison = document.getElementById("themeComparison");
         const themes = STORE.state?.theme_comparison || [];
+        const RRG_BADGE = {
+          LEADING: ["ok", "领涨"],
+          IMPROVING: ["ok", "改善"],
+          WEAKENING: ["mid", "走弱"],
+          LAGGING: ["warn", "落后"],
+          NEUTRAL: ["", "中性"],
+        };
+        const hasRrg = themes.some(t => t.rrg_quadrant);
+        const rrgByTheme = new Map(themes.filter(t => t.rrg_quadrant).map(t => [t.name, t]));
         comparison.parentElement.hidden = !themes.length;
-        comparison.innerHTML = `<table><thead><tr><th>主题 / 等权成员</th><th>5日</th><th>20日</th><th>5日超额<br>百分点</th></tr></thead><tbody>${themes.map(t => `<tr><td>${esc(t.name)}<small>${esc(t.members.join(" · "))}</small></td><td>${esc(fmtChg(t.r5))}</td><td>${esc(fmtChg(t.r20))}</td><td>${esc(Number(t.excess5).toFixed(2))}</td></tr>`).join("")}</tbody></table>`;
+        comparison.innerHTML = `<table><thead><tr><th>主题 / 等权成员</th><th>5日</th><th>20日</th><th>5日超额<br>百分点</th>${hasRrg ? "<th>RRG<br>象限</th>" : ""}</tr></thead><tbody>${themes.map(t => {
+          let rrgTd = "";
+          if (hasRrg) {
+            const [cls, lbl] = RRG_BADGE[t.rrg_quadrant] || ["", "--"];
+            const tip = numOrNull(t.rrg_rs_ratio) !== null && numOrNull(t.rrg_rs_momentum) !== null
+              ? `RS-Ratio ${t.rrg_rs_ratio.toFixed(1)} / RS-Mom ${t.rrg_rs_momentum.toFixed(1)} (vs SPY)`
+              : "JdK 相对强弱轮动象限";
+            rrgTd = `<td><span class="q-chip ${cls}" title="${esc(tip)}">${esc(lbl)}</span></td>`;
+          }
+          return `<tr><td>${esc(t.name)}<small>${esc(t.members.join(" · "))}</small></td><td>${esc(fmtChg(t.r5))}</td><td>${esc(fmtChg(t.r20))}</td><td>${esc(Number(t.excess5).toFixed(2))}</td>${rrgTd}</tr>`;
+        }).join("")}</tbody></table>`;
         const overseas = document.getElementById("overseasWatch");
         overseas.textContent = STORE.state?.overseas_watch ? "盘前海外观察 · " + STORE.state.overseas_watch : "";
         overseas.hidden = !overseas.textContent;
@@ -1912,12 +1985,20 @@
         const el = document.getElementById("candidatesContainer");
         el.innerHTML = rows.length ? rows.map(c => {
           const stocksLabel = parseStocks(c.stocks).map(p => `${p.name}(${p.sym})`).join("、");
+          const tRrg = rrgByTheme.get(c.name);
+          const rrgPill = tRrg ? (() => {
+            const [cls, lbl] = RRG_BADGE[tRrg.rrg_quadrant] || ["", ""];
+            if (!lbl) return "";
+            const tip = numOrNull(tRrg.rrg_rs_ratio) !== null ? `RS-Ratio ${tRrg.rrg_rs_ratio.toFixed(1)} / Mom ${tRrg.rrg_rs_momentum.toFixed(1)}` : "";
+            return `<span class="q-chip ${cls}" title="${esc(tip)}">RRG ${esc(lbl)}</span>`;
+          })() : "";
           return `
             <article class="cand-card" data-cand-id="${esc(c.id)}" data-cand-name="${esc(c.name)}">
               <div class="kpi-row">
-                <div style="display:flex;align-items:center;gap:6px;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <span class="mini-tag">${esc(c.id)}</span>
                   <span class="pill ${toneCls(c.tone)}">${esc(c.tier_label)}</span>
+                  ${rrgPill}
                 </div>
                 <span class="faint" style="font-size:13px;">入池 ${esc(c.first_seen)}</span>
               </div>

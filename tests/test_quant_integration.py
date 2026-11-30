@@ -424,3 +424,280 @@ def test_p2_early_close_half_day_volume_normalized_and_intraday_bar_guarded() ->
     assert rg_avoid.suggested_notional_pct == 0.0
     assert "风险警示" in rg_avoid.note
 
+
+def test_intraday_u_curve_volume_pacing_and_4th_distribution_veto() -> None:
+    # 1. US INTRADAY at 11:47 ET (137/390m elapsed, ~44.4% expected cumulative vol)
+    # A 0.44x raw cumulative volume should project to ~1.00x (vol_projected=True), NOT false 0.44x!
+    s_midday = _make_ohlcv_series(
+        "NVDA",
+        n=60,
+        last_bar=(135.0, 136.5, 134.0, 136.0, 888_000.0),  # 0.444 * 2_000_000
+    )
+    s_midday.dates[-1] = "2026-11-30"
+    p_mid = compute_symbol_quant_profile(
+        s_midday,
+        now_utc=datetime(2026, 11, 30, 16, 47, tzinfo=timezone.utc),  # 11:47 ET
+    )
+    assert p_mid.vol_projected is True
+    assert p_mid.vol_ratio is not None and 0.90 <= p_mid.vol_ratio <= 1.15
+    assert p_mid.ice_veto is False
+
+    # Very early morning (09:35 ET, elapsed < 20m): fall back to prior completed bar (vol_projected=False)
+    p_early = compute_symbol_quant_profile(
+        s_midday,
+        now_utc=datetime(2026, 11, 30, 14, 35, tzinfo=timezone.utc),  # 09:35 ET
+    )
+    assert p_early.vol_projected is False
+    assert p_early.vol_ratio == pytest.approx(1.0, abs=0.05)
+
+    # 2. 4th Ice-God rule: >= 3 heavy-volume down sessions in last 10 completed bars (派发群)
+    s_dist = _make_ohlcv_series("AVGO", n=55, base_price=140.0, step=0.2)
+    for offset in (-8, -5, -2):
+        prev_c = s_dist.closes[offset - 1]
+        s_dist.closes[offset] = round(prev_c * 0.975, 2)
+        s_dist.opens[offset] = prev_c
+        s_dist.lows[offset] = round(prev_c * 0.97, 2)
+        s_dist.highs[offset] = round(prev_c * 1.002, 2)
+        s_dist.volumes[offset] = 3_200_000.0
+    p_dist = compute_symbol_quant_profile(s_dist)
+    assert p_dist.ice_veto is True
+    assert any("派发群" in r for r in p_dist.ice_veto_reasons)
+
+
+def test_institutional_signals_rrg_flyline_spring_and_macro_budget_scaling() -> None:
+    import pandas as pd
+    from src.research.quant_signals import compute_rrg_quadrant
+
+    n = 130
+    dates = pd.bdate_range("2026-04-01", periods=n).strftime("%Y-%m-%d").tolist()
+
+    # Flat/mild benchmark SPY
+    spy_closes = [round(500.0 + i * 0.12 + ((-1) ** i) * 0.6, 2) for i in range(n)]
+    spy_s = SymbolSeries(
+        spec=SymbolSpec("SPY", "标普500 ETF", "etf"),
+        dates=dates,
+        closes=spy_closes,
+        quote=QuoteItem(sym="SPY", name="SPY", price=spy_closes[-1], chg=0.2, r5=0.5, r20=1.2, tsUtc="2026-11-30T21:00:00Z"),
+        opens=spy_closes,
+        highs=[c + 1.5 for c in spy_closes],
+        lows=[c - 1.5 for c in spy_closes],
+        volumes=[50_000_000.0] * n,
+    )
+
+    # Strong smooth institutional leader (high Clenow R2, positive Residual IR vs SPY, valid AVWAP/POC/Chandelier)
+    lead_closes = [round(100.0 * (1.004 ** i) + ((-1) ** i) * 0.3, 2) for i in range(n)]
+    lead_opens = [round(c - 0.5, 2) for c in lead_closes]
+    lead_highs = [round(c + 0.3, 2) for c in lead_closes]
+    lead_lows = [round(c - 0.9, 2) for c in lead_closes]
+    # Clean strong pocket pivot on final bar (closes near high, +1.8% gain, 1.6x vol)
+    lead_opens[-1] = lead_closes[-2]
+    lead_closes[-1] = round(lead_closes[-2] * 1.018, 2)
+    lead_highs[-1] = round(lead_closes[-1] + 0.2, 2)
+    lead_lows[-1] = round(lead_opens[-1] - 0.3, 2)
+    lead_vols = [3_000_000.0] * (n - 1) + [4_800_000.0]
+    lead_s = SymbolSeries(
+        spec=SymbolSpec("TSM", "台积电", "equity_ai"),
+        dates=dates,
+        closes=lead_closes,
+        quote=QuoteItem(sym="TSM", name="TSM", price=lead_closes[-1], chg=0.8, r5=2.4, r20=8.5, tsUtc="2026-11-30T21:00:00Z"),
+        opens=lead_opens,
+        highs=lead_highs,
+        lows=lead_lows,
+        volumes=lead_vols,
+    )
+    prof = compute_symbol_quant_profile(lead_s, bench_series=spy_s)
+    assert prof.clenow_r2 is not None and prof.clenow_r2 >= 0.90
+    assert prof.resid_ir60 is not None and prof.resid_ir60 > 1.0
+    assert prof.avwap_low60 is not None and prof.avwap_low60 > 0
+    assert prof.poc_90d is not None and prof.poc_90d > 0
+    assert prof.overhead_supply_pct is not None and 0.0 <= prof.overhead_supply_pct <= 100.0
+    assert prof.chandelier_22 is not None and prof.chandelier_22 > 0
+    assert prof.ud_vol_ratio50 is not None and prof.ud_vol_ratio50 > 1.0
+    assert prof.pocket_pivot is True
+
+    # RRG quadrant: accelerating leader should classify LEADING or IMPROVING; laggard should be LAGGING/WEAKENING
+    sec_lead = pd.Series(lead_closes, index=pd.to_datetime(dates))
+    ben_ser = pd.Series(spy_closes, index=pd.to_datetime(dates))
+    rrg_lead = compute_rrg_quadrant(sec_lead, ben_ser)
+    assert rrg_lead["quadrant"] in ("LEADING", "IMPROVING")
+    assert rrg_lead["rs_ratio"] > 100.0
+
+    # Wyckoff Spring / Liquidity Sweep on final bar (pierces prior 20d low and closes strong upper half on >=0.9x vol)
+    spring_closes = [100.0 + (i % 5) * 0.4 for i in range(n)]
+    spring_opens = [c - 0.1 for c in spring_closes]
+    spring_highs = [c + 1.0 for c in spring_closes]
+    spring_lows = [c - 1.0 for c in spring_closes]
+    spring_vols = [2_000_000.0] * n
+    prior_lo20 = min(spring_lows[-21:-1])
+    spring_lows[-1] = round(prior_lo20 - 1.5, 2)
+    spring_highs[-1] = round(prior_lo20 + 3.0, 2)
+    spring_opens[-1] = round(prior_lo20 + 0.5, 2)
+    spring_closes[-1] = round(prior_lo20 + 2.4, 2)  # close_pos > 0.55 and > prior_lo20
+    spring_vols[-1] = 2_400_000.0
+    s_spring = SymbolSeries(
+        spec=SymbolSpec("NVDA", "英伟达", "equity_ai"),
+        dates=dates,
+        closes=spring_closes,
+        quote=QuoteItem(sym="NVDA", name="NVDA", price=spring_closes[-1], chg=1.5, r5=1.0, r20=0.5, tsUtc="2026-11-30T21:00:00Z"),
+        opens=spring_opens,
+        highs=spring_highs,
+        lows=spring_lows,
+        volumes=spring_vols,
+    )
+    p_spring = compute_symbol_quant_profile(s_spring)
+    assert p_spring.liquidity_sweep_bull is True
+    assert "P4:Spring扫损" in p_spring.playbook_tags
+
+    # Fly-Line V2 Overheat (parabolic spike with Z35 >= 2.2) halves reference notional
+    over_closes = [100.0] * (n - 5) + [106.0, 112.0, 118.0, 125.0, 134.0]
+    s_over = SymbolSeries(
+        spec=SymbolSpec("LITE", "Lumentum", "equity_optical"),
+        dates=dates,
+        closes=over_closes,
+        quote=QuoteItem(sym="LITE", name="LITE", price=over_closes[-1], chg=7.2, r5=34.0, r20=34.0, tsUtc="2026-11-30T21:00:00Z"),
+        opens=[c - 0.5 for c in over_closes],
+        highs=[c + 1.0 for c in over_closes],
+        lows=[c - 1.0 for c in over_closes],
+        volumes=[2_000_000.0] * n,
+    )
+    p_over = compute_symbol_quant_profile(s_over)
+    assert p_over.fly_overheat is True
+    assert p_over.zscore35 is not None and p_over.zscore35 >= 2.2
+
+    # Macro budget scaling in compute_reference_risk_guide (60% budget scales 0.50% -> 0.30%)
+    rg_full = compute_reference_risk_guide(lead_s, prof, price=lead_closes[-1], stop=lead_closes[-1] * 0.92, target=lead_closes[-1] * 1.20, macro_budget_pct=100)
+    rg_caut = compute_reference_risk_guide(lead_s, prof, price=lead_closes[-1], stop=lead_closes[-1] * 0.92, target=lead_closes[-1] * 1.20, macro_budget_pct=60)
+    assert rg_full.eligible is True and rg_caut.eligible is True
+    assert rg_full.effective_risk_pct == pytest.approx(0.50, abs=0.01)
+    assert rg_caut.effective_risk_pct == pytest.approx(0.30, abs=0.01)
+    assert rg_caut.suggested_notional_pct < rg_full.suggested_notional_pct
+
+
+def test_sec_xbrl_pit_parser_deadcat_macro_guard_intraday_audit_and_redteam_carry() -> None:
+    from datetime import date
+    from src.ingestion.primary_sources import parse_sec_companyfacts_quality
+    from src.models.schemas import RedTeamReview
+
+    # 1. SEC EDGAR XBRL CompanyFacts PIT parser (strictly enforces filed <= as_of_date)
+    fake_xbrl = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-20", "val": 100_000_000.0},
+                            {"form": "10-K", "start": "2025-01-01", "end": "2025-12-31", "filed": "2026-02-20", "val": 135_000_000.0},
+                            # Future filing after as_of_date must be ignored!
+                            {"form": "10-K", "start": "2026-01-01", "end": "2026-12-31", "filed": "2027-02-20", "val": 999_000_000.0},
+                        ]
+                    }
+                },
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2025-01-01", "end": "2025-12-31", "filed": "2026-02-20", "val": 40_000_000.0},
+                        ]
+                    }
+                },
+                "NetCashProvidedByUsedInOperatingActivities": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2025-01-01", "end": "2025-12-31", "filed": "2026-02-20", "val": 48_000_000.0},
+                        ]
+                    }
+                },
+                "PaymentsToAcquirePropertyPlantAndEquipment": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "start": "2025-01-01", "end": "2025-12-31", "filed": "2026-02-20", "val": 8_000_000.0},
+                        ]
+                    }
+                },
+                "Assets": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2025-12-31", "filed": "2026-02-20", "val": 200_000_000.0},
+                        ]
+                    }
+                },
+                "StockholdersEquity": {
+                    "units": {
+                        "USD": [
+                            {"form": "10-K", "end": "2025-12-31", "filed": "2026-02-20", "val": 100_000_000.0},
+                        ]
+                    }
+                },
+            }
+        }
+    }
+    parsed = parse_sec_companyfacts_quality(fake_xbrl, cik="0001045810", as_of_date=date(2026, 11, 30))
+    assert parsed is not None
+    assert parsed["roe_pct"] == pytest.approx(40.0, abs=0.1)
+    assert parsed["fcf_to_assets_pct"] == pytest.approx(20.0, abs=0.1)
+    assert parsed["rev_yoy_pct"] == pytest.approx(35.0, abs=0.1)
+    assert parsed["quality_grade"] == "A"
+    assert parsed["filed_date"] == "2026-02-20"
+
+    # 2. Dead-cat 5D bounce inside -22% 20D drawdown & below BBI must NOT score 95 顺风
+    now_utc = datetime(2026, 11, 30, 16, 47, tzinfo=timezone.utc)  # 11:47 ET INTRADAY
+    bundle = _make_test_bundle(now_utc)
+    nvda_s = bundle.market.series_map["NVDA"]
+    soxx_s = bundle.market.series_map["SOXX"]
+    # Simulate big 5D dead-cat bounce (+8% avg) inside steep 20D drawdown (-18% avg) & below BBI
+    drop_closes = [220.0 - i * 1.4 for i in range(len(nvda_s.closes))]
+    nvda_q_bad = nvda_s.quote.model_copy(update={"price": drop_closes[-1], "r5": 8.5, "r20": -22.0})
+    soxx_q_bad = soxx_s.quote.model_copy(update={"r5": 7.5, "r20": -14.0})
+    bundle.market.series_map["NVDA"] = SymbolSeries(
+        spec=nvda_s.spec, dates=nvda_s.dates, closes=drop_closes, quote=nvda_q_bad,
+    )
+    bundle.market.series_map["SOXX"] = SymbolSeries(
+        spec=soxx_s.spec, dates=soxx_s.dates, closes=soxx_s.closes, quote=soxx_q_bad,
+    )
+    bundle.market.live = bundle.market.live.model_copy(
+        update={
+            "marketSession": "INTRADAY",
+            "quotes": [
+                nvda_q_bad if q.sym == "NVDA" else (soxx_q_bad if q.sym == "SOXX" else q)
+                for q in bundle.market.live.quotes
+            ],
+        }
+    )
+    macros = build_macro_proxies(bundle.market, now_utc)
+    semi = next(m for m in macros if m.chain_id == "semi_demand")
+    assert semi.score <= 58
+    assert semi.wind == "中性"
+    assert "承压" in semi.state
+
+    # 3. Intraday phrasing sanitizer repairs stale "今晚开盘看" during INTRADAY
+    dec = evaluate_governance_window(now_utc, has_prev_state=False)
+    draft = build_deterministic_draft(bundle, None, dec)
+    state = draft_to_state_response(draft, bundle, dec)
+    stale_meta = state.meta.model_copy(update={"next_gate": "今晚开盘看英伟达能否放量站上 160 美元"})
+    audited, report = audit_and_repair_state(state.model_copy(update={"meta": stale_meta}), bundle)
+    assert report.passed is True
+    assert "今晚开盘看" not in audited.meta.next_gate
+    assert "盘中至收盘看" in audited.meta.next_gate
+
+    # 4. Carry-forward red_team_review across non-rebalance window (<24h)
+    from src.research import _carry_forward_red_team_review
+
+    prev_with_rt = audited.model_copy(
+        update={
+            "red_team_review": RedTeamReview(
+                reviewer_engine="gemini",
+                reviewer_model="gemini-3.8-flash",
+                verdict="PASS",
+                summary="盘后复核无硬伤。",
+                challenges=[],
+                as_of="2026-12-01 05:40 UTC+8",
+            )
+        }
+    )
+    # 5 hours later (still within 24h) -> preserved!
+    kept = _carry_forward_red_team_review(prev_with_rt, datetime(2026, 12, 1, 2, 40, tzinfo=timezone.utc))
+    assert kept is not None and kept.verdict == "PASS"
+    # 30 hours later -> expired!
+    expired = _carry_forward_red_team_review(prev_with_rt, datetime(2026, 12, 2, 4, 0, tzinfo=timezone.utc))
+    assert expired is None
+
+

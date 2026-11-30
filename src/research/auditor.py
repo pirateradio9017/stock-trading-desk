@@ -115,6 +115,10 @@ def _collect_verified_urls(bundle: IngestionBundle) -> set[str]:
     for valuation in bundle.market.valuations.values():
         if valuation.forward_pe is not None and _is_valid_http_url(valuation.source_url):
             urls.add(valuation.source_url)
+    for fund in bundle.primary.sec_fundamentals.values():
+        u = str(fund.get("source_url") or "")
+        if _is_valid_http_url(u):
+            urls.add(u)
     for n in bundle.news.research_items:
         if _is_valid_http_url(n.link):
             urls.add(n.link)
@@ -158,6 +162,22 @@ def _sanitize_text(text: str, default: str) -> str:
     s = _GOOGLE_DATE_RE.sub("", s)
     s = _PLACEHOLDER_RE.sub("待跟踪", s)
     return s.strip() or default
+
+
+_INTRADAY_STALE_PHRASE_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"今晚美股开盘后?"), "当前美股盘中至收盘"),
+    (re.compile(r"今晚开盘看"), "盘中至收盘看"),
+    (re.compile(r"待今晚开盘"), "待盘中承接与收盘"),
+    (re.compile(r"美股尚未开盘|美股未开盘"), "美股盘中交易进行中"),
+    (re.compile(r"今晚半日市开盘"), "盘中至提前收市"),
+)
+
+
+def _sanitize_intraday_phrasing(text: str) -> str:
+    out = text
+    for pat, repl in _INTRADAY_STALE_PHRASE_SUBS:
+        out = pat.sub(repl, out)
+    return out
 
 
 _UNVERIFIED_URL_PREFIX = "【原引用未匹配本轮采集，以下论述待核验；链接仅作查阅入口】"
@@ -256,7 +276,11 @@ def audit_and_repair_state(
             )
             if out_of_band:
                 anchor_series = bundle.market.series_map.get(m.anchor_sym)
-                atr14 = compute_symbol_quant_profile(anchor_series).atr14 if anchor_series else None
+                atr14 = (
+                    compute_symbol_quant_profile(anchor_series, now_utc=bundle.market.fetched_at_utc).atr14
+                    if anchor_series
+                    else None
+                )
                 rep_accel, rep_flip = compute_atr_ruler(price, atr14=atr14, r5=q.r5)
                 updates["accel"] = rep_accel
                 updates["flip"] = rep_flip
@@ -395,6 +419,15 @@ def audit_and_repair_state(
         cleaned = _sanitize_text(val, fallback_txt)
         if cleaned != val:
             meta_updates[f_name] = cleaned
+
+    if bundle.market.live.marketSession == "INTRADAY":
+        for f_name in ("headline", "plain_guide", "next_gate", "market_brief"):
+            val = meta_updates.get(f_name, getattr(state.meta, f_name, ""))
+            if val:
+                fixed = _sanitize_intraday_phrasing(val)
+                if fixed != val:
+                    meta_updates[f_name] = fixed
+                    repairs.append(f"meta.{f_name}: 修正盘中时段仍残留的「今晚开盘/未开盘」措辞")
 
     repaired_state = state.model_copy(
         update={

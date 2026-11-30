@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import os
 from pathlib import Path
+import re
 from typing import Literal
 
 from src.ingestion import IngestionBundle
-from src.models.schemas import StateResponse, ThemeComparison
+from src.models.schemas import RedTeamReview, StateResponse, ThemeComparison
 from src.research.analyst import (
     ResearchDraft,
     SynthesisOutput,
@@ -18,7 +20,7 @@ from src.research.analyst import (
     synthesize_research_state,
 )
 from src.research.auditor import AuditCheck, AuditReport, audit_and_repair_state
-from src.config import TZ_ET
+from src.config import TZ_CN, TZ_ET
 from src.research.quant_signals import (
     compute_symbol_quant_profile,
     evaluate_macro_canary,
@@ -47,6 +49,35 @@ class ResearchResult:
     model_used: str
     fallback_reason: str = ""
     saved_path: Path | None = None
+
+
+def _carry_forward_red_team_review(
+    prev_state: StateResponse | None,
+    now_utc: datetime,
+) -> RedTeamReview | None:
+    """Preserve the latest post-close Red-Team Verifier audit across non-rebalance cycles (<24h)."""
+    if prev_state is None or prev_state.red_team_review is None:
+        return None
+    as_of = prev_state.red_team_review.as_of.strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?", as_of)
+    if not m:
+        return None
+    try:
+        dt_cn = datetime(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6) or 0),
+            tzinfo=TZ_CN,
+        )
+        age_sec = (now_utc.astimezone(timezone.utc) - dt_cn.astimezone(timezone.utc)).total_seconds()
+        if -300.0 <= age_sec <= 86_400.0:
+            return prev_state.red_team_review
+    except ValueError:
+        return None
+    return None
 
 
 async def run_research_cycle(
@@ -111,17 +142,36 @@ async def run_research_cycle(
     else:
         candidates = prev_state.candidates if prev_state else evolved.candidates
         note = f"本轮仅 {len(ranks)}/{len(THEMES)} 个主题数据齐全，暂停横向排名。" + ("展示上期候补。" if prev_state else "展示初始研究候补。")
+    macro_canary = evaluate_macro_canary(bundle.market, fred_metrics=bundle.primary.fred_metrics)
+    sec_funds = bundle.primary.sec_fundamentals
     evolved = evolved.model_copy(
         update={
             "candidates": candidates,
             "rotation_note": note,
             "session_rotation": bundle.market.live.session_rotation,
-            "theme_comparison": [ThemeComparison(name=r["name"], members=list(r["members"]), as_of=r["as_of"],
-                                                 r5=r["r5"], r20=r["r20"], excess5=r["rs5"]) for r in ranks],
+            "theme_comparison": [
+                ThemeComparison(
+                    name=r["name"],
+                    members=list(r["members"]),
+                    as_of=r["as_of"],
+                    r5=r["r5"],
+                    r20=r["r20"],
+                    excess5=r["rs5"],
+                    rrg_quadrant=r.get("rrg_quadrant"),
+                    rrg_rs_ratio=r.get("rrg_rs_ratio"),
+                    rrg_rs_momentum=r.get("rrg_rs_momentum"),
+                )
+                for r in ranks
+            ],
             "overseas_watch": overseas_watch(bundle.market),
-            "setups": build_setups(evolved.mainlines, bundle.market),
+            "setups": build_setups(
+                evolved.mainlines,
+                bundle.market,
+                macro_budget_pct=macro_canary.risk_budget_pct,
+                sec_fundamentals=sec_funds,
+            ),
             "anchor_reviews": build_anchor_reviews(evolved.mainlines, bundle.market, governance),
-            "macro_canary": evaluate_macro_canary(bundle.market, fred_metrics=bundle.primary.fred_metrics),
+            "macro_canary": macro_canary,
         }
     )
 
@@ -147,11 +197,12 @@ async def run_research_cycle(
                 enable_verifier is None
                 and env_verifier not in {"0", "false", "off"}
                 and prev_state is not None
-                and governance.window == "REBALANCE_WINDOW"
+                and (governance.window == "REBALANCE_WINDOW" or force_rebalance)
             )
         )
     )
-    red_team_review = None
+    red_team_review: RedTeamReview | None = None
+    carried_review = False
     if should_verify:
         red_team_review = await run_red_team_verifier(
             audited_state,
@@ -160,11 +211,15 @@ async def run_research_cycle(
             primary_engine=synthesis.engine_mode,
             timeout_sec=min(25.0, timeout_sec),
         )
+    else:
+        red_team_review = _carry_forward_red_team_review(prev_state, now_utc)
+        carried_review = red_team_review is not None
 
     meta_final = audited_state.meta
     if red_team_review is not None:
+        tag = "红队冷审(延续)" if carried_review else "红队冷审"
         meta_final = meta_final.model_copy(
-            update={"self_review": f"{meta_final.self_review} | 红队冷审: {red_team_review.verdict}"}
+            update={"self_review": f"{meta_final.self_review} | {tag}: {red_team_review.verdict}"}
         )
 
     # Re-validate after recomputing setups/anchor_reviews if audit adjusted mainlines.
@@ -172,7 +227,12 @@ async def run_research_cycle(
         audited_state.model_copy(
             update={
                 "meta": meta_final,
-                "setups": build_setups(audited_state.mainlines, bundle.market),
+                "setups": build_setups(
+                    audited_state.mainlines,
+                    bundle.market,
+                    macro_budget_pct=macro_canary.risk_budget_pct,
+                    sec_fundamentals=sec_funds,
+                ),
                 "anchor_reviews": build_anchor_reviews(audited_state.mainlines, bundle.market, governance),
                 "red_team_review": red_team_review,
             }

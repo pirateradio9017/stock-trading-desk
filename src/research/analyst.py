@@ -291,8 +291,13 @@ def build_research_context(
         cross_tz_note = (
             "美股处于盘前时段，常规盘现货尚未开盘；跨市场传导须优先参考实时期指(ES=F/NQ=F)、美股盘前报价与亚欧现货最新走势。"
         )
+    elif decision.market_session == "INTRADAY":
+        cross_tz_note = (
+            "美股当前已正式开盘进入盘中实时交易（INTRADAY），严禁写「今晚开盘看」「待今晚开盘」「美股尚未开盘」等盘前措辞，"
+            "须写「盘中承接/收盘确认」；盘中量比已按美股 U 型成交节奏推算，标有「(推算)」时切勿把半日累积成交误判为全天严重缩量。"
+        )
     else:
-        cross_tz_note = "美股处于活跃交易/盘后结算时段，美股现货与期货可与亚欧收盘共同验证传导。"
+        cross_tz_note = "美股处于盘后结算时段，美股现货与期货可与亚欧收盘共同验证传导。"
 
     lines: list[str] = [
         "=== 1. 时段与治理状态 ===",
@@ -325,7 +330,9 @@ def build_research_context(
             )
         lines.append("本轮美股主题等权篮子，按相对标普动量排序。开放窗口逐一复核领先主题能否替代旧主线；盘前另述亚欧领先证据、对应主题和美国现货确认条件。")
         for row in ranks:
-            lines.append(f"{row['as_of']} {row['name']} {','.join(row['members'])}：{row['plain']} 20日 {row['r20']:+.2f}%。")
+            rrg_q = row.get("rrg_quadrant")
+            rrg_note = f" RRG={rrg_q}(RS={row.get('rrg_rs_ratio')}/Mom={row.get('rrg_rs_momentum')})。" if rrg_q else ""
+            lines.append(f"{row['as_of']} {row['name']} {','.join(row['members'])}：{row['plain']} 20日 {row['r20']:+.2f}%。{rrg_note}")
     if prev_state is not None:
         lines.append("\n=== 2. 上一期主线骨架（防抖参考） ===")
         for m in prev_state.mainlines:
@@ -387,7 +394,13 @@ def build_research_context(
             f"  {q.sym:6s} ({q.name}): 现价={_fmt_num(q.price)} | 日={_fmt_pct(q.chg)} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}{dd_note}{ah_note}{val_info} | {fresh_tag}"
         )
 
-    lines.extend(format_quant_briefing_lines(market, fred_metrics=bundle.primary.fred_metrics))
+    lines.extend(
+        format_quant_briefing_lines(
+            market,
+            fred_metrics=bundle.primary.fred_metrics,
+            sec_fundamentals=bundle.primary.sec_fundamentals,
+        )
+    )
     quality_movers = filter_quality_movers(market.movers)
     if quality_movers:
         mover_txts = [
@@ -508,7 +521,11 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
      - 评估利率敏感板块（如住宅建筑 `ITB`）或高 Beta 资产（如加密矿企/算力云）时，必须交叉对照实测 `10Y 美债`、`30Y 按揭利率`、`FRED HY OAS` 与 SEC 增发公告，识别“多日顺风但宏观逆风/盈亏比偏低”的潜在诱多陷阱。
      - **物理机制双问与量化门控纪律**：
        - 每条主线的 `reasoning.hypothesis` 与 `reasoning.invalidation` 须尽量点明**谁在边际被动买卖/再平衡（对手盘来源）**，以及**哪个具体宏观或量价结构变化会让该逻辑永久失效**。
-       - 严格对照第 4b 节的**宏观金丝雀灯、`VIX/VIX3M` 期限结构、`BBI`、`MACD(5,15,5)`、`ATR14` 与冰神量价否决门**：凡触发冰神量价否决（高位放量大阴/放量滞涨/破位无量反抽）的锚定标的，**严禁**给出盲目进攻定调（`action_tone="sage"`），必须在 `watch_points` 写明放量企稳确认门槛；`accel / flip` 尽量对齐该标的 `ATR14` 波动区间而非固定比例。
+       - 严格对照第 4b 节的**宏观金丝雀灯（含美股市场广度）、JdK RRG 板块象限、`VIX/VIX3M` 期限结构、`BBI`、`MACD(5,15,5)`、`ATR14`、冰神量价否决门（含 10 日派发群）、60 日残差动量 IR、VCP 挤压、放飞线 V2 过热（Z35/CMF 背离）、SMC 结构与 Spring 扫损、AVWAP/POC 套牢盘压力及 SEC XBRL 财务质量评级（A–D）**：
+         - 凡触发冰神量价否决的锚定标的，**严禁**给出盲目进攻定调（`action_tone="sage"`），必须在 `watch_points` 写明放量企稳确认门槛；
+         - 凡触发**放飞线过热/CMF 背离**或处于 **SMC 空头结构（`BEAR_BOS`/`BEAR_LH_LL` 且无 Spring 扫损）** 的标的，严禁盲目追高给 `sage`，须警示回踩风险；
+         - 若当前时段为 `INTRADAY`（美股盘中），**严禁**在 `headline`/`plain_guide`/`next_gate` 写“今晚开盘看/美股未开盘”，并区分「盘中节奏量比(推算)」与全天收盘实测成交；
+         - `accel / flip` 尽量对齐该标的 `ATR14` 波动区间或 `AVWAP/POC` 结构锚点而非固定比例。
        - 盘前/盘中逐笔异动仅作日线主线的承接验证与择位器，严禁凭单小时波动推翻中线主线；若多条主线属高相关同源 Beta，须在 `plain_guide` 中提示合并控制风险预算。
    - 全部使用简体中文，克制、锐利、去水词，中英文与数字之间保留单个半角空格，中文全角标点前后不加多余空格，禁止出现 `Date(...)`、`TODO`、`TBD` 等占位符。
 """
@@ -739,8 +756,9 @@ def build_deterministic_draft(
         a_price = q_anchor.price if q_anchor else None
         ordered_syms = [anchor] + [s for s in spec["syms"] if s != anchor]
         anchor_series = market.series_map.get(anchor)
+        bench_series = market.series_map.get("SPY")
         anchor_profile = (
-            compute_symbol_quant_profile(anchor_series, now_utc=market.fetched_at_utc)
+            compute_symbol_quant_profile(anchor_series, now_utc=market.fetched_at_utc, bench_series=bench_series)
             if anchor_series
             else None
         )
@@ -752,6 +770,19 @@ def build_deterministic_draft(
             action = "量价否决·等确认"
             tone: Tone = "ochre"
             chain = spec["chain_up"]
+        elif bullish and anchor_profile and (anchor_profile.fly_overheat or anchor_profile.fly_cmf_div):
+            action = "放飞过热·控节奏"
+            tone = "ochre"
+            chain = spec["chain_up"]
+        elif (
+            bullish
+            and anchor_profile
+            and anchor_profile.smc_structure in ("BEAR_BOS", "BEAR_LH_LL")
+            and not anchor_profile.liquidity_sweep_bull
+        ):
+            action = "空头结构·待右侧"
+            tone = "ochre"
+            chain = spec["chain_dn"]
         elif bullish:
             action = "顺势核心跟踪" if score >= 70 else "右侧偏强观察"
             tone = "sage"
@@ -1425,21 +1456,28 @@ class _DraftRedTeamReview(BaseModel):
 
 
 _VERIFIER_SYSTEM_PROMPT = """你是独立只读红队冷审官（Verifier Lite）。你的唯一职责是对主研判模型生成的《美股交易链条观察》进行反方核查与挑刺，绝不润色夸奖、绝不编造新数字。
-请严格围绕以下 5 项红线逐条核验：
-1. 跨时区错位：是否把标注为「停盘旧价/上日收盘」的美股现货涨跌拿来与今日亚欧/期指混为一谈？
+请严格围绕以下 6 项红线逐条核验：
+1. 跨时区与盘中时空错位：是否把「停盘旧价/上日收盘」与今日亚欧/期指混为一谈，或在 `INTRADAY` 盘中误写「今晚开盘看」或把盘中未收盘累积量误读成全天严重缩量？
 2. 代理指标误用：是否把价格动量代理（电力/半导体动量分）误称为基本面或订单确认？
-3. 量价否决门违背：是否有锚定标的触发「冰神量价否决」却仍给出盲目进攻定调？
+3. 量价否决与过热门违背：是否有锚定标的触发「冰神量价否决」、放飞线过热/CMF背离，或处于 SMC 空头结构无 Spring 反转，却仍给出盲目进攻定调（`sage`）？
 4. 同源相关性集中：M1–M5 中是否存在多条主线实质押注同一高相关风险因子却未提示合并控仓？
-5. 宏观逆风忽视：当宏观金丝雀灯熄灭或 VIX/VIX3M 倒挂、10Y 美债高位施压时，是否仍盲目追高利率敏感或高 Beta 标的？
+5. 宏观逆风忽视：当宏观金丝雀灯熄灭、市场广度偏弱或 VIX/VIX3M 倒挂、10Y 美债高位施压时，是否仍盲目追高利率敏感或高 Beta 标的？
+6. 估值与财务质量忽视：高波动或 SEC 财务质量偏弱标的（C/D 级）是否被当作稳健核心主线盲目看多？
 全部用简洁简体中文输出 JSON，严禁泄露内部代码字段名。"""
 
 
 def _build_verifier_prompt(state: StateResponse, bundle: IngestionBundle, decision: GovernanceDecision) -> str:
     canary = state.macro_canary or evaluate_macro_canary(bundle.market, fred_metrics=bundle.primary.fred_metrics)
+    breadth_txt = (
+        f" | 广度(BBI/MA50)={canary.breadth_above_bbi_pct:.0f}%/{canary.breadth_above_ma50_pct or 0:.0f}%"
+        if canary.breadth_above_bbi_pct is not None
+        else ""
+    )
     lines: list[str] = [
-        f"时段={decision.market_session} | 窗口={decision.window} | 宏观金丝雀={canary.label} ({canary.lights_on}/3, 风险预算={canary.risk_budget_pct}%)",
+        f"时段={decision.market_session} | 窗口={decision.window} | 宏观金丝雀={canary.label} ({canary.lights_on}/3, 风险预算={canary.risk_budget_pct}%{breadth_txt})",
         f"主结论标题: {state.meta.headline}",
         f"行动指引: {state.meta.plain_guide}",
+        f"下一闸口: {state.meta.next_gate}",
         "M1-M5 主线摘要:",
     ]
     for m in state.mainlines[:5]:
@@ -1447,7 +1485,17 @@ def _build_verifier_prompt(state: StateResponse, bundle: IngestionBundle, decisi
         if m.technicals:
             veto = f"冰神否决({';'.join(m.technicals.ice_veto_reasons)})" if m.technicals.ice_veto else "冰神通过"
             bbi = "BBI上方" if m.technicals.above_bbi else ("BBI下方" if m.technicals.above_bbi is False else "BBI未知")
-            t_txt = f" | {bbi} | ATR倍数={m.technicals.atr_ratio} | {veto}"
+            extra_bits = []
+            if m.technicals.vol_ratio is not None:
+                extra_bits.append(f"量比={m.technicals.vol_ratio:.2f}x{'(推算)' if m.technicals.vol_projected else ''}")
+            if m.technicals.resid_ir60 is not None:
+                extra_bits.append(f"残差IR={m.technicals.resid_ir60:+.2f}")
+            if m.technicals.smc_structure:
+                extra_bits.append(f"SMC={m.technicals.smc_structure}{'+Spring' if m.technicals.liquidity_sweep_bull else ''}")
+            if m.technicals.fly_overheat or m.technicals.fly_cmf_div:
+                extra_bits.append("放飞过热")
+            extra_str = (" | " + " | ".join(extra_bits)) if extra_bits else ""
+            t_txt = f" | {bbi} | ATR倍数={m.technicals.atr_ratio} | {veto}{extra_str}"
         lines.append(
             f"  {m.id} {m.title} | anchor={m.anchor_sym} | action={m.action}({m.action_tone}) | "
             f"accel={m.accel}/flip={m.flip}{t_txt} | plain={m.plain}"

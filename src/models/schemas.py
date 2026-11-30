@@ -295,8 +295,27 @@ class QuantTechnicals(_DeskModel):
     atr_pct: FiniteFloat | None = Field(default=None, ge=0)
     atr_ratio: FiniteFloat | None = Field(default=None, ge=0)
     vol_ratio: FiniteFloat | None = Field(default=None, ge=0)
+    vol_projected: bool = False
     ice_veto: bool = False
     ice_veto_reasons: list[str] = Field(default_factory=list)
+    resid_ir60: FiniteFloat | None = None
+    clenow_r2: FiniteFloat | None = Field(default=None, ge=0, le=1)
+    cmf20: FiniteFloat | None = Field(default=None, ge=-1, le=1)
+    zscore35: FiniteFloat | None = None
+    ud_vol_ratio50: FiniteFloat | None = Field(default=None, ge=0)
+    bb_pct_120: FiniteFloat | None = Field(default=None, ge=0, le=1)
+    vcp_squeeze: bool = False
+    pocket_pivot: bool = False
+    fly_overheat: bool = False
+    fly_cmf_div: bool = False
+    smc_structure: str | None = None
+    liquidity_sweep_bull: bool = False
+    avwap_low60: FiniteFloat | None = Field(default=None, gt=0)
+    poc_90d: FiniteFloat | None = Field(default=None, gt=0)
+    overhead_supply_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    chandelier_22: FiniteFloat | None = Field(default=None, gt=0)
+    playbook_tags: list[str] = Field(default_factory=list)
+    signal_action: str | None = None
 
 
 class ReferenceRiskGuide(_DeskModel):
@@ -321,6 +340,8 @@ class MacroCanary(_DeskModel):
     risk_budget_pct: int = Field(ge=0, le=100)
     vix_term_ratio: FiniteFloat | None = Field(default=None, gt=0)
     rate_spread_10y_3m: FiniteFloat | None = None
+    breadth_above_bbi_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    breadth_above_ma50_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
     summary: str = Field(min_length=1)
     details: list[str] = Field(default_factory=list)
 
@@ -328,7 +349,14 @@ class MacroCanary(_DeskModel):
 class QuantAlert(_DeskModel):
     """Deterministic quant-guard warning (correlation cluster overlap, volume-price conflict, high vol)."""
 
-    kind: Literal["cluster_overlap", "volume_price_conflict", "high_volatility", "data_gap"]
+    kind: Literal[
+        "cluster_overlap",
+        "volume_price_conflict",
+        "overheat_conflict",
+        "structure_conflict",
+        "high_volatility",
+        "data_gap",
+    ]
     severity: Literal["info", "warn", "high"]
     title: str = Field(min_length=1)
     detail: str = Field(min_length=1)
@@ -505,6 +533,11 @@ class SetupValuation(_DeskModel):
     reference_observations: int = Field(default=0, ge=0, le=5)
     note: str = Field(min_length=1)
     source_url: OptionalHttpUrl = ""
+    roe_pct: FiniteFloat | None = None
+    fcf_to_assets_pct: FiniteFloat | None = None
+    rev_yoy_pct: FiniteFloat | None = None
+    quality_grade: Literal["A", "B", "C", "D"] | None = None
+    quality_as_of: IsoDateStr | None = None
 
 
 class ResearchSetup(_DeskModel):
@@ -562,6 +595,9 @@ class ThemeComparison(_DeskModel):
     r5: FiniteFloat
     r20: FiniteFloat
     excess5: FiniteFloat
+    rrg_quadrant: Literal["LEADING", "IMPROVING", "WEAKENING", "LAGGING", "NEUTRAL"] | None = None
+    rrg_rs_ratio: FiniteFloat | None = None
+    rrg_rs_momentum: FiniteFloat | None = None
 
 
 class StateResponse(_DeskModel):
