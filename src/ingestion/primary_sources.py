@@ -335,11 +335,13 @@ def build_macro_proxies(
         return q.price, q.chg, q.r5, q.r20, q.tsUtc[:10]
 
     tnx_p, tnx_chg, tnx_r5, _, tnx_d = _q("^TNX")
+    irx_p, _, _, _, _ = _q("^IRX")
     tlt_p, tlt_chg, tlt_r5, _, tlt_d = _q("TLT")
     move_p, move_chg, _, _, move_d = _q("^MOVE")
     hyg_p, hyg_chg, hyg_r5, _, hyg_d = _q("HYG")
     lqd_p, lqd_chg, lqd_r5, _, _ = _q("LQD")
     vix_p, vix_chg, vix_r5, _, vix_d = _q("^VIX")
+    vix3m_p, _, _, _, _ = _q("^VIX3M")
     btc_p, btc_chg, btc_r5, _, btc_d = _q("BTC-USD")
     iren_p, _, iren_r5, iren_r20, iren_d = _q("IREN")
     xlu_p, _, xlu_r5, xlu_r20, xlu_d = _q("XLU")
@@ -350,7 +352,8 @@ def build_macro_proxies(
     fred_hy_ey = fred.get("BAMLH0A0HYM2EY")
     fred_mort = fred.get("MORTGAGE30US")
 
-    # 1) Rate & Bond Volatility
+    # 1) Rate & Bond Volatility (enriched with ^IRX 10Y-3M term spread when available)
+    spread_10y_3m = round(tnx_p - irx_p, 2) if (tnx_p is not None and irx_p is not None) else None
     if tnx_p is None:
         rate_score, rate_state, rate_wind = 50, "DATA_PENDING", "中性"
     elif tnx_p < 4.25 and (tlt_r5 or 0.0) >= 0:
@@ -361,19 +364,24 @@ def build_macro_proxies(
         rate_score, rate_state, rate_wind = _clamp_score(58 - (tnx_p - 4.2) * 12), "区间拉锯待催化", "中性"
 
     mort_clause = f"，FRED 30Y按揭 {fred_mort[1]:.2f}%（{fred_mort[0]}）" if fred_mort else ""
+    spread_clause = f"，10Y-3M 利差 {spread_10y_3m:+.2f}%" if spread_10y_3m is not None else ""
     rate_item = MacroDimItem(
         chain_id="rate",
         title="利率与美债波动",
         state=rate_state,
         wind=rate_wind,
         score=rate_score,
-        feature=f"10Y收益率 {_format_metric(tnx_p, '%')}（5D {_format_chg(tnx_r5)}），TLT 5D {_format_chg(tlt_r5)}{mort_clause}",
+        feature=f"10Y收益率 {_format_metric(tnx_p, '%')}（5D {_format_chg(tnx_r5)}）{spread_clause}，TLT 5D {_format_chg(tlt_r5)}{mort_clause}",
         concern="若10Y突破5.0%且MOVE走高，高估值成长股折现率将再度承压。" if tnx_p is not None else "DATA_PENDING：利率代理暂缺",
         plain=f"10Y美债当前报 {_format_metric(tnx_p, '%')}，对应长债ETF TLT 5日变化 {_format_chg(tlt_r5)}，决定科技股估值分母松紧。",
         m1_label="10Y 美债 (^TNX)",
         m1_val=_format_metric(tnx_p, "%"),
         m1_date=tnx_d,
-        m1_sub=f"日涨跌 {_format_chg(tnx_chg)} | 5D {_format_chg(tnx_r5)}" + (f" | 30Y按揭 {fred_mort[1]:.2f}%" if fred_mort else ""),
+        m1_sub=(
+            f"日涨跌 {_format_chg(tnx_chg)} | 5D {_format_chg(tnx_r5)}"
+            + (f" | 10Y-3M {spread_10y_3m:+.2f}%" if spread_10y_3m is not None else "")
+            + (f" | 30Y按揭 {fred_mort[1]:.2f}%" if fred_mort else "")
+        ),
         m2_label="债市波动 (^MOVE / TLT)",
         m2_val=_format_metric(move_p, "", 1) if move_p is not None else _format_metric(tlt_p, "$"),
         m2_date=move_d if move_p is not None else tlt_d,
@@ -433,29 +441,46 @@ def build_macro_proxies(
         source_url="https://fred.stlouisfed.org/series/BAMLH0A0HYM2",
     )
 
-    # 3) Risk Sentiment & Crypto Liquidity
+    # 3) Risk Sentiment & VIX Term Structure (VIX / VIX3M) + Crypto Liquidity
+    vix_term_ratio = (
+        round(vix_p / vix3m_p, 3)
+        if (vix_p is not None and vix3m_p is not None and vix3m_p > 0)
+        else None
+    )
     if vix_p is None:
         sent_score, sent_state, sent_wind = 50, "DATA_PENDING", "中性"
-    elif vix_p < 16.5:
+    elif vix_term_ratio is not None and vix_term_ratio >= 1.0:
+        # Spot VIX inverted above 3M VIX3M signals acute hedging stress even if VIX is near 19-21.
+        inv_pen = (vix_term_ratio - 1.0) * 60.0 + max(0.0, vix_p - 18.0) * 1.5
+        sent_score, sent_state, sent_wind = _clamp_score(36 - inv_pen), "波动率期限倒挂", "逆风"
+    elif vix_p < 16.5 and (vix_term_ratio is None or vix_term_ratio < 0.92):
         sent_score, sent_state, sent_wind = _clamp_score(78 - (vix_p - 12.0) * 3), "低波风险偏好", "顺风"
     elif vix_p >= 22.0:
         sent_score, sent_state, sent_wind = _clamp_score(36 - (vix_p - 22.0) * 2), "避险情绪升温", "逆风"
     else:
         sent_score, sent_state, sent_wind = _clamp_score(62 - (vix_p - 16.5) * 3), "情绪中性偏谨慎", "中性"
 
+    term_clause = (
+        f"，VIX/VIX3M={vix_term_ratio:.2f}（{'期限倒挂警戒' if vix_term_ratio >= 1.0 else '正斜率正常'}）"
+        if vix_term_ratio is not None
+        else ""
+    )
     sent_item = MacroDimItem(
         chain_id="sentiment",
         title="恐慌情绪与风险偏好",
         state=sent_state,
         wind=sent_wind,
         score=sent_score,
-        feature=f"VIX {_format_metric(vix_p)}（5D {_format_chg(vix_r5)}），BTC {_format_metric(btc_p, '$', 0)}",
-        concern="VIX若站上20上方配合加密资产回撤，需防范动量抱团仓位被动降波。",
-        plain=f"VIX报 {_format_metric(vix_p)} 衡量美股隐含波动压力，比特币 5D {_format_chg(btc_r5)} 同步反映高风险流动性水温。",
+        feature=f"VIX {_format_metric(vix_p)}（5D {_format_chg(vix_r5)}）{term_clause}，BTC {_format_metric(btc_p, '$', 0)}",
+        concern="若 VIX/VIX3M 持续 >= 1.0 倒挂或 VIX 站上 22 配合加密资产回撤，需防范高波仓位被动降波。",
+        plain=f"VIX报 {_format_metric(vix_p)}{term_clause}衡量美股隐含波动压力，比特币 5D {_format_chg(btc_r5)} 同步反映高风险流动性水温。",
         m1_label="恐慌指数 (VIX)",
         m1_val=_format_metric(vix_p),
         m1_date=vix_d,
-        m1_sub=f"日涨跌 {_format_chg(vix_chg)} | 5D {_format_chg(vix_r5)}",
+        m1_sub=(
+            f"日涨跌 {_format_chg(vix_chg)} | 5D {_format_chg(vix_r5)}"
+            + (f" | VIX/VIX3M {vix_term_ratio:.2f}" if vix_term_ratio is not None else "")
+        ),
         m2_label="比特币 (BTC-USD)",
         m2_val=_format_metric(btc_p, "$", 0),
         m2_date=btc_d,

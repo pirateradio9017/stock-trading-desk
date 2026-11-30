@@ -85,13 +85,17 @@ _ROTATION_GROUPS: dict[str, str] = {
 
 @dataclass
 class SymbolSeries:
-    """Daily OHLC close series and metadata for a single symbol."""
+    """Daily OHLCV series and metadata for a single symbol."""
 
     spec: SymbolSpec
     dates: list[str] = field(default_factory=list)
     closes: list[float] = field(default_factory=list)
     quote: QuoteItem | None = None
     high_52w: float | None = None
+    opens: list[float] = field(default_factory=list)
+    highs: list[float] = field(default_factory=list)
+    lows: list[float] = field(default_factory=list)
+    volumes: list[float] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -128,6 +132,7 @@ class MarketSnapshot:
     rotation_assets: list[RotationAsset]
     movers: list[ScreenerMover] = field(default_factory=list)
     valuations: dict[str, EquityValuation] = field(default_factory=dict)
+    corr_samples: list[list[int]] = field(default_factory=list)
 
     def get_quote(self, sym: str) -> QuoteItem | None:
         s = self.series_map.get(sym)
@@ -196,22 +201,45 @@ def _parse_yahoo_chart(
     meta = result.get("meta") or {}
     timestamps = result.get("timestamp") or []
     quote_block = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+    raw_opens = quote_block.get("open") or []
+    raw_highs = quote_block.get("high") or []
+    raw_lows = quote_block.get("low") or []
     raw_closes = quote_block.get("close") or []
+    raw_volumes = quote_block.get("volume") or []
 
     dates: list[str] = []
+    opens: list[float] = []
+    highs: list[float] = []
+    lows: list[float] = []
     closes: list[float] = []
-    seen_dates: dict[str, float] = {}
-    for ts, close_val in zip(timestamps, raw_closes):
+    volumes: list[float] = []
+    seen_bars: dict[str, tuple[float, float, float, float, float]] = {}
+    has_ohlv = bool(raw_opens or raw_highs or raw_lows or raw_volumes)
+    for idx, (ts, close_val) in enumerate(zip(timestamps, raw_closes)):
         c = _finite_or_none(close_val)
         if c is None or c <= 0:
             continue
+        o = _finite_or_none(raw_opens[idx]) if idx < len(raw_opens) else None
+        h = _finite_or_none(raw_highs[idx]) if idx < len(raw_highs) else None
+        lo = _finite_or_none(raw_lows[idx]) if idx < len(raw_lows) else None
+        v = _finite_or_none(raw_volumes[idx]) if idx < len(raw_volumes) else None
+        o_eff = o if (o is not None and o > 0) else c
+        h_eff = max(h if (h is not None and h > 0) else c, o_eff, c)
+        l_eff = min(lo if (lo is not None and lo > 0) else c, o_eff, c)
+        v_eff = v if (v is not None and v >= 0) else 0.0
         dt_et = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(TZ_ET)
         d_str = dt_et.strftime("%Y-%m-%d")
-        seen_dates[d_str] = c
+        seen_bars[d_str] = (o_eff, h_eff, l_eff, c, v_eff)
 
-    for d_str in sorted(seen_dates):
+    for d_str in sorted(seen_bars):
+        o_eff, h_eff, l_eff, c, v_eff = seen_bars[d_str]
         dates.append(d_str)
-        closes.append(seen_dates[d_str])
+        closes.append(c)
+        if has_ohlv:
+            opens.append(o_eff)
+            highs.append(h_eff)
+            lows.append(l_eff)
+            volumes.append(v_eff)
 
     price = _finite_or_none(meta.get("regularMarketPrice"))
     if price is None and closes:
@@ -272,8 +300,15 @@ def _parse_yahoo_chart(
     )
     high_52w = _finite_or_none(meta.get("fiftyTwoWeekHigh"))
     return SymbolSeries(
-        spec=spec, dates=dates, closes=closes, quote=quote,
+        spec=spec,
+        dates=dates,
+        closes=closes,
+        quote=quote,
         high_52w=high_52w if high_52w is not None and high_52w > 0 else None,
+        opens=opens,
+        highs=highs,
+        lows=lows,
+        volumes=volumes,
     )
 
 
@@ -287,13 +322,28 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
         raise ValueError(f"Empty yfinance history for {spec.sym}")
 
     dates: list[str] = []
+    opens: list[float] = []
+    highs: list[float] = []
+    lows: list[float] = []
     closes: list[float] = []
-    for idx, val in hist["Close"].items():
-        c = _finite_or_none(val)
+    volumes: list[float] = []
+    has_ohlv = any(col in hist for col in ("Open", "High", "Low", "Volume"))
+    for idx, row in hist.iterrows():
+        c = _finite_or_none(row.get("Close"))
         if c is None or c <= 0:
             continue
         dates.append(pd.Timestamp(idx).strftime("%Y-%m-%d"))
         closes.append(c)
+        if has_ohlv:
+            o = _finite_or_none(row.get("Open"))
+            h = _finite_or_none(row.get("High"))
+            lo = _finite_or_none(row.get("Low"))
+            v = _finite_or_none(row.get("Volume"))
+            o_eff = o if (o is not None and o > 0) else c
+            opens.append(o_eff)
+            highs.append(max(h if (h is not None and h > 0) else c, o_eff, c))
+            lows.append(min(lo if (lo is not None and lo > 0) else c, o_eff, c))
+            volumes.append(v if (v is not None and v >= 0) else 0.0)
 
     if not closes:
         raise ValueError(f"No finite closes in yfinance history for {spec.sym}")
@@ -321,8 +371,15 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
         tsUtc=format_utc_iso(last_trade),
     )
     return SymbolSeries(
-        spec=spec, dates=dates, closes=closes, quote=quote,
+        spec=spec,
+        dates=dates,
+        closes=closes,
+        quote=quote,
         high_52w=high_52w if high_52w is not None and high_52w > 0 else None,
+        opens=opens,
+        highs=highs,
+        lows=lows,
+        volumes=volumes,
     )
 
 
@@ -520,8 +577,10 @@ def _build_spark_labels(series_map: dict[str, SymbolSeries], now_utc: datetime) 
     return [(base - timedelta(days=10 - i)).strftime("%m-%d") for i in range(11)]
 
 
-def _build_corr_matrix(series_map: dict[str, SymbolSeries]) -> list[list[float]]:
-    """Compute a 6x6 symmetric Pearson correlation matrix via pairwise common-date alignment."""
+def _build_corr_matrix_with_samples(
+    series_map: dict[str, SymbolSeries],
+) -> tuple[list[list[float]], list[list[int]]]:
+    """Compute a 6x6 symmetric Pearson correlation matrix and aligned return-day sample counts."""
     n = len(CORR_SYMBOLS)
     close_series: dict[str, pd.Series] = {}
     for sym in CORR_SYMBOLS:
@@ -530,8 +589,13 @@ def _build_corr_matrix(series_map: dict[str, SymbolSeries]) -> list[list[float]]
             close_series[sym] = pd.Series(s.closes, index=pd.to_datetime(s.dates)).sort_index()
 
     matrix: list[list[float]] = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    samples: list[list[int]] = [[0 for _ in range(n)] for _ in range(n)]
+    for i, sym_i in enumerate(CORR_SYMBOLS):
+        si = close_series.get(sym_i)
+        if si is not None:
+            samples[i][i] = min(20, max(0, len(si) - 1))
     if len(close_series) < 2:
-        return matrix
+        return matrix, samples
 
     for i in range(n):
         sym_i = CORR_SYMBOLS[i]
@@ -545,12 +609,17 @@ def _build_corr_matrix(series_map: dict[str, SymbolSeries]) -> list[list[float]]
                 continue
             common_idx = si.index.intersection(sj.index)
             if len(common_idx) < 9:
+                samples[i][j] = max(0, len(common_idx) - 1)
+                samples[j][i] = samples[i][j]
                 continue
             window_idx = common_idx[-21:]
             ret_i = si.loc[window_idx].pct_change(fill_method=None).dropna()
             ret_j = sj.loc[window_idx].pct_change(fill_method=None).dropna()
             aligned_idx = ret_i.index.intersection(ret_j.index)
-            if len(aligned_idx) < 8:
+            n_obs = len(aligned_idx)
+            samples[i][j] = n_obs
+            samples[j][i] = n_obs
+            if n_obs < 8:
                 continue
             ri = ret_i.loc[aligned_idx]
             rj = ret_j.loc[aligned_idx]
@@ -562,6 +631,12 @@ def _build_corr_matrix(series_map: dict[str, SymbolSeries]) -> list[list[float]]
                 clamped = round(max(-1.0, min(1.0, val)), 2)
                 matrix[i][j] = clamped
                 matrix[j][i] = clamped
+    return matrix, samples
+
+
+def _build_corr_matrix(series_map: dict[str, SymbolSeries]) -> list[list[float]]:
+    """Compute a 6x6 symmetric Pearson correlation matrix via pairwise common-date alignment."""
+    matrix, _ = _build_corr_matrix_with_samples(series_map)
     return matrix
 
 
@@ -694,6 +769,10 @@ async def fetch_market_snapshot(
                     closes=s.closes,
                     quote=s.quote.model_copy(update={"ahPrice": sprint.price, "ahChg": sprint.change}),
                     high_52w=s.high_52w,
+                    opens=s.opens,
+                    highs=s.highs,
+                    lows=s.lows,
+                    volumes=s.volumes,
                 )
 
     # Keep core symbols first, followed by benchmark symbols.
@@ -729,7 +808,7 @@ async def fetch_market_snapshot(
         sym: _normalize_spark(s.closes, length=11)
         for sym, s in series_map.items()
     }
-    corr_matrix = _build_corr_matrix(series_map)
+    corr_matrix, corr_samples = _build_corr_matrix_with_samples(series_map)
     linkage_trend = _build_linkage_trend(series_map, ts_now)
     rotation_assets = _build_rotation_assets(series_map)
 
@@ -745,4 +824,5 @@ async def fetch_market_snapshot(
         rotation_assets=rotation_assets,
         movers=movers,
         valuations=valuations,
+        corr_samples=corr_samples,
     )

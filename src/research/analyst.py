@@ -39,11 +39,19 @@ from src.models.schemas import (
     MacroDimItem,
     MainlineItem,
     MainlineReasoning,
+    RedTeamReview,
     ResearchEvidence,
     MetaInfo,
     RotationAsset,
     StateResponse,
     Tone,
+)
+from src.research.quant_signals import (
+    compute_atr_ruler,
+    compute_symbol_quant_profile,
+    evaluate_macro_canary,
+    filter_quality_movers,
+    format_quant_briefing_lines,
 )
 from src.research.rotation import ranked_baskets
 from src.research.setups import build_anchor_reviews
@@ -378,6 +386,15 @@ def build_research_context(
             f"  {q.sym:6s} ({q.name}): 现价={_fmt_num(q.price)} | 日={_fmt_pct(q.chg)} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}{dd_note}{ah_note}{val_info} | {fresh_tag}"
         )
 
+    lines.extend(format_quant_briefing_lines(market, fred_metrics=bundle.primary.fred_metrics))
+    quality_movers = filter_quality_movers(market.movers)
+    if quality_movers:
+        mover_txts = [
+            f"{m.sym}({_fmt_num(m.price)}, {_fmt_pct(m.chg)})"
+            for m in quality_movers[:6]
+        ]
+        lines.append("  过滤仙股后的高流动性异动参考（>=$5且成交额达标）: " + "、".join(mover_txts))
+
     if bundle.primary.apac_eu_summary:
         lines.append("\n=== 5. 亚太与欧洲盘面联动（含亚欧芯片龙头现货；注意 TWD/KRW/EUR 币种） ===")
         for sym, info in bundle.primary.apac_eu_summary.items():
@@ -398,8 +415,17 @@ def build_research_context(
         pair_strs = []
         for a, b in key_pairs:
             if a in idx_map and b in idx_map:
-                val = market.corr_matrix[idx_map[a]][idx_map[b]]
-                pair_strs.append(f"{a}-{b}={val:+.2f}")
+                ia, ib = idx_map[a], idx_map[b]
+                val = market.corr_matrix[ia][ib]
+                sample_n = (
+                    market.corr_samples[ia][ib]
+                    if (market.corr_samples and ia < len(market.corr_samples) and ib < len(market.corr_samples[ia]))
+                    else None
+                )
+                if sample_n is not None and sample_n < 8:
+                    pair_strs.append(f"{a}-{b}=样本不足({sample_n}日)")
+                else:
+                    pair_strs.append(f"{a}-{b}={val:+.2f}")
         lines.append("  20D相关系数: " + ", ".join(pair_strs))
     if market.linkage_trend.series:
         tail_vals = [
@@ -479,6 +505,10 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
      - 当“今日纳斯达克当场领涨主题”（如光模块、云算力、芯片设计）与“上日美股多日收盘动量首位”（如住宅建筑）出现显著分歧时，**必须**在 `headline`/`plain_guide`/`market_brief` 中点明分歧原因（如事件/亚欧映射驱动的盘前修复 vs 利率高位压制下的中期防御轮动），并给出开盘放量确认或证伪的具体价位/门槛。
      - 在核心主线内部（尤其是 M1 算力与半导体），必须基于 Briefing 中的**实测远期 PE 折价、52 周回撤深度、亚欧同业映射与近期新闻摩擦（监管/审计/听证 vs 零摩擦晶圆代工/设备底座）**区分龙头强弱，避免把整条产业链一概而论。
      - 评估利率敏感板块（如住宅建筑 `ITB`）或高 Beta 资产（如加密矿企/算力云）时，必须交叉对照实测 `10Y 美债`、`30Y 按揭利率`、`FRED HY OAS` 与 SEC 增发公告，识别“多日顺风但宏观逆风/盈亏比偏低”的潜在诱多陷阱。
+     - **物理机制双问与量化门控纪律**：
+       - 每条主线的 `reasoning.hypothesis` 与 `reasoning.invalidation` 须尽量点明**谁在边际被动买卖/再平衡（对手盘来源）**，以及**哪个具体宏观或量价结构变化会让该逻辑永久失效**。
+       - 严格对照第 4b 节的**宏观金丝雀灯、`VIX/VIX3M` 期限结构、`BBI`、`MACD(5,15,5)`、`ATR14` 与冰神量价否决门**：凡触发冰神量价否决（高位放量大阴/放量滞涨/破位无量反抽）的锚定标的，**严禁**给出盲目进攻定调（`action_tone="sage"`），必须在 `watch_points` 写明放量企稳确认门槛；`accel / flip` 尽量对齐该标的 `ATR14` 波动区间而非固定比例。
+       - 盘前/盘中逐笔异动仅作日线主线的承接验证与择位器，严禁凭单小时波动推翻中线主线；若多条主线属高相关同源 Beta，须在 `plain_guide` 中提示合并控制风险预算。
    - 全部使用简体中文，克制、锐利、去水词，中英文与数字之间保留单个半角空格，中文全角标点前后不加多余空格，禁止出现 `Date(...)`、`TODO`、`TBD` 等占位符。
 """
 
@@ -504,18 +534,12 @@ def _pick_url_for_keywords(
     return default_url
 
 
-def _calc_ruler(price: float | None, r5: float | None) -> tuple[float, float]:
-    if price is None or not math.isfinite(price) or price <= 0:
-        return 105.0, 95.0
-    # Slightly wider band for high-volatility assets or negative momentum
-    up_pct = 0.045 if (r5 is not None and r5 < -5.0) else 0.035
-    dn_pct = 0.045 if (r5 is not None and r5 < -5.0) else 0.038
-    accel = round(price * (1.0 + up_pct), 2)
-    flip = round(price * (1.0 - dn_pct), 2)
-    if accel == flip:
-        accel = round(price + 0.5, 2)
-        flip = round(max(0.01, price - 0.5), 2)
-    return accel, flip
+def _calc_ruler(
+    price: float | None,
+    r5: float | None,
+    atr14: float | None = None,
+) -> tuple[float, float]:
+    return compute_atr_ruler(price, atr14=atr14, r5=r5)
 
 
 def _basket_stats(market: MarketSnapshot, syms: list[str]) -> tuple[float, float, float]:
@@ -574,19 +598,24 @@ def build_deterministic_draft(
     )
     spx_r20 = spx_r20_opt if spx_r20_opt is not None else 0.0
 
-    # Regime determination from live VIX / TNX / SPX
-    if (vix_p is not None and vix_p >= 22.0) or (spx_r20_opt is not None and spx_r20_opt <= -5.0):
+    # Regime determination from Macro Canary (VIX/VIX3M term + HYG credit + SPY/TNX trend)
+    canary = evaluate_macro_canary(market, fred_metrics=bundle.primary.fred_metrics)
+    if (
+        canary.status == "defensive"
+        or (vix_p is not None and vix_p >= 22.0)
+        or (spx_r20_opt is not None and spx_r20_opt <= -5.0)
+    ):
         regime = "高波避险去杠杆"
-        badge = "高波去杠杆 · 防御与长债占优"
-        stance = "防守优先，严控高 Beta 成长敞口，等待波动率回落与右侧企稳确认"
-    elif (vix_p is not None and vix_p < 16.5) and (spx_r20_opt is not None and spx_r20_opt >= 2.0):
+        badge = f"{canary.label} · 防御与长债占优"
+        stance = f"防守优先（参考风险预算 {canary.risk_budget_pct}%），严控高 Beta 成长敞口，等待波动率回落与右侧企稳确认"
+    elif canary.status == "risk_on" and (vix_p is not None and vix_p < 16.5) and (spx_r20_opt is not None and spx_r20_opt >= 2.0):
         regime = "低波风险偏好扩张"
-        badge = "低波顺风 · 科技与成长领涨"
-        stance = "顺势聚焦核心强势主线，以加速位与证伪位动态跟踪"
+        badge = f"{canary.label} · 科技与成长领涨"
+        stance = "顺势聚焦核心强势主线，以 ATR 加速位与证伪位动态跟踪"
     else:
         regime = "高位震荡 · 结构轮动"
-        badge = "震荡分化 · 进攻与防御双线拉锯"
-        stance = "均衡配置，只做量价与催化共振链条，回避无量弱势标的"
+        badge = f"{canary.label} · 攻守双线拉锯"
+        stance = f"均衡控波（参考风险预算 {canary.risk_budget_pct}%），只做量价与催化共振链条，回避触发量价否决标的"
 
     next_cal = bundle.primary.calendar_events[0] if bundle.primary.calendar_events else None
     next_gate = (
@@ -708,13 +737,23 @@ def build_deterministic_draft(
                     break
         a_price = q_anchor.price if q_anchor else None
         ordered_syms = [anchor] + [s for s in spec["syms"] if s != anchor]
-        accel, flip = _calc_ruler(a_price, r5)
+        anchor_series = market.series_map.get(anchor)
+        anchor_profile = (
+            compute_symbol_quant_profile(anchor_series, now_utc=market.fetched_at_utc)
+            if anchor_series
+            else None
+        )
+        accel, flip = _calc_ruler(a_price, r5, atr14=anchor_profile.atr14 if anchor_profile else None)
         bullish = (r5 >= 0.5 and r20 >= 0.0) or (r5 >= 2.0)
         bearish = r5 <= -3.0 or r20 <= -15.0
 
-        if bullish:
+        if bullish and anchor_profile and anchor_profile.ice_veto:
+            action = "量价否决·等确认"
+            tone: Tone = "ochre"
+            chain = spec["chain_up"]
+        elif bullish:
             action = "顺势核心跟踪" if score >= 70 else "右侧偏强观察"
-            tone: Tone = "sage"
+            tone = "sage"
             chain = spec["chain_up"]
         elif bearish:
             action = "控仓等企稳"
@@ -744,8 +783,9 @@ def build_deterministic_draft(
             summary += "【证据缺口】本轮未取得可直接关联的事件线索，当前判断仅基于量价。"
         summary += "【传导假设】" + chain.replace("|", "→") + "；价格强弱不证明订单、现金流或机构买入。"
 
+        ruler_basis = "ATR(14) 波动区间" if (anchor_profile and anchor_profile.atr14) else "价格比例"
         watch_points = (
-            f"锚定 {anchor}：{accel} / {flip} 为按价格比例生成的观察阈值，并非已验证技术支撑阻力。"
+            f"锚定 {anchor}：{accel} / {flip} 为按 {ruler_basis} 生成的观察阈值，并非已验证技术支撑阻力。"
             "【反证】观察突破后能否持续、关联标的是否同向；反向运行则降低短线假设信心。"
             "【下一验证】下一交易日复核篮子相对强弱；取得公司公告后核对收入、订单及现金流，证据不足时保持观察。"
         )
@@ -1134,10 +1174,20 @@ def draft_to_state_response(
 
         q_anchor = market.get_quote(anchor)
         a_price = q_anchor.price if q_anchor else None
+        anchor_series = market.series_map.get(anchor)
+        anchor_profile = (
+            compute_symbol_quant_profile(anchor_series, now_utc=market.fetched_at_utc)
+            if anchor_series
+            else None
+        )
         accel = float(dm.accel)
         flip = float(dm.flip)
         if accel <= 0 or flip <= 0 or accel == flip:
-            accel, flip = _calc_ruler(a_price, q_anchor.r5 if q_anchor else None)
+            accel, flip = _calc_ruler(
+                a_price,
+                q_anchor.r5 if q_anchor else None,
+                atr14=anchor_profile.atr14 if anchor_profile else None,
+            )
 
         spark = market.symbol_sparks.get(anchor)
         if not spark or len(spark) != 11:
@@ -1165,6 +1215,11 @@ def draft_to_state_response(
                 reasoning=MainlineReasoning(
                     **(dm.reasoning.model_dump() if anchor == dm.anchor_sym and dm.reasoning else {}),
                     evidence=_mainline_evidence(anchor, dm.source_url, bundle, dm.stocks),
+                ),
+                technicals=(
+                    anchor_profile.to_schema()
+                    if (anchor_profile is not None and anchor_series is not None and len(anchor_series.closes) >= 5)
+                    else None
                 ),
             )
         )
@@ -1241,6 +1296,7 @@ def draft_to_state_response(
         rotationAssets=_ensure_rotation_assets(market),
         corrLabels=list(market.corr_labels) if len(market.corr_labels) == 6 else list(CORR_LABELS),
         corrMatrix=[list(row) for row in market.corr_matrix],
+        corrSamples=[list(row) for row in market.corr_samples],
         linkageTrend=market.linkage_trend,
     )
 
@@ -1265,6 +1321,7 @@ def draft_to_state_response(
         calendar=calendar_events,
         history=init_history,
         analytics=analytics,
+        macro_canary=evaluate_macro_canary(market, fred_metrics=bundle.primary.fred_metrics),
     )
 
 
@@ -1348,3 +1405,154 @@ async def synthesize_research_state(
         model_used="deterministic_quant_v2",
         fallback_reason=fallback_reason,
     )
+
+
+# ---------------------------------------------------------------------------
+# P3: Read-Only Cross-Provider Red-Team Verifier Lite (Post-Close Rebalance)
+# ---------------------------------------------------------------------------
+
+
+class _DraftRedTeamReview(BaseModel):
+    verdict: Literal["PASS", "WARN", "CHALLENGE"] = Field(
+        description="PASS=无明显漏洞，WARN=存在需警惕的宏观/量价/同源隐患，CHALLENGE=存在跨时区错配、违背量价否决门或明显证据硬伤"
+    )
+    summary: str = Field(min_length=10, max_length=320, description="一句到两句简洁中文冷审结论")
+    challenges: list[str] = Field(default_factory=list, max_length=5, description="0-5条具体挑刺条目，每条<=80字，指出具体主线/标的与隐患")
+
+
+_VERIFIER_SYSTEM_PROMPT = """你是独立只读红队冷审官（Verifier Lite）。你的唯一职责是对主研判模型生成的《美股交易链条观察》进行反方核查与挑刺，绝不润色夸奖、绝不编造新数字。
+请严格围绕以下 5 项红线逐条核验：
+1. 跨时区错位：是否把标注为「停盘旧价/上日收盘」的美股现货涨跌拿来与今日亚欧/期指混为一谈？
+2. 代理指标误用：是否把价格动量代理（电力/半导体动量分）误称为基本面或订单确认？
+3. 量价否决门违背：是否有锚定标的触发「冰神量价否决」却仍给出盲目进攻定调？
+4. 同源相关性集中：M1–M5 中是否存在多条主线实质押注同一高相关风险因子却未提示合并控仓？
+5. 宏观逆风忽视：当宏观金丝雀灯熄灭或 VIX/VIX3M 倒挂、10Y 美债高位施压时，是否仍盲目追高利率敏感或高 Beta 标的？
+全部用简洁简体中文输出 JSON，严禁泄露内部代码字段名。"""
+
+
+def _build_verifier_prompt(state: StateResponse, bundle: IngestionBundle, decision: GovernanceDecision) -> str:
+    canary = state.macro_canary or evaluate_macro_canary(bundle.market, fred_metrics=bundle.primary.fred_metrics)
+    lines: list[str] = [
+        f"时段={decision.market_session} | 窗口={decision.window} | 宏观金丝雀={canary.label} ({canary.lights_on}/3, 风险预算={canary.risk_budget_pct}%)",
+        f"主结论标题: {state.meta.headline}",
+        f"行动指引: {state.meta.plain_guide}",
+        "M1-M5 主线摘要:",
+    ]
+    for m in state.mainlines[:5]:
+        t_txt = ""
+        if m.technicals:
+            veto = f"冰神否决({';'.join(m.technicals.ice_veto_reasons)})" if m.technicals.ice_veto else "冰神通过"
+            bbi = "BBI上方" if m.technicals.above_bbi else ("BBI下方" if m.technicals.above_bbi is False else "BBI未知")
+            t_txt = f" | {bbi} | ATR倍数={m.technicals.atr_ratio} | {veto}"
+        lines.append(
+            f"  {m.id} {m.title} | anchor={m.anchor_sym} | action={m.action}({m.action_tone}) | "
+            f"accel={m.accel}/flip={m.flip}{t_txt} | plain={m.plain}"
+        )
+    if state.quant_alerts:
+        lines.append("确定性量化风控告警:")
+        for a in state.quant_alerts[:5]:
+            lines.append(f"  [{a.severity}] {a.title}: {a.detail}")
+    return "\n".join(lines)
+
+
+def _call_gemini_verifier_sync(api_key: str, model_name: str, prompt: str, timeout_sec: float = 25.0) -> _DraftRedTeamReview:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=max(5_000, int(timeout_sec * 1000))),
+    )
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=_VERIFIER_SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_schema=_DraftRedTeamReview,
+            temperature=0.15,
+        ),
+    )
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, _DraftRedTeamReview):
+        return parsed
+    if isinstance(parsed, dict):
+        return _DraftRedTeamReview.model_validate(parsed)
+    raw = (getattr(response, "text", None) or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+    return _DraftRedTeamReview.model_validate_json(raw)
+
+
+def _call_deepseek_verifier_sync(api_key: str, model_name: str, prompt: str, timeout_sec: float = 35.0) -> _DraftRedTeamReview:
+    schema = json.dumps(_DraftRedTeamReview.model_json_schema(), ensure_ascii=False)
+    with httpx.Client(timeout=httpx.Timeout(timeout_sec, connect=10.0)) as client:
+        response = client.post(
+            "https://api.deepseek.com/chat/completions",
+            headers={"Authorization": "Bearer " + api_key},
+            json={
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": _VERIFIER_SYSTEM_PROMPT + "\nReturn only JSON matching:\n" + schema},
+                    {"role": "user", "content": prompt},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.15,
+                "max_tokens": 1200,
+                "stream": False,
+            },
+        )
+        response.raise_for_status()
+        choice = response.json()["choices"][0]
+        return _DraftRedTeamReview.model_validate_json(choice["message"].get("content") or "")
+
+
+async def run_red_team_verifier(
+    state: StateResponse,
+    bundle: IngestionBundle,
+    decision: GovernanceDecision,
+    *,
+    primary_engine: str,
+    timeout_sec: float = 25.0,
+) -> RedTeamReview | None:
+    """Run a bounded read-only cross-provider red-team review without mutating research state."""
+    settings = load_settings()
+    gemini_key = settings.gemini_api_key
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+
+    reviewer_engine = ""
+    reviewer_model = ""
+    call_fn = None
+    call_key = ""
+
+    if primary_engine == "deepseek" and gemini_key:
+        reviewer_engine = "gemini"
+        reviewer_model = _resolve_gemini_models()[0]
+        call_fn = _call_gemini_verifier_sync
+        call_key = gemini_key
+    elif primary_engine == "gemini" and deepseek_key:
+        reviewer_engine = "deepseek"
+        reviewer_model = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
+        call_fn = _call_deepseek_verifier_sync
+        call_key = deepseek_key
+    else:
+        return None
+
+    prompt = _build_verifier_prompt(state, bundle, decision)
+    try:
+        draft = await asyncio.wait_for(
+            asyncio.to_thread(call_fn, call_key, reviewer_model, prompt, timeout_sec),
+            timeout=timeout_sec + 5.0,
+        )
+        return RedTeamReview(
+            reviewer_engine=reviewer_engine,
+            reviewer_model=reviewer_model,
+            verdict=draft.verdict,
+            summary=draft.summary,
+            challenges=draft.challenges[:5],
+            as_of=bundle.fetched_at_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8"),
+        )
+    except Exception as exc:
+        logger.warning("Red-team verifier skipped (%s/%s): %s", reviewer_engine, reviewer_model, _safe_model_error(exc))
+        return None

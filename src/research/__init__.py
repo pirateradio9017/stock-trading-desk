@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -13,10 +14,16 @@ from src.research.analyst import (
     SynthesisOutput,
     build_deterministic_draft,
     build_research_context,
+    run_red_team_verifier,
     synthesize_research_state,
 )
 from src.research.auditor import AuditCheck, AuditReport, audit_and_repair_state
 from src.config import TZ_ET
+from src.research.quant_signals import (
+    compute_symbol_quant_profile,
+    evaluate_macro_canary,
+    evaluate_quant_guard,
+)
 from src.research.rotation import THEMES, overseas_watch, ranked_baskets, rotation_candidates
 from src.research.setups import build_anchor_reviews, build_setups
 from src.research.state_machine import (
@@ -51,6 +58,7 @@ async def run_research_cycle(
     use_llm: bool = True,
     models: tuple[str, ...] | None = None,
     timeout_sec: float = 35.0,
+    enable_verifier: bool | None = None,
 ) -> ResearchResult:
     """Execute full M3 pipeline: load prev -> govern -> synthesize -> evolve -> audit -> save."""
     target_path = state_path or default_state_path()
@@ -113,6 +121,7 @@ async def run_research_cycle(
             "overseas_watch": overseas_watch(bundle.market),
             "setups": build_setups(evolved.mainlines, bundle.market),
             "anchor_reviews": build_anchor_reviews(evolved.mainlines, bundle.market, governance),
+            "macro_canary": evaluate_macro_canary(bundle.market, fred_metrics=bundle.primary.fred_metrics),
         }
     )
 
@@ -127,12 +136,45 @@ async def run_research_cycle(
     if not audit_report.passed:
         raise ValueError("Research audit rejected publication: " + audit_report.summary)
 
+    # P3: Optional read-only cross-provider Verifier Lite during post-close rebalance (never blocks publish).
+    env_verifier = os.getenv("DESK_ENABLE_VERIFIER", "auto").strip().lower()
+    should_verify = (
+        use_llm
+        and synthesis.engine_mode in ("deepseek", "gemini")
+        and (
+            enable_verifier is True
+            or (
+                enable_verifier is None
+                and env_verifier not in {"0", "false", "off"}
+                and prev_state is not None
+                and governance.window == "REBALANCE_WINDOW"
+            )
+        )
+    )
+    red_team_review = None
+    if should_verify:
+        red_team_review = await run_red_team_verifier(
+            audited_state,
+            bundle,
+            governance,
+            primary_engine=synthesis.engine_mode,
+            timeout_sec=min(25.0, timeout_sec),
+        )
+
+    meta_final = audited_state.meta
+    if red_team_review is not None:
+        meta_final = meta_final.model_copy(
+            update={"self_review": f"{meta_final.self_review} | 红队冷审: {red_team_review.verdict}"}
+        )
+
     # Re-validate after recomputing setups/anchor_reviews if audit adjusted mainlines.
     audited_state = StateResponse.model_validate(
         audited_state.model_copy(
             update={
+                "meta": meta_final,
                 "setups": build_setups(audited_state.mainlines, bundle.market),
                 "anchor_reviews": build_anchor_reviews(audited_state.mainlines, bundle.market, governance),
+                "red_team_review": red_team_review,
             }
         ).model_dump(mode="json")
     )

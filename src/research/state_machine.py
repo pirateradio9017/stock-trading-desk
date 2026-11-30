@@ -30,8 +30,10 @@ from src.models.schemas import (
     HistoryEntry,
     MainlineItem,
     MarketSession,
+    QuantTechnicals,
     StateResponse,
 )
+from src.research.quant_signals import compute_atr_ruler, compute_symbol_quant_profile
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +269,13 @@ def _compute_basket_returns(
     return r5, r20
 
 
+def _refresh_technicals(anchor_sym: str, market: MarketSnapshot) -> QuantTechnicals | None:
+    s = market.series_map.get(anchor_sym)
+    if s is None or len(s.closes) < 5:
+        return None
+    return compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc).to_schema()
+
+
 def _ensure_ruler_levels(
     anchor_sym: str,
     accel: float,
@@ -279,13 +288,15 @@ def _ensure_ruler_levels(
     f = float(flip) if (math.isfinite(flip) and flip > 0) else 0.0
 
     if price is not None:
+        s = market.series_map.get(anchor_sym)
+        atr14 = compute_symbol_quant_profile(s).atr14 if s is not None else None
+        fb_a, fb_f = compute_atr_ruler(price, atr14=atr14, r5=q.r5 if q else None)
         if a <= 0 or a < price * 0.6 or a > price * 1.4:
-            a = round(price * 1.04, 2)
+            a = fb_a
         if f <= 0 or f < price * 0.6 or f > price * 1.4:
-            f = round(price * 0.95, 2)
+            f = fb_f
         if abs(a - f) < max(0.01, price * 0.005):
-            a = round(price * 1.04, 2)
-            f = round(price * 0.95, 2)
+            a, f = fb_a, fb_f
     else:
         if a <= 0:
             a = 105.0
@@ -392,6 +403,7 @@ def evolve_state(
                         "accel": accel,
                         "flip": flip,
                         "spark": _refresh_spark(m.anchor_sym, m.spark, market),
+                        "technicals": _refresh_technicals(m.anchor_sym, market) or m.technicals,
                     }
                 )
             )
@@ -503,6 +515,7 @@ def evolve_state(
                         "watch_points": new_watch,
                         "source_url": new_url,
                         "reasoning": new_reasoning,
+                        "technicals": _refresh_technicals(prev_m.anchor_sym, market) or prev_m.technicals,
                     }
                 )
             )
@@ -620,6 +633,7 @@ def evolve_state(
                     "accel": accel,
                     "flip": flip,
                     "spark": _refresh_spark(m.anchor_sym, m.spark, market),
+                    "technicals": _refresh_technicals(m.anchor_sym, market) or m.technicals,
                 }
             )
         )

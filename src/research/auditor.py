@@ -19,6 +19,11 @@ from src.models.schemas import (
     MainlineItem,
     StateResponse,
 )
+from src.research.quant_signals import (
+    compute_atr_ruler,
+    compute_symbol_quant_profile,
+    evaluate_quant_guard,
+)
 
 _GOOGLE_DATE_RE = re.compile(r"Date\s*\(", re.IGNORECASE)
 _PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME|LOREM\s+IPSUM)\b", re.IGNORECASE)
@@ -235,7 +240,7 @@ def audit_and_repair_state(
             chain_repaired = True
             repairs.append(f"M{idx}: 修正 spark 长度至11点")
 
-        # Directional price ruler sanity against live quote
+        # Directional price ruler sanity against live quote (ATR-adaptive repair)
         q = bundle.market.get_quote(m.anchor_sym)
         accel, flip = float(m.accel), float(m.flip)
         if q and q.price and q.price > 0:
@@ -250,8 +255,11 @@ def audit_and_repair_state(
                 or flip > price * 1.45
             )
             if out_of_band:
-                updates["accel"] = round(price * 1.045, 2)
-                updates["flip"] = round(price * 0.945, 2)
+                anchor_series = bundle.market.series_map.get(m.anchor_sym)
+                atr14 = compute_symbol_quant_profile(anchor_series).atr14 if anchor_series else None
+                rep_accel, rep_flip = compute_atr_ruler(price, atr14=atr14, r5=q.r5)
+                updates["accel"] = rep_accel
+                updates["flip"] = rep_flip
                 ruler_repaired = True
                 repairs.append(
                     f"M{idx}({m.anchor_sym}): 纠偏幻觉价位 ({accel}/{flip} -> {updates['accel']}/{updates['flip']} @现价 {price:.2f})"
@@ -364,10 +372,15 @@ def audit_and_repair_state(
             rotationAssets=list(bundle.market.rotation_assets),
             corrLabels=list(bundle.market.corr_labels or CORR_LABELS),
             corrMatrix=[list(r) for r in bundle.market.corr_matrix],
+            corrSamples=[list(r) for r in bundle.market.corr_samples],
             linkageTrend=bundle.market.linkage_trend,
         )
         quant_repaired = True
         repairs.append("analytics: 从实测行情快照恢复 6x6 相关矩阵与轮动数据")
+    elif not analytics.corrSamples and bundle.market.corr_samples:
+        analytics = analytics.model_copy(
+            update={"corrSamples": [list(r) for r in bundle.market.corr_samples]}
+        )
 
     # Assemble repaired candidate state for final schema scan
     meta_updates: dict[str, Any] = {}
@@ -483,14 +496,21 @@ def audit_and_repair_state(
         )
     )
 
+    # Deterministic quant-guardrails (correlation cluster overlap, volume-price conflict, high vol)
+    quant_alerts = evaluate_quant_guard(repaired_state, bundle.market)
+    for alert in quant_alerts:
+        if alert.severity in ("warn", "high"):
+            warnings.append(f"{alert.title}：{alert.detail}")
+
     passed_count = sum(1 for c in checks if c.passed)
     overall_ok = passed_count == len(checks)
     mode_tag = f"{engine_mode} ({model_used})" if engine_mode in ("gemini", "deepseek") else "定量降级引擎"
     repair_note = f"自动修复 {len(repairs)} 项" if repairs else "未触发自动修复（不代表事实已逐项核验）"
+    guard_note = f" | 量化风控提示 {len(quant_alerts)} 条" if quant_alerts else ""
     summary_text = (
         f"6维自审 {passed_count}/6 通过 | 引擎: {mode_tag} | "
         f"行情 {live_ok}/{live_total} | SEC {len(bundle.primary.sec_filings)} | "
-        f"新闻 {bundle.news.response.count} | {repair_note}"
+        f"新闻 {bundle.news.response.count} | {repair_note}{guard_note}"
     )
 
     final_state = StateResponse.model_validate(
@@ -498,7 +518,8 @@ def audit_and_repair_state(
             update={
                 "meta": repaired_state.meta.model_copy(
                     update={"self_review": summary_text}
-                )
+                ),
+                "quant_alerts": quant_alerts,
             }
         ).model_dump(mode="json")
     )

@@ -144,6 +144,11 @@ AUXILIARY_BENCHMARK_SYMBOLS: tuple[SymbolSpec, ...] = (
     SymbolSpec("GLD", "黄金 ETF", "commodity_etf", region="US"),
 )
 
+QUANT_MACRO_SYMBOLS: tuple[SymbolSpec, ...] = (
+    SymbolSpec("^VIX3M", "3个月波动率 VIX3M", "volatility", region="US"),
+    SymbolSpec("^IRX", "13周短端美债收益率", "rates", region="US"),
+)
+
 ROTATION_THEMES = {
     "晶圆制造与半导体设备": ("TSM", "ASML"),
     "光模块与高速互联": ("COHR", "LITE"),
@@ -161,7 +166,7 @@ BENCHMARK_SYMBOLS: tuple[SymbolSpec, ...] = (
     US_FUTURES_SYMBOLS + APAC_SYMBOLS + EU_SYMBOLS + CREDIT_MACRO_SYMBOLS
 )
 ALL_SYMBOLS: tuple[SymbolSpec, ...] = (
-    CORE_SYMBOLS + BENCHMARK_SYMBOLS + AUXILIARY_BENCHMARK_SYMBOLS + (
+    CORE_SYMBOLS + BENCHMARK_SYMBOLS + AUXILIARY_BENCHMARK_SYMBOLS + QUANT_MACRO_SYMBOLS + (
         SymbolSpec("COHR", "相干公司", "equity_optical"),
         SymbolSpec("XHB", "住宅建筑 ETF", "sector_etf"),
         SymbolSpec("KBE", "银行 ETF", "sector_etf"),

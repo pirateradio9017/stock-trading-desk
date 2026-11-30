@@ -9,6 +9,11 @@ from urllib.parse import quote as url_quote
 from src.config import TZ_ET
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
 from src.models.schemas import AnchorReview, MainlineItem, ResearchSetup, SetupValuation
+from src.research.quant_signals import (
+    SymbolQuantProfile,
+    compute_reference_risk_guide,
+    compute_symbol_quant_profile,
+)
 from src.research.state_machine import GovernanceDecision
 
 _DEFENSIVE_REFERENCES = {"XLE", "LMT", "XLP", "XLU", "TLT", "GLD"}
@@ -97,9 +102,12 @@ def _watch_category(
     pe_discount_pct: float | None = None,
     reward_risk: float | None = None,
     tnx_yield: float | None = None,
+    quant_profile: SymbolQuantProfile | None = None,
 ) -> tuple[str, str]:
     sym = series.spec.sym
     is_high_risk = series.spec.category in _HIGH_RISK_CATEGORIES
+    ice_veto = bool(quant_profile and quant_profile.ice_veto)
+    ice_reason = "；".join(quant_profile.ice_veto_reasons) if (quant_profile and quant_profile.ice_veto_reasons) else ""
     has_quality_val_cushion = (
         not is_high_risk
         and drawdown is not None
@@ -112,19 +120,28 @@ def _watch_category(
     if is_high_risk:
         if r5 is not None and r20 is not None and r5 <= -5 and r20 <= -15:
             return "avoid", "高波动板块 5 日与 20 日均深度走弱，缺乏稳健估值安全垫，严控风险。"
+        if ice_veto:
+            return "avoid", f"高波动板块触发冰神量价否决（{ice_reason}），严控回撤等待放量企稳。"
         return "spec", "所属板块对融资条件或加密波动较敏感，关注回撤和短期动量。"
+    if ice_veto and not has_quality_val_cushion and (r5 is not None and r5 <= -2.0):
+        return "avoid", f"触发冰神量价否决（{ice_reason}），短线结构转弱，暂勿左侧抄底。"
     if has_quality_val_cushion:
+        veto_suffix = f"；但触发冰神量价否决（{ice_reason}），须等放量止跌确认" if ice_veto else ""
         if r5 is not None and r20 is not None and r5 <= -5 and r20 <= -15:
-            return "dip", f"距 52 周高点回撤 {drawdown:.1f}%，远期 PE {forward_pe:.1f}x（较历史中位折价 {pe_discount_pct:.0f}%）；美股多日仍弱，盯现货放量止跌。"
-        return "dip", f"距 52 周高点回撤 {drawdown:.1f}%，远期 PE {forward_pe:.1f}x（较历史中位折价 {pe_discount_pct:.0f}%），具备估值安全垫，观察承接。"
+            return "dip", f"距 52 周高点回撤 {drawdown:.1f}%，远期 PE {forward_pe:.1f}x（较历史中位折价 {pe_discount_pct:.0f}%）；美股多日仍弱，盯现货放量止跌{veto_suffix}。"
+        return "dip", f"距 52 周高点回撤 {drawdown:.1f}%，远期 PE {forward_pe:.1f}x（较历史中位折价 {pe_discount_pct:.0f}%），具备估值安全垫，观察承接{veto_suffix}。"
     if r5 is not None and r20 is not None and r5 <= -5 and r20 <= -15:
         return "avoid", "5 日和 20 日均显著走弱，且暂缺充分估值折价保护，观察短期跌势是否延续。"
     if sym in {"ITB", "XHB"} and tnx_yield is not None and tnx_yield >= 4.5 and reward_risk is not None and reward_risk < 0.5:
         return "avoid", f"逼近近 20 日区间上沿（盈亏比仅 {reward_risk:.1f}:1），且 10Y 美债 {tnx_yield:.2f}% 高位压制按揭需求，不宜追高。"
     if drawdown is not None and drawdown >= 25:
+        if ice_veto:
+            return "avoid", f"虽距 52 周高点回撤 {drawdown:.1f}%，但触发冰神量价否决（{ice_reason}），暂不视作健康回撤。"
         return "dip", "距 52 周高点已回撤至少 25%，观察动量能否企稳及估值比较是否支持。"
     if sym in _DEFENSIVE_REFERENCES:
         return "hedge", "作为防御或行业对照，跟踪它在大盘走弱时的相对表现。"
+    if ice_veto:
+        return "watch", f"触发冰神量价否决（{ice_reason}），跟踪能否重新放量站稳关键均线。"
     return "watch", "跟踪主线内相对强弱和观察价位。"
 
 
@@ -180,6 +197,8 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
                 ratio = round(raw_ratio, 2)
                 scenario_note = "区间上下沿为本期之前 20 个交易日收盘价最高与最低值。比值以当前价计算，未计费用和滑点。"
 
+    quant_profile = compute_symbol_quant_profile(series, now_utc=market.fetched_at_utc) if has_price else None
+
     tnx_q = market.get_quote("^TNX")
     tnx_yield = tnx_q.price if (tnx_q and tnx_q.price is not None) else None
     category, summary = _watch_category(
@@ -191,7 +210,26 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
         pe_discount_pct=discount,
         reward_risk=ratio,
         tnx_yield=tnx_yield,
+        quant_profile=quant_profile,
     )
+
+    risk_guide = (
+        compute_reference_risk_guide(
+            series,
+            quant_profile,
+            price=price,
+            stop=low,
+            target=upper,
+            category=category,
+        )
+        if quant_profile is not None
+        else None
+    )
+    if risk_guide is not None and risk_guide.net_reward_risk is not None:
+        scenario_note = (
+            f"区间上下沿为本期之前 20 个交易日收盘价高低值；扣 {risk_guide.est_cost_bps:.0f}bps 双边摩擦后净盈亏比 "
+            f"{risk_guide.net_reward_risk:.2f}:1。"
+        )
 
     if has_price:
         cues: list[str] = []
@@ -233,6 +271,8 @@ def _setup(series: SymbolSeries, mainline_id: str, market: MarketSnapshot) -> Re
             ) else "partial"
         ),
         scenario_note=scenario_note,
+        technicals=quant_profile.to_schema() if quant_profile is not None else None,
+        risk_guide=risk_guide,
     )
 
 

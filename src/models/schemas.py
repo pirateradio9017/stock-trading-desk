@@ -285,6 +285,67 @@ class MainlineReasoning(_DeskModel):
     uncertainty: str | None = Field(default=None, max_length=500)
 
 
+class QuantTechnicals(_DeskModel):
+    """Strictly causal technical & volume-price diagnostics (ported from quant-research-desk)."""
+
+    bbi: FiniteFloat | None = Field(default=None, gt=0)
+    above_bbi: bool | None = None
+    macd_state: Literal["bull", "bear", "neutral"] | None = None
+    atr14: FiniteFloat | None = Field(default=None, ge=0)
+    atr_pct: FiniteFloat | None = Field(default=None, ge=0)
+    atr_ratio: FiniteFloat | None = Field(default=None, ge=0)
+    vol_ratio: FiniteFloat | None = Field(default=None, ge=0)
+    ice_veto: bool = False
+    ice_veto_reasons: list[str] = Field(default_factory=list)
+
+
+class ReferenceRiskGuide(_DeskModel):
+    """Paper/research-only deterministic position-sizing discipline reference (non-AI)."""
+
+    eligible: bool = False
+    effective_risk_pct: FiniteFloat | None = Field(default=None, ge=0)
+    suggested_notional_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    net_reward_risk: FiniteFloat | None = Field(default=None, ge=0)
+    est_cost_bps: FiniteFloat = Field(default=20.0, ge=0)
+    vol_scaled: bool = False
+    note: str = ""
+
+
+class MacroCanary(_DeskModel):
+    """Deterministic 3-light macro regime & volatility-term risk budget signal."""
+
+    lights_on: int = Field(ge=0, le=3)
+    status: Literal["risk_on", "cautious", "defensive"]
+    label: str = Field(min_length=1)
+    tone: Tone
+    risk_budget_pct: int = Field(ge=0, le=100)
+    vix_term_ratio: FiniteFloat | None = Field(default=None, gt=0)
+    rate_spread_10y_3m: FiniteFloat | None = None
+    summary: str = Field(min_length=1)
+    details: list[str] = Field(default_factory=list)
+
+
+class QuantAlert(_DeskModel):
+    """Deterministic quant-guard warning (correlation cluster overlap, volume-price conflict, high vol)."""
+
+    kind: Literal["cluster_overlap", "volume_price_conflict", "high_volatility", "data_gap"]
+    severity: Literal["info", "warn", "high"]
+    title: str = Field(min_length=1)
+    detail: str = Field(min_length=1)
+    symbols: list[str] = Field(default_factory=list)
+
+
+class RedTeamReview(_DeskModel):
+    """Read-only cross-provider Verifier Lite red-team critique (post-close rebalance)."""
+
+    reviewer_engine: str = Field(min_length=1)
+    reviewer_model: str = Field(min_length=1)
+    verdict: Literal["PASS", "WARN", "CHALLENGE"]
+    summary: str = Field(min_length=1, max_length=600)
+    challenges: list[str] = Field(default_factory=list, max_length=6)
+    as_of: CleanTimestampStr
+
+
 class MainlineItem(_DeskModel):
     id: str = Field(pattern=r"^M[1-5]$")
     title: str = Field(min_length=1)
@@ -304,6 +365,7 @@ class MainlineItem(_DeskModel):
     watch_points: str = Field(min_length=1)
     source_url: OptionalHttpUrl = ""
     reasoning: MainlineReasoning | None = None
+    technicals: QuantTechnicals | None = None
 
     @model_validator(mode="after")
     def _check_directional_ruler(self) -> MainlineItem:
@@ -413,6 +475,7 @@ class AnalyticsData(_DeskModel):
     rotationAssets: list[RotationAsset] = Field(default_factory=list)
     corrLabels: list[str] = Field(default_factory=list)
     corrMatrix: list[list[FiniteFloat]] = Field(default_factory=list)
+    corrSamples: list[list[int]] = Field(default_factory=list)
     linkageTrend: LinkageTrend = Field(default_factory=LinkageTrend)
 
     @model_validator(mode="after")
@@ -462,6 +525,8 @@ class ResearchSetup(_DeskModel):
     source_url: RequiredHttpUrl
     evidence_status: Literal["available", "partial", "unavailable"]
     scenario_note: str
+    technicals: QuantTechnicals | None = None
+    risk_guide: ReferenceRiskGuide | None = None
 
     @model_validator(mode="after")
     def _check_scenario(self) -> ResearchSetup:
@@ -515,6 +580,9 @@ class StateResponse(_DeskModel):
     analytics: AnalyticsData
     setups: list[ResearchSetup] = Field(default_factory=list, max_length=10)
     anchor_reviews: list[AnchorReview] = Field(default_factory=list, max_length=5)
+    macro_canary: MacroCanary | None = None
+    quant_alerts: list[QuantAlert] = Field(default_factory=list)
+    red_team_review: RedTeamReview | None = None
 
 
 class NewsItem(_DeskModel):

@@ -475,6 +475,49 @@
       font-size:10px; font-weight:700; color:var(--ochre); background:var(--ochre-bg);
       padding:1px 5px; border-radius:4px; letter-spacing:.02em;
     }
+    .canary-bar {
+      margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+      background: var(--sub); border: 1px solid var(--border);
+      display: grid; gap: 6px;
+    }
+    .canary-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .canary-head { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .canary-dots { display: inline-flex; align-items: center; gap: 4px; }
+    .canary-dot { width: 8px; height: 8px; border-radius: 50%; background: #D7D1C5; }
+    .canary-dot.on { background: var(--sage); }
+    .canary-dot.warn { background: var(--ochre); }
+    .canary-dot.off { background: var(--terra); }
+    .canary-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .canary-desc { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+    .quant-strip { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin: 6px 0 8px; }
+    .q-chip {
+      display: inline-flex; align-items: center; gap: 3px;
+      font-family: var(--mono); font-size: 10.5px; font-weight: 600; line-height: 1.3;
+      padding: 2px 7px; border-radius: 6px;
+      background: var(--sub); border: 1px solid var(--border); color: var(--muted);
+    }
+    .q-chip.ok { background: var(--sage-bg); color: var(--sage); border-color: rgba(46,111,94,.22); }
+    .q-chip.warn { background: var(--terra-bg); color: var(--terra); border-color: rgba(184,74,57,.28); font-weight: 700; }
+    .q-chip.mid { background: var(--ochre-bg); color: var(--ochre); border-color: rgba(184,125,43,.25); }
+    .risk-strip {
+      background: var(--sub); border: 1px dashed var(--border); border-radius: 9px;
+      padding: 6px 9px; font-size: 11px; color: var(--muted); line-height: 1.5;
+    }
+    .risk-strip.veto { background: var(--terra-bg); border-color: rgba(184,74,57,.28); color: var(--terra); }
+    .risk-strip strong { color: var(--ink); font-weight: 700; }
+    .risk-strip.veto strong { color: var(--terra); }
+    .alert-list { display: grid; gap: 6px; margin-top: 6px; }
+    .alert-row {
+      padding: 7px 10px; border-radius: 9px; font-size: 11.5px; line-height: 1.5;
+      background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--ochre);
+    }
+    .alert-row.high { border-left-color: var(--terra); background: #FFF9F8; }
+    .alert-row.info { border-left-color: var(--slate); }
+    .redteam-box {
+      margin-top: 8px; padding: 9px 11px; border-radius: 10px;
+      background: var(--blue-bg); border: 1px solid var(--blue-bd); font-size: 12px; line-height: 1.55;
+    }
+    .redteam-box ul { margin: 5px 0 0; padding-left: 16px; }
   </style>
 </head>
 <body>
@@ -865,6 +908,58 @@
         const briefBlocks = String(meta.market_brief || "").trim().split(/\n{2,}/).map(s => s.trim()).filter(Boolean);
         const briefHtml = briefBlocks.map(b => `<p>${fmtHtml(b)}</p>`).join("");
 
+        const canary = STORE.state.macro_canary;
+        const alerts = Array.isArray(STORE.state.quant_alerts) ? STORE.state.quant_alerts : [];
+        const redTeam = STORE.state.red_team_review;
+        let canaryHtml = "";
+        if (canary && typeof canary.lights_on === "number") {
+          const dotCls = canary.lights_on === 3 ? "on" : canary.lights_on === 2 ? "warn" : "off";
+          const dots = [0, 1, 2].map(i => `<span class="canary-dot ${i < canary.lights_on ? dotCls : ""}"></span>`).join("");
+          const metaChips = [`<span class="q-chip ${canary.tone === "sage" ? "ok" : canary.tone === "terra" ? "warn" : "mid"}">风险预算 ${esc(canary.risk_budget_pct)}%</span>`];
+          if (numOrNull(canary.vix_term_ratio) !== null) {
+            const inv = canary.vix_term_ratio >= 1.0;
+            metaChips.push(`<span class="q-chip ${inv ? "warn" : ""}">VIX/VIX3M ${canary.vix_term_ratio.toFixed(2)}${inv ? " 倒挂" : ""}</span>`);
+          }
+          if (numOrNull(canary.rate_spread_10y_3m) !== null) {
+            const sp = canary.rate_spread_10y_3m;
+            metaChips.push(`<span class="q-chip">10Y-3M ${sp >= 0 ? "+" : ""}${sp.toFixed(2)}%</span>`);
+          }
+          canaryHtml = `
+            <div class="canary-bar" title="${esc((canary.details || []).join(" | "))}">
+              <div class="canary-top">
+                <div class="canary-head">
+                  <span class="canary-dots" aria-label="宏观金丝雀灯 ${canary.lights_on}/3">${dots}</span>
+                  <span class="pill ${toneCls(canary.tone)}">${esc(canary.label)}</span>
+                </div>
+                <div class="canary-meta">${metaChips.join("")}</div>
+              </div>
+              <div class="canary-desc">${fmtHtml(canary.summary || "")}</div>
+            </div>
+          `;
+        }
+
+        const warnAlertCnt = alerts.filter(a => a.severity === "high" || a.severity === "warn").length;
+        const auditBadges = [];
+        if (warnAlertCnt) auditBadges.push(`<span class="q-chip warn" style="margin-left:6px;">风控提醒 ${warnAlertCnt}</span>`);
+        if (redTeam) auditBadges.push(`<span class="q-chip ${redTeam.verdict === "PASS" ? "ok" : redTeam.verdict === "CHALLENGE" ? "warn" : "mid"}" style="margin-left:6px;">红队冷审 ${esc(redTeam.verdict)}</span>`);
+
+        const alertsHtml = alerts.length ? `
+          <div>
+            <strong>量化风控守护（${alerts.length} 条）：</strong>
+            <div class="alert-list">${alerts.map(a => `
+              <div class="alert-row ${esc(a.severity || "info")}">
+                <strong>${esc(a.title)}</strong> · ${fmtHtml(a.detail)}
+              </div>
+            `).join("")}</div>
+          </div>` : "";
+
+        const redTeamHtml = redTeam ? `
+          <div class="redteam-box">
+            <strong>盘后异构红队冷审（${esc(redTeam.reviewer_engine)} / ${esc(redTeam.reviewer_model)} · ${esc(redTeam.verdict)}）：</strong>
+            <span>${fmtHtml(redTeam.summary)}</span>
+            ${Array.isArray(redTeam.challenges) && redTeam.challenges.length ? `<ul>${redTeam.challenges.map(c => `<li>${fmtHtml(c)}</li>`).join("")}</ul>` : ""}
+          </div>` : "";
+
         el.innerHTML = `
           <div class="hero-top">
             <span class="pill tone-terra">${fmtHtml(meta.badge || "主线研判")}</span>
@@ -872,6 +967,7 @@
           </div>
           <h2 class="headline">${fmtHtml(meta.headline || "")}</h2>
           <div class="warm-box">${fmtHtml(meta.plain_guide || "")}</div>
+          ${canaryHtml}
           <div class="grid-3" style="margin-top:12px;">
             <div class="kpi-box" data-kpi="^VIX">
               <div class="kpi-row">
@@ -913,12 +1009,14 @@
           </div>
           ${STORE.state.rotation_note && STORE.state.candidates?.length ? `<button type="button" class="rotation-jump" id="rotationJump"><span id="rotationLead">多日动量 · ${esc(STORE.state.candidates[0].name)}</span><span>查看比较 ›</span></button>` : ""}
           <div class="drawer-row">
-            ${meta.stance || meta.self_review ? `<details class="quiet" data-drawer="audit"${auditOpen ? " open" : ""}>
-              <summary>查看本轮六维自审与总控姿态</summary>
+            ${meta.stance || meta.self_review || alerts.length || redTeam ? `<details class="quiet" data-drawer="audit"${auditOpen ? " open" : ""}>
+              <summary>查看本轮六维自审、量化风控与总控姿态${auditBadges.join("")}</summary>
               <div class="drawer-body">
                 ${meta.regime ? `<p><strong>市场阶段：</strong>${fmtHtml(meta.regime)}</p>` : ""}
                 ${meta.stance ? `<p><strong>总控姿态：</strong>${fmtHtml(meta.stance)}</p>` : ""}
                 ${meta.self_review ? `<p><strong>六维自审：</strong>${fmtHtml(meta.self_review)}</p>` : ""}
+                ${alertsHtml}
+                ${redTeamHtml}
               </div>
             </details>` : ""}
             ${briefHtml ? `<details class="quiet" data-drawer="brief"${briefOpen ? " open" : ""}>
@@ -1053,6 +1151,34 @@
           + (spread ? top.sym + " 领先 " + bottom.sym + " " + spread.toFixed(2) + " 个百分点。" : "所列涨跌幅持平。");
       }
 
+      function renderQuantChips(t) {
+        if (!t || typeof t !== "object") return "";
+        const chips = [];
+        if (typeof t.above_bbi === "boolean") {
+          chips.push(`<span class="q-chip ${t.above_bbi ? "ok" : "warn"}">BBI ${t.above_bbi ? "上方" : "下方"}</span>`);
+        }
+        if (t.macd_state) {
+          const mMap = { bull: ["ok", "MACD 多头"], bear: ["warn", "MACD 空头"], neutral: ["", "MACD 中性"] };
+          const [cls, txt] = mMap[t.macd_state] || ["", "MACD"];
+          chips.push(`<span class="q-chip ${cls}">${txt}</span>`);
+        }
+        if (numOrNull(t.atr_pct) !== null) {
+          const highVol = numOrNull(t.atr_ratio) !== null && t.atr_ratio > 1.5;
+          const ratioStr = numOrNull(t.atr_ratio) !== null ? ` (${t.atr_ratio.toFixed(1)}x${highVol ? " 高波" : ""})` : "";
+          chips.push(`<span class="q-chip ${highVol ? "mid" : ""}">ATR ${t.atr_pct.toFixed(1)}%${ratioStr}</span>`);
+        }
+        if (numOrNull(t.vol_ratio) !== null) {
+          chips.push(`<span class="q-chip">量比 ${t.vol_ratio.toFixed(2)}x</span>`);
+        }
+        if (t.ice_veto) {
+          const tip = Array.isArray(t.ice_veto_reasons) ? t.ice_veto_reasons.join("；") : "量价异常";
+          chips.push(`<span class="q-chip warn" title="${esc(tip)}">冰神否决</span>`);
+        } else if (numOrNull(t.vol_ratio) !== null) {
+          chips.push('<span class="q-chip ok">冰神门通过</span>');
+        }
+        return chips.length ? `<div class="quant-strip">${chips.join("")}</div>` : "";
+      }
+
       function renderMainlines() {
         const el = document.getElementById("mainlinesContainer");
         const rows = STORE.state?.mainlines || [];
@@ -1123,6 +1249,7 @@
                   <span>确认 ${esc(fmtLvl(m.accel))} · 防守 ${esc(fmtLvl(m.flip))}</span>
                 </div>
               </div>
+              ${renderQuantChips(m.technicals)}
               <div class="warm-box">${fmtHtml(m.plain || "")}</div>
               ${detailsParts.join("")}
               <div class="m-watch">
@@ -1373,6 +1500,9 @@
           }
           const pxDisp = lp !== null ? (isPre ? "盘前 " : "") + fmtPrice(row.symbol, lp) : "--";
           const src = safeUrl(row.source_url);
+          const techHtml = renderQuantChips(row.technicals);
+          const rg = row.risk_guide;
+          const riskHtml = rg && rg.note ? `<div class="risk-strip${row.technicals?.ice_veto ? " veto" : ""}">${fmtHtml(rg.note)}</div>` : "";
           return `
             <article class="setup-card" tabindex="-1" data-setup-idx="${idx}" data-setup-sym="${esc(row.symbol)}" data-inv="${inv !== null ? inv : ""}" data-tgt="${tgt !== null ? tgt : ""}">
               <div class="setup-top">
@@ -1399,6 +1529,8 @@
                 </div>
                 <div class="ladder-track"><div class="ladder-pin" style="left:${pinPct.toFixed(1)}%;"></div></div>
               </div>
+              ${techHtml}
+              ${riskHtml}
               <div class="setup-foot">
                 ${fmtHtml(row.summary || "")}
                 ${src ? ` <a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">行情 ↗</a>` : ""}
@@ -1671,6 +1803,7 @@
         const an = STORE.state?.analytics || {};
         const rawLabels = an.corrLabels || [];
         const mat = an.corrMatrix || [];
+        const samples = Array.isArray(an.corrSamples) ? an.corrSamples : [];
         const up = cssVar("--up") || "#C43E32";
         const dn = cssVar("--down") || "#2E6F5E";
         const upRgba = a => `rgba(196,62,50,${a})`;
@@ -1683,12 +1816,17 @@
           const body = disp.map((rowLbl, i) => {
             const cells = disp.map((_, j) => {
               if (i === j) return `<td style="background:#EAE6DC;color:#87908A;">—</td>`;
+              const nObs = numOrNull(samples[i]?.[j]);
+              if (nObs !== null && nObs < 8) {
+                return `<td style="background:var(--sub);color:var(--faint);font-weight:500;font-size:10.5px;" title="共同交易日仅 ${nObs} 日，不足8日不作相关性解读">样本不足</td>`;
+              }
               const v = numOrNull(mat[i]?.[j]);
               if (v === null) return `<td style="background:var(--sub);">--</td>`;
               const a = (0.09 + Math.min(1, Math.abs(v)) * 0.25).toFixed(2);
               const bg = v > 0 ? upRgba(a) : v < 0 ? dnRgba(a) : "#FAF8F4";
               const fg = v > 0 ? up : v < 0 ? dn : "#666F69";
-              return `<td style="background:${bg};color:${fg};">${v > 0 ? "+" : ""}${v.toFixed(2)}</td>`;
+              const tip = nObs !== null ? ` title="基于 ${nObs} 个共同交易日"` : "";
+              return `<td style="background:${bg};color:${fg};"${tip}>${v > 0 ? "+" : ""}${v.toFixed(2)}</td>`;
             }).join("");
             return `<tr><th style="text-align:left;padding-right:8px;">${esc(rowLbl)}</th>${cells}</tr>`;
           }).join("");
