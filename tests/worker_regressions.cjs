@@ -824,6 +824,9 @@ process.on('beforeExit', () => {
       put: async () => { proxyKvOps++; },
     },
   };
+  const vpsRootResp = await ctx.worker.fetch(new Request('https://test/'), vpsEnv, {});
+  assert.equal(vpsRootResp.status, 200);
+  assert.equal(vpsRootResp.headers.get('x-desk-cache'), 'MEM-HIT', 'Root SPA HTML should serve directly from Cloudflare Edge even in VPS proxy mode');
   const vpsResp = await ctx.worker.fetch(new Request('https://test/api/health?foo=1'), vpsEnv, {});
   assert.equal(vpsResp.status, 200);
   assert.equal(vpsResp.headers.get('x-desk-proxy'), 'vps-origin');

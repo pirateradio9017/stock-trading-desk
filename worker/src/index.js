@@ -1903,10 +1903,6 @@ export default {
         return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...CORS_HEADERS } });
       }
 
-      if (String(env?.VPS_ORIGIN_URL || "").trim()) {
-        return await proxyToVpsOrigin(request, env);
-      }
-
       if (path === "/" || path === "/index.html") {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return jsonResponse({ ok: false, detail: "Method Not Allowed" }, 405);
@@ -1932,6 +1928,10 @@ export default {
 
       if (path === "/favicon.ico") {
         return new Response(null, { status: 204, headers: SECURITY_HEADERS });
+      }
+
+      if (String(env?.VPS_ORIGIN_URL || "").trim()) {
+        return await proxyToVpsOrigin(request, env);
       }
 
       if (path.startsWith("/api/")) {
