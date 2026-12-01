@@ -283,25 +283,6 @@
       overflow-wrap: break-word;
     }
 
-    /* Risk Filter & Macro Canary Strip */
-    .playbook-card {
-      margin-top: 11px; padding: 10px 12px; border-radius: 13px;
-      background: #F4F8F6; border: 1px solid rgba(46,111,94,.24);
-      display: grid; gap: 7px; min-width: 0;
-    }
-    .playbook-card.warn { background: #FDF7EC; border-color: rgba(184,125,43,.28); }
-    .playbook-card.defensive { background: #FCF2F0; border-color: rgba(184,74,57,.26); }
-    .pb-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .pb-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
-    .pb-kicker { font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em; color: var(--ink); }
-    .pb-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-    .pb-sym-link {
-      appearance: none; border: 0; background: none; padding: 0 1px; cursor: pointer;
-      font: 700 10.5px/1.2 var(--mono); color: inherit; text-decoration: underline;
-      text-decoration-color: currentColor; text-underline-offset: 2px;
-    }
-    .pb-sym-link:hover { opacity: 0.78; }
-
     .drawer-row { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(30,35,32,.06); }
     details.quiet { font-size: 12px; color: var(--muted); }
     .drawer-row > details.quiet { flex: 1 1 240px; }
@@ -344,8 +325,12 @@
     .mom-list { display: grid; gap: 7px; }
     .mom-row {
       appearance: none; border: 1px solid transparent; background: transparent; width: 100%;
-      display: grid; grid-template-columns: 220px minmax(0, 1fr) 42px; gap: 10px; align-items: center;
+      display: grid; grid-template-columns: 182px minmax(0, 1fr) 42px; gap: 10px; align-items: center;
       padding: 4px 6px; border-radius: 10px; cursor: pointer; text-align: left; font: inherit; min-width: 0;
+    }
+    @supports (grid-template-columns: subgrid) {
+      .mom-list { grid-template-columns: fit-content(196px) minmax(96px, 1fr) auto; column-gap: 12px; row-gap: 7px; }
+      .mom-row { grid-column: 1 / -1; grid-template-columns: subgrid; column-gap: 12px; }
     }
     .mom-row:hover, .mom-row[aria-pressed="true"] { background: rgba(46,111,94,.08); border-color: rgba(46,111,94,.25); }
     .mom-lbl {
@@ -766,7 +751,11 @@
       .judgment { font-size: 18px; }
       .nav { padding: 4px; gap: 2px; }
       .tab-btn { padding: 7px 2px; font-size: 11px; letter-spacing: -0.02em; }
-      .mom-row { grid-template-columns: minmax(0, 1fr) 74px 34px; gap: 7px; padding: 4px 3px; }
+      .mom-row { grid-template-columns: 168px minmax(0, 1fr) 34px; gap: 8px; padding: 4px 3px; }
+      @supports (grid-template-columns: subgrid) {
+        .mom-list { grid-template-columns: fit-content(178px) minmax(76px, 1fr) auto; column-gap: 9px; row-gap: 7px; }
+        .mom-row { grid-template-columns: subgrid; column-gap: 9px; }
+      }
       .mom-lbl { font-size: 11.5px; letter-spacing: -0.015em; }
       .mom-track { height: 11px; }
       .mom-val { font-size: 11.5px; }
@@ -1581,66 +1570,6 @@
         txt.textContent = `行情实取 · ${quotesShortEt}${cnHm ? " (" + cnHm + " 北京)" : ""}`;
       }
 
-      /* Render Compact Risk Signal & Stock Filter Strip (No Position Sizing / No Static SOP) */
-      function renderOperatingPlaybook(pb, canary, canaryDrawerHtml) {
-        if (!pb || typeof pb !== "object") return canaryDrawerHtml || "";
-        const cardTone = pb.tone === "terra" ? "defensive" : pb.tone === "ochre" ? "warn" : "";
-        const actSyms = Array.isArray(pb.actionable_symbols) ? pb.actionable_symbols : [];
-        const vetoSyms = Array.isArray(pb.vetoed_symbols) ? pb.vetoed_symbols : [];
-
-        const cleanStance = String(pb.stance_title || "")
-          .replace(/\s*·\s*观察总仓上限\s*\d+%/g, "")
-          .replace(/\s*·\s*总仓上限\s*\d+%/g, "")
-          .trim();
-
-        const renderSymLinks = syms => syms.map(s => `<button type="button" class="pb-sym-link" data-jump-setup="${esc(s)}">${esc(s)}</button>`).join(" / ");
-
-        const actHtml = actSyms.length
-          ? `<span class="q-chip ok">可试错(A/B)：${renderSymLinks(actSyms)}</span>`
-          : `<span class="q-chip mid">可试错(A/B)：0 只 · 观望等待</span>`;
-        const vetoHtml = vetoSyms.length
-          ? `<span class="q-chip warn">量价回避：${renderSymLinks(vetoSyms.slice(0, 4))}</span>`
-          : "";
-
-        let overlapChip = "";
-        const rawCluster = String(pb.cluster_cap_note || "");
-        const overlapMatch = rawCluster.match(/[A-Z]{2,5}×[A-Z]{2,5}(?:；[A-Z]{2,5}×[A-Z]{2,5})?/);
-        if (overlapMatch) {
-          overlapChip = `<span class="q-chip mid" title="${esc(rawCluster.replace(/（≤\d+%）/g, ""))}">同源高相关：${esc(overlapMatch[0])}</span>`;
-        }
-
-        let canaryInline = "";
-        let lampSummaryLbl = "查看宏观三灯明细";
-        if (canary && typeof canary.lights_on === "number") {
-          const dotCls = canary.lights_on === 3 ? "on" : canary.lights_on === 2 ? "warn" : "off";
-          const dots = [0, 1, 2].map(i => `<span class="canary-dot ${i < canary.lights_on ? dotCls : ""}"></span>`).join("");
-          canaryInline = `<span class="canary-dots" title="${esc(canary.label || "")}">${dots}</span>`;
-          lampSummaryLbl = `查看宏观三灯明细（${canary.lights_on}/3 亮灯）`;
-        }
-
-        return `
-          <div class="playbook-card ${cardTone}">
-            <div class="pb-head">
-              <div class="pb-left">
-                <span class="pb-kicker">盘面风控与选股过滤</span>
-                ${canaryInline}
-                ${cleanStance ? `<span class="pill ${toneCls(pb.tone)}">${esc(cleanStance)}</span>` : ""}
-              </div>
-              <button type="button" class="expand-btn" data-jump-evo style="padding:0;">胜率校准 ›</button>
-            </div>
-            <div class="pb-chips">
-              ${actHtml}
-              ${vetoHtml}
-              ${overlapChip}
-            </div>
-            ${canaryDrawerHtml ? `<details class="quiet" data-drawer="playbook">
-              <summary>${esc(lampSummaryLbl)}</summary>
-              <div style="margin-top:6px;">${canaryDrawerHtml}</div>
-            </details>` : ""}
-          </div>
-        `;
-      }
-
       /* Hero Brief: Judgment First, Details On-Demand */
       function renderHero() {
         const el = document.getElementById("heroContainer");
@@ -1661,7 +1590,6 @@
 
         const auditOpen = el.querySelector('[data-drawer="audit"]')?.open;
         const briefOpen = el.querySelector('[data-drawer="brief"]')?.open;
-        const pbOpen = el.querySelector('[data-drawer="playbook"]')?.open;
 
         const judge = shortJudgment(meta);
         const fullHeadline = humanizeCopy(meta.headline || "").trim();
@@ -1674,54 +1602,8 @@
         const calCount = Array.isArray(STORE.state?.calendar) ? STORE.state.calendar.length : 0;
         const gateBoxHtml = buildNextGateInnerHtml(meta.next_gate || "", calCount);
 
-        const canary = STORE.state.macro_canary;
         const alerts = Array.isArray(STORE.state.quant_alerts) ? STORE.state.quant_alerts : [];
         const redTeam = STORE.state.red_team_review;
-        let canaryDrawerHtml = "";
-        if (canary && typeof canary.lights_on === "number") {
-          const metaChips = [`<span class="q-chip ${canary.tone === "sage" ? "ok" : canary.tone === "terra" ? "warn" : "mid"}">${esc(canary.label)}</span>`];
-          if (numOrNull(canary.vix_term_ratio) !== null) {
-            const inv = canary.vix_term_ratio >= 1.0;
-            metaChips.push(`<span class="q-chip ${inv ? "warn" : ""}">VIX/VIX3M ${canary.vix_term_ratio.toFixed(2)}${inv ? " 倒挂" : ""}</span>`);
-          }
-          if (numOrNull(canary.rate_spread_10y_3m) !== null) {
-            const sp = canary.rate_spread_10y_3m;
-            metaChips.push(`<span class="q-chip">10Y-3M ${sp >= 0 ? "+" : ""}${sp.toFixed(2)}%</span>`);
-          }
-          if (numOrNull(canary.breadth_above_bbi_pct) !== null) {
-            const bBbi = canary.breadth_above_bbi_pct;
-            const bMa50 = numOrNull(canary.breadth_above_ma50_pct);
-            const bCls = bBbi >= 55 ? "ok" : bBbi <= 35 ? "warn" : "mid";
-            const ma50Txt = bMa50 !== null ? ` · MA50 ${bMa50.toFixed(0)}%` : "";
-            metaChips.push(`<span class="q-chip ${bCls}">广度 BBI ${bBbi.toFixed(0)}%${ma50Txt}</span>`);
-          }
-          const detailItems = (Array.isArray(canary.details) ? canary.details.filter(Boolean) : [])
-            .filter(raw => /^.+?\s+(绿|红|中性)[：:]/.test(String(raw || "").trim()))
-            .slice(0, 3);
-          const lightsHtml = detailItems.length ? `
-            <div class="canary-lights">${detailItems.map(raw => {
-              const txt = String(raw || "").trim();
-              const m = txt.match(/^(.+?)\s+(绿|红|中性)[：:]\s*(.*)$/);
-              if (!m) return `<div class="canary-lamp is-mid"><div class="canary-lamp-val">${esc(txt)}</div></div>`;
-              const [, name, state, val] = m;
-              const isOk = state === "绿";
-              const isOff = state === "红";
-              const lampCls = isOk ? "is-ok" : isOff ? "is-off" : "is-mid";
-              const dotState = isOk ? "on" : isOff ? "off" : "mid";
-              const tagTxt = isOk ? "亮灯" : isOff ? "熄灭" : "中性";
-              return `
-                <div class="canary-lamp ${lampCls}">
-                  <div class="canary-lamp-head">
-                    <span class="canary-lamp-name"><span class="canary-dot ${dotState}"></span>${esc(name)}</span>
-                    <span class="canary-lamp-tag">${tagTxt}</span>
-                  </div>
-                  <div class="canary-lamp-val">${esc(val || "--")}</div>
-                </div>
-              `;
-            }).join("")}</div>
-          ` : "";
-          canaryDrawerHtml = `<div class="canary-meta" style="margin-bottom:4px;">${metaChips.join("")}</div>${lightsHtml}`;
-        }
 
         const warnAlertCnt = alerts.filter(a => a.severity === "high" || a.severity === "warn").length;
         const auditBadges = [];
@@ -1745,7 +1627,6 @@
             ${Array.isArray(redTeam.challenges) && redTeam.challenges.length ? `<ul>${redTeam.challenges.map(c => `<li>${fmtHtml(c)}</li>`).join("")}</ul>` : ""}
           </div>` : "";
 
-        const pbHtml = renderOperatingPlaybook(STORE.state.playbook, canary, canaryDrawerHtml);
         const stanceClean = humanizeCopy(meta.stance || "").replace(/[（(][^）)]*风险预算[^）)]*[）)]/g, "").trim();
 
         el.innerHTML = `
@@ -1759,7 +1640,6 @@
             <strong>一句话读盘</strong>
             <div style="margin-top:3px;">${fmtHtml(meta.plain_guide || "")}</div>
           </div>
-          ${pbHtml}
           <div class="grid-3" style="margin-top:11px;">
             <div class="kpi-box" data-kpi="^VIX">
               <div class="kpi-row">
@@ -1813,10 +1693,6 @@
             </details>` : ""}
           </div>
         `;
-        if (pbOpen) {
-          const d = el.querySelector('[data-drawer="playbook"]');
-          if (d) d.open = true;
-        }
         requestAnimationFrame(() => refreshClamps(el));
       }
 
