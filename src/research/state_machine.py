@@ -27,6 +27,7 @@ from src.config import (
 from src.ingestion.market_data import MarketSnapshot
 from src.models.schemas import (
     CandidateItem,
+    EvolutionSummary,
     HistoryEntry,
     MainlineItem,
     MarketSession,
@@ -373,6 +374,7 @@ def evolve_state(
     market: MarketSnapshot,
     *,
     history_note: tuple[str, str, str] | None = None,
+    evolution_summary: EvolutionSummary | None = None,
 ) -> StateResponse:
     """Apply stateful M1-M5/C1-C6 evolution, anti-jitter locks, and history[20] governance."""
     et_today = now_utc.astimezone(TZ_ET).date()
@@ -718,6 +720,11 @@ def evolve_state(
             ev_title = f"收盘复盘定型 · {meta.badge}"
             ev_detail = f"盘后研究复核 M1-M5 主线与 C1-C6 候补强弱，核心主线结构延续，更新评分与触发锚点。"
             ev_lesson = "趋势延续期以关键加速位/证伪位跟踪为主，不因单日波动破坏主线框架。"
+
+    if evolution_summary is not None and evolution_summary.adaptive_rules:
+        top_rule = evolution_summary.adaptive_rules[0]
+        if top_rule not in ev_lesson:
+            ev_lesson = f"{ev_lesson.rstrip('。')}。{top_rule}"
 
     history.insert(
         0,

@@ -526,6 +526,91 @@ class AnalyticsData(_DeskModel):
         return self
 
 
+class ConvictionPillars(_DeskModel):
+    """Five-pillar deterministic conviction score breakdown + closed-loop evolution adjustment."""
+
+    macro_regime: int = Field(default=0, ge=0, le=15)
+    trend_alpha: int = Field(default=0, ge=0, le=25)
+    volume_pattern: int = Field(default=0, ge=0, le=20)
+    valuation_quality: int = Field(default=0, ge=0, le=20)
+    rr_structure: int = Field(default=0, ge=0, le=20)
+    evolution_adj: int = Field(default=0, ge=-8, le=8)
+
+
+class PlaybookStep(_DeskModel):
+    """Session-aware operating playbook SOP step."""
+
+    phase: Literal["PRE_MARKET", "OPEN_30M", "INTRADAY", "POST_CLOSE"]
+    title: str = Field(min_length=1)
+    active: bool = False
+    rule: str = Field(min_length=1)
+
+
+class OperatingPlaybook(_DeskModel):
+    """Deterministic research & risk-discipline operating playbook (read-only guidance, never places orders)."""
+
+    stance_title: str = Field(min_length=1)
+    tone: Tone
+    max_total_exposure_pct: int = Field(ge=0, le=100)
+    single_trade_risk_pct: FiniteFloat = Field(ge=0, le=5)
+    cluster_cap_note: str = ""
+    conviction_gate_rule: str = Field(min_length=1)
+    actionable_symbols: list[str] = Field(default_factory=list)
+    vetoed_symbols: list[str] = Field(default_factory=list)
+    session_sop: list[PlaybookStep] = Field(default_factory=list)
+    hard_donts: list[str] = Field(default_factory=list)
+    profit_taking_rule: str = ""
+
+
+class PlaybookCalibration(_DeskModel):
+    """Empirical rolling performance & Bayesian-shrunk conviction score adjustment per tactical archetype."""
+
+    key: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    samples: int = Field(ge=0)
+    win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    avg_excess_pct: FiniteFloat | None = None
+    score_adj: int = Field(default=0, ge=-8, le=8)
+    status_note: str = ""
+
+
+class GradedCallItem(_DeskModel):
+    """Auditable outcome of a recorded or causally replayed research call."""
+
+    recorded_date: IsoDateStr
+    evaluated_date: IsoDateStr
+    kind: Literal["mainline", "setup_long", "setup_veto"]
+    symbol: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    stance: str = Field(min_length=1)
+    entry_price: FiniteFloat = Field(gt=0)
+    exit_price: FiniteFloat = Field(gt=0)
+    return_pct: FiniteFloat
+    excess_vs_spy_pct: FiniteFloat | None = None
+    outcome: Literal["WIN", "LOSS", "NEUTRAL", "VETO_SAVED", "VETO_MISSED"]
+    source_mode: Literal["live_ledger", "causal_replay"] = "live_ledger"
+    note: str = ""
+
+
+class EvolutionSummary(_DeskModel):
+    """Closed-loop review scorecard & self-evolving calibration state."""
+
+    updated_at: CleanTimestampStr
+    live_total_graded: int = Field(default=0, ge=0)
+    live_pending_calls: int = Field(default=0, ge=0)
+    live_win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    replay_window_days: int = Field(default=20, ge=0)
+    replay_samples: int = Field(default=0, ge=0)
+    conviction_ab_win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    conviction_ab_avg_excess_pct: FiniteFloat | None = None
+    veto_save_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    veto_avg_avoided_loss_pct: FiniteFloat | None = None
+    calibrations: list[PlaybookCalibration] = Field(default_factory=list)
+    recent_graded: list[GradedCallItem] = Field(default_factory=list, max_length=12)
+    adaptive_rules: list[str] = Field(default_factory=list, max_length=6)
+    headline_summary: str = ""
+
+
 class SetupValuation(_DeskModel):
     forward_pe: FiniteFloat | None = Field(default=None, gt=0)
     reference_forward_pe: FiniteFloat | None = Field(default=None, gt=0)
@@ -544,7 +629,7 @@ class ResearchSetup(_DeskModel):
     symbol: str = Field(min_length=1)
     name: str = Field(min_length=1)
     mainline: str = Field(pattern=r"^M[1-5]$")
-    category: Literal["dip", "hedge", "spec", "avoid", "watch"]
+    category: Literal["leader", "dip", "hedge", "spec", "avoid", "watch"]
     category_label: str
     summary: str
     valuation: SetupValuation
@@ -560,6 +645,14 @@ class ResearchSetup(_DeskModel):
     scenario_note: str
     technicals: QuantTechnicals | None = None
     risk_guide: ReferenceRiskGuide | None = None
+    rank: int | None = Field(default=None, ge=1, le=25)
+    conviction_score: int | None = Field(default=None, ge=0, le=100)
+    conviction_tier: Literal["A", "B", "C", "D"] | None = None
+    conviction_label: str = ""
+    pillars: ConvictionPillars | None = None
+    scenario_basis: str = ""
+    entry_zone: str = ""
+    action_plan: str = ""
 
     @model_validator(mode="after")
     def _check_scenario(self) -> ResearchSetup:
@@ -614,11 +707,13 @@ class StateResponse(_DeskModel):
     calendar: list[CalendarEvent] = Field(default_factory=list)
     history: list[HistoryEntry] = Field(default_factory=list)
     analytics: AnalyticsData
-    setups: list[ResearchSetup] = Field(default_factory=list, max_length=10)
+    setups: list[ResearchSetup] = Field(default_factory=list, max_length=16)
     anchor_reviews: list[AnchorReview] = Field(default_factory=list, max_length=5)
     macro_canary: MacroCanary | None = None
     quant_alerts: list[QuantAlert] = Field(default_factory=list)
     red_team_review: RedTeamReview | None = None
+    playbook: OperatingPlaybook | None = None
+    evolution: EvolutionSummary | None = None
 
 
 class NewsItem(_DeskModel):

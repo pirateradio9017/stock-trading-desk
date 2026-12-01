@@ -21,6 +21,11 @@ from src.research.analyst import (
 )
 from src.research.auditor import AuditCheck, AuditReport, audit_and_repair_state
 from src.config import TZ_CN, TZ_ET
+from src.research.evolution import (
+    evaluate_and_calibrate_evolution,
+    record_cycle_predictions,
+)
+from src.research.playbook import build_operating_playbook
 from src.research.quant_signals import (
     compute_symbol_quant_profile,
     evaluate_macro_canary,
@@ -102,6 +107,13 @@ async def run_research_cycle(
         force_rebalance=force_rebalance,
     )
 
+    pre_evolution, cal_map = evaluate_and_calibrate_evolution(
+        bundle.market,
+        prev_state,
+        state_path=target_path,
+        persist=persist,
+    )
+
     synthesis = await synthesize_research_state(
         bundle,
         prev_state,
@@ -109,6 +121,7 @@ async def run_research_cycle(
         use_llm=use_llm,
         models=models,
         timeout_sec=timeout_sec,
+        evolution_summary=pre_evolution,
     )
 
     if use_llm and prev_state is not None and synthesis.engine_mode == "deterministic_fallback":
@@ -121,6 +134,7 @@ async def run_research_cycle(
         now_utc,
         bundle.market,
         history_note=synthesis.history_note,
+        evolution_summary=pre_evolution,
     )
     ranks = ranked_baskets(bundle.market)
     if len(ranks) >= 6:
@@ -169,6 +183,7 @@ async def run_research_cycle(
                 bundle.market,
                 macro_budget_pct=macro_canary.risk_budget_pct,
                 sec_fundamentals=sec_funds,
+                calibration_map=cal_map,
             ),
             "anchor_reviews": build_anchor_reviews(evolved.mainlines, bundle.market, governance),
             "macro_canary": macro_canary,
@@ -210,6 +225,7 @@ async def run_research_cycle(
             governance,
             primary_engine=synthesis.engine_mode,
             timeout_sec=min(25.0, timeout_sec),
+            evolution_summary=pre_evolution,
         )
     else:
         red_team_review = _carry_forward_red_team_review(prev_state, now_utc)
@@ -222,19 +238,35 @@ async def run_research_cycle(
             update={"self_review": f"{meta_final.self_review} | {tag}: {red_team_review.verdict}"}
         )
 
-    # Re-validate after recomputing setups/anchor_reviews if audit adjusted mainlines.
+    final_setups = build_setups(
+        audited_state.mainlines,
+        bundle.market,
+        macro_budget_pct=macro_canary.risk_budget_pct,
+        sec_fundamentals=sec_funds,
+        calibration_map=cal_map,
+    )
+    pre_playbook_state = audited_state.model_copy(
+        update={
+            "meta": meta_final,
+            "setups": final_setups,
+            "anchor_reviews": build_anchor_reviews(audited_state.mainlines, bundle.market, governance),
+            "red_team_review": red_team_review,
+        }
+    )
+    playbook = build_operating_playbook(pre_playbook_state, bundle.market, governance)
+    final_evolution = record_cycle_predictions(
+        pre_playbook_state,
+        bundle.market,
+        state_path=target_path,
+        persist=persist,
+    )
+
+    # Re-validate after recomputing setups/anchor_reviews, playbook, and evolution ledger.
     audited_state = StateResponse.model_validate(
-        audited_state.model_copy(
+        pre_playbook_state.model_copy(
             update={
-                "meta": meta_final,
-                "setups": build_setups(
-                    audited_state.mainlines,
-                    bundle.market,
-                    macro_budget_pct=macro_canary.risk_budget_pct,
-                    sec_fundamentals=sec_funds,
-                ),
-                "anchor_reviews": build_anchor_reviews(audited_state.mainlines, bundle.market, governance),
-                "red_team_review": red_team_review,
+                "playbook": playbook,
+                "evolution": final_evolution,
             }
         ).model_dump(mode="json")
     )

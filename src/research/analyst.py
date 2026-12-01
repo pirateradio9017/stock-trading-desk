@@ -34,6 +34,7 @@ from src.models.schemas import (
     CalendarEvent,
     CandidateItem,
     CandidateTier,
+    EvolutionSummary,
     HistoryEntry,
     LinkageStory,
     MacroChainId,
@@ -47,6 +48,7 @@ from src.models.schemas import (
     StateResponse,
     Tone,
 )
+from src.research.evolution import format_evolution_briefing_lines
 from src.research.quant_signals import (
     compute_atr_ruler,
     compute_symbol_quant_profile,
@@ -275,6 +277,8 @@ def build_research_context(
     bundle: IngestionBundle,
     prev_state: StateResponse | None,
     decision: GovernanceDecision,
+    *,
+    evolution_summary: EvolutionSummary | None = None,
 ) -> str:
     """Compress IngestionBundle into a dense, grounded briefing for Gemini synthesis."""
     market = bundle.market
@@ -334,11 +338,12 @@ def build_research_context(
             rrg_note = f" RRG={rrg_q}(RS={row.get('rrg_rs_ratio')}/Mom={row.get('rrg_rs_momentum')})。" if rrg_q else ""
             lines.append(f"{row['as_of']} {row['name']} {','.join(row['members'])}：{row['plain']} 20日 {row['r20']:+.2f}%。{rrg_note}")
     if prev_state is not None:
-        lines.append("\n=== 2. 上一期主线骨架（防抖参考） ===")
+        lines.append("\n=== 2. 上一期主线骨架（防抖与连续叙事参考） ===")
         for m in prev_state.mainlines:
             lines.append(
                 f"  {m.id} {m.title} | anchor={m.anchor_sym} | score={m.score} | first_seen={m.first_seen} | stocks={m.stocks}"
             )
+            lines.append(f"    上期传导链: {m.chain[:240]}")
         for m in prev_state.mainlines:
             lines.append(f"  上期论点 {m.anchor_sym}: {m.summary[:500]} | 验证节点: {m.watch_points[:300]}")
         lines.append("  上一期候补: " + "; ".join(f"{c.id}:{c.name}({c.tier})" for c in prev_state.candidates))
@@ -348,6 +353,9 @@ def build_research_context(
                 f"{review.candidate_symbol} 5D {review.candidate_r5:+.2f}% | "
                 f"连续 {review.lead_sessions} 个同日窗口领先≥3个百分点（截至 {review.as_of}）。"
             )
+
+    if evolution_summary is not None:
+        lines.extend(format_evolution_briefing_lines(evolution_summary))
 
     lines.append("\n=== 3. 核心跨资产与美股期指实测行情（禁止编造；严格区分今日最新 vs 停盘旧价） ===")
     macro_syms = [
@@ -500,12 +508,14 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
 4. **研究输出结构与跨时区对齐铁律**：
    - **严禁时空错位（最高优先级）**：必须逐条核对 Briefing 标注的报价新鲜度与时间。凡标注为「停盘旧价 / 美股未开盘 / 上日收盘」的美股现货涨跌幅（如前一日收盘的 `NVDA`、`ASML`、`TSM`、`SPY`、`SMH`），**严禁**与今日实时或刚收盘的亚太、欧股、美股期指、大宗商品拼在一起声称“同日背离”或“逆势下跌”！
    - **美股闭市/盘前时的跨时区定价逻辑**：当 `market_session` 为 `OFF_HOURS`、`HOLIDAY` 或 `PRE_MARKET` 时，检验亚欧盘面是否向美股传导，**必须优先看实时美股期指（`ES=F`、`NQ=F`）、亚太芯片龙头现货（`2330.TW`、`000660.KS`、`005930.KS`）、欧股芯片现货（`ASML.AS`）及美股盘前报价（若有）**。若亚欧芯片潮与 `NQ=F`/`ES=F` 共振大涨，应客观定性为“亚欧与期指端风险偏好/芯片链共振走强，待美股开盘现货承接确认”，并明确推演今晚美股开盘重点观察哪些标的（如 `TSM`、`ASML`、`NVDA`、`SMH`）及关键验证位；同时仍须提示中期 20D 回撤、半日市流动性或宏观约束，做到**既锐利前瞻又不盲目追高**。
-   - **首屏聚焦当下最活跃增量（给人读的极简金融排印标准）**：
-     - `headline`（≤55 字）：只提炼当前最核心的 2–3 个数字与主变化，用自然中文资产名（如 `纳指期货涨 2.8%、韩股涨 4.3%、阿斯麦欧股涨 5.2%，今晚半日市看英伟达现货承接`），**严禁堆砌 `NQ=F`、`ES=F`、`ASML.AS`、`GC=F`、`SI=F`、`HG=F`、`BZ=F` 等原始代码**。
-     - `plain_guide`（80–160 字）：用通顺的 2–3 句人话讲清楚“刚刚发生了什么 → 今晚/下阶段怎么看 → 关键验证位与风控底线”，**禁止列举一长串股票代码**。
-     - `next_gate`（≤70 字）：简明写出下一个时间闸口与核心判定条件。
+   - **首屏聚焦当下最活跃增量（给人读的极简金融排印与严格信息分层）**：
+     - `regime`（10–22 字）：今日主线核心判断短标题（首屏主视觉，结论先行，如 `欧亚芯片接力修复 · 高利率压制成长追高`）。
+     - `headline`（≤55 字）：补充总判断，只提炼当前最核心的 2–3 个数字与主变化，用自然中文资产名（如 `纳指期货涨 2.8%、韩股涨 4.3%、阿斯麦欧股涨 5.2%，今晚半日市看英伟达现货承接`），**严禁堆砌 `NQ=F`、`ES=F`、`ASML.AS`、`GC=F`、`SI=F`、`HG=F`、`BZ=F` 等原始代码**。
+     - `plain_guide`（60–110 字）：真正精炼为 **1–2 句通顺口语因果**（“发生了什么 → 下阶段盯什么与风控底线”），**严禁写成 `1) 2) 3)` 播稿列表，严禁列举股票代码串，严禁与 `headline` 同义重复**。
+     - `next_gate`（≤70 字）：用 ` → ` 串联 1–3 个紧凑节点（`时间 + 短事件验证标准`）。
      - `vix_note` / `tnx_note` / `btc_note`（各 ≤24 字）：只写一句核心状态解读（如 `恐慌回吐，但仍处高位区间`），不要重复卡片已显示的现价和一堆 5D/20D 数字。
-   - 每条主线 `plain`（≤65 字）用大白话直击核心逻辑，不重复报价；`chain` 写 3 步精炼人话节点（每步 15–30 字）；`watch_points` 用 `1. ...；2. ...` 编号写出关键验证位与失效边界（≤90 字）；`summary`（≤140 字）按“新增事实；较上期变化；传导假设；反证/不确定性”精简组织，对照至少两项可得的同主题数据，标明各自日期，指出成员分化及可能推翻传导的观察；媒体报道注明来源，没有新增证据就直接写“本轮无新增证据”。
+   - **主线连续叙事链与反重复纪律**：每条主线 `plain`（≤65 字）只写本条的一句判断，不把整条链复述一遍；`chain` 维持一条连续叙事链（3–4 步，严格用 ` | ` 分隔，每步 18–38 字），**第 1 步优先以 `[MM-DD]` 标注本轮最新增量事实**，后续步承接前序逻辑与传导验证，不要每次从头重写新闻稿；`watch_points` 用 `1. ...；2. ...` 编号写出关键验证位与失效边界（≤90 字）；`summary`（≤140 字）按“新增事实；较上期变化；传导假设；反证/不确定性”精简组织（置于折叠深读层），对照至少两项可得的同主题数据，标明各自日期，指出成员分化及可能推翻传导的观察；媒体报道注明来源，没有新增证据就直接写“本轮无新增证据”。
+   - **严禁外露系统机制说明 & 遵循自进化账本**：数据来源、相关性怎么算、校准规则等系统机制由前端自动处理，**严禁**写进给读者看的任何文本字段；必须对照 Briefing 第 2b 节《系统自我进化账本》中近期顺风加权战法与逆风降权错题，对近期低胜率形态收紧看多门槛。
    - 每条主线附 reasoning，hypothesis / confirmation / invalidation / uncertainty 各一句（每句 ≤40 字），避免与正文重复啰嗦。来源时间是媒体发布时间，不能当作事件发生时间。
    - 换锚复核只是候选信号。锁定期沿用已接受锚定标的；开放窗口结合当前量价、估值及独立证据复核，若接受换锚，重新写齐该标的的逻辑、确认位与失效位，禁止继承旧锚价位。
    - 区分新闻报道、企业披露、行情观察、研究推断；只有新闻标题时，必须注明未核验原文。URL 出现在列表中不代表所有相关说法已验证。
@@ -795,6 +805,11 @@ def build_deterministic_draft(
             action = "区间震荡观察"
             tone = "ochre"
             chain = spec["chain_up"] if chg >= 0 else spec["chain_dn"]
+
+        chain_parts = [p.strip() for p in chain.split("|") if p.strip()]
+        if chain_parts and not chain_parts[0].startswith("["):
+            chain_parts[0] = f"[{et_today[5:]}] {chain_parts[0]}"
+            chain = " | ".join(chain_parts)
 
         source_url = _pick_url_for_keywords(bundle, spec["kws"], spec["fallback_url"])
         summary = (
@@ -1368,6 +1383,7 @@ async def synthesize_research_state(
     use_llm: bool = True,
     models: tuple[str, ...] | None = None,
     timeout_sec: float = 35.0,
+    evolution_summary: EvolutionSummary | None = None,
 ) -> SynthesisOutput:
     """Synthesize grounded research state via Gemini SDK, with deterministic quantitative fallback."""
     settings = load_settings()
@@ -1382,7 +1398,7 @@ async def synthesize_research_state(
     if api_key and provider in ("auto", "gemini"):
         attempts.extend(("gemini", m, api_key, _call_gemini_sync, timeout_sec) for m in model_chain[:2])
     if use_llm and attempts:
-        briefing = build_research_context(bundle, prev_state, decision)
+        briefing = build_research_context(bundle, prev_state, decision, evolution_summary=evolution_summary)
         prompt = (
             "以下是最新实测全市场投研 Briefing，请严格遵循系统规范与 JSON Schema 输出深度因果研判：\n\n"
             + briefing
@@ -1466,7 +1482,13 @@ _VERIFIER_SYSTEM_PROMPT = """你是独立只读红队冷审官（Verifier Lite�
 全部用简洁简体中文输出 JSON，严禁泄露内部代码字段名。"""
 
 
-def _build_verifier_prompt(state: StateResponse, bundle: IngestionBundle, decision: GovernanceDecision) -> str:
+def _build_verifier_prompt(
+    state: StateResponse,
+    bundle: IngestionBundle,
+    decision: GovernanceDecision,
+    *,
+    evolution_summary: EvolutionSummary | None = None,
+) -> str:
     canary = state.macro_canary or evaluate_macro_canary(bundle.market, fred_metrics=bundle.primary.fred_metrics)
     breadth_txt = (
         f" | 广度(BBI/MA50)={canary.breadth_above_bbi_pct:.0f}%/{canary.breadth_above_ma50_pct or 0:.0f}%"
@@ -1504,6 +1526,10 @@ def _build_verifier_prompt(state: StateResponse, bundle: IngestionBundle, decisi
         lines.append("确定性量化风控告警:")
         for a in state.quant_alerts[:5]:
             lines.append(f"  [{a.severity}] {a.title}: {a.detail}")
+    if evolution_summary is not None and evolution_summary.adaptive_rules:
+        lines.append("系统进化错题约束:")
+        for r in evolution_summary.adaptive_rules[:3]:
+            lines.append(f"  - {r}")
     return "\n".join(lines)
 
 
@@ -1567,6 +1593,7 @@ async def run_red_team_verifier(
     *,
     primary_engine: str,
     timeout_sec: float = 25.0,
+    evolution_summary: EvolutionSummary | None = None,
 ) -> RedTeamReview | None:
     """Run a bounded read-only cross-provider red-team review without mutating research state."""
     settings = load_settings()
@@ -1591,7 +1618,7 @@ async def run_red_team_verifier(
     else:
         return None
 
-    prompt = _build_verifier_prompt(state, bundle, decision)
+    prompt = _build_verifier_prompt(state, bundle, decision, evolution_summary=evolution_summary)
     try:
         draft = await asyncio.wait_for(
             asyncio.to_thread(call_fn, call_key, reviewer_model, prompt, timeout_sec),
