@@ -211,7 +211,9 @@ def _watch_category(
             return "avoid", f"虽距 52 周高点回撤 {drawdown:.1f}%，但触发量价否决（{ice_reason}），暂不视作健康回撤。"
         if quant_profile and quant_profile.liquidity_sweep_bull:
             return "dip", f"距 52 周高点回撤 {drawdown:.1f}% 后出现 Spring 扫损放量收回，关注右侧底部反转延续。"
-        return "dip", "距 52 周高点已回撤至少 25%，观察动量能否企稳及估值比较是否支持。"
+        if quant_profile and quant_profile.above_bbi is True:
+            return "dip", "深幅回撤后重新站上 BBI 均线，关注底部换手承接与估值修复持续性。"
+        return "dip", "处于深幅回撤区间，等待底部缩量企稳与右侧放量承接信号。"
     if sym in _DEFENSIVE_REFERENCES:
         if (
             quant_profile
@@ -579,7 +581,7 @@ def _build_setup_action_plan(
         if is_crypto_observation_only(sym, ""):
             return (
                 "仅作流动性风向标",
-                "加密高波动标的仅作风险偏好温度计观测，实盘手则不分配股票仓位预算（0%）。",
+                "加密高波动标的仅作美元流动性与风险偏好温度计观测。",
             )
         bbi_ref = f"（BBI {fmt_p(quant_profile.bbi)}）" if (quant_profile and quant_profile.bbi) else ""
         veto_txt = (
@@ -589,7 +591,7 @@ def _build_setup_action_plan(
         )
         return (
             "禁手回避 · 严禁左侧接刀",
-            f"触发风控否决（{veto_txt}），参考仓位 0%；须待缩量止跌并放量收复关键均线{bbi_ref}后再重评。",
+            f"触发风控否决（{veto_txt}）；须待缩量止跌并放量收复关键均线{bbi_ref}后再重评。",
         )
 
     if tier == "C" or stop is None or target is None:
@@ -601,10 +603,10 @@ def _build_setup_action_plan(
         ref_str = " / ".join(anchor_refs) if anchor_refs else "近20日关键中枢"
         return (
             f"耐心等待 · 盯 {ref_str}",
-            f"当前净盈亏比或右侧确认尚不充分（参考仓位 0%）；待回踩 {ref_str} 缩量企稳或放量突破（量比≥1.15x）再转入试错。",
+            f"待回踩 {ref_str} 缩量企稳，或放量突破（量比≥1.15x）再关注。",
         )
 
-    # Tier A or B actionable discipline plan
+    # Tier A or B actionable discipline plan (no redundant stop/target/RR/position-cap repetition)
     support_anchors = [
         v
         for v in (
@@ -619,26 +621,21 @@ def _build_setup_action_plan(
         z_lo, z_hi = min(anchor_lo, anchor_hi), max(anchor_lo, anchor_hi)
         entry_zone = f"忌追高 · 等回踩 {fmt_p(z_lo)}–{fmt_p(z_hi)}"
     elif category == "leader" and (quant_profile and (quant_profile.vcp_squeeze or quant_profile.pocket_pivot)):
-        entry_zone = f"右侧支点区 {fmt_p(max(stop * 1.005, price * 0.99))}–{fmt_p(price * 1.015)}（勿追超+2%）"
+        entry_zone = f"右侧支点 {fmt_p(max(stop * 1.005, price * 0.99))}–{fmt_p(price * 1.015)}（勿追高超2%）"
     elif support_anchors:
         sup = max(stop * 1.005, max(support_anchors))
         z_lo, z_hi = min(sup, price), max(sup, price)
-        entry_zone = f"回踩承接区 {fmt_p(z_lo)}–{fmt_p(z_hi)}"
+        entry_zone = f"回踩承接 {fmt_p(z_lo)}–{fmt_p(z_hi)}"
     else:
         z_lo = min(price * 0.995, max(stop * 1.01, price * 0.985))
-        entry_zone = f"观察试错区 {fmt_p(z_lo)}–{fmt_p(price)}"
+        entry_zone = f"试错区间 {fmt_p(z_lo)}–{fmt_p(price)}"
 
     chand_clause = (
-        f" / 22日吊灯止盈 {fmt_p(quant_profile.chandelier_22)}"
+        f"，右侧以 22日吊灯 {fmt_p(quant_profile.chandelier_22)} 移动护利"
         if (quant_profile and quant_profile.chandelier_22 and stop < quant_profile.chandelier_22 < target)
         else ""
     )
-    cap_txt = f"{suggested_pct:.1f}%" if suggested_pct is not None else "控仓"
-    rr_txt = f"净R/R {net_rr:.2f}:1 · " if net_rr is not None else ""
-    plan = (
-        f"观察入场 {entry_zone} → 有效跌破 {fmt_p(stop)} 无条件离场 → "
-        f"目标 {fmt_p(target)}{chand_clause}（{rr_txt}上限 {cap_txt}）。"
-    )
+    plan = f"{entry_zone}；有效跌破止损位无条件离场{chand_clause}。"
     return entry_zone, plan
 
 
@@ -818,10 +815,6 @@ def _setup(
     if has_price:
         cues: list[str] = []
         if quant_profile is not None and not quant_profile.ice_veto:
-            if quant_profile.liquidity_sweep_bull:
-                cues.append("Spring扫损收回")
-            if quant_profile.vcp_squeeze:
-                cues.append("VCP波动挤压")
             if quant_profile.fly_overheat or quant_profile.fly_cmf_div:
                 cues.append("放飞线过热忌追高")
         session_prints = _session_print_map(market)

@@ -62,18 +62,21 @@
 
     /* Header & Dual Honest Timestamps */
     .hdr { margin-bottom: 12px; }
-    .hdr-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-    .hdr-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
-    .hdr h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; color: var(--ink); }
-    .btn-row { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-    .time-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 9px; }
+    .hdr-top { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .hdr-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .hdr h1 { margin: 0; padding-left: 1em; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; color: var(--ink); }
+    .btn-row { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin-left: auto; }
+    .time-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin-top: 9px; min-width: 0; }
 
     .sync-pill {
-      display: inline-flex; align-items: center; gap: 6px;
-      padding: 4px 11px; border-radius: 999px;
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 10px; border-radius: 999px;
       background: var(--sage-bg); color: var(--sage);
-      font-size: 11.5px; font-weight: 600; max-width: 100%;
+      font-size: 11.5px; font-weight: 600; white-space: nowrap; min-width: 0;
     }
+    #researchCalPill { flex: 0 0 auto; }
+    #liveSyncPill { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+    #liveTimeText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .sync-pill.slate { background: var(--slate-bg); color: var(--slate); }
     .sync-pill.stale { background: var(--ochre-bg); color: var(--ochre); }
     .sync-pill.cached { background: var(--slate-bg); color: var(--slate); }
@@ -280,31 +283,24 @@
       overflow-wrap: break-word;
     }
 
-    /* Operating Playbook Strip & SOP Drawer */
+    /* Risk Filter & Macro Canary Strip */
     .playbook-card {
-      margin-top: 11px; padding: 11px 13px; border-radius: 13px;
+      margin-top: 11px; padding: 10px 12px; border-radius: 13px;
       background: #F4F8F6; border: 1px solid rgba(46,111,94,.24);
-      display: grid; gap: 8px;
+      display: grid; gap: 7px; min-width: 0;
     }
     .playbook-card.warn { background: #FDF7EC; border-color: rgba(184,125,43,.28); }
     .playbook-card.defensive { background: #FCF2F0; border-color: rgba(184,74,57,.26); }
     .pb-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .pb-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-    .pb-kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; color: var(--ink); }
-    .pb-summary { font-size: 12px; line-height: 1.55; color: #262C29; font-weight: 500; }
-    .pb-active-step {
-      padding: 7px 10px; border-radius: 9px; background: rgba(255,255,255,.78);
-      border: 1px solid rgba(30,35,32,.08); font-size: 12px; line-height: 1.5; color: var(--ink);
+    .pb-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+    .pb-kicker { font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em; color: var(--ink); }
+    .pb-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .pb-sym-link {
+      appearance: none; border: 0; background: none; padding: 0 1px; cursor: pointer;
+      font: 700 10.5px/1.2 var(--mono); color: inherit; text-decoration: underline;
+      text-decoration-color: currentColor; text-underline-offset: 2px;
     }
-    .sop-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
-    .sop-item {
-      padding: 8px 10px; border-radius: 9px; background: var(--card); border: 1px solid var(--border);
-      font-size: 11.5px; line-height: 1.5; color: var(--muted);
-    }
-    .sop-item.is-now { border-color: var(--sage); background: #F5FBF8; color: var(--ink); }
-    .sop-item strong { display: block; color: var(--ink); font-size: 12px; margin-bottom: 2px; }
-    .dont-list { margin: 6px 0 0; padding-left: 17px; font-size: 11.5px; line-height: 1.55; color: #3B403D; }
-    .dont-list li + li { margin-top: 3px; }
+    .pb-sym-link:hover { opacity: 0.78; }
 
     .drawer-row { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(30,35,32,.06); }
     details.quiet { font-size: 12px; color: var(--muted); }
@@ -345,17 +341,20 @@
     .legend-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
     /* Momentum Ranking Bars */
-    .mom-list { display: grid; gap: 8px; }
+    .mom-list { display: grid; gap: 7px; }
     .mom-row {
       appearance: none; border: 1px solid transparent; background: transparent; width: 100%;
-      display: grid; grid-template-columns: 196px minmax(0, 1fr) 44px; gap: 10px; align-items: center;
-      padding: 4px 6px; border-radius: 10px; cursor: pointer; text-align: left; font: inherit;
+      display: grid; grid-template-columns: 220px minmax(0, 1fr) 42px; gap: 10px; align-items: center;
+      padding: 4px 6px; border-radius: 10px; cursor: pointer; text-align: left; font: inherit; min-width: 0;
     }
     .mom-row:hover, .mom-row[aria-pressed="true"] { background: rgba(46,111,94,.08); border-color: rgba(46,111,94,.25); }
-    .mom-lbl { font-size: 12.5px; font-weight: 700; color: var(--ink); overflow-wrap: anywhere; }
-    .mom-track { height: 14px; border-radius: 999px; background: #EAE6DC; overflow: hidden; }
+    .mom-lbl {
+      font-size: 12px; font-weight: 700; color: var(--ink);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+    }
+    .mom-track { height: 12px; border-radius: 999px; background: #EAE6DC; overflow: hidden; min-width: 0; }
     .mom-fill { height: 100%; border-radius: 999px; transition: width .3s ease; }
-    .mom-val { font-family: var(--mono); font-size: 12.5px; font-weight: 700; text-align: right; color: var(--ink); }
+    .mom-val { font-family: var(--mono); font-size: 12px; font-weight: 700; text-align: right; color: var(--ink); white-space: nowrap; }
 
     /* Mainline Cards: Strict L1 -> L2 -> L3 Hierarchy */
     .ml-stack { display: grid; gap: 14px; margin-top: 14px; }
@@ -460,16 +459,31 @@
     .mini-tag { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px; background: var(--sub); border: 1px solid var(--border); color: var(--muted); }
     .setup-val-line { font-size: 11px; color: var(--muted); margin-top: 2px; }
 
-    /* 5-Pillar Conviction Breakdown Bar */
-    .pillar-bar {
-      display: flex; align-items: center; justify-content: space-between; gap: 6px;
-      padding: 5px 8px; border-radius: 8px; background: var(--sub); border: 1px solid var(--border);
-      font-size: 10.5px; color: var(--muted); flex-wrap: wrap;
+    /* 5-Pillar Conviction Breakdown Grid (Bounded Inside Setup Card) */
+    .setup-detail-body {
+      margin-top: 7px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
+      font-size: 11.5px; color: var(--muted); line-height: 1.5; min-width: 0; max-width: 100%;
     }
-    .pillar-segs { display: inline-flex; gap: 3px; align-items: center; flex: 1 1 110px; }
-    .pillar-seg { height: 5px; border-radius: 3px; background: #E3DED2; flex: 1; overflow: hidden; }
-    .pillar-seg > i { display: block; height: 100%; background: var(--sage); border-radius: 3px; }
-    .pillar-txt { font-family: var(--mono); font-size: 10px; color: var(--muted); white-space: nowrap; }
+    .pillar-box {
+      padding: 7px 8px; border-radius: 9px; background: var(--sub); border: 1px solid var(--border);
+      display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; max-width: 100%;
+    }
+    .pillar-grid {
+      display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; min-width: 0;
+    }
+    .pillar-cell { display: grid; gap: 3px; min-width: 0; }
+    .pillar-cell-top {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 2px; min-width: 0;
+    }
+    .pillar-name { font-size: 10.5px; font-weight: 600; color: var(--ink); white-space: nowrap; }
+    .pillar-num { font-family: var(--mono); font-size: 9.5px; color: var(--muted); white-space: nowrap; }
+    .pillar-seg { display: block; width: 100%; height: 5px; border-radius: 999px; background: #E3DED2; overflow: hidden; }
+    .pillar-seg > i { display: block; height: 100%; background: var(--sage); border-radius: 999px; }
+    .pillar-fund {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px;
+      padding-top: 5px; border-top: 1px dashed var(--border);
+      font-size: 10.8px; color: #3D4540; min-width: 0;
+    }
 
     .setup-head-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
     .setup-inline-px { font-family: var(--mono); font-size: 13.5px; font-weight: 700; color: var(--ink); }
@@ -739,16 +753,23 @@
       }
     }
     @media (max-width: 720px) {
-      .canary-lights, .sop-grid, .cal-grid { grid-template-columns: 1fr; }
+      .canary-lights, .cal-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 640px) {
       .wrap { padding: 14px 12px 44px; }
+      .hdr h1 { font-size: 20px; padding-left: 1em; }
+      .time-row { gap: 5px; margin-top: 8px; }
+      .sync-pill { padding: 3.5px 8px; font-size: 10.5px; gap: 4px; }
+      .sync-dot { width: 6px; height: 6px; }
       .card { padding: 15px 14px; border-radius: 16px; }
       .grid-4, .grid-3, .grid-2, .grid-cards { grid-template-columns: 1fr; }
       .judgment { font-size: 18px; }
       .nav { padding: 4px; gap: 2px; }
       .tab-btn { padding: 7px 2px; font-size: 11px; letter-spacing: -0.02em; }
-      .mom-row { grid-template-columns: 128px minmax(0, 1fr) 38px; gap: 8px; }
+      .mom-row { grid-template-columns: minmax(0, 1fr) 74px 34px; gap: 7px; padding: 4px 3px; }
+      .mom-lbl { font-size: 11.5px; letter-spacing: -0.015em; }
+      .mom-track { height: 11px; }
+      .mom-val { font-size: 11.5px; }
       .plot-key { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .m-watch { flex-direction: column; gap: 6px; }
       #heroContainer .grid-3 { grid-template-columns: 1fr; gap: 8px; }
@@ -763,7 +784,6 @@
           <h1>美股交易链条观察</h1>
         </div>
         <div class="btn-row">
-          <button type="button" class="btn" id="btnColorScheme">红涨绿跌</button>
           <button type="button" class="btn" id="btnRefreshAll">刷新</button>
         </div>
       </div>
@@ -1000,15 +1020,9 @@
         setupCategory: "all",
         setupPlotMode: "conviction", // "conviction" | "pe"
         historyExpanded: false,
-        redUp: localStorage.getItem("desk-color-scheme") !== "green-up",
+        redUp: true,
         hiddenSeries: { overview: new Set(), linkage: new Set() },
       };
-
-      if (!STORE.redUp) {
-        document.body.classList.add("green-up");
-        const cBtn = document.getElementById("btnColorScheme");
-        if (cBtn) cBtn.textContent = "绿涨红跌";
-      }
 
       const PALETTE = ["#2E6F5E", "#B87D2B", "#47627A", "#B84A39", "#74629B"];
       const ASSET_CN = {
@@ -1537,7 +1551,7 @@
           const calShort = STORE.state.meta?.updated_at_short || "已读取";
           const calInfo = assessCalibrationStaleness(STORE.state);
           calPill.className = "sync-pill " + (calInfo.stale ? "stale" : "slate");
-          calPill.textContent = `研究校准 · ${calShort}${calInfo.stale ? " · 早于最近收盘" : ""}`;
+          calPill.textContent = `研究校准 · ${calShort}`;
           calPill.title = calInfo.tip;
         } else if (STORE.stateErr) {
           calPill.className = "sync-pill err";
@@ -1561,69 +1575,68 @@
         }
         pill.classList.toggle("cached", Boolean(STORE.liveErr) || STORE.liveSource === "cache");
         const quotesEt = STORE.live?.updatedAtEt || "待更新";
-        const quotesCn = STORE.live?.updatedAt ? STORE.live.updatedAt.slice(5, 16) + " 北京" : "";
-        txt.textContent = `行情实取 · ${quotesEt}${quotesCn ? "（" + quotesCn + "）" : ""}`;
+        const calDay = (STORE.state?.meta?.updated_at_short || "").slice(0, 5);
+        const quotesShortEt = (calDay && quotesEt.startsWith(calDay + " ")) ? quotesEt.slice(6) : quotesEt;
+        const cnHm = STORE.live?.updatedAt ? ((STORE.live.updatedAt.match(/(\d{2}:\d{2})/) || [])[1] || "") : "";
+        txt.textContent = `行情实取 · ${quotesShortEt}${cnHm ? " (" + cnHm + " 北京)" : ""}`;
       }
 
-      /* Render Unified Operating Playbook + Canary inside Hero */
+      /* Render Compact Risk Signal & Stock Filter Strip (No Position Sizing / No Static SOP) */
       function renderOperatingPlaybook(pb, canary, canaryDrawerHtml) {
         if (!pb || typeof pb !== "object") return canaryDrawerHtml || "";
         const cardTone = pb.tone === "terra" ? "defensive" : pb.tone === "ochre" ? "warn" : "";
-        const sop = Array.isArray(pb.session_sop) ? pb.session_sop : [];
-        const activeStep = sop.find(s => s.active) || sop[0];
         const actSyms = Array.isArray(pb.actionable_symbols) ? pb.actionable_symbols : [];
         const vetoSyms = Array.isArray(pb.vetoed_symbols) ? pb.vetoed_symbols : [];
 
+        const cleanStance = String(pb.stance_title || "")
+          .replace(/\s*·\s*观察总仓上限\s*\d+%/g, "")
+          .replace(/\s*·\s*总仓上限\s*\d+%/g, "")
+          .trim();
+
+        const renderSymLinks = syms => syms.map(s => `<button type="button" class="pb-sym-link" data-jump-setup="${esc(s)}">${esc(s)}</button>`).join(" / ");
+
         const actHtml = actSyms.length
-          ? `<span class="q-chip ok">达标：${esc(actSyms.join(" / "))}</span>`
-          : `<span class="q-chip mid">0 只达标 · 观望等待</span>`;
+          ? `<span class="q-chip ok">可试错(A/B)：${renderSymLinks(actSyms)}</span>`
+          : `<span class="q-chip mid">可试错(A/B)：0 只 · 观望等待</span>`;
         const vetoHtml = vetoSyms.length
-          ? `<span class="q-chip warn">回避：${esc(vetoSyms.slice(0, 3).join(" / "))}</span>`
+          ? `<span class="q-chip warn">量价回避：${renderSymLinks(vetoSyms.slice(0, 4))}</span>`
           : "";
 
+        let overlapChip = "";
+        const rawCluster = String(pb.cluster_cap_note || "");
+        const overlapMatch = rawCluster.match(/[A-Z]{2,5}×[A-Z]{2,5}(?:；[A-Z]{2,5}×[A-Z]{2,5})?/);
+        if (overlapMatch) {
+          overlapChip = `<span class="q-chip mid" title="${esc(rawCluster.replace(/（≤\d+%）/g, ""))}">同源高相关：${esc(overlapMatch[0])}</span>`;
+        }
+
         let canaryInline = "";
+        let lampSummaryLbl = "查看宏观三灯明细";
         if (canary && typeof canary.lights_on === "number") {
           const dotCls = canary.lights_on === 3 ? "on" : canary.lights_on === 2 ? "warn" : "off";
           const dots = [0, 1, 2].map(i => `<span class="canary-dot ${i < canary.lights_on ? dotCls : ""}"></span>`).join("");
           canaryInline = `<span class="canary-dots" title="${esc(canary.label || "")}">${dots}</span>`;
+          lampSummaryLbl = `查看宏观三灯明细（${canary.lights_on}/3 亮灯）`;
         }
-
-        const stepShortTitle = activeStep ? String(activeStep.title || "").replace(/^\d+\.\s*/, "").replace(/[（(][^）)]*[）)]/g, "").trim() : "";
 
         return `
           <div class="playbook-card ${cardTone}">
             <div class="pb-head">
               <div class="pb-left">
-                <span class="pb-kicker">当日实盘操作手则</span>
-                <span class="pill ${toneCls(pb.tone)}">${esc(pb.stance_title)}</span>
-                <span class="q-chip">单笔 ≤${Number(pb.single_trade_risk_pct || 0.25).toFixed(2)}%</span>
-                ${actHtml}
-                ${vetoHtml}
-              </div>
-              <div style="display:inline-flex;align-items:center;gap:8px;">
+                <span class="pb-kicker">盘面风控与选股过滤</span>
                 ${canaryInline}
-                <button type="button" class="expand-btn" data-jump-evo style="padding:0;">复盘校准 ›</button>
+                ${cleanStance ? `<span class="pill ${toneCls(pb.tone)}">${esc(cleanStance)}</span>` : ""}
               </div>
+              <button type="button" class="expand-btn" data-jump-evo style="padding:0;">胜率校准 ›</button>
             </div>
-            ${activeStep ? `<div class="pb-summary"><strong>当前动作（${esc(stepShortTitle)}）：</strong>${fmtHtml(activeStep.rule)}</div>` : `<div class="pb-summary">${fmtHtml(pb.conviction_gate_rule || "")}</div>`}
-            <details class="quiet" data-drawer="playbook">
-              <summary>展开四时段 SOP、准入红线与金丝雀三灯明细</summary>
-              <div style="margin-top:6px;display:grid;gap:8px;">
-                ${canaryDrawerHtml || ""}
-                <p style="margin:0;font-size:11.5px;color:var(--ink);">${fmtHtml(pb.conviction_gate_rule || "")}</p>
-                <div class="sop-grid">
-                  ${sop.map(st => `
-                    <div class="sop-item${st.active ? " is-now" : ""}">
-                      <strong>${st.active ? "● " : ""}${esc(st.title)}</strong>
-                      <span>${fmtHtml(st.rule)}</span>
-                    </div>
-                  `).join("")}
-                </div>
-                ${pb.cluster_cap_note ? `<p style="margin:0;font-size:11.5px;color:var(--slate);font-weight:600;">${fmtHtml(pb.cluster_cap_note)}</p>` : ""}
-                ${pb.profit_taking_rule ? `<p style="margin:0;font-size:11.5px;color:var(--sage);font-weight:600;">${fmtHtml(pb.profit_taking_rule)}</p>` : ""}
-                ${Array.isArray(pb.hard_donts) && pb.hard_donts.length ? `<ul class="dont-list">${pb.hard_donts.map(d => `<li>${fmtHtml(d)}</li>`).join("")}</ul>` : ""}
-              </div>
-            </details>
+            <div class="pb-chips">
+              ${actHtml}
+              ${vetoHtml}
+              ${overlapChip}
+            </div>
+            ${canaryDrawerHtml ? `<details class="quiet" data-drawer="playbook">
+              <summary>${esc(lampSummaryLbl)}</summary>
+              <div style="margin-top:6px;">${canaryDrawerHtml}</div>
+            </details>` : ""}
           </div>
         `;
       }
@@ -1655,7 +1668,7 @@
         const headDiff = Boolean(fullHeadline && fullHeadline !== judge);
 
         const briefBlocks = String(meta.market_brief || "").trim().split(/\n{2,}/).map(s => s.trim()).filter(Boolean);
-        const briefHtml = (headDiff ? `<p><strong>完整导语：</strong>${esc(fullHeadline)}</p>` : "")
+        const briefHtml = (headDiff ? `<p><strong>补充导语：</strong>${esc(fullHeadline)}</p>` : "")
           + briefBlocks.map(b => `<p>${fmtHtml(b)}</p>`).join("");
 
         const calCount = Array.isArray(STORE.state?.calendar) ? STORE.state.calendar.length : 0;
@@ -1666,7 +1679,7 @@
         const redTeam = STORE.state.red_team_review;
         let canaryDrawerHtml = "";
         if (canary && typeof canary.lights_on === "number") {
-          const metaChips = [`<span class="q-chip ${canary.tone === "sage" ? "ok" : canary.tone === "terra" ? "warn" : "mid"}">${esc(canary.label)} · 风险预算 ${esc(canary.risk_budget_pct)}%</span>`];
+          const metaChips = [`<span class="q-chip ${canary.tone === "sage" ? "ok" : canary.tone === "terra" ? "warn" : "mid"}">${esc(canary.label)}</span>`];
           if (numOrNull(canary.vix_term_ratio) !== null) {
             const inv = canary.vix_term_ratio >= 1.0;
             metaChips.push(`<span class="q-chip ${inv ? "warn" : ""}">VIX/VIX3M ${canary.vix_term_ratio.toFixed(2)}${inv ? " 倒挂" : ""}</span>`);
@@ -1733,19 +1746,18 @@
           </div>` : "";
 
         const pbHtml = renderOperatingPlaybook(STORE.state.playbook, canary, canaryDrawerHtml);
+        const stanceClean = humanizeCopy(meta.stance || "").replace(/[（(][^）)]*风险预算[^）)]*[）)]/g, "").trim();
 
         el.innerHTML = `
           <div class="hero-top">
+            <span class="judgment-kicker" style="margin-top:0;">今日主线判断</span>
             <span class="pill tone-slate">${fmtHtml(meta.badge || "主线研判")}</span>
-            <span class="muted" style="font-size:12px;">${esc(meta.updated_at_short || "")}</span>
           </div>
-          <div class="judgment-kicker">今日主线判断</div>
           <h2 class="judgment">${esc(judge)}</h2>
-          ${meta.stance ? `<p class="stance-line">${fmtHtml(meta.stance)}</p>` : ""}
+          ${stanceClean ? `<p class="stance-line">${esc(stanceClean)}</p>` : ""}
           <div class="warm-box">
             <strong>一句话读盘</strong>
-            <div class="clamp-3" data-clamp="clamp-3" style="margin-top:3px;">${fmtHtml(meta.plain_guide || "")}</div>
-            <button type="button" class="expand-btn" data-expand hidden>展开</button>
+            <div style="margin-top:3px;">${fmtHtml(meta.plain_guide || "")}</div>
           </div>
           ${pbHtml}
           <div class="grid-3" style="margin-top:11px;">
@@ -1929,49 +1941,65 @@
         return day + " 常规盘 · " + values + (spread ? `（${top.sym} 领跑 ${spread.toFixed(2)}pp）` : "");
       }
 
-      function renderQuantChips(t, maxCount = 99) {
+      function renderQuantChips(t, maxCount = 99, skipKey = "") {
         if (!t || typeof t !== "object") return "";
         const chips = [];
+        const add = (key, html) => { if (!skipKey || key !== skipKey) chips.push(html); };
         if (t.ice_veto) {
           const tip = Array.isArray(t.ice_veto_reasons) ? t.ice_veto_reasons.join("；") : "量价异常";
-          chips.push(`<span class="q-chip warn" title="${esc(tip)}">量价否决</span>`);
+          add("ice_veto", `<span class="q-chip warn" title="${esc(tip)}">量价否决</span>`);
         } else if (numOrNull(t.vol_ratio) !== null) {
-          chips.push('<span class="q-chip ok">量价通过</span>');
+          add("vol_ok", '<span class="q-chip ok">量价通过</span>');
         }
         if (typeof t.above_bbi === "boolean") {
-          chips.push(`<span class="q-chip ${t.above_bbi ? "ok" : "warn"}">BBI ${t.above_bbi ? "上方" : "下方"}</span>`);
+          add("bbi", `<span class="q-chip ${t.above_bbi ? "ok" : "warn"}">BBI ${t.above_bbi ? "上方" : "下方"}</span>`);
         }
         if (t.liquidity_sweep_bull && !t.ice_veto) {
-          chips.push('<span class="q-chip ok" title="Wyckoff Spring 扫损反转">Spring扫损</span>');
+          add("spring", '<span class="q-chip ok" title="Wyckoff Spring 扫损反转">Spring扫损</span>');
         }
         if (t.vcp_squeeze && !t.ice_veto) {
-          chips.push('<span class="q-chip ok" title="Minervini VCP 波动收缩挤压">VCP挤压</span>');
+          add("vcp", '<span class="q-chip ok" title="Minervini VCP 波动收缩挤压">VCP挤压</span>');
         }
         if (t.pocket_pivot && !t.ice_veto) {
-          chips.push('<span class="q-chip ok" title="口袋支点放量阳线">口袋支点</span>');
+          add("pivot", '<span class="q-chip ok" title="口袋支点放量阳线">口袋支点</span>');
         }
         if (t.fly_overheat || t.fly_cmf_div) {
-          chips.push('<span class="q-chip warn" title="短线偏离过热或高位资金背离">放飞过热</span>');
+          add("overheat", '<span class="q-chip warn" title="短线偏离过热或高位资金背离">放飞过热</span>');
         }
         if (numOrNull(t.resid_ir60) !== null && Math.abs(t.resid_ir60) >= 0.6) {
           const ir = t.resid_ir60;
-          chips.push(`<span class="q-chip ${ir >= 0.6 ? "ok" : "warn"}" title="60日剔除大盘Beta独立残差信息比">残差IR ${ir >= 0 ? "+" : ""}${ir.toFixed(1)}</span>`);
+          add("ir", `<span class="q-chip ${ir >= 0.6 ? "ok" : "warn"}" title="60日剔除大盘Beta独立残差信息比">残差IR ${ir >= 0 ? "+" : ""}${ir.toFixed(1)}</span>`);
         }
         if (t.macd_state) {
           const mMap = { bull: ["ok", "MACD多"], bear: ["warn", "MACD空"], neutral: ["", "MACD平"] };
           const [cls, txt] = mMap[t.macd_state] || ["", "MACD"];
-          chips.push(`<span class="q-chip ${cls}">${txt}</span>`);
+          add("macd", `<span class="q-chip ${cls}">${txt}</span>`);
         }
         if (numOrNull(t.vol_ratio) !== null) {
           const proj = Boolean(t.vol_projected);
-          chips.push(`<span class="q-chip">量比 ${t.vol_ratio.toFixed(2)}x${proj ? " 推算" : ""}</span>`);
+          add("vol_ratio", `<span class="q-chip">量比 ${t.vol_ratio.toFixed(2)}x${proj ? " 推算" : ""}</span>`);
+        }
+        if (numOrNull(t.avwap_low60) !== null) {
+          add("avwap", `<span class="q-chip">AVWAP $${t.avwap_low60.toFixed(t.avwap_low60 < 10 ? 2 : 0)}</span>`);
         }
         if (numOrNull(t.poc_90d) !== null) {
           const lbl = `POC $${t.poc_90d.toFixed(t.poc_90d < 10 ? 2 : 0)}${numOrNull(t.overhead_supply_pct) !== null ? `·套${Math.round(t.overhead_supply_pct)}%` : ""}`;
-          chips.push(`<span class="q-chip">${esc(lbl)}</span>`);
+          add("poc", `<span class="q-chip">${esc(lbl)}</span>`);
         }
         const shown = chips.slice(0, maxCount);
         return shown.length ? `<div class="quant-strip">${shown.join("")}</div>` : "";
+      }
+
+      function cleanMainlineSummary(rawSummary, hasReasoning) {
+        let s = humanizeCopy(rawSummary || "");
+        if (!s) return "";
+        if (hasReasoning) {
+          s = s
+            .replace(/[；;。]?\s*(?:【传导假设】|传导假设[：:]|假设[：:])[^；。]*[。]?/g, "")
+            .replace(/[；;。]?\s*(?:【反证】|反证[：:]|不确定性[：:])[^；。]*[。]?/g, "")
+            .trim();
+        }
+        return s.replace(/^[；;，,\s]+|[；;\s]+$/g, "");
       }
 
       function renderMainlines() {
@@ -1982,18 +2010,14 @@
 
         el.innerHTML = rows.map(m => {
           const steps = String(m.chain || "").split(/\s*(?:\||->|→)\s*/).map(s => s.trim()).filter(Boolean);
-          const firstRaw = steps[0] || "";
-          const firstMatch = firstRaw.match(/^\[([^\]]+)\]\s*(.*)$/);
-          const latestTag = firstMatch ? firstMatch[1] : "增量";
-          const latestBody = firstMatch ? firstMatch[2] : firstRaw;
-
-          const fullTimelineHtml = steps.length > 1 ? `<div class="chain-timeline" style="margin:4px 0 8px;">${steps.map((st, idx) => {
+          const fullTimelineHtml = steps.length ? `<div class="chain-timeline" style="margin:4px 0 8px;">${steps.map((st, idx) => {
             const dm = st.match(/^\[([^\]]+)\]\s*(.*)$/);
             const tTxt = dm ? dm[1] : `0${idx + 1}`;
             const bRaw = dm ? dm[2] : st;
             return `<div class="chain-node${idx === 0 ? " is-first" : ""}"><span class="chain-step-tag">${esc(tTxt)}</span><div class="chain-body"><div class="chain-text">${fmtHtml(bRaw)}</div></div></div>`;
           }).join("")}</div>` : "";
 
+          const anchor = (m.anchor_sym || "").trim();
           const pairs = parseStocks(m.stocks);
           const tagsHtml = pairs.map(({ sym, name }) => {
             const eff = effectiveQuoteDisplay(qm[sym]);
@@ -2003,31 +2027,41 @@
             const isRaw = /[=^.-]/.test(sym);
             const showSym = isRaw ? (name || ASSET_CN[sym] || sym) : sym;
             const showName = isRaw || showSym === name ? "" : `<span class="muted">${esc(name)}</span>`;
-            return `<span class="stock-tag" data-sym="${esc(sym)}"><strong>${esc(showSym)}</strong>${showName}<span class="member-price mono">${esc(eff ? fmtPrice(sym, eff.price) : "—")}</span><span class="pct ${cls}" style="background:none;padding:0;${chg ? "" : "display:none;"}">${esc(chg ? preLbl + chg : "")}</span></span>`;
+            const isAnchor = sym.toUpperCase() === anchor.toUpperCase();
+            const anchorStar = isAnchor ? `<span style="color:var(--sage);font-size:10px;" title="主线锚点标的">★</span>` : "";
+            return `<span class="stock-tag" data-sym="${esc(sym)}">${anchorStar}<strong>${esc(showSym)}</strong>${showName}<span class="member-price mono">${esc(eff ? fmtPrice(sym, eff.price) : "—")}</span><span class="pct ${cls}" style="background:none;padding:0;${chg ? "" : "display:none;"}">${esc(chg ? preLbl + chg : "")}</span></span>`;
           }).join("");
 
-          const anchor = m.anchor_sym || "";
-          const effA = effectiveQuoteDisplay(qm[anchor]);
-          const curPx = effA ? (effA.isPre ? "盘前 " : "") + fmtPrice(anchor, effA.price) : "--";
-          const anchorLabel = /[=^.-]/.test(anchor) ? (ASSET_CN[anchor] || anchor) : anchor;
           const src = safeUrl(m.source_url);
           const r = m.reasoning;
           const verdict = humanizeCopy(m.plain || "");
+          const watchTxt = cleanWatchPoints(m.watch_points);
           const vetoBadge = m.technicals?.ice_veto
             ? `<span class="q-chip warn" title="${esc((m.technicals.ice_veto_reasons || []).join("；"))}">量价否决</span>`
             : "";
 
-          /* L3 Deep Evidence & Reasoning Drawer */
-          const compStr = memberComparison(m, qm);
+          /* L3 Deep Evidence & Reasoning Drawer (Deduplicated vs L1/L2) */
           const l3Blocks = [];
-          if (fullTimelineHtml) l3Blocks.push(`<div><strong>完整传导路径：</strong>${fullTimelineHtml}</div>`);
-          if (compStr) l3Blocks.push(`<p><strong>同主线强弱：</strong><span data-member-comparison="${esc(m.id)}">${esc(compStr)}</span></p>`);
-          if (m.summary) l3Blocks.push(`<p><strong>量价与变化拆解：</strong>${fmtHtml(m.summary)}</p>`);
+          if (fullTimelineHtml) l3Blocks.push(`<div><strong>因果传导链：</strong>${fullTimelineHtml}</div>`);
+          const cleanedSum = cleanMainlineSummary(m.summary, Boolean(r && (r.hypothesis || r.invalidation)));
+          if (cleanedSum && cleanedSum !== verdict) {
+            l3Blocks.push(`<p><strong>本期变化与分化：</strong>${esc(cleanedSum)}</p>`);
+          }
           if (r) {
-            const rFields = [["传导假设", r.hypothesis], ["确认条件", r.confirmation], ["证伪边界", r.invalidation], ["待补证据", r.uncertainty]];
+            const accelStr = String(fmtLvl(m.accel));
+            const confDup = r.confirmation && accelStr !== "--" && String(r.confirmation).includes(accelStr) && watchTxt.includes(accelStr);
+            const rFields = [
+              ["传导假设", r.hypothesis],
+              ...(confDup ? [] : [["确认信号", r.confirmation]]),
+              ["证伪边界", r.invalidation],
+              ["待补盲点", r.uncertainty],
+            ];
             for (const [k, v] of rFields) if (v) l3Blocks.push(`<p><strong>${k}：</strong>${fmtHtml(v)}</p>`);
             if (Array.isArray(r.evidence) && r.evidence.length) {
-              l3Blocks.push(`<div class="chain-timeline" style="margin-top:8px;">${r.evidence.map(it => {
+              const isPlainDailyQuote = it => it?.kind === "market" && it?.source === "Yahoo Finance" && /(?:日线参考价|当日\s*[+-])/.test(String(it.text || "")) && !/映射/.test(String(it.text || ""));
+              const richEv = r.evidence.filter(it => !isPlainDailyQuote(it));
+              const shownEv = richEv.length ? richEv : r.evidence.slice(0, 1);
+              l3Blocks.push(`<div class="chain-timeline" style="margin-top:8px;">${shownEv.map(it => {
                 const u = safeUrl(it.source_url);
                 const dateTag = String(it.as_of || "").slice(0, 10);
                 const lbl = esc(it.source || "来源");
@@ -2038,8 +2072,8 @@
               }).join("")}</div>`);
             }
           }
-          const fullChips = renderQuantChips(m.technicals, 99);
-          if (fullChips) l3Blocks.push(`<div><strong>技术诊断细项：</strong>${fullChips}</div>`);
+          const fullChips = renderQuantChips(m.technicals, 99, m.technicals?.ice_veto ? "ice_veto" : "");
+          if (fullChips) l3Blocks.push(`<div><strong>锚点技术诊断：</strong>${fullChips}</div>`);
 
           return `
             <article class="m-card${STORE.mainlineFilter === m.id ? " selected" : ""}" data-mainline-id="${esc(m.id)}">
@@ -2054,18 +2088,16 @@
               ${verdict ? `<div class="m-verdict">${esc(verdict)}</div>` : ""}
               <div class="stock-row">
                 <div class="stock-tags">${tagsHtml}</div>
-                <div class="m-anchor" data-anchor="${esc(anchor)}">
-                  <span>锚点 <strong>${esc(anchorLabel)}</strong> <span class="anchor-px">${esc(curPx)}</span></span>
-                  <span>确认 ${esc(fmtLvl(m.accel))} / 证伪 ${esc(fmtLvl(m.flip))}</span>
+                <div class="m-anchor">
+                  <span>突破确认 <strong>${esc(fmtLvl(m.accel))}</strong> / 证伪 <strong>${esc(fmtLvl(m.flip))}</strong></span>
                 </div>
               </div>
-              ${latestBody ? `<div class="m-inc-line"><span class="chain-step-tag">${esc(latestTag)}</span><div class="clamp-2" data-clamp="clamp-2" style="flex:1;min-width:0;">${fmtHtml(latestBody)}</div></div>` : ""}
               <div class="m-watch">
-                <div><strong>盯盘：</strong>${esc(cleanWatchPoints(m.watch_points))}</div>
+                <div><strong>盯盘：</strong>${esc(watchTxt)}</div>
                 ${src ? `<a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">一手源 ↗</a>` : ""}
               </div>
               ${l3Blocks.length ? `<details class="quiet" style="margin-top:7px;">
-                <summary>展开传导全链、证据与技术细项</summary>
+                <summary>展开因果链、一手证据与技术诊断</summary>
                 <div class="drawer-body">${l3Blocks.join("")}</div>
               </details>` : ""}
             </article>
@@ -2076,11 +2108,6 @@
 
       function patchMainlinesLive() {
         const qm = quoteMap();
-        const lines = new Map((STORE.state?.mainlines || []).map(m => [m.id, m]));
-        document.querySelectorAll("[data-member-comparison]").forEach(el => {
-          const m = lines.get(el.dataset.memberComparison);
-          if (m) el.textContent = memberComparison(m, qm);
-        });
         document.querySelectorAll(".stock-tag[data-sym]").forEach(tag => {
           const eff = effectiveQuoteDisplay(qm[tag.getAttribute("data-sym")]);
           const px = tag.querySelector(".member-price");
@@ -2091,12 +2118,6 @@
             pct.textContent = (eff.isPre ? "盘前 " : "") + fmtChg(eff.chg);
             pct.className = "pct " + chgCls(eff.chg);
           }
-        });
-        document.querySelectorAll(".m-anchor[data-anchor]").forEach(el => {
-          const sym = el.getAttribute("data-anchor");
-          const px = el.querySelector(".anchor-px");
-          const eff = effectiveQuoteDisplay(qm[sym]);
-          if (px && eff) px.textContent = (eff.isPre ? "盘前 " : "") + fmtPrice(sym, eff.price);
         });
       }
 
@@ -2393,6 +2414,13 @@
           const rankNum = row.rank || (idx + 1);
 
           let pillarHtml = "";
+          const fundBits = [];
+          if (v.quality_grade) fundBits.push(`SEC质量 <strong>${esc(v.quality_grade)}级</strong>`);
+          if (disc !== null) fundBits.push(`PE较历史中位${disc >= 0 ? "折价 " + disc.toFixed(0) : "溢价 " + Math.abs(disc).toFixed(0)}%`);
+          if (numOrNull(v.roe_pct) !== null) fundBits.push(`ROE ${v.roe_pct.toFixed(1)}%`);
+          if (numOrNull(v.fcf_to_assets_pct) !== null) fundBits.push(`FCF/资产 ${v.fcf_to_assets_pct.toFixed(1)}%`);
+          if (numOrNull(v.rev_yoy_pct) !== null) fundBits.push(`营收同比 ${v.rev_yoy_pct >= 0 ? "+" : ""}${v.rev_yoy_pct.toFixed(1)}%`);
+
           if (row.pillars) {
             const p = row.pillars;
             const segs = [
@@ -2402,28 +2430,51 @@
               ["质量", p.valuation_quality, 20],
               ["盈亏", p.rr_structure, 20],
             ];
+            if (p.evolution_adj) {
+              fundBits.unshift(`<span style="color:${p.evolution_adj > 0 ? "var(--sage)" : "var(--terra)"};font-weight:700;">战法校准 ${p.evolution_adj > 0 ? "+" : ""}${p.evolution_adj}分</span>`);
+            }
             const tip = segs.map(([n, val, mx]) => `${n} ${val}/${mx}`).join(" · ")
-              + (p.evolution_adj ? ` · 进化校准 ${p.evolution_adj > 0 ? "+" : ""}${p.evolution_adj}` : "");
-            const evoChip = p.evolution_adj
-              ? `<span style="color:${p.evolution_adj > 0 ? "var(--sage)" : "var(--terra)"};font-weight:700;">进化${p.evolution_adj > 0 ? "+" : ""}${p.evolution_adj}</span>`
-              : "";
+              + (p.evolution_adj ? ` · 战法校准 ${p.evolution_adj > 0 ? "+" : ""}${p.evolution_adj}` : "");
             pillarHtml = `
-              <div class="pillar-bar" title="${esc(tip)}" style="margin-bottom:6px;">
-                <div class="pillar-segs">
-                  ${segs.map(([, val, mx]) => `<span class="pillar-seg"><i style="width:${Math.round(val / mx * 100)}%;"></i></span>`).join("")}
+              <div class="pillar-box" title="${esc(tip)}">
+                <div class="pillar-grid">
+                  ${segs.map(([n, val, mx]) => {
+                    const pct = Math.max(0, Math.min(100, Math.round(val / mx * 100)));
+                    const barCol = pct >= 65 ? "var(--sage)" : pct >= 40 ? "var(--ochre)" : "var(--terra)";
+                    return `<div class="pillar-cell">
+                      <div class="pillar-cell-top"><span class="pillar-name">${n}</span><span class="pillar-num">${val}/${mx}</span></div>
+                      <span class="pillar-seg"><i style="width:${pct}%;background:${barCol};"></i></span>
+                    </div>`;
+                  }).join("")}
                 </div>
-                <span class="pillar-txt">${esc(tip)} ${evoChip}</span>
+                ${fundBits.length ? `<div class="pillar-fund">${fundBits.map(b => `<span>${b}</span>`).join('<span class="faint">·</span>')}</div>` : ""}
               </div>
             `;
+          } else if (fundBits.length) {
+            pillarHtml = `<div class="pillar-box"><div class="pillar-fund" style="padding-top:0;border-top:0;">${fundBits.map(b => `<span>${b}</span>`).join('<span class="faint">·</span>')}</div></div>`;
           }
 
           let pinPct = 50;
           const hasBracket = lp !== null && inv !== null && tgt !== null && tgt > inv;
           if (hasBracket) pinPct = Math.max(5, Math.min(95, (lp - inv) / (tgt - inv) * 100));
-          const pxDisp = lp !== null ? (isPre ? "盘前 " : "") + fmtPrice(row.symbol, lp) : "--";
+          const pxValStr = lp !== null ? fmtPrice(row.symbol, lp) : "--";
+          const pxHtml = (isPre ? '<span class="pre-tag" style="margin-right:3px;vertical-align:1px;">盘前</span>' : "") + esc(pxValStr);
 
           const planCls = fb.tier === "D" ? "veto" : (fb.tier === "A" || fb.tier === "B") ? "" : "wait";
-          const planText = row.action_plan || row.risk_guide?.note || "";
+          let planText = humanizeCopy(row.action_plan || row.risk_guide?.note || "")
+            .replace(/^观察入场\s+/g, "")
+            .replace(/[（(][^）)]*(?:上限\s*[\d.]+%|参考仓位\s*[\d.]+%|仓位预算)[^）)]*[）)]/g, "")
+            .replace(/[，,；;]\s*(?:参考仓位|实盘手则不分配股票仓位预算)[^。；]*/g, "")
+            .replace(/→\s*参考仓位上限[^。]*/g, "")
+            .replace(/^(?:当前)?净盈亏比或右侧确认尚不充分[；;，,\s]*/g, "")
+            .replace(/再转入试错/g, "再关注");
+          if (hasBracket) {
+            planText = planText
+              .replace(/\s*→\s*目标\s*\$[\d.,]+(?:\s*\/\s*22\s*日吊灯止盈\s*(\$[\d.,]+))?/g, (_, ch) => ch ? ` · 22日吊灯护利 ${ch}` : "")
+              .replace(/\s*→\s*有效跌破\s*\$[\d.,]+\s*无条件离场/g, "；跌破止损位无条件离场");
+          }
+          planText = planText.replace(/\s{2,}/g, " ").replace(/[；;。]+$/, "。").trim();
+
           const rankCls = fb.tier === "D" ? "veto" : rankNum <= 3 && (fb.tier === "A" || fb.tier === "B") ? "top3" : "";
 
           const metaBits = [];
@@ -2433,25 +2484,35 @@
 
           const t = row.technicals || {};
           let topSig = "";
-          if (t.ice_veto) topSig = '<span class="q-chip warn">量价否决</span>';
-          else if (t.pocket_pivot) topSig = '<span class="q-chip ok">口袋支点</span>';
-          else if (t.vcp_squeeze) topSig = '<span class="q-chip ok">VCP挤压</span>';
-          else if (t.liquidity_sweep_bull) topSig = '<span class="q-chip ok">Spring扫损</span>';
-          else if (typeof t.above_bbi === "boolean") topSig = `<span class="q-chip ${t.above_bbi ? "ok" : "warn"}">BBI${t.above_bbi ? "上" : "下"}</span>`;
+          let topSigKey = "";
+          if (t.ice_veto) { topSig = '<span class="q-chip warn">量价否决</span>'; topSigKey = "ice_veto"; }
+          else if (t.pocket_pivot) { topSig = '<span class="q-chip ok">口袋支点</span>'; topSigKey = "pivot"; }
+          else if (t.vcp_squeeze) { topSig = '<span class="q-chip ok">VCP挤压</span>'; topSigKey = "vcp"; }
+          else if (t.liquidity_sweep_bull) { topSig = '<span class="q-chip ok">Spring扫损</span>'; topSigKey = "spring"; }
+          else if (typeof t.above_bbi === "boolean") { topSig = `<span class="q-chip ${t.above_bbi ? "ok" : "warn"}">BBI${t.above_bbi ? "上" : "下"}</span>`; topSigKey = "bbi"; }
 
-          const fullChips = renderQuantChips(row.technicals, 99);
+          const fullChips = renderQuantChips(row.technicals, 99, topSigKey);
+
+          let detailSummary = humanizeCopy(row.summary || "")
+            .replace(/^距\s*52\s*周高点已回撤至少\s*25%[，,]\s*观察动量能否企稳及估值比较是否支持[；。]?\s*/g, "")
+            .replace(/^距\s*52\s*周高点回撤\s*[\d.]+%[，,]\s*远期\s*PE\s*[\d.]+x\s*[（(]较历史中位折价\s*\d+%[）)][，,]\s*具备估值安全垫[，,]\s*观察承接[；。]?\s*/g, "")
+            .replace(/；?\s*最新映射[：:]\s*(?:VCP\s*波动挤压|Spring\s*扫损收回)(?:[、，]\s*)?/g, "")
+            .replace(/^最新映射[：:]\s*/, "实时映射：")
+            .replace(/[；;。]+$/g, "")
+            .trim();
+          if (detailSummary && /^盘前\s*[+-][\d.]+%$/.test(detailSummary) && isPre) detailSummary = "";
+          if (detailSummary) detailSummary += "。";
 
           return `
             <article class="setup-card tier-${fb.tier.toLowerCase()}" tabindex="-1" data-setup-idx="${idx}" data-setup-sym="${esc(row.symbol)}" data-inv="${inv !== null ? inv : ""}" data-tgt="${tgt !== null ? tgt : ""}">
               <div class="setup-top">
-                <div style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;">
-                  <span class="rank-badge ${rankCls}">#${rankNum}</span>
-                  <span class="setup-sym">${esc(row.symbol)}</span>
-                  <span class="muted" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(row.name || "")}</span>
+                <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1 1 auto;overflow:hidden;">
+                  <span class="rank-badge ${rankCls}" style="flex-shrink:0;">#${rankNum}</span>
+                  <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><span class="setup-sym">${esc(row.symbol)}</span>${row.name ? `<span class="muted" style="font-size:11.5px;margin-left:4px;">${esc(row.name)}</span>` : ""}</span>
                   <span class="pill tone-${tone}" style="padding:1px 6px;font-size:10px;flex-shrink:0;">${esc(row.category_label || "观察")}</span>
                 </div>
                 <div class="setup-head-right">
-                  <span class="setup-inline-px setup-cur-px">${esc(pxDisp)}</span>
+                  <span class="setup-inline-px setup-cur-px">${pxHtml}</span>
                   <span class="conv-pill conv-${fb.tier}" title="${esc(row.conviction_label || "")}">${fb.tier} · ${fb.score}</span>
                 </div>
               </div>
@@ -2466,12 +2527,12 @@
                 <span>${metaBits.join(" · ") || "观察等待"}</span>
                 ${topSig}
               </div>
-              ${planText ? `<div class="action-plan-box ${planCls}"><div class="clamp-2" data-clamp="clamp-2">${fmtHtml(planText)}</div></div>` : ""}
+              ${planText ? `<div class="action-plan-box ${planCls}">${esc(planText)}</div>` : ""}
               <details class="quiet" style="padding-top:4px;border-top:1px solid rgba(30,35,32,.06);">
                 <summary>五维评分与基本面细项</summary>
-                <div style="margin-top:6px;display:grid;gap:5px;font-size:11.5px;color:var(--muted);line-height:1.5;">
+                <div class="setup-detail-body">
                   ${pillarHtml}
-                  ${row.summary ? `<div>${fmtHtml(row.summary)}</div>` : ""}
+                  ${detailSummary ? `<div>${esc(detailSummary)}</div>` : ""}
                   ${fullChips}
                 </div>
               </details>
@@ -2487,11 +2548,11 @@
           const sym = card.getAttribute("data-setup-sym");
           const eff = effectiveQuoteDisplay(qm[sym]);
           if (!eff || numOrNull(eff.price) === null) return;
-          const pxDisp = (eff.isPre ? "盘前 " : "") + fmtPrice(sym, eff.price);
+          const pxValStr = fmtPrice(sym, eff.price);
           const curEl = card.querySelector(".setup-cur-px");
           const ladEl = card.querySelector(".setup-ladder-px");
-          if (curEl) curEl.textContent = pxDisp;
-          if (ladEl) ladEl.textContent = pxDisp;
+          if (curEl) curEl.innerHTML = (eff.isPre ? '<span class="pre-tag" style="margin-right:3px;vertical-align:1px;">盘前</span>' : "") + esc(pxValStr);
+          if (ladEl) ladEl.textContent = (eff.isPre ? "盘前 " : "") + pxValStr;
           const inv = Number(card.getAttribute("data-inv"));
           const tgt = Number(card.getAttribute("data-tgt"));
           const pin = card.querySelector(".ladder-pin");
@@ -3281,6 +3342,19 @@
           if (card) { card.classList.add("active-card"); card.scrollIntoView({ behavior: "smooth", block: "center" }); }
           return;
         }
+        const jumpSym = ev.target.closest("[data-jump-setup]");
+        if (jumpSym) {
+          const sym = jumpSym.dataset.jumpSetup;
+          let card = document.querySelector(`.setup-card[data-setup-sym="${CSS.escape(sym)}"]`);
+          if (!card && (STORE.mainlineFilter || STORE.setupCategory !== "all")) {
+            STORE.mainlineFilter = "";
+            STORE.setupCategory = "all";
+            renderMomentum(); renderMainlines(); renderSetupRadar();
+            card = document.querySelector(`.setup-card[data-setup-sym="${CSS.escape(sym)}"]`);
+          }
+          if (card) { card.focus({ preventScroll: true }); card.scrollIntoView({ behavior: "smooth", block: "center" }); }
+          return;
+        }
         const macJump = ev.target.closest("[data-macro-jump]");
         if (macJump) {
           document.querySelectorAll(".macro-card.active-card").forEach(n => n.classList.remove("active-card"));
@@ -3289,13 +3363,6 @@
         }
       });
 
-      document.getElementById("btnColorScheme").onclick = ev => {
-        STORE.redUp = !STORE.redUp;
-        document.body.classList.toggle("green-up", !STORE.redUp);
-        localStorage.setItem("desk-color-scheme", STORE.redUp ? "red-up" : "green-up");
-        ev.currentTarget.textContent = STORE.redUp ? "红涨绿跌" : "绿涨红跌";
-        if (STORE.state) { renderCandidateCharts(); renderLinkage(); renderMacro(); }
-      };
       document.getElementById("clearMainlinePill").onclick = () => {
         if (!STORE.mainlineFilter) return;
         STORE.mainlineFilter = ""; renderMomentum(); renderMainlines(); renderSetupRadar();

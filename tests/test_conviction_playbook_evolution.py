@@ -266,11 +266,12 @@ def test_spa_bundle_synced_and_contains_layered_ui_sections() -> None:
     spa_js = WORKER_SPA_JS.read_text(encoding="utf-8")
     for marker in (
         "今日主线判断",
-        "当日实盘操作手则",
+        "盘面风控与选股过滤",
         "真金白银信任度",
         "复盘核验与战法自适应进化",
         "researchCalPill",
-        "btnColorScheme",
     ):
         assert marker in html
         assert marker in spa_js
+    assert "btnColorScheme" not in html
+    assert "btnColorScheme" not in spa_js

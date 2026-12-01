@@ -30,16 +30,16 @@ def build_operating_playbook(
     lights = canary.lights_on if canary is not None else 2
 
     if lights == 3 and budget_pct >= 90:
-        stance_title = f"顺风进攻档 · 观察总仓上限 {budget_pct}%"
+        stance_title = "绿灯顺风 · 右侧优选"
         tone: Tone = "sage"
     elif lights == 2 or budget_pct >= 50:
-        stance_title = f"黄灯精选档 · 观察总仓上限 {budget_pct}%"
+        stance_title = "黄灯精选 · 严控追高"
         tone = "ochre"
     else:
-        stance_title = f"红灯防守档 · 观察总仓上限 {budget_pct}%"
+        stance_title = "红灯防守 · 多看少动"
         tone = "terra"
 
-    single_risk_pct = round(DEFAULT_RISK_PER_TRADE_PCT * (budget_pct / 100.0) * 100.0, 2)
+    single_risk_pct = 0.0
 
     tier_a = [
         s.symbol
@@ -69,29 +69,27 @@ def build_operating_playbook(
     )
 
     if actionable:
-        a_clause = f"A级重点（{'、'.join(tier_a[:4])}）" if tier_a else "暂无A级满配信号"
-        b_clause = f"B级右侧试错（{'、'.join(tier_b[:4])}）" if tier_b else "无B级候选"
+        a_clause = f"A级重点（{'、'.join(tier_a[:4])}）" if tier_a else "暂无A级信号"
+        b_clause = f"B级试错（{'、'.join(tier_b[:4])}）" if tier_b else "无B级候选"
         conviction_gate_rule = (
-            f"准入铁律：仅对量价通过且扣费净盈亏比 ≥1.0:1 的 A/B 级标的分配风险预算（{a_clause}；{b_clause}），"
+            f"准入过滤：仅跟踪量价通过且净盈亏比 ≥1.0:1 的 A/B 级标的（{a_clause}；{b_clause}），"
             "C/D 级一律观望。"
         )
     else:
         conviction_gate_rule = (
-            "空仓/底仓等待铁律：当前全池无任何标的同时满足「量价通过 + 净盈亏比达标 + 趋势/估值共振」准入线，"
-            "手则建议持币或仅保留低波防御底仓等待右侧信号，绝不勉强出手。"
+            "空仓/底仓等待铁律：当前全池无标的同时满足「量价通过 + 净盈亏比 ≥1.0:1 + 结构共振」，"
+            "耐心等待右侧企稳信号，绝不勉强出手。"
         )
 
     overlap_alerts = [a for a in state.quant_alerts if a.kind == "cluster_overlap"]
     if overlap_alerts:
         pair_txt = "；".join("×".join(a.symbols[:2]) for a in overlap_alerts[:2] if len(a.symbols) >= 2)
         cluster_cap_note = (
-            f"同源相关性合并控仓：{pair_txt} 近 20 日收益高度同源（ρ≥0.75），"
-            "须共享单一主线仓位上限（≤35%），严禁当成独立机会叠加满仓。"
+            f"同源联动提示：{pair_txt} 近 20 日走势高度同源（ρ≥0.75），"
+            "属同一底层风险暴露，避免当作独立机会重复关注。"
         )
     else:
-        cluster_cap_note = (
-            "同源风险簇纪律：同一主线或近 20 日相关系数 ρ≥0.75 的标的合并共享单簇上限（≤35%），防止隐性杠杆集中。"
-        )
+        cluster_cap_note = ""
 
     et_now = market.fetched_at_utc.astimezone(TZ_ET)
     et_time = et_now.time()

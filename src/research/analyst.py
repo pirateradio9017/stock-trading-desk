@@ -81,40 +81,40 @@ _TIER_META: dict[CandidateTier, tuple[str, Tone]] = {
 
 
 class _DraftMeta(BaseModel):
-    market_brief: str = Field(..., min_length=80, max_length=2400, description="必填跨市场精简快报（220-480字）：3-4条编号短讯，写清事实与时间、变化、传导和下一验证；全中文资产名，不堆代码与长文，严禁留空。")
-    badge: str = Field(description="极简市场定调标签（8-14字），如'亚股反弹 · 美股待确认'")
-    headline: str = Field(description="一句话人话标题（≤55字），只放2-3个最核心数字，禁用 NQ=F/GC=F/ASML.AS 等裸代码")
-    plain_guide: str = Field(description="一句到三句大白话行动指引（80-160字），像给人类读的简报：发生了什么、今晚怎么看、风控底线")
+    market_brief: str = Field(..., min_length=80, max_length=2400, description="必填跨市场增量拆解（200-420字）：3-4条编号短讯，补充亚欧/利率商品/加密分项实测数据与传导细节，严禁复述 plain_guide 结论，不写仓位比例，严禁留空。")
+    badge: str = Field(description="极简市场定调标签（8-12字），如'亚股反弹 · 美股待确认'")
+    headline: str = Field(description="一句话人话补充导语（≤50字），只放2-3个最核心数字，禁用 NQ=F/GC=F/ASML.AS 等裸代码")
+    plain_guide: str = Field(description="固定展开展示的『一句话读盘』（75-135字）：1-2句通顺因果，直给盘面本质分歧、关键验证位与防守底线，不重复 headline，不写仓位比例")
     next_gate: str = Field(description="下一关键时间节点与验证标准（≤70字），紧凑清晰")
-    regime: str = Field(description="市场阶段短标签（6-12字），如'高波修复试探'、'避险去杠杆'")
-    stance: str = Field(description="一句仓位与节奏定调（≤24字），如'不追高，等放量承接，保留防御底仓'")
-    vix_note: str = Field(description="VIX 极简短评（≤24字），不重复主数字")
-    tnx_note: str = Field(description="10Y 美债极简短评（≤24字），不重复主数字")
-    btc_note: str = Field(description="比特币流动性极简短评（≤24字），不重复主数字")
+    regime: str = Field(description="今日主线核心判断短标题（8-15字），如'亚欧芯片修复 · 高利率压制追高'")
+    stance: str = Field(description="一句操作节奏定调（≤20字），仅写节奏纪律，不点具体标的/价位，不写仓位百分比")
+    vix_note: str = Field(description="VIX 极简短评（≤22字），不重复主数字")
+    tnx_note: str = Field(description="10Y 美债极简短评（≤22字），不重复主数字")
+    btc_note: str = Field(description="比特币流动性极简短评（≤22字），不重复主数字")
 
 
 class _DraftReasoning(BaseModel):
-    hypothesis: str = Field(max_length=300, description="仅写一句传导假设，区分推断与事实")
-    confirmation: str = Field(max_length=200, description="一句可观察的确认条件")
-    invalidation: str = Field(max_length=200, description="一句能削弱或推翻假设的条件")
-    uncertainty: str = Field(max_length=200, description="一句核心证据缺口或替代解释")
+    hypothesis: str = Field(max_length=240, description="一句核心传导机制与边际买卖力量，不复述 chain")
+    confirmation: str = Field(max_length=180, description="一句可观察的量价或基本面确认信号")
+    invalidation: str = Field(max_length=180, description="一句逻辑证伪条件")
+    uncertainty: str = Field(max_length=180, description="一句核心证据缺口或替代解释")
 
 
 class _DraftMainline(BaseModel):
     id: Literal["M1", "M2", "M3", "M4", "M5"]
-    title: str = Field(description="主线标题，8-16字，直白易懂")
-    action: str = Field(description="极简观察定调（4-8字），如'防御首选'、'控仓等企稳'、'顺势跟踪'")
+    title: str = Field(description="主线短标题，6-11字（严禁超过12字），一行可读、直白有力，如'算力芯片修复待确认'")
+    action: str = Field(description="极简观察定调（4-6字），如'确认再跟'、'观察企稳'、'防御对冲'")
     action_tone: Tone
     score: int = Field(description="10-98 整数，主线资金共识与强度评分")
-    status: str = Field(description="一句极简现状（≤20字）")
-    chain: str = Field(description="3步精炼因果节点，每步15-30字人话，用 ' | ' 分隔，例如 '亚欧芯片放量反弹 | 资金试探算力龙头承接 | 待美股现货量能确认'")
+    status: str = Field(description="一句极简现状（≤18字）")
+    chain: str = Field(description="3步精炼因果节点，每步14-28字人话，用 ' | ' 分隔，第1步标 [MM-DD] 本轮增量事实")
     stocks: str = Field(description="2-4组 SYM:中文名，逗号分隔，首位必须与 anchor_sym 一致")
     anchor_sym: str = Field(description="核心锚定标的代码，必须来自给定行情列表")
     accel: float = Field(description="加速确认位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 flip）")
     flip: float = Field(description="逻辑证伪/翻转位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 accel）")
-    plain: str = Field(description="1-2句大白话结论（≤65字），说清为什么看它，不堆代码和重复报价")
-    summary: str = Field(description="简明因果与量价证据拆解（≤140字），分清新增事实、变化与传导假设")
-    watch_points: str = Field(description="2-3条编号盯盘节点（≤90字），如 '1. 关键位承接；2. 失效防守边界'")
+    plain: str = Field(description="首屏一句核心判断（≤55字），点明为什么看及内部强弱分化，不复述 chain，不抄 accel/flip 数字")
+    summary: str = Field(description="折叠层增量与分化证据（≤110字）：仅写本轮新增事实、较上期变化及同主题成员分化对比，严禁重复写假设与反证（假设/反证只放 reasoning）")
+    watch_points: str = Field(description="2-3条编号盯盘条件（≤80字），补充量比/跨标的共振/失效条件，避免单纯复读锚点确认证伪价")
     source_url: str = Field(description="必须从 Briefing 的 VERIFIED_URLS 中原样选取一条最相关 URL")
     reasoning: _DraftReasoning | None = None
 
@@ -514,13 +514,19 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
 4. **研究输出结构与跨时区对齐铁律**：
    - **严禁时空错位（最高优先级）**：必须逐条核对 Briefing 标注的报价新鲜度与时间。凡标注为「停盘旧价 / 美股未开盘 / 上日收盘」的美股现货涨跌幅（如前一日收盘的 `NVDA`、`ASML`、`TSM`、`SPY`、`SMH`），**严禁**与今日实时或刚收盘的亚太、欧股、美股期指、大宗商品拼在一起声称“同日背离”或“逆势下跌”！
    - **美股闭市/盘前时的跨时区定价逻辑**：当 `market_session` 为 `OFF_HOURS`、`HOLIDAY` 或 `PRE_MARKET` 时，检验亚欧盘面是否向美股传导，**必须优先看实时美股期指（`ES=F`、`NQ=F`）、亚太芯片龙头现货（`2330.TW`、`000660.KS`、`005930.KS`）、欧股芯片现货（`ASML.AS`）及美股盘前报价（若有）**。若亚欧芯片潮与 `NQ=F`/`ES=F` 共振大涨，应客观定性为“亚欧与期指端风险偏好/芯片链共振走强，待美股开盘现货承接确认”，并明确推演今晚美股开盘重点观察哪些标的（如 `TSM`、`ASML`、`NVDA`、`SMH`）及关键验证位；同时仍须提示中期 20D 回撤、半日市流动性或宏观约束，做到**既锐利前瞻又不盲目追高**。
-   - **首屏聚焦当下最活跃增量（给人读的极简金融排印与严格信息分层）**：
-     - `regime`（10–22 字）：今日主线核心判断短标题（首屏主视觉，结论先行，如 `欧亚芯片接力修复 · 高利率压制成长追高`）。
-     - `headline`（≤55 字）：补充总判断，只提炼当前最核心的 2–3 个数字与主变化，用自然中文资产名（如 `纳指期货涨 2.8%、韩股涨 4.3%、阿斯麦欧股涨 5.2%，今晚半日市看英伟达现货承接`），**严禁堆砌 `NQ=F`、`ES=F`、`ASML.AS`、`GC=F`、`SI=F`、`HG=F`、`BZ=F` 等原始代码**。
-     - `plain_guide`（60–110 字）：真正精炼为 **1–2 句通顺口语因果**（“发生了什么 → 下阶段盯什么与风控底线”），**严禁写成 `1) 2) 3)` 播稿列表，严禁列举股票代码串，严禁与 `headline` 同义重复**。
+   - **首屏聚焦当下最活跃增量（给人读的极简金融排印与严格信息分层、零重复）**：
+     - `regime`（8–15 字）：今日主线核心判断短标题（首屏主视觉，结论先行，如 `欧亚芯片接力修复 · 高利率压制追高`）。
+     - `stance`（≤20 字）：仅写一句节奏纪律（如 `不盲目追高，等现货放量承接确认`），**不写任何仓位百分比，不点具体标的和点位，不与 `plain_guide` 复读**。
+     - `headline`（≤50 字）：补充跨市场关键实测数字（2–3 个最核心变化，全中文资产名），**严禁堆砌 `NQ=F`、`ES=F`、`ASML.AS`、`GC=F` 等原始代码**。
+     - `plain_guide`（75–135 字）：首屏固定全展开的「一句话读盘」，精炼为 **1–2 句通顺因果**（“盘面真实成色与分歧 → 关键验证点位与防守条件”），**严禁写成 `1) 2) 3)` 列表，严禁列股票代码串，严禁与 `headline` 同义复读，不写仓位比例**。
      - `next_gate`（≤75 字）：用 `；` 分隔 2–3 个紧凑节点，格式统一为 `MM-DD HH:MM 事件：验证标准`（无具体时点写 `MM-DD 事件`，时点严格按第 1 节冬/夏令时换算为北京时间，句末不加句号；如 `12-01 22:30 美股开盘：英伟达站 157、台积电守 361.8 需放量；12-03 英伟达 CEO 国会作证`）。
-     - `vix_note` / `tnx_note` / `btc_note`（各 ≤24 字）：只写一句核心状态解读（如 `恐慌回吐，但仍处高位区间`），不要重复卡片已显示的现价和一堆 5D/20D 数字。
-   - **主线连续叙事链与反重复纪律**：每条主线 `plain`（≤65 字）只写本条的一句判断，不把整条链复述一遍；`chain` 维持一条连续叙事链（3–4 步，严格用 ` | ` 分隔，每步 18–38 字），**第 1 步优先以 `[MM-DD]` 标注本轮最新增量事实**，后续步承接前序逻辑与传导验证，不要每次从头重写新闻稿；`watch_points` 用 `1. ...；2. ...` 编号写出关键验证位与失效边界（≤90 字）；`summary`（≤140 字）按“新增事实；较上期变化；传导假设；反证/不确定性”精简组织（置于折叠深读层），对照至少两项可得的同主题数据，标明各自日期，指出成员分化及可能推翻传导的观察；媒体报道注明来源，没有新增证据就直接写“本轮无新增证据”。
+     - `vix_note` / `tnx_note` / `btc_note`（各 ≤22 字）：只写一句核心状态解读（如 `恐慌回吐，但仍处高位区间`），不要重复卡片已显示的现价和一堆 5D/20D 数字。
+   - **主线连续叙事链与反重复纪律（严禁同一信息在 plain / chain / watch_points / summary / reasoning 反复抄写）**：
+     - `title` 严格控制在 **6–11 字**（绝不超过 12 字），确保手机端一行完整展示。
+     - `plain`（≤55 字）：只写该主线的一句核心判断与龙头强弱分化，不复述 `chain` 三步，不重复抄写 `accel/flip` 数字。
+     - `chain`：维持一条连续叙事链（3 步，严格用 ` | ` 分隔，每步 14–28 字），**第 1 步以 `[MM-DD]` 标注本轮最新增量事实**，第 2 步写传导机制，第 3 步写待验证环。
+     - `watch_points`（≤80 字）：用 `1. ...；2. ...` 写出跨标的/量比共振与失效观察点，避免单纯把锚点 `accel/flip` 再抄一遍。
+     - `summary`（≤110 字，置于折叠深读层）：**只写「本期新增实测事实、较上期变化、同主题成员估值/涨跌分化」**，对照至少两项同主题数据并标明日期；**严禁在 `summary` 里再写“假设：…；反证：…”**（传导假设与证伪边界统一只放在 `reasoning` 中，杜绝同卡四重重复！）。媒体报道注明来源，没有新增证据就直接写“本轮无新增事件证据”。
    - **严禁外露系统机制说明 & 遵循自进化账本**：数据来源、相关性怎么算、校准规则等系统机制由前端自动处理，**严禁**写进给读者看的任何文本字段；必须对照 Briefing 第 2b 节《系统自我进化账本》中近期顺风加权战法与逆风降权错题，对近期低胜率形态收紧看多门槛。
    - 每条主线附 reasoning，hypothesis / confirmation / invalidation / uncertainty 各一句（每句 ≤40 字），避免与正文重复啰嗦。来源时间是媒体发布时间，不能当作事件发生时间。
    - 换锚复核只是候选信号。锁定期沿用已接受锚定标的；开放窗口结合当前量价、估值及独立证据复核，若接受换锚，重新写齐该标的的逻辑、确认位与失效位，禁止继承旧锚价位。
@@ -641,7 +647,7 @@ def build_deterministic_draft(
     ):
         regime = "高波避险去杠杆"
         badge = f"{canary.label} · 防御与长债占优"
-        stance = f"防守优先（参考风险预算 {canary.risk_budget_pct}%），严控高 Beta 成长敞口，等待波动率回落与右侧企稳确认"
+        stance = "防守优先，严控高 Beta 追高，等待波动率回落与右侧企稳确认"
     elif canary.status == "risk_on" and (vix_p is not None and vix_p < 16.5) and (spx_r20_opt is not None and spx_r20_opt >= 2.0):
         regime = "低波风险偏好扩张"
         badge = f"{canary.label} · 科技与成长领涨"
@@ -649,7 +655,7 @@ def build_deterministic_draft(
     else:
         regime = "高位震荡 · 结构轮动"
         badge = f"{canary.label} · 攻守双线拉锯"
-        stance = f"均衡控波（参考风险预算 {canary.risk_budget_pct}%），只做量价与催化共振链条，回避触发量价否决标的"
+        stance = "精选右侧共振链条，回避触发量价否决标的"
 
     next_cal = bundle.primary.calendar_events[0] if bundle.primary.calendar_events else None
     next_gate = (
