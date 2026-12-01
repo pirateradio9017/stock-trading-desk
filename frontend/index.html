@@ -1255,10 +1255,22 @@
         };
       }
 
-      function stateAnchorCnDate(now = new Date()) {
+      function stateAnchorDate(tz = "CN", now = new Date()) {
         const raw = String(STORE.state?.serverSyncedAt || "");
-        const m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-        if (m) return { year: Number(m[1]), month: Number(m[2]), day: Number(m[3]) };
+        const m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{2}))?/);
+        if (m) {
+          if (tz === "ET") {
+            const utcMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] || 12) - 8, Number(m[5] || 0));
+            const ny = nyParts(new Date(utcMs));
+            const [y, mo, d] = ny.date.split("-").map(Number);
+            return { year: y, month: mo, day: d };
+          }
+          return { year: Number(m[1]), month: Number(m[2]), day: Number(m[3]) };
+        }
+        if (tz === "ET") {
+          const [y, mo, d] = nyParts(now).date.split("-").map(Number);
+          return { year: y, month: mo, day: d };
+        }
         const c = cnParts(now);
         return { year: c.year, month: c.month, day: c.day };
       }
@@ -1284,9 +1296,11 @@
         if (!src) return [];
         const parts = src.split(/\s*(?:→|->|；|;|\r?\n)\s*/).map(s => s.trim()).filter(Boolean);
         const pad2 = n => String(Number(n)).padStart(2, "0");
-        const normTz = tz => {
+        const normTz = (tz, rest = "") => {
           const u = String(tz || "").toUpperCase();
-          return (u === "ET" || u === "EST" || u === "EDT") ? "ET" : "CN";
+          if (u === "ET" || u === "EST" || u === "EDT") return "ET";
+          if (!u && /^\s*美东/.test(String(rest || ""))) return "ET";
+          return "CN";
         };
         const out = [];
         for (const p of parts) {
@@ -1296,7 +1310,7 @@
           let m;
           if ((m = p.match(/^(?:(20\d{2})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(?:今晨|早间|午后|今晚|晚间|盘前|盘中|盘后)?\s*(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT|北京时间))?)?(?:\s*[（(][^）)]*(?:UTC\+8|ET|次日)[^）)]*[）)])?[\s：:·\-]*(.*)$/i))) {
             const [, yr, mo, dy, hm, tzRaw, rest] = m;
-            const tz = normTz(tzRaw);
+            const tz = normTz(tzRaw, rest);
             const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
             time = `${pad2(mo)}-${pad2(dy)}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
             meta = {
@@ -1311,7 +1325,7 @@
             body = rest;
           } else if ((m = p.match(/^(?:(20\d{2})[-/])?(\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?)?(?:\s*[（(][^）)]*(?:UTC\+8|ET|次日)[^）)]*[）)])?[\s：:·\-]*(.*)$/i))) {
             const [, yr, mo, dy, hm, tzRaw, rest] = m;
-            const tz = normTz(tzRaw);
+            const tz = normTz(tzRaw, rest);
             const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
             time = `${pad2(mo)}-${pad2(dy)}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
             meta = {
@@ -1327,7 +1341,7 @@
           } else if ((m = p.match(/^(今[晚晨日天]|明[晚晨日天]|本?周[一二三四五六日天]|下周[一二三四五六日天]|盘前|盘中|盘后|收盘前)(?:\s*(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?)?[\s：:·\-]*(.*)$/i))) {
             const [, tag, hm, tzRaw, rest] = m;
             if (rest) {
-              const tz = normTz(tzRaw);
+              const tz = normTz(tzRaw, rest);
               const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
               time = `${tag}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
               const dayOffset = tag.startsWith("今") ? 0 : tag.startsWith("明") ? 1 : null;
@@ -1345,7 +1359,7 @@
           } else if ((m = p.match(/^(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?[\s：:·\-]*(.*)$/i))) {
             const [, hm, tzRaw, rest] = m;
             if (rest) {
-              const tz = normTz(tzRaw);
+              const tz = normTz(tzRaw, rest);
               const hmNorm = hm.split(":").map(pad2).join(":");
               time = `${hmNorm}${tz === "ET" ? " ET" : ""}`;
               meta = {
@@ -1393,7 +1407,7 @@
             else if (month === 12 && nowCn.month === 1) year = nowCn.year - 1;
           }
         } else if (meta.kind === "relDay") {
-          const base = stateAnchorCnDate(now);
+          const base = stateAnchorDate(meta.tz || "CN", now);
           const shifted = new Date(Date.UTC(base.year, base.month - 1, base.day + meta.dayOffset));
           year = shifted.getUTCFullYear();
           month = shifted.getUTCMonth() + 1;
