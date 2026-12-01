@@ -405,13 +405,26 @@
     .pillar-seg > i { display: block; height: 100%; background: var(--sage); border-radius: 3px; }
     .pillar-txt { font-family: var(--mono); font-size: 10px; color: var(--muted); white-space: nowrap; }
 
-    .setup-nums {
-      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
-      background: var(--sub); border: 1px solid var(--border); border-radius: 11px;
-      padding: 7px 6px; text-align: center;
+    .setup-head-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+    .setup-inline-px { font-family: var(--mono); font-size: 13.5px; font-weight: 700; color: var(--ink); }
+    .setup-meta-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+      font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 2px 0;
     }
-    .setup-nums span { display: block; font-size: 10px; color: var(--muted); white-space: nowrap; }
-    .setup-nums strong { display: block; font-family: var(--mono); font-size: 12.8px; color: var(--ink); margin-top: 2px; }
+    .m-inc-line {
+      margin-top: 8px; padding: 7px 10px; border-radius: 9px; background: var(--sub);
+      display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.54; color: #242A27;
+    }
+    .archive-card { background: #FAF9F5; border: 1px solid rgba(30,35,32,.07); }
+    .archive-fold + .archive-fold { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(30,35,32,.07); }
+    .archive-fold > summary {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      list-style: none; font-size: 13px; font-weight: 700; color: var(--ink); padding: 2px 0;
+    }
+    .archive-fold > summary::-webkit-details-marker { display: none; }
+    .archive-fold > summary::before { content: "▸ "; color: var(--muted); margin-right: 4px; }
+    .archive-fold[open] > summary::before { content: "▾ "; color: var(--sage); }
+    .archive-sub { font-size: 11.5px; font-weight: 500; color: var(--muted); margin-left: auto; }
     .ladder-labels { display: flex; justify-content: space-between; font-size: 10.5px; font-family: var(--mono); color: var(--muted); margin-bottom: 4px; gap: 4px; }
     .ladder-track {
       position: relative; height: 6px; border-radius: 999px;
@@ -679,7 +692,7 @@
       <button type="button" class="tab-btn active" data-tab="chains" aria-pressed="true">主线与传导</button>
       <button type="button" class="tab-btn" data-tab="candidates" aria-pressed="false">替补与轮动</button>
       <button type="button" class="tab-btn" data-tab="linkage" aria-pressed="false">跨资产联动</button>
-      <button type="button" class="tab-btn" data-tab="macro" aria-pressed="false">宏观与进化</button>
+      <button type="button" class="tab-btn" data-tab="macro" aria-pressed="false">宏观与日程</button>
       <button type="button" class="tab-btn" data-tab="news" aria-pressed="false">中文快讯</button>
     </nav>
 
@@ -690,27 +703,24 @@
           <div class="empty-box">正在加载全市场主线研判...</div>
         </div>
 
-        <div class="card" style="padding:14px 18px;">
-          <div class="sec-head" style="margin-bottom:8px;">
-            <h2 class="sec-title" style="font-size:13.5px;">核心标的</h2>
-            <span id="quoteRibbonTime" class="muted" style="font-size:11.5px;">等待行情</span>
+        <div class="card" style="padding:12px 16px;">
+          <div class="sec-head" style="margin-bottom:6px;">
+            <h2 class="sec-title" style="font-size:13px;">核心标的</h2>
+            <span id="quoteRibbonTime" class="muted" style="font-size:11px;">等待行情</span>
           </div>
           <div id="quoteRibbon" class="ticker-strip" role="region" aria-label="核心标的"></div>
         </div>
 
         <div class="card">
           <div class="sec-head">
-            <div>
-              <h2 class="sec-title">每日主线动能与传导链（M1–M5）</h2>
-              <p class="sec-sub">点击主线可联动筛选下方真金白银排名清单</p>
-            </div>
+            <h2 class="sec-title">主线传导（M1–M5）</h2>
             <button type="button" class="pill tone-slate" id="clearMainlinePill" style="border:0;cursor:pointer;">全部 5 条主线</button>
           </div>
-          <div class="chart-box">
+          <div class="chart-box" style="padding:10px 12px;">
             <div id="mainlineMomentum" class="mom-list"></div>
           </div>
-          <details class="quiet" id="mainlineTrend" style="margin-top:10px;">
-            <summary>查看近 11 期归一化走势（期初 = 100）</summary>
+          <details class="quiet" id="mainlineTrend" style="margin-top:8px;">
+            <summary>查看近 11 期走势（期初 = 100）</summary>
             <div class="chart-box" style="margin-top:8px;">
               <div id="mlOverviewSvg"></div>
               <div id="mainlineTrendLegend" class="legend-row"></div>
@@ -719,12 +729,10 @@
           <div id="mainlinesContainer" class="ml-stack"></div>
         </div>
 
-        <section class="card card-accent" id="setupRadar" aria-labelledby="setupHeading">
+        <section class="card" id="setupRadar" aria-labelledby="setupHeading">
           <div class="sec-head">
             <div>
-              <h2 class="sec-title" id="setupHeading" tabindex="-1">
-                <span class="pill" style="background:var(--sage);color:#fff;">系统排名</span>真金白银信任度 × 全景战术雷达
-              </h2>
+              <h2 class="sec-title" id="setupHeading" tabindex="-1">真金白银信任度清单</h2>
               <p class="sec-sub" id="setupCoverage" role="status">正在读取多维信任度与击球信号</p>
             </div>
             <div class="f-row" id="setupCategories" aria-label="按战术类型筛选">
@@ -738,12 +746,12 @@
               <button type="button" class="f-btn" data-setup-category="avoid">风险警示</button>
             </div>
           </div>
-          <div id="setupPlot" class="chart-box" style="margin-bottom:14px;"></div>
+          <div id="setupPlot" class="chart-box" style="margin-bottom:12px;"></div>
           <div id="setupCards" class="grid-cards"></div>
         </section>
       </section>
 
-      <!-- ==================== TAB 2: 替补与轮动 ==================== -->
+      <!-- ==================== TAB 2: 替补与轮动（底部折叠复盘与进化） ==================== -->
       <section id="panel-candidates" class="tab-panel">
         <div class="card">
           <div class="sec-head">
@@ -773,6 +781,29 @@
                 <h3>5日（深色）vs 20日（浅色）</h3>
                 <div id="candBarSvg"></div>
               </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="card archive-card">
+          <details class="quiet archive-fold" id="evolutionSection">
+            <summary>
+              <span>复盘核验与战法自适应进化</span>
+              <span class="archive-sub" id="evoSubtitle">实盘账本与因果回溯校准</span>
+            </summary>
+            <div id="evolutionContainer" style="margin-top:10px;"></div>
+          </details>
+
+          <details class="quiet archive-fold" id="historySection">
+            <summary>
+              <span>主线复盘与轮动演进记录</span>
+              <span class="archive-sub" id="histSummaryCount">历史复盘归档</span>
+            </summary>
+            <div style="margin-top:10px;">
+              <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+                <button type="button" class="btn" id="toggleHistory" style="padding:3px 10px;font-size:11px;">展开全部正文</button>
+              </div>
+              <div id="historyLog"></div>
             </div>
           </details>
         </div>
@@ -809,28 +840,8 @@
         </div>
       </section>
 
-      <!-- ==================== TAB 4: 宏观与复盘进化 ==================== -->
+      <!-- ==================== TAB 4: 宏观与日程 ==================== -->
       <section id="panel-macro" class="tab-panel">
-        <div class="card card-accent" id="evolutionSection">
-          <div class="sec-head">
-            <div>
-              <h2 class="sec-title">
-                <span class="pill" style="background:var(--sage);color:#fff;">越跑越聪明</span>复盘核验与战法自适应进化
-              </h2>
-              <p class="sec-sub" id="evoSubtitle">实盘预测账本与近 20 日严格因果回溯闭环校准</p>
-            </div>
-          </div>
-          <div id="evolutionContainer"></div>
-        </div>
-
-        <div class="card">
-          <div class="sec-head">
-            <h2 class="sec-title">主线复盘（连续章节时间轴）</h2>
-            <button type="button" class="btn" id="toggleHistory">展开全部正文</button>
-          </div>
-          <div id="historyLog"></div>
-        </div>
-
         <div class="card">
           <div class="sec-head">
             <div>
@@ -1244,9 +1255,9 @@
         txt.textContent = `行情实取 · ${quotesEt}${quotesCn ? "（" + quotesCn + "）" : ""}`;
       }
 
-      /* Render Operating Playbook inside Hero */
-      function renderOperatingPlaybook(pb) {
-        if (!pb || typeof pb !== "object") return "";
+      /* Render Unified Operating Playbook + Canary inside Hero */
+      function renderOperatingPlaybook(pb, canary, canaryDrawerHtml) {
+        if (!pb || typeof pb !== "object") return canaryDrawerHtml || "";
         const cardTone = pb.tone === "terra" ? "defensive" : pb.tone === "ochre" ? "warn" : "";
         const sop = Array.isArray(pb.session_sop) ? pb.session_sop : [];
         const activeStep = sop.find(s => s.active) || sop[0];
@@ -1254,11 +1265,20 @@
         const vetoSyms = Array.isArray(pb.vetoed_symbols) ? pb.vetoed_symbols : [];
 
         const actHtml = actSyms.length
-          ? `<span class="q-chip ok">达标可试错：${esc(actSyms.join(" / "))}</span>`
-          : `<span class="q-chip mid">当前 0 只达标 · 建议观望等待</span>`;
+          ? `<span class="q-chip ok">达标：${esc(actSyms.join(" / "))}</span>`
+          : `<span class="q-chip mid">0 只达标 · 观望等待</span>`;
         const vetoHtml = vetoSyms.length
-          ? `<span class="q-chip warn">风控回避：${esc(vetoSyms.slice(0, 4).join(" / "))}</span>`
+          ? `<span class="q-chip warn">回避：${esc(vetoSyms.slice(0, 3).join(" / "))}</span>`
           : "";
+
+        let canaryInline = "";
+        if (canary && typeof canary.lights_on === "number") {
+          const dotCls = canary.lights_on === 3 ? "on" : canary.lights_on === 2 ? "warn" : "off";
+          const dots = [0, 1, 2].map(i => `<span class="canary-dot ${i < canary.lights_on ? dotCls : ""}"></span>`).join("");
+          canaryInline = `<span class="canary-dots" title="${esc(canary.label || "")}">${dots}</span>`;
+        }
+
+        const stepShortTitle = activeStep ? String(activeStep.title || "").replace(/^\d+\.\s*/, "").replace(/[（(][^）)]*[）)]/g, "").trim() : "";
 
         return `
           <div class="playbook-card ${cardTone}">
@@ -1266,17 +1286,21 @@
               <div class="pb-left">
                 <span class="pb-kicker">当日实盘操作手则</span>
                 <span class="pill ${toneCls(pb.tone)}">${esc(pb.stance_title)}</span>
-                <span class="q-chip">单笔风险 ≤${Number(pb.single_trade_risk_pct || 0.25).toFixed(2)}%</span>
+                <span class="q-chip">单笔 ≤${Number(pb.single_trade_risk_pct || 0.25).toFixed(2)}%</span>
                 ${actHtml}
                 ${vetoHtml}
               </div>
-              <button type="button" class="expand-btn" data-jump-evo style="padding:0;">查看复盘进化 ›</button>
+              <div style="display:inline-flex;align-items:center;gap:8px;">
+                ${canaryInline}
+                <button type="button" class="expand-btn" data-jump-evo style="padding:0;">复盘校准 ›</button>
+              </div>
             </div>
-            <div class="pb-summary">${fmtHtml(pb.conviction_gate_rule || "")}</div>
-            ${activeStep ? `<div class="pb-active-step"><strong>当前时段动作 · ${esc(activeStep.title)}：</strong>${fmtHtml(activeStep.rule)}</div>` : ""}
+            ${activeStep ? `<div class="pb-summary"><strong>当前动作（${esc(stepShortTitle)}）：</strong>${fmtHtml(activeStep.rule)}</div>` : `<div class="pb-summary">${fmtHtml(pb.conviction_gate_rule || "")}</div>`}
             <details class="quiet" data-drawer="playbook">
-              <summary>展开完整四时段 SOP、同源控仓与三条禁手红线</summary>
-              <div style="margin-top:6px;">
+              <summary>展开四时段 SOP、准入红线与金丝雀三灯明细</summary>
+              <div style="margin-top:6px;display:grid;gap:8px;">
+                ${canaryDrawerHtml || ""}
+                <p style="margin:0;font-size:11.5px;color:var(--ink);">${fmtHtml(pb.conviction_gate_rule || "")}</p>
                 <div class="sop-grid">
                   ${sop.map(st => `
                     <div class="sop-item${st.active ? " is-now" : ""}">
@@ -1285,8 +1309,8 @@
                     </div>
                   `).join("")}
                 </div>
-                ${pb.cluster_cap_note ? `<p style="margin:8px 0 0;font-size:11.5px;color:var(--slate);font-weight:600;">${fmtHtml(pb.cluster_cap_note)}</p>` : ""}
-                ${pb.profit_taking_rule ? `<p style="margin:5px 0 0;font-size:11.5px;color:var(--sage);font-weight:600;">${fmtHtml(pb.profit_taking_rule)}</p>` : ""}
+                ${pb.cluster_cap_note ? `<p style="margin:0;font-size:11.5px;color:var(--slate);font-weight:600;">${fmtHtml(pb.cluster_cap_note)}</p>` : ""}
+                ${pb.profit_taking_rule ? `<p style="margin:0;font-size:11.5px;color:var(--sage);font-weight:600;">${fmtHtml(pb.profit_taking_rule)}</p>` : ""}
                 ${Array.isArray(pb.hard_donts) && pb.hard_donts.length ? `<ul class="dont-list">${pb.hard_donts.map(d => `<li>${fmtHtml(d)}</li>`).join("")}</ul>` : ""}
               </div>
             </details>
@@ -1315,14 +1339,14 @@
         const auditOpen = el.querySelector('[data-drawer="audit"]')?.open;
         const briefOpen = el.querySelector('[data-drawer="brief"]')?.open;
         const pbOpen = el.querySelector('[data-drawer="playbook"]')?.open;
-        const fullHeadOpen = el.querySelector('[data-drawer="headline"]')?.open;
 
         const judge = shortJudgment(meta);
         const fullHeadline = humanizeCopy(meta.headline || "").trim();
-        const showFullHead = Boolean(fullHeadline && fullHeadline !== judge);
+        const headDiff = Boolean(fullHeadline && fullHeadline !== judge);
 
         const briefBlocks = String(meta.market_brief || "").trim().split(/\n{2,}/).map(s => s.trim()).filter(Boolean);
-        const briefHtml = briefBlocks.map(b => `<p>${fmtHtml(b)}</p>`).join("");
+        const briefHtml = (headDiff ? `<p><strong>完整导语：</strong>${esc(fullHeadline)}</p>` : "")
+          + briefBlocks.map(b => `<p>${fmtHtml(b)}</p>`).join("");
 
         const gateItems = splitNextGate(meta.next_gate || "");
         const gateHtml = gateItems.length
@@ -1332,11 +1356,9 @@
         const canary = STORE.state.macro_canary;
         const alerts = Array.isArray(STORE.state.quant_alerts) ? STORE.state.quant_alerts : [];
         const redTeam = STORE.state.red_team_review;
-        let canaryHtml = "";
+        let canaryDrawerHtml = "";
         if (canary && typeof canary.lights_on === "number") {
-          const dotCls = canary.lights_on === 3 ? "on" : canary.lights_on === 2 ? "warn" : "off";
-          const dots = [0, 1, 2].map(i => `<span class="canary-dot ${i < canary.lights_on ? dotCls : ""}"></span>`).join("");
-          const metaChips = [`<span class="q-chip ${canary.tone === "sage" ? "ok" : canary.tone === "terra" ? "warn" : "mid"}">风险预算 ${esc(canary.risk_budget_pct)}%</span>`];
+          const metaChips = [`<span class="q-chip ${canary.tone === "sage" ? "ok" : canary.tone === "terra" ? "warn" : "mid"}">${esc(canary.label)} · 风险预算 ${esc(canary.risk_budget_pct)}%</span>`];
           if (numOrNull(canary.vix_term_ratio) !== null) {
             const inv = canary.vix_term_ratio >= 1.0;
             metaChips.push(`<span class="q-chip ${inv ? "warn" : ""}">VIX/VIX3M ${canary.vix_term_ratio.toFixed(2)}${inv ? " 倒挂" : ""}</span>`);
@@ -1377,24 +1399,13 @@
               `;
             }).join("")}</div>
           ` : "";
-          canaryHtml = `
-            <div class="canary-bar">
-              <div class="canary-top">
-                <div class="canary-head">
-                  <span class="canary-dots" aria-label="宏观金丝雀灯 ${canary.lights_on}/3">${dots}</span>
-                  <span class="pill ${toneCls(canary.tone)}">${esc(canary.label)}</span>
-                </div>
-                <div class="canary-meta">${metaChips.join("")}</div>
-              </div>
-              ${lightsHtml}
-            </div>
-          `;
+          canaryDrawerHtml = `<div class="canary-meta" style="margin-bottom:4px;">${metaChips.join("")}</div>${lightsHtml}`;
         }
 
         const warnAlertCnt = alerts.filter(a => a.severity === "high" || a.severity === "warn").length;
         const auditBadges = [];
         if (warnAlertCnt) auditBadges.push(`<span class="q-chip warn" style="margin-left:6px;">风控提醒 ${warnAlertCnt}</span>`);
-        if (redTeam) auditBadges.push(`<span class="q-chip ${redTeam.verdict === "PASS" ? "ok" : redTeam.verdict === "CHALLENGE" ? "warn" : "mid"}" style="margin-left:6px;">红队冷审 ${esc(redTeam.verdict)}</span>`);
+        if (redTeam) auditBadges.push(`<span class="q-chip ${redTeam.verdict === "PASS" ? "ok" : redTeam.verdict === "CHALLENGE" ? "warn" : "mid"}" style="margin-left:6px;">红队 ${esc(redTeam.verdict)}</span>`);
 
         const alertsHtml = alerts.length ? `
           <div>
@@ -1413,7 +1424,7 @@
             ${Array.isArray(redTeam.challenges) && redTeam.challenges.length ? `<ul>${redTeam.challenges.map(c => `<li>${fmtHtml(c)}</li>`).join("")}</ul>` : ""}
           </div>` : "";
 
-        const pbHtml = renderOperatingPlaybook(STORE.state.playbook);
+        const pbHtml = renderOperatingPlaybook(STORE.state.playbook, canary, canaryDrawerHtml);
 
         el.innerHTML = `
           <div class="hero-top">
@@ -1423,18 +1434,13 @@
           <div class="judgment-kicker">今日主线判断</div>
           <h2 class="judgment">${esc(judge)}</h2>
           ${meta.stance ? `<p class="stance-line">${fmtHtml(meta.stance)}</p>` : ""}
-          ${showFullHead ? `<details class="quiet" data-drawer="headline"${fullHeadOpen ? " open" : ""} style="margin-bottom:8px;">
-            <summary>完整导语</summary>
-            <div class="headline-full">${esc(fullHeadline)}</div>
-          </details>` : ""}
           <div class="warm-box">
             <strong>一句话读盘</strong>
             <div class="clamp-3" data-clamp="clamp-3" style="margin-top:3px;">${fmtHtml(meta.plain_guide || "")}</div>
             <button type="button" class="expand-btn" data-expand hidden>展开</button>
           </div>
-          ${canaryHtml}
           ${pbHtml}
-          <div class="grid-3" style="margin-top:12px;">
+          <div class="grid-3" style="margin-top:11px;">
             <div class="kpi-box" data-kpi="^VIX">
               <div class="kpi-row">
                 <span class="kpi-lbl">VIX 恐慌指数</span>
@@ -1473,19 +1479,18 @@
               ${gateHtml}
             </div>
           </div>
-          ${STORE.state.rotation_note && STORE.state.candidates?.length ? `<button type="button" class="rotation-jump" id="rotationJump"><span id="rotationLead">多日动量领跑 · ${esc(STORE.state.candidates[0].name)}</span><span>轮动对比 ›</span></button>` : ""}
           <div class="drawer-row">
+            ${briefHtml ? `<details class="quiet" data-drawer="brief"${briefOpen ? " open" : ""}>
+              <summary>展开完整导语与跨市场快报</summary>
+              <div class="drawer-body">${briefHtml}</div>
+            </details>` : ""}
             ${meta.self_review || alerts.length || redTeam ? `<details class="quiet" data-drawer="audit"${auditOpen ? " open" : ""}>
-              <summary>六维自审与量化风控守护${auditBadges.join("")}</summary>
+              <summary>展开六维自审与风控告警${auditBadges.join("")}</summary>
               <div class="drawer-body">
                 ${meta.self_review ? `<p><strong>六维自审：</strong>${fmtHtml(meta.self_review)}</p>` : ""}
                 ${alertsHtml}
                 ${redTeamHtml}
               </div>
-            </details>` : ""}
-            ${briefHtml ? `<details class="quiet" data-drawer="brief"${briefOpen ? " open" : ""}>
-              <summary>展开跨市场增量快报</summary>
-              <div class="drawer-body">${briefHtml}</div>
             </details>` : ""}
           </div>
         `;
@@ -1665,22 +1670,17 @@
 
         el.innerHTML = rows.map(m => {
           const steps = String(m.chain || "").split(/\s*(?:\||->|→)\s*/).map(s => s.trim()).filter(Boolean);
-          const timelineHtml = steps.map((st, idx) => {
-            const dateMatch = st.match(/^\[([^\]]+)\]\s*(.*)$/);
-            const tagTxt = dateMatch ? dateMatch[1] : `0${idx + 1}`;
-            const bodyRaw = dateMatch ? dateMatch[2] : st;
-            const clampCls = idx === 0 ? "clamp-4" : "clamp-3";
-            return `
-              <div class="chain-node${idx === 0 ? " is-first" : ""}">
-                <span class="chain-step-tag">${esc(tagTxt)}</span>
-                <div class="chain-body">
-                  ${idx === 0 ? '<div class="chain-latest">最新增量</div>' : ""}
-                  <div class="chain-text ${clampCls}" data-clamp="${clampCls}">${fmtHtml(bodyRaw)}</div>
-                  <button type="button" class="expand-btn" data-expand hidden>展开</button>
-                </div>
-              </div>
-            `;
-          }).join("");
+          const firstRaw = steps[0] || "";
+          const firstMatch = firstRaw.match(/^\[([^\]]+)\]\s*(.*)$/);
+          const latestTag = firstMatch ? firstMatch[1] : "增量";
+          const latestBody = firstMatch ? firstMatch[2] : firstRaw;
+
+          const fullTimelineHtml = steps.length > 1 ? `<div class="chain-timeline" style="margin:4px 0 8px;">${steps.map((st, idx) => {
+            const dm = st.match(/^\[([^\]]+)\]\s*(.*)$/);
+            const tTxt = dm ? dm[1] : `0${idx + 1}`;
+            const bRaw = dm ? dm[2] : st;
+            return `<div class="chain-node${idx === 0 ? " is-first" : ""}"><span class="chain-step-tag">${esc(tTxt)}</span><div class="chain-body"><div class="chain-text">${fmtHtml(bRaw)}</div></div></div>`;
+          }).join("")}</div>` : "";
 
           const pairs = parseStocks(m.stocks);
           const tagsHtml = pairs.map(({ sym, name }) => {
@@ -1701,10 +1701,14 @@
           const src = safeUrl(m.source_url);
           const r = m.reasoning;
           const verdict = humanizeCopy(m.plain || "");
+          const vetoBadge = m.technicals?.ice_veto
+            ? `<span class="q-chip warn" title="${esc((m.technicals.ice_veto_reasons || []).join("；"))}">量价否决</span>`
+            : "";
 
-          /* L3 Deep Evidence & Reasoning Drawer (never floods L1/L2 scan!) */
+          /* L3 Deep Evidence & Reasoning Drawer */
           const compStr = memberComparison(m, qm);
           const l3Blocks = [];
+          if (fullTimelineHtml) l3Blocks.push(`<div><strong>完整传导路径：</strong>${fullTimelineHtml}</div>`);
           if (compStr) l3Blocks.push(`<p><strong>同主线强弱：</strong><span data-member-comparison="${esc(m.id)}">${esc(compStr)}</span></p>`);
           if (m.summary) l3Blocks.push(`<p><strong>量价与变化拆解：</strong>${fmtHtml(m.summary)}</p>`);
           if (r) {
@@ -1723,14 +1727,15 @@
             }
           }
           const fullChips = renderQuantChips(m.technicals, 99);
-          if (fullChips) l3Blocks.push(`<div><strong>完整技术诊断：</strong>${fullChips}</div>`);
+          if (fullChips) l3Blocks.push(`<div><strong>技术诊断细项：</strong>${fullChips}</div>`);
 
           return `
             <article class="m-card${STORE.mainlineFilter === m.id ? " selected" : ""}" data-mainline-id="${esc(m.id)}">
               <div class="m-head">
-                <div>
+                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
                   <button type="button" class="m-title" data-mainline-filter="${esc(m.id)}">${esc(m.id)} · ${fmtHtml(m.title)}</button>
-                  <div class="m-meta">共识强度 ${esc(m.score)} 分 · 起线 ${esc(m.first_seen)}</div>
+                  <span class="mono muted" style="font-size:11.5px;">${esc(m.score)}分</span>
+                  ${vetoBadge}
                 </div>
                 <span class="pill ${toneCls(m.action_tone)}">${fmtHtml(m.action)}</span>
               </div>
@@ -1739,18 +1744,16 @@
                 <div class="stock-tags">${tagsHtml}</div>
                 <div class="m-anchor" data-anchor="${esc(anchor)}">
                   <span>锚点 <strong>${esc(anchorLabel)}</strong> <span class="anchor-px">${esc(curPx)}</span></span>
-                  <span>确认 ${esc(fmtLvl(m.accel))} · 证伪 ${esc(fmtLvl(m.flip))}</span>
+                  <span>确认 ${esc(fmtLvl(m.accel))} / 证伪 ${esc(fmtLvl(m.flip))}</span>
                 </div>
               </div>
-              ${renderQuantChips(m.technicals, 4)}
-              <div class="chain-kicker">传导链</div>
-              <div class="chain-timeline">${timelineHtml}</div>
+              ${latestBody ? `<div class="m-inc-line"><span class="chain-step-tag">${esc(latestTag)}</span><div class="clamp-2" data-clamp="clamp-2" style="flex:1;min-width:0;">${fmtHtml(latestBody)}</div></div>` : ""}
               <div class="m-watch">
-                <div><strong>盯盘节点：</strong>${esc(cleanWatchPoints(m.watch_points))}</div>
+                <div><strong>盯盘：</strong>${esc(cleanWatchPoints(m.watch_points))}</div>
                 ${src ? `<a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">一手源 ↗</a>` : ""}
               </div>
-              ${l3Blocks.length ? `<details class="quiet" style="margin-top:8px;">
-                <summary>展开证据链、同日分化与逻辑拆解</summary>
+              ${l3Blocks.length ? `<details class="quiet" style="margin-top:7px;">
+                <summary>展开传导全链、证据与技术细项</summary>
                 <div class="drawer-body">${l3Blocks.join("")}</div>
               </details>` : ""}
             </article>
@@ -2050,20 +2053,10 @@
             </g>`;
           }).join("");
 
-          const key = pts.map(p => `
-            <button type="button" data-setup-focus="${p.idx}">
-              <span class="plot-key-head">
-                <span class="plot-key-dot" style="background:${p.color};">#${p.rank}</span>
-                <span class="plot-key-sym">${esc(p.sym)}</span>
-                <span class="plot-key-cn">${esc(p.name)}</span>
-              </span>
-              <span class="plot-key-meta">${mode === "conviction" ? `信任 ${p.score}分(${p.tier}) · -${p.x.toFixed(0)}%` : `PE ${p.y.toFixed(1)}x · -${p.x.toFixed(0)}%`}</span>
-            </button>`).join("");
-
           plotEl.innerHTML = toolbarHtml + `<svg viewBox="0 0 ${W} ${H}" style="font:12px var(--sans);fill:var(--ink)" role="img" aria-label="观察标的散点图">
             ${yAxisTitle}${zones}${grid}${dots}
-            <text x="${(L + W - R) / 2}" y="${H - 4}" text-anchor="middle" font-size="11" font-weight="600" fill="#666F69">距 52 周高点回撤深度 (%) → 越右回撤越深</text>
-          </svg><div class="plot-key">${key}</div>`;
+            <text x="${(L + W - R) / 2}" y="${H - 4}" text-anchor="middle" font-size="11" font-weight="600" fill="#666F69">距 52 周高点回撤深度 (%) → 点击圆点直达卡片</text>
+          </svg>`;
         } else {
           plotEl.innerHTML = toolbarHtml + '<div class="empty-box">当前筛选条件下暂无匹配散点标的。</div>';
         }
@@ -2087,11 +2080,6 @@
           const fb = fallbackConviction(row);
           const rankNum = row.rank || (idx + 1);
 
-          const valParts = [`<span class="pill tone-${tone}" style="padding:1px 7px;font-size:10px;">${esc(row.category_label || "观察")}</span>`];
-          if (pe !== null) valParts.push(`PE ${pe.toFixed(1)}x`);
-          if (disc !== null && Math.abs(disc) >= 3) valParts.push(disc > 0 ? `折价${disc.toFixed(0)}%` : `溢价${Math.abs(disc).toFixed(0)}%`);
-          if (v.quality_grade) valParts.push(`SEC ${v.quality_grade}级`);
-
           let pillarHtml = "";
           if (row.pillars) {
             const p = row.pillars;
@@ -2108,11 +2096,11 @@
               ? `<span style="color:${p.evolution_adj > 0 ? "var(--sage)" : "var(--terra)"};font-weight:700;">进化${p.evolution_adj > 0 ? "+" : ""}${p.evolution_adj}</span>`
               : "";
             pillarHtml = `
-              <div class="pillar-bar" title="${esc(tip)}">
+              <div class="pillar-bar" title="${esc(tip)}" style="margin-bottom:6px;">
                 <div class="pillar-segs">
                   ${segs.map(([, val, mx]) => `<span class="pillar-seg"><i style="width:${Math.round(val / mx * 100)}%;"></i></span>`).join("")}
                 </div>
-                <span class="pillar-txt">趋势${p.trend_alpha}·量价${p.volume_pattern}·盈亏${p.rr_structure} ${evoChip}</span>
+                <span class="pillar-txt">${esc(tip)} ${evoChip}</span>
               </div>
             `;
           }
@@ -2126,40 +2114,55 @@
           const planText = row.action_plan || row.risk_guide?.note || "";
           const rankCls = fb.tier === "D" ? "veto" : rankNum <= 3 && (fb.tier === "A" || fb.tier === "B") ? "top3" : "";
 
+          const metaBits = [];
+          if (dispRr !== null) metaBits.push(`<strong style="color:${dispRr >= 1.2 ? "var(--sage)" : "var(--ink)"};">${netRr !== null ? "净R/R" : "区间"} ${dispRr.toFixed(2)}:1</strong>`);
+          if (dd !== null) metaBits.push(`-${Math.abs(dd).toFixed(0)}%`);
+          if (pe !== null) metaBits.push(`PE ${pe.toFixed(1)}x`);
+
+          const t = row.technicals || {};
+          let topSig = "";
+          if (t.ice_veto) topSig = '<span class="q-chip warn">量价否决</span>';
+          else if (t.pocket_pivot) topSig = '<span class="q-chip ok">口袋支点</span>';
+          else if (t.vcp_squeeze) topSig = '<span class="q-chip ok">VCP挤压</span>';
+          else if (t.liquidity_sweep_bull) topSig = '<span class="q-chip ok">Spring扫损</span>';
+          else if (typeof t.above_bbi === "boolean") topSig = `<span class="q-chip ${t.above_bbi ? "ok" : "warn"}">BBI${t.above_bbi ? "上" : "下"}</span>`;
+
+          const fullChips = renderQuantChips(row.technicals, 99);
+
           return `
             <article class="setup-card tier-${fb.tier.toLowerCase()}" tabindex="-1" data-setup-idx="${idx}" data-setup-sym="${esc(row.symbol)}" data-inv="${inv !== null ? inv : ""}" data-tgt="${tgt !== null ? tgt : ""}">
               <div class="setup-top">
-                <div>
-                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                    <span class="rank-badge ${rankCls}">#${rankNum}</span>
-                    <span class="setup-sym">${esc(row.symbol)}</span>
-                    <span class="muted" style="font-size:12px;">${esc(row.name || "")}</span>
-                    <span class="mini-tag">${esc(row.mainline)}</span>
-                  </div>
-                  <div class="setup-val-line" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:4px;">${valParts.join(" · ")}</div>
+                <div style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;">
+                  <span class="rank-badge ${rankCls}">#${rankNum}</span>
+                  <span class="setup-sym">${esc(row.symbol)}</span>
+                  <span class="muted" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(row.name || "")}</span>
+                  <span class="pill tone-${tone}" style="padding:1px 6px;font-size:10px;flex-shrink:0;">${esc(row.category_label || "观察")}</span>
                 </div>
-                <span class="conv-pill conv-${fb.tier}" title="${esc(row.conviction_label || "")}">${fb.tier}级 · ${fb.score}分</span>
-              </div>
-              ${pillarHtml}
-              <div class="setup-nums">
-                <div><span>现价</span><strong class="setup-cur-px">${esc(pxDisp)}</strong></div>
-                <div><span>52周回撤</span><strong style="color:var(--terra);">${dd !== null ? "-" + Math.abs(dd).toFixed(1) + "%" : "--"}</strong></div>
-                <div><span>${netRr !== null ? "净盈亏比" : "区间比"}</span><strong style="color:${dispRr !== null && dispRr >= 1.2 ? "var(--sage)" : "var(--ink)"};">${dispRr !== null ? dispRr.toFixed(2) + ":1" : "--"}</strong></div>
+                <div class="setup-head-right">
+                  <span class="setup-inline-px setup-cur-px">${esc(pxDisp)}</span>
+                  <span class="conv-pill conv-${fb.tier}" title="${esc(row.conviction_label || "")}">${fb.tier} · ${fb.score}</span>
+                </div>
               </div>
               ${hasBracket ? `<div>
                 <div class="ladder-labels">
                   <span style="color:var(--terra);">止损 ${esc(fmtPrice(row.symbol, inv))}</span>
-                  <span class="setup-ladder-px" style="color:var(--ink);font-weight:700;">${esc(pxDisp)}</span>
                   <span style="color:var(--sage);">目标 ${esc(fmtPrice(row.symbol, tgt))}</span>
                 </div>
                 <div class="ladder-track"><div class="ladder-pin" style="left:${pinPct.toFixed(1)}%;"></div></div>
               </div>` : ""}
-              ${renderQuantChips(row.technicals, 4)}
-              ${planText ? `<div class="action-plan-box ${planCls}">${fmtHtml(planText)}</div>` : ""}
-              <div class="setup-foot">
-                <div class="clamp-2" data-clamp="clamp-2">${fmtHtml(row.summary || "")}</div>
-                <button type="button" class="expand-btn" data-expand hidden>展开</button>
+              <div class="setup-meta-row">
+                <span>${metaBits.join(" · ") || "观察等待"}</span>
+                ${topSig}
               </div>
+              ${planText ? `<div class="action-plan-box ${planCls}"><div class="clamp-2" data-clamp="clamp-2">${fmtHtml(planText)}</div></div>` : ""}
+              <details class="quiet" style="padding-top:4px;border-top:1px solid rgba(30,35,32,.06);">
+                <summary>五维评分与基本面细项</summary>
+                <div style="margin-top:6px;display:grid;gap:5px;font-size:11.5px;color:var(--muted);line-height:1.5;">
+                  ${pillarHtml}
+                  ${row.summary ? `<div>${fmtHtml(row.summary)}</div>` : ""}
+                  ${fullChips}
+                </div>
+              </details>
             </article>
           `;
         }).join("") : '<div class="empty-box" style="grid-column:1/-1;">当前筛选下暂无观察标的，请点击「全部」查看完整排名。</div>';
@@ -2602,8 +2605,10 @@
       function renderMacro() {
         renderEvolutionScorecard();
 
-        /* Continuous Chapter History Timeline (collapsed by default per 11-30 streamlining) */
+        /* Continuous Chapter History Timeline (sunk & folded at bottom of Tab 2) */
         const hist = STORE.state?.history || [];
+        const histCntEl = document.getElementById("histSummaryCount");
+        if (histCntEl) histCntEl.textContent = hist.length ? `近 ${hist.length} 条演进记录` : "暂无记录";
         const toggleBtn = document.getElementById("toggleHistory");
         toggleBtn.hidden = !hist.length;
         toggleBtn.textContent = STORE.historyExpanded ? "收起正文" : "展开全部正文";
@@ -2910,8 +2915,12 @@
         }
 
         if (ev.target.closest("[data-jump-evo]")) {
-          switchTab("macro");
-          document.getElementById("evolutionSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          switchTab("candidates");
+          const evoDet = document.getElementById("evolutionSection");
+          if (evoDet) {
+            evoDet.open = true;
+            evoDet.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
           return;
         }
         if (ev.target.closest("#rotationJump")) { switchTab("candidates"); return; }
