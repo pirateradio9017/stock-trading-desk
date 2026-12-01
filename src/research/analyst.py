@@ -10,7 +10,7 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any, Literal
 
@@ -303,9 +303,15 @@ def build_research_context(
     else:
         cross_tz_note = "美股处于盘后结算时段，美股现货与期货可与亚欧收盘共同验证传导。"
 
+    et_dt = now_utc.astimezone(TZ_ET)
+    et_offset_hours = int((et_dt.utcoffset() or timedelta(hours=-5)).total_seconds() // 3600)
+    us_open_cn = "21:30" if et_offset_hours == -4 else "22:30"
+    us_close_cn = "04:00" if et_offset_hours == -4 else "05:00"
+    dst_label = "夏令时 EDT" if et_offset_hours == -4 else "冬令时 EST"
+
     lines: list[str] = [
         "=== 1. 时段与治理状态 ===",
-        f"美东时间: {et_str} | 北京时间: {cn_str}",
+        f"美东时间: {et_str} | 北京时间: {cn_str} | 美股常规盘({dst_label}): 开盘 09:30 ET = {us_open_cn} 北京时间 / 收盘 16:00 ET = 次日 {us_close_cn} 北京时间",
         f"交易时段: {decision.market_session} | 治理窗口: {decision.window} | 允许调仓换线: {decision.allow_structural_rebalance}",
         f"治理说明: {decision.reason}",
         f"跨时区实盘提醒: {cross_tz_note}",
@@ -512,7 +518,7 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
      - `regime`（10–22 字）：今日主线核心判断短标题（首屏主视觉，结论先行，如 `欧亚芯片接力修复 · 高利率压制成长追高`）。
      - `headline`（≤55 字）：补充总判断，只提炼当前最核心的 2–3 个数字与主变化，用自然中文资产名（如 `纳指期货涨 2.8%、韩股涨 4.3%、阿斯麦欧股涨 5.2%，今晚半日市看英伟达现货承接`），**严禁堆砌 `NQ=F`、`ES=F`、`ASML.AS`、`GC=F`、`SI=F`、`HG=F`、`BZ=F` 等原始代码**。
      - `plain_guide`（60–110 字）：真正精炼为 **1–2 句通顺口语因果**（“发生了什么 → 下阶段盯什么与风控底线”），**严禁写成 `1) 2) 3)` 播稿列表，严禁列举股票代码串，严禁与 `headline` 同义重复**。
-     - `next_gate`（≤70 字）：用 ` → ` 串联 1–3 个紧凑节点（`时间 + 短事件验证标准`）。
+     - `next_gate`（≤75 字）：用 `；` 分隔 2–3 个紧凑节点，格式统一为 `MM-DD HH:MM 事件：验证标准`（无具体时点写 `MM-DD 事件`，时点严格按第 1 节冬/夏令时换算为北京时间，句末不加句号；如 `12-01 22:30 美股开盘：英伟达站 157、台积电守 361.8 需放量；12-03 英伟达 CEO 国会作证`）。
      - `vix_note` / `tnx_note` / `btc_note`（各 ≤24 字）：只写一句核心状态解读（如 `恐慌回吐，但仍处高位区间`），不要重复卡片已显示的现价和一堆 5D/20D 数字。
    - **主线连续叙事链与反重复纪律**：每条主线 `plain`（≤65 字）只写本条的一句判断，不把整条链复述一遍；`chain` 维持一条连续叙事链（3–4 步，严格用 ` | ` 分隔，每步 18–38 字），**第 1 步优先以 `[MM-DD]` 标注本轮最新增量事实**，后续步承接前序逻辑与传导验证，不要每次从头重写新闻稿；`watch_points` 用 `1. ...；2. ...` 编号写出关键验证位与失效边界（≤90 字）；`summary`（≤140 字）按“新增事实；较上期变化；传导假设；反证/不确定性”精简组织（置于折叠深读层），对照至少两项可得的同主题数据，标明各自日期，指出成员分化及可能推翻传导的观察；媒体报道注明来源，没有新增证据就直接写“本轮无新增证据”。
    - **严禁外露系统机制说明 & 遵循自进化账本**：数据来源、相关性怎么算、校准规则等系统机制由前端自动处理，**严禁**写进给读者看的任何文本字段；必须对照 Briefing 第 2b 节《系统自我进化账本》中近期顺风加权战法与逆风降权错题，对近期低胜率形态收紧看多门槛。

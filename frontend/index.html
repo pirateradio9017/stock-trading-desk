@@ -207,12 +207,78 @@
 
     .blue-box {
       background: var(--blue-bg); border: 1px solid var(--blue-bd); border-radius: 12px;
-      padding: 11px 13px; display: flex; flex-direction: column; gap: 4px; min-width: 0;
+      padding: 11px 13px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px; min-width: 0;
     }
-    .blue-lbl { font-size: 11px; font-weight: 700; color: var(--slate); }
-    .gate-timeline { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
-    .gate-item { display: flex; gap: 7px; align-items: flex-start; font-size: 12px; font-weight: 600; line-height: 1.45; color: var(--ink); }
-    .gate-time { flex: 0 0 auto; font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--slate); white-space: nowrap; }
+    .gate-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+    }
+    .blue-lbl {
+      font-size: 12px; font-weight: 700; color: var(--slate); line-height: 1.2;
+      display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+    }
+    .gate-jump {
+      appearance: none; border: 0; background: none; padding: 0; cursor: pointer;
+      font: 600 11.5px/1.2 var(--sans); color: var(--slate); white-space: nowrap;
+      transition: color .15s;
+    }
+    .gate-jump:hover { color: var(--sage); text-decoration: underline; }
+    .gate-timeline {
+      position: relative; display: flex; flex-direction: column; gap: 7px;
+      padding-left: 14px; flex: 1 1 auto; justify-content: center;
+    }
+    .gate-timeline::before {
+      content: ""; position: absolute; left: 3.75px; top: 9px; bottom: 10px; width: 1.5px;
+      background: linear-gradient(180deg, rgba(46,111,94,.42) 0%, rgba(71,98,122,.20) 100%);
+    }
+    .gate-timeline.is-single::before { display: none; }
+    .gate-item {
+      position: relative; display: flex; flex-direction: column; gap: 2.5px; min-width: 0;
+    }
+    .gate-item::before {
+      content: ""; position: absolute; left: -13px; top: 6px; width: 7px; height: 7px;
+      border-radius: 50%; background: var(--blue-bg); border: 1.5px solid #8DA2B5;
+    }
+    .gate-item.is-next::before {
+      background: var(--sage); border-color: var(--sage);
+      box-shadow: 0 0 0 3px rgba(46,111,94,.16);
+    }
+    .gate-item.is-past::before {
+      background: var(--ochre); border-color: var(--ochre); box-shadow: none;
+    }
+    .gate-item + .gate-item {
+      padding-top: 7px; border-top: 1px dashed rgba(71,98,122,.18);
+    }
+    .gate-item + .gate-item::before { top: 13px; }
+    .gate-top {
+      display: flex; align-items: center; gap: 5px 6px; flex-wrap: wrap; min-width: 0;
+    }
+    .gate-time {
+      flex: 0 0 auto; font-family: var(--mono); font-size: 11px; font-weight: 700; line-height: 1.3;
+      padding: 1.5px 6px; border-radius: 6px; white-space: nowrap;
+      background: rgba(255,255,255,.64); color: #51687E; border: 1px solid rgba(71,98,122,.16);
+    }
+    .gate-item.is-next .gate-time {
+      background: #FFFFFF; color: var(--slate); border-color: rgba(71,98,122,.26);
+      box-shadow: 0 1px 2px rgba(30,35,32,.04);
+    }
+    .gate-title {
+      font-size: 12.5px; font-weight: 700; line-height: 1.4; color: var(--ink);
+      min-width: 0; overflow-wrap: break-word;
+    }
+    .gate-item:not(.is-next) .gate-title {
+      font-size: 12px; font-weight: 600; color: #364552;
+    }
+    .gate-rel {
+      margin-left: auto; flex: 0 0 auto; font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+      line-height: 1.3; padding: 1.5px 6px; border-radius: 999px; white-space: nowrap;
+      background: rgba(71,98,122,.10); color: var(--slate);
+    }
+    .gate-rel.is-soon, .gate-rel.is-live { background: rgba(46,111,94,.13); color: var(--sage); }
+    .gate-rel.is-past { background: var(--ochre-bg); color: var(--ochre); }
+    .gate-detail {
+      font-size: 11.5px; font-weight: 500; line-height: 1.48; color: #3F505F;
+      overflow-wrap: break-word;
+    }
 
     /* Operating Playbook Strip & SOP Drawer */
     .playbook-card {
@@ -649,6 +715,28 @@
       .plot-key { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       #heroContainer .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       #heroContainer .blue-box { grid-column: 1 / -1; }
+    }
+    @media (min-width: 560px) and (max-width: 880px) {
+      #heroContainer .gate-timeline:not(.is-single) {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 9px; padding-left: 0;
+      }
+      #heroContainer .gate-timeline:not(.is-single)::before { display: none; }
+      #heroContainer .gate-timeline:not(.is-single) .gate-item {
+        background: rgba(255,255,255,.58); border: 1px solid rgba(71,98,122,.14);
+        border-radius: 9px; padding: 8px 10px; gap: 4px;
+      }
+      #heroContainer .gate-timeline:not(.is-single) .gate-item.is-next {
+        background: #FFFFFF; border-color: rgba(46,111,94,.26);
+        box-shadow: inset 3px 0 0 var(--sage); padding-left: 12px;
+      }
+      #heroContainer .gate-timeline:not(.is-single) .gate-item.is-past {
+        box-shadow: inset 3px 0 0 var(--ochre); padding-left: 12px;
+      }
+      #heroContainer .gate-timeline:not(.is-single) .gate-item::before { display: none; }
+      #heroContainer .gate-timeline:not(.is-single) .gate-item + .gate-item {
+        padding-top: 8px; border-top: 1px solid rgba(71,98,122,.14);
+      }
     }
     @media (max-width: 720px) {
       .canary-lights, .sop-grid, .cal-grid { grid-template-columns: 1fr; }
@@ -1156,17 +1244,225 @@
         return h.split(/[。！？]/)[0].trim() || h;
       }
 
+      function cnParts(date = new Date()) {
+        const d = new Date(date.getTime() + 8 * 3600000);
+        return {
+          year: d.getUTCFullYear(),
+          month: d.getUTCMonth() + 1,
+          day: d.getUTCDate(),
+          hour: d.getUTCHours(),
+          minute: d.getUTCMinutes(),
+        };
+      }
+
+      function stateAnchorCnDate(now = new Date()) {
+        const raw = String(STORE.state?.serverSyncedAt || "");
+        const m = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+        if (m) return { year: Number(m[1]), month: Number(m[2]), day: Number(m[3]) };
+        const c = cnParts(now);
+        return { year: c.year, month: c.month, day: c.day };
+      }
+
+      function etToUtcMs(year, month, day, hour, minute) {
+        let utcMs = Date.UTC(year, month - 1, day, hour + 5, minute);
+        const ny = nyParts(new Date(utcMs));
+        if (ny.minutes !== hour * 60 + minute) utcMs -= 3600000;
+        return utcMs;
+      }
+
+      function cleanGateText(raw) {
+        return humanizeCopy(raw || "")
+          .replace(/(\d{1,2})\s+月\s+(\d{1,2})\s+日/g, "$1月$2日")
+          .replace(/(\d{1,2})\s+月(?=\s*[A-Za-z\u4e00-\u9fff])/g, "$1月")
+          .replace(/\b(ETF)(\d)/g, "$1 $2")
+          .replace(/[。.;；]+$/, "")
+          .trim();
+      }
+
       function splitNextGate(raw) {
-        const text = humanizeCopy(raw || "").trim();
-        if (!text) return [];
-        const parts = text.split(/\s*(?:→|->|；)\s*/).map(s => s.trim()).filter(Boolean);
+        const src = stripSystemBoilerplate(raw || "").trim();
+        if (!src) return [];
+        const parts = src.split(/\s*(?:→|->|；|;|\r?\n)\s*/).map(s => s.trim()).filter(Boolean);
+        const pad2 = n => String(Number(n)).padStart(2, "0");
+        const normTz = tz => {
+          const u = String(tz || "").toUpperCase();
+          return (u === "ET" || u === "EST" || u === "EDT") ? "ET" : "CN";
+        };
         const out = [];
         for (const p of parts) {
-          const m = p.match(/^((?:20\d{2}-)?\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}(?:\s*(?:UTC\+8|ET))?|周[一二三四五六日]\s*\d{1,2}:\d{2}(?:\s*(?:UTC\+8|ET))?|\d{1,2}:\d{2}\s*(?:UTC\+8|ET)?)\s*(.*)$/);
-          if (m && m[2]) out.push({ time: m[1].trim(), event: m[2].trim() });
-          else out.push({ time: "", event: p });
+          let time = "";
+          let body = p;
+          let meta = null;
+          let m;
+          if ((m = p.match(/^(?:(20\d{2})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(?:今晨|早间|午后|今晚|晚间|盘前|盘中|盘后)?\s*(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT|北京时间))?)?(?:\s*[（(][^）)]*(?:UTC\+8|ET|次日)[^）)]*[）)])?[\s：:·\-]*(.*)$/i))) {
+            const [, yr, mo, dy, hm, tzRaw, rest] = m;
+            const tz = normTz(tzRaw);
+            const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
+            time = `${pad2(mo)}-${pad2(dy)}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
+            meta = {
+              kind: "date",
+              year: yr ? Number(yr) : null,
+              month: Number(mo),
+              day: Number(dy),
+              hour: hmNorm ? Number(hmNorm.slice(0, 2)) : null,
+              minute: hmNorm ? Number(hmNorm.slice(3, 5)) : null,
+              tz,
+            };
+            body = rest;
+          } else if ((m = p.match(/^(?:(20\d{2})[-/])?(\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?)?(?:\s*[（(][^）)]*(?:UTC\+8|ET|次日)[^）)]*[）)])?[\s：:·\-]*(.*)$/i))) {
+            const [, yr, mo, dy, hm, tzRaw, rest] = m;
+            const tz = normTz(tzRaw);
+            const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
+            time = `${pad2(mo)}-${pad2(dy)}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
+            meta = {
+              kind: "date",
+              year: yr ? Number(yr) : null,
+              month: Number(mo),
+              day: Number(dy),
+              hour: hmNorm ? Number(hmNorm.slice(0, 2)) : null,
+              minute: hmNorm ? Number(hmNorm.slice(3, 5)) : null,
+              tz,
+            };
+            body = rest;
+          } else if ((m = p.match(/^(今[晚晨日天]|明[晚晨日天]|本?周[一二三四五六日天]|下周[一二三四五六日天]|盘前|盘中|盘后|收盘前)(?:\s*(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?)?[\s：:·\-]*(.*)$/i))) {
+            const [, tag, hm, tzRaw, rest] = m;
+            if (rest) {
+              const tz = normTz(tzRaw);
+              const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
+              time = `${tag}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
+              const dayOffset = tag.startsWith("今") ? 0 : tag.startsWith("明") ? 1 : null;
+              if (dayOffset !== null) {
+                meta = {
+                  kind: "relDay",
+                  dayOffset,
+                  hour: hmNorm ? Number(hmNorm.slice(0, 2)) : null,
+                  minute: hmNorm ? Number(hmNorm.slice(3, 5)) : null,
+                  tz,
+                };
+              }
+              body = rest;
+            }
+          } else if ((m = p.match(/^(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?[\s：:·\-]*(.*)$/i))) {
+            const [, hm, tzRaw, rest] = m;
+            if (rest) {
+              const tz = normTz(tzRaw);
+              const hmNorm = hm.split(":").map(pad2).join(":");
+              time = `${hmNorm}${tz === "ET" ? " ET" : ""}`;
+              meta = {
+                kind: "relDay",
+                dayOffset: 0,
+                hour: Number(hmNorm.slice(0, 2)),
+                minute: Number(hmNorm.slice(3, 5)),
+                tz,
+              };
+              body = rest;
+            }
+          }
+
+          const cleaned = cleanGateText(body || p);
+          if (!cleaned) continue;
+
+          if (!time && out.length > 0 && out[out.length - 1].time && !out[out.length - 1].detail) {
+            out[out.length - 1].detail = cleaned;
+            continue;
+          }
+
+          let title = cleaned;
+          let detail = "";
+          const colon = cleaned.match(/^([^：:]{2,18})[：:]\s*(.+)$/);
+          if (colon) {
+            title = colon[1].trim();
+            detail = colon[2].trim();
+          }
+          out.push({ time, title, detail, meta });
         }
         return out;
+      }
+
+      function computeGateRel(item, now = new Date()) {
+        const meta = item?.meta;
+        if (!meta) return null;
+        const nowCn = cnParts(now);
+        let year, month, day;
+        if (meta.kind === "date") {
+          month = meta.month;
+          day = meta.day;
+          year = meta.year || nowCn.year;
+          if (!meta.year) {
+            if (month === 1 && nowCn.month === 12) year = nowCn.year + 1;
+            else if (month === 12 && nowCn.month === 1) year = nowCn.year - 1;
+          }
+        } else if (meta.kind === "relDay") {
+          const base = stateAnchorCnDate(now);
+          const shifted = new Date(Date.UTC(base.year, base.month - 1, base.day + meta.dayOffset));
+          year = shifted.getUTCFullYear();
+          month = shifted.getUTCMonth() + 1;
+          day = shifted.getUTCDate();
+        } else {
+          return null;
+        }
+
+        if (meta.hour !== null && meta.minute !== null) {
+          const targetUtcMs = meta.tz === "ET"
+            ? etToUtcMs(year, month, day, meta.hour, meta.minute)
+            : Date.UTC(year, month - 1, day, meta.hour - 8, meta.minute);
+          const diffMin = Math.round((targetUtcMs - now.getTime()) / 60000);
+          if (diffMin < -180) return { text: "已过窗", tone: "past" };
+          if (diffMin <= 0) return { text: "窗口内", tone: "live" };
+          if (diffMin < 60) return { text: `${diffMin}m后`, tone: "soon" };
+          if (diffMin < 24 * 60) {
+            const h = Math.floor(diffMin / 60);
+            const mins = diffMin % 60;
+            return { text: mins >= 5 ? `${h}h${mins}m后` : `${h}h后`, tone: "soon" };
+          }
+          const tgtCn = cnParts(new Date(targetUtcMs));
+          const dayDiff = Math.round((Date.UTC(tgtCn.year, tgtCn.month - 1, tgtCn.day) - Date.UTC(nowCn.year, nowCn.month - 1, nowCn.day)) / 86400000);
+          if (dayDiff === 1) return { text: "明日", tone: "upcoming" };
+          if (dayDiff >= 2 && dayDiff <= 30) return { text: `${dayDiff}天后`, tone: "upcoming" };
+          return null;
+        }
+
+        const dayDiff = Math.round((Date.UTC(year, month - 1, day) - Date.UTC(nowCn.year, nowCn.month - 1, nowCn.day)) / 86400000);
+        if (dayDiff < 0) return { text: "已过", tone: "past" };
+        if (dayDiff === 0) return { text: "今日", tone: "soon" };
+        if (dayDiff === 1) return { text: "明日", tone: "upcoming" };
+        if (dayDiff >= 2 && dayDiff <= 30) return { text: `${dayDiff}天后`, tone: "upcoming" };
+        return null;
+      }
+
+      function buildNextGateInnerHtml(rawGate, calCount = 0) {
+        const items = splitNextGate(rawGate || "");
+        const now = new Date();
+        const enriched = items.map(g => ({ ...g, rel: computeGateRel(g, now) }));
+        const nextIdx = enriched.findIndex(g => g.rel?.tone !== "past");
+        const activeIdx = nextIdx >= 0 ? nextIdx : 0;
+
+        const bodyHtml = enriched.length
+          ? `<div class="gate-timeline${enriched.length === 1 ? " is-single" : ""}">${enriched.map((g, idx) => {
+              const isPast = g.rel?.tone === "past";
+              const isNext = idx === activeIdx && !isPast;
+              const cls = `gate-item${isNext ? " is-next" : ""}${isPast ? " is-past" : ""}`;
+              const relHtml = g.rel ? `<span class="gate-rel is-${g.rel.tone}">${esc(g.rel.text)}</span>` : "";
+              const timeHtml = g.time ? `<span class="gate-time">${esc(g.time)}</span>` : "";
+              const inlineTitle = !g.time
+                || (g.time.length <= 6 && g.title.length <= 13)
+                || (g.time.length > 6 && g.title.length <= 8);
+              const topHtml = inlineTitle
+                ? `<div class="gate-top">${timeHtml}<span class="gate-title">${esc(g.title)}</span>${relHtml}</div>`
+                : `<div class="gate-top">${timeHtml}${relHtml}</div><div class="gate-title">${esc(g.title)}</div>`;
+              const detailHtml = g.detail ? `<div class="gate-detail">${esc(g.detail)}</div>` : "";
+              return `<div class="${cls}">${topHtml}${detailHtml}</div>`;
+            }).join("")}</div>`
+          : `<div class="gate-timeline is-single"><div class="gate-item is-next"><div class="gate-top"><span class="gate-title">等待下一交易窗口验证</span></div></div></div>`;
+
+        const jumpLbl = calCount > 0 ? `全部日程 (${calCount}) ›` : "日程 ›";
+        return `
+          <div class="gate-head">
+            <span class="blue-lbl">下一关键节点</span>
+            <button type="button" class="gate-jump" data-jump-calendar>${jumpLbl}</button>
+          </div>
+          ${bodyHtml}
+        `;
       }
 
       function cleanWatchPoints(raw) {
@@ -1348,10 +1644,8 @@
         const briefHtml = (headDiff ? `<p><strong>完整导语：</strong>${esc(fullHeadline)}</p>` : "")
           + briefBlocks.map(b => `<p>${fmtHtml(b)}</p>`).join("");
 
-        const gateItems = splitNextGate(meta.next_gate || "");
-        const gateHtml = gateItems.length
-          ? `<div class="gate-timeline">${gateItems.map(g => `<div class="gate-item">${g.time ? `<span class="gate-time">${esc(g.time)}</span>` : ""}<span>${esc(g.event)}</span></div>`).join("")}</div>`
-          : `<div class="gate-timeline"><div class="gate-item"><span>等待下一交易窗口验证</span></div></div>`;
+        const calCount = Array.isArray(STORE.state?.calendar) ? STORE.state.calendar.length : 0;
+        const gateBoxHtml = buildNextGateInnerHtml(meta.next_gate || "", calCount);
 
         const canary = STORE.state.macro_canary;
         const alerts = Array.isArray(STORE.state.quant_alerts) ? STORE.state.quant_alerts : [];
@@ -1474,9 +1768,8 @@
                 <div class="bar-bg"><div class="bar-fill" style="width:${btcPct.toFixed(1)}%;background:var(--slate);"></div></div>
               </div>
             </div>
-            <div class="blue-box">
-              <span class="blue-lbl">下一关键节点</span>
-              ${gateHtml}
+            <div class="blue-box" id="heroGateBox">
+              ${gateBoxHtml}
             </div>
           </div>
           <div class="drawer-row">
@@ -1523,6 +1816,11 @@
             }
           }
         });
+        const gateBox = document.getElementById("heroGateBox");
+        if (gateBox && STORE.state?.meta) {
+          const calCount = Array.isArray(STORE.state.calendar) ? STORE.state.calendar.length : 0;
+          gateBox.innerHTML = buildNextGateInnerHtml(STORE.state.meta.next_gate || "", calCount);
+        }
       }
 
       function effectiveQuoteDisplay(q) {
@@ -2921,6 +3219,12 @@
             evoDet.open = true;
             evoDet.scrollIntoView({ behavior: "smooth", block: "start" });
           }
+          return;
+        }
+        if (ev.target.closest("[data-jump-calendar]")) {
+          switchTab("macro");
+          const calCard = document.getElementById("calendarContainer")?.closest(".card");
+          if (calCard) calCard.scrollIntoView({ behavior: "smooth", block: "start" });
           return;
         }
         if (ev.target.closest("#rotationJump")) { switchTab("candidates"); return; }
