@@ -22,6 +22,8 @@ from src.research.analyst import (
 from src.research.auditor import AuditCheck, AuditReport, audit_and_repair_state
 from src.config import TZ_CN, TZ_ET
 from src.research.evolution import (
+    EVAL_HORIZON_SESSIONS,
+    _run_causal_walkforward_replay,
     evaluate_and_calibrate_evolution,
     record_cycle_predictions,
 )
@@ -107,11 +109,17 @@ async def run_research_cycle(
         force_rebalance=force_rebalance,
     )
 
+    replay_entries = _run_causal_walkforward_replay(
+        bundle.market,
+        window_days=20,
+        horizon=EVAL_HORIZON_SESSIONS,
+    )
     pre_evolution, cal_map = evaluate_and_calibrate_evolution(
         bundle.market,
         prev_state,
         state_path=target_path,
         persist=persist,
+        replay_entries=replay_entries,
     )
 
     synthesis = await synthesize_research_state(
@@ -259,6 +267,7 @@ async def run_research_cycle(
         bundle.market,
         state_path=target_path,
         persist=persist,
+        replay_entries=replay_entries,
     )
 
     # Re-validate after recomputing setups/anchor_reviews, playbook, and evolution ledger.

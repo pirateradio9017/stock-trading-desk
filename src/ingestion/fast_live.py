@@ -187,7 +187,11 @@ def parse_cnbc_live_quote(
     price = _clean_float(item.get("last"))
     if price is None or price <= 0:
         return None
-    chg = _clean_float(item.get("change_pct"))
+    raw_chg = str(item.get("change_pct") or "").strip().upper()
+    mkt_status = str(item.get("curmktstatus") or "").strip().upper()
+    chg = _clean_float(raw_chg)
+    if chg is None and raw_chg == "UNCH" and mkt_status == "REG_MKT":
+        chg = 0.0
 
     ah_price: float | None = None
     ah_chg: float | None = None
@@ -393,6 +397,7 @@ async def fetch_fast_live(
     limits = httpx.Limits(max_connections=24, max_keepalive_connections=12)
 
     fetched_by_sym: dict[str, QuoteItem] = {}
+    cnbc_status_by_sym: dict[str, str] = {}
     edge_prints: dict[str, SessionPrint] = {}
 
     loop = asyncio.get_running_loop()
@@ -424,6 +429,7 @@ async def fetch_fast_live(
                 )
                 if q is not None and q.price is not None:
                     fetched_by_sym[canon] = q
+                    cnbc_status_by_sym[canon] = str(item.get("curmktstatus") or "").strip().upper()
             if is_session_active:
                 sp = parse_cnbc_print(item, parsed_at, market_session)
                 if sp is not None:
@@ -443,6 +449,7 @@ async def fetch_fast_live(
             )
             if q is not None and q.price is not None:
                 fetched_by_sym[canon] = q
+                cnbc_status_by_sym[canon] = str(item.get("curmktstatus") or "").strip().upper()
 
         for sp in nasdaq_prints:
             current = fetched_by_sym.get(sp.sym)
@@ -543,8 +550,21 @@ async def fetch_fast_live(
                 and spec.sym in CNBC_EQUITY_SYMBOLS and fresh.tsUtc < old.tsUtc <= now_iso):
             fresh = None
         if fresh is not None and fresh.price is not None:
+            merged_chg = fresh.chg
+            if old is not None and old.chg is not None and old.price is not None:
+                same_close = abs(fresh.price - old.price) <= max(0.02, old.price * 0.002)
+                exact_close = abs(fresh.price - old.price) <= max(0.01, old.price * 0.0005)
+                cnbc_rolled_off_hours = (
+                    fresh.source == "cnbc_batch"
+                    and spec.sym in CNBC_EQUITY_SYMBOLS
+                    and market_session in ("OFF_HOURS", "HOLIDAY", "PRE_MARKET")
+                    and cnbc_status_by_sym.get(spec.sym, "") != "REG_MKT"
+                )
+                if (merged_chg is None and same_close) or (cnbc_rolled_off_hours and exact_close):
+                    merged_chg = old.chg
             merged = fresh.model_copy(
                 update={
+                    "chg": merged_chg,
                     "r5": fresh.r5 if fresh.r5 is not None else (old.r5 if old is not None else None),
                     "r20": fresh.r20 if fresh.r20 is not None else (old.r20 if old is not None else None),
                 }

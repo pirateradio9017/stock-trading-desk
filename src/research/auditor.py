@@ -313,6 +313,15 @@ def audit_and_repair_state(
             if cleaned != val:
                 updates[field_name] = cleaned
 
+        if bundle.market.live.marketSession == "INTRADAY":
+            for f_name in ("chain", "watch_points"):
+                val = updates.get(f_name, getattr(m, f_name, ""))
+                if val:
+                    fixed = _sanitize_intraday_phrasing(val)
+                    if fixed != val:
+                        updates[f_name] = fixed
+                        repairs.append(f"M{idx}.{f_name}: 修正盘中时段仍残留的「今晚开盘/未开盘」措辞")
+
         repaired_mainlines.append(m.model_copy(update=updates) if updates else m)
 
     # --- Candidate consistency & non-empty fields ---

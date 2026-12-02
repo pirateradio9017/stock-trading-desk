@@ -28,7 +28,14 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from src.config import EARLY_CLOSE_DATES, ROTATION_THEMES, TZ_ET, get_market_close, get_market_session
+from src.config import (
+    EARLY_CLOSE_DATES,
+    ROTATION_THEMES,
+    SYMBOL_SPEC_MAP,
+    TZ_ET,
+    get_market_close,
+    get_market_session,
+)
 from src.ingestion.market_data import MarketSnapshot, ScreenerMover, SymbolSeries
 from src.models.schemas import (
     MacroCanary,
@@ -153,9 +160,14 @@ def _finite(val: float | None) -> float | None:
 
 def is_crypto_observation_only(sym: str, category: str = "") -> bool:
     """Return True for crypto spot/proxy assets observed for liquidity only (no sizing)."""
-    if category.strip().lower() in _CRYPTO_OBSERVE_ONLY_CATEGORIES:
-        return True
+    cat = category.strip().lower()
     upper = sym.strip().upper()
+    if not cat:
+        spec = SYMBOL_SPEC_MAP.get(upper)
+        if spec is not None:
+            cat = spec.category.strip().lower()
+    if cat in _CRYPTO_OBSERVE_ONLY_CATEGORIES:
+        return True
     return any(re.search(pat, upper) for pat in _CRYPTO_SYM_PATTERNS)
 
 
@@ -1211,23 +1223,50 @@ def evaluate_macro_canary(
         spy_above_ma20 = spy_series.closes[-1] >= spy_ma20
     spy_r20 = q_spy.r20 if q_spy else None
     rate_spike = tnx_r5 is not None and tnx_r5 > 4.0 and (tnx_p or 0.0) >= 4.5
+    rate_extreme = tnx_p is not None and tnx_p >= 4.85
+    breadth_weak = (
+        (breadth_bbi is not None and breadth_bbi <= 35.0)
+        or (
+            breadth_ma50 is not None
+            and breadth_ma50 <= 40.0
+            and (spy_r20 is None or spy_r20 < 0.0)
+        )
+    )
     trend_bad = (
         (spy_r20 is not None and spy_r20 <= -5.0)
         or (spy_above_ma20 is False and (spy_r20 or 0.0) < -2.0)
         or rate_spike
+        or rate_extreme
+        or breadth_weak
     )
     trend_ok = not trend_bad
+    stress_tags: list[str] = []
+    if rate_extreme:
+        stress_tags.append("长端高利率压制")
+    elif rate_spike:
+        stress_tags.append("利率急升")
+    if breadth_weak:
+        stress_tags.append("中期广度偏弱")
+    stress_note = f"（{' / '.join(stress_tags)}）" if stress_tags else ""
     trend_detail = (
         f"大盘与利率灯 {'绿' if trend_ok else '红'}："
         + (f"基准近20日 {spy_r20:+.2f}%" if spy_r20 is not None else "基准趋势待补")
         + (f" · 10Y美债 {tnx_p:.2f}%" if tnx_p is not None else "")
         + (f" · 10Y-3M {spread_10y_3m:+.2f}%" if spread_10y_3m is not None else "")
+        + stress_note
     )
 
     details = [credit_detail, vol_detail, trend_detail]
     if breadth_bbi is not None:
         ma50_part = f" / MA50 {breadth_ma50:.0f}%" if breadth_ma50 is not None else ""
-        b_tag = "偏强" if breadth_bbi >= 55.0 else ("偏弱" if breadth_bbi <= 35.0 else "中性")
+        if breadth_bbi <= 35.0:
+            b_tag = "偏弱"
+        elif breadth_bbi >= 55.0 and breadth_ma50 is not None and breadth_ma50 <= 40.0:
+            b_tag = "短强中弱"
+        elif breadth_bbi >= 55.0:
+            b_tag = "偏强"
+        else:
+            b_tag = "中性"
         details.append(f"美股跟踪广度({breadth_n}只) {b_tag}：站上BBI {breadth_bbi:.0f}%{ma50_part}")
 
     lights_on = int(credit_ok) + int(vol_ok) + int(trend_ok)

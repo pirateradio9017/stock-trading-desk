@@ -49,6 +49,13 @@ PLAYBOOK_META: tuple[tuple[str, str], ...] = (
     ("ice_veto_guard", "量价否决排雷"),
 )
 _PLAYBOOK_LABEL_MAP: dict[str, str] = dict(PLAYBOOK_META)
+_ARCHETYPE_CAUTION_HINTS: dict[str, str] = {
+    "leader_momentum": "收缩高位右侧追涨，须待缩量回踩均线或放量突破再跟",
+    "vcp_breakout": "提高突破量比确认门槛（≥1.15x），严防窄幅假突破回落",
+    "spring_reversal": "仅认带量收回关键支撑的二次确认，严防弱反弹诱多",
+    "deep_value_dip": "严防无企稳信号的纯回撤早抄底",
+    "defensive_hedge": "防御轮动持续性偏弱时仅作对冲观察，勿逆势追高防御板块",
+}
 
 
 def ledger_path_for(state_path: Path) -> Path:
@@ -60,10 +67,19 @@ def _load_raw_ledger(path: Path) -> list[dict[str, Any]]:
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        raw_list: list[Any] = []
         if isinstance(data, dict) and isinstance(data.get("entries"), list):
-            return [x for x in data["entries"] if isinstance(x, dict)]
-        if isinstance(data, list):
-            return [x for x in data if isinstance(x, dict)]
+            raw_list = data["entries"]
+        elif isinstance(data, list):
+            raw_list = data
+        return [
+            x for x in raw_list
+            if isinstance(x, dict)
+            and not (
+                str(x.get("kind") or "").startswith("setup_")
+                and is_crypto_observation_only(str(x.get("symbol") or ""))
+            )
+        ]
     except Exception as exc:
         logger.warning("Failed to read evolution ledger %s: %s", path, exc)
     return []
@@ -79,9 +95,6 @@ def _save_raw_ledger(path: Path, entries: list[dict[str, Any]]) -> None:
 
 
 def _extract_state_et_date(state: StateResponse) -> str | None:
-    for m in state.mainlines:
-        if m.first_seen and len(m.first_seen) == 10:
-            break
     raw_sync = state.serverSyncedAt.strip()
     if len(raw_sync) >= 16:
         try:
@@ -196,8 +209,10 @@ def _extract_entries_from_state(
     # 2. Ranked A/B actionable setups & explicit D/veto risk guards
     for s in state.setups:
         sym = s.symbol.upper()
+        ser_s = smap.get(sym)
+        spec_cat = ser_s.spec.category if ser_s is not None else ""
         px = s.last_price
-        if px is None or px <= 0 or is_crypto_observation_only(sym, ""):
+        if px is None or px <= 0 or is_crypto_observation_only(sym, spec_cat):
             continue
         ice_v = bool(s.technicals and s.technicals.ice_veto)
         spring = bool(s.technicals and s.technicals.liquidity_sweep_bull)
@@ -631,8 +646,9 @@ def _compute_calibrations_and_summary(
         )
     if long_cals_sorted and long_cals_sorted[-1].score_adj <= -1:
         bot_c = long_cals_sorted[-1]
+        caution_hint = _ARCHETYPE_CAUTION_HINTS.get(bot_c.key, "收紧入场确认与风控门槛")
         adaptive_rules.append(
-            f"逆风降权警示：「{bot_c.label}」近阶段胜率仅 {bot_c.win_rate_pct:.0f}%（3日超额 {bot_c.avg_excess_pct or 0:+.2f}pp），系统自动 {bot_c.score_adj:+d} 分，严防无企稳信号的纯回撤早抄底。"
+            f"逆风降权警示：「{bot_c.label}」近阶段胜率仅 {bot_c.win_rate_pct:.0f}%（3日超额 {bot_c.avg_excess_pct or 0:+.2f}pp），系统自动 {bot_c.score_adj:+d} 分，{caution_hint}。"
         )
     if veto_cal and veto_cal.samples >= 2 and veto_save_rate is not None:
         adaptive_rules.append(
@@ -643,9 +659,14 @@ def _compute_calibrations_and_summary(
     live_losses_recent = [e for e in reversed(live_graded) if e.get("outcome") in ("LOSS", "VETO_MISSED")]
     if live_losses_recent:
         err = live_losses_recent[0]
-        adaptive_rules.append(
-            f"实盘错题纠偏：{err['recorded_date']} {err['symbol']}（{err['stance']}）结算 {err['return_pct']:+.2f}%（{err.get('note', '')}），同类形态提高成交量确认门槛。"
-        )
+        if err.get("outcome") == "VETO_MISSED":
+            adaptive_rules.append(
+                f"实盘踏空复盘：{err['recorded_date']} {err['symbol']}（{err['stance']}）后续结算 {err['return_pct']:+.2f}%（{err.get('note', '')}），高波标的触发否决后若放量收复 BBI 可重新纳入观察。"
+            )
+        else:
+            adaptive_rules.append(
+                f"实盘错题纠偏：{err['recorded_date']} {err['symbol']}（{err['stance']}）结算 {err['return_pct']:+.2f}%（{err.get('note', '')}），同类形态收紧量价与结构确认门槛。"
+            )
     elif live_graded:
         ok_item = live_graded[-1]
         adaptive_rules.append(
@@ -717,6 +738,7 @@ def evaluate_and_calibrate_evolution(
     *,
     state_path: Path,
     persist: bool = True,
+    replay_entries: list[dict[str, Any]] | None = None,
 ) -> tuple[EvolutionSummary, dict[str, int]]:
     """Harvest prior state, grade matured predictions, run 20d causal replay, and emit adaptive calibration."""
     l_path = ledger_path_for(state_path)
@@ -738,11 +760,15 @@ def evaluate_and_calibrate_evolution(
     if persist and graded_entries:
         _save_raw_ledger(l_path, graded_entries)
 
-    replay_entries = _run_causal_walkforward_replay(market, window_days=20, horizon=EVAL_HORIZON_SESSIONS)
+    resolved_replay = (
+        replay_entries
+        if replay_entries is not None
+        else _run_causal_walkforward_replay(market, window_days=20, horizon=EVAL_HORIZON_SESSIONS)
+    )
     return _compute_calibrations_and_summary(
         now_utc=market.fetched_at_utc,
         live_entries=graded_entries,
-        replay_entries=replay_entries,
+        replay_entries=resolved_replay,
     )
 
 
@@ -752,6 +778,7 @@ def record_cycle_predictions(
     *,
     state_path: Path,
     persist: bool = True,
+    replay_entries: list[dict[str, Any]] | None = None,
 ) -> EvolutionSummary:
     """Record current cycle's audited mainlines & ranked setups into durable ledger and refresh summary."""
     l_path = ledger_path_for(state_path)
@@ -776,11 +803,15 @@ def record_cycle_predictions(
     if persist:
         _save_raw_ledger(l_path, graded_entries)
 
-    replay_entries = _run_causal_walkforward_replay(market, window_days=20, horizon=EVAL_HORIZON_SESSIONS)
+    resolved_replay = (
+        replay_entries
+        if replay_entries is not None
+        else _run_causal_walkforward_replay(market, window_days=20, horizon=EVAL_HORIZON_SESSIONS)
+    )
     summary, _ = _compute_calibrations_and_summary(
         now_utc=market.fetched_at_utc,
         live_entries=graded_entries,
-        replay_entries=replay_entries,
+        replay_entries=resolved_replay,
     )
     return summary
 

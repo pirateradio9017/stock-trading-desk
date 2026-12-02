@@ -461,7 +461,7 @@ def build_research_context(
             for s in market.linkage_trend.series
             if s.values
         ]
-        lines.append("  30D累计涨跌剪刀差: " + ", ".join(tail_vals))
+        lines.append("  30D累计涨跌剪刀差（仅以下资产具30D序列，未列资产如比特币请严格标注20日而非30D）: " + ", ".join(tail_vals))
 
     lines.append("\n=== 7. 五维宏观代理基准与 FRED L1 官方数据（实测定量） ===")
     for p in bundle.primary.macro_proxies:
@@ -519,7 +519,7 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
      - `stance`（≤20 字）：仅写一句节奏纪律（如 `不盲目追高，等现货放量承接确认`），**不写任何仓位百分比，不点具体标的和点位，不与 `plain_guide` 复读**。
      - `headline`（≤50 字）：补充跨市场关键实测数字（2–3 个最核心变化，全中文资产名），**严禁堆砌 `NQ=F`、`ES=F`、`ASML.AS`、`GC=F` 等原始代码**。
      - `plain_guide`（75–135 字）：首屏固定全展开的「一句话读盘」，精炼为 **1–2 句通顺因果**（“盘面真实成色与分歧 → 关键验证点位与防守条件”），**严禁写成 `1) 2) 3)` 列表，严禁列股票代码串，严禁与 `headline` 同义复读，不写仓位比例**。
-     - `next_gate`（≤75 字）：用 `；` 分隔 2–3 个紧凑节点，格式统一为 `MM-DD HH:MM 事件：验证标准`（无具体时点写 `MM-DD 事件`，时点严格按第 1 节冬/夏令时换算为北京时间，句末不加句号；如 `12-01 22:30 美股开盘：英伟达站 157、台积电守 361.8 需放量；12-03 英伟达 CEO 国会作证`）。
+     - `next_gate`（≤75 字）：用 `；` 分隔 2–3 个紧凑节点，格式统一为 `MM-DD HH:MM 事件：验证标准`（无具体时点写 `MM-DD 事件`，时点严格按第 1 节冬/夏令时换算为北京时间且注意跨日顺延——例如美东 `12-09 14:00 ET` 决议对应北京时间次日 `12-10 03:00`，严禁少算一天，句末不加句号；如 `12-01 22:30 美股开盘：英伟达站 157、台积电守 361.8 需放量；12-03 英伟达 CEO 国会作证`）。
      - `vix_note` / `tnx_note` / `btc_note`（各 ≤22 字）：只写一句核心状态解读（如 `恐慌回吐，但仍处高位区间`），不要重复卡片已显示的现价和一堆 5D/20D 数字。
    - **主线连续叙事链与反重复纪律（严禁同一信息在 plain / chain / watch_points / summary / reasoning 反复抄写）**：
      - `title` 严格控制在 **6–11 字**（绝不超过 12 字），确保手机端一行完整展示。
@@ -544,7 +544,7 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
      - **物理机制双问与量化门控纪律**：
        - 每条主线的 `reasoning.hypothesis` 与 `reasoning.invalidation` 须尽量点明**谁在边际被动买卖/再平衡（对手盘来源）**，以及**哪个具体宏观或量价结构变化会让该逻辑永久失效**。
        - 严格对照第 4b 节的**宏观金丝雀灯（含美股市场广度）、JdK RRG 板块象限、`VIX/VIX3M` 期限结构、`BBI`、`MACD(5,15,5)`、`ATR14`、量价否决门（含 10 日派发群）、60 日残差动量 IR、VCP 挤压、放飞线 V2 过热（Z35/CMF 背离）、SMC 结构与 Spring 扫损、AVWAP/POC 套牢盘压力及 SEC XBRL 财务质量评级（A–D）**：
-         - 凡触发量价否决的锚定标的，**严禁**给出盲目进攻定调（`action_tone="sage"`），必须在 `watch_points` 写明放量企稳确认门槛；
+         - 凡触发量价否决的锚定标的，**严禁**给出盲目进攻定调（`action_tone="sage"`），必须在 `watch_points` 写明放量企稳确认门槛；右侧放量突破/承接确认须要求 `量比 ≥ 1.15x`（理想 `≥ 1.2x`），**严禁把 `< 1.0x`（如 `量比过 0.8`）写成放量确认条件**；引用资产区间涨跌幅时须严格对齐 `5日`/`20日`/`30日` 口径，严禁将比特币等仅有 `20日` 数据的资产误标为 `30D`；
          - 凡触发**放飞线过热/CMF 背离**或处于 **SMC 空头结构（`BEAR_BOS`/`BEAR_LH_LL` 且无 Spring 扫损）** 的标的，严禁盲目追高给 `sage`，须警示回踩风险；
          - 若当前时段为 `INTRADAY`（美股盘中），**严禁**在 `headline`/`plain_guide`/`next_gate` 写“今晚开盘看/美股未开盘”，并区分「盘中节奏量比(推算)」与全天收盘实测成交；
          - `accel / flip` 尽量对齐该标的 `ATR14` 波动区间或 `AVWAP/POC` 结构锚点而非固定比例。
@@ -1416,7 +1416,10 @@ async def synthesize_research_state(
             + briefing
         )
         last_err = ""
+        disabled_engines: set[str] = set()
         for engine, model_name, key, call, call_timeout in attempts:
+            if engine in disabled_engines:
+                continue
             try:
                 draft = await asyncio.wait_for(
                     asyncio.to_thread(call, key, model_name, prompt, call_timeout),
@@ -1439,13 +1442,14 @@ async def synthesize_research_state(
             except Exception as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 if status is None:
-                    match = re.search(r"\b(401|402|429|500|502|503|504)\b", str(exc))
+                    match = re.search(r"\b(400|401|402|403|404|429|500|502|503|504)\b", str(exc))
                     status = match.group(1) if match else ""
                 detail = _safe_model_error(exc)
                 last_err = f"{engine}/{model_name}: {detail} {status}"
                 logger.warning("Synthesis failed on %s/%s: %s", engine, model_name, detail)
                 if status and str(status) in ("400", "401", "402", "403", "404"):
-                    break
+                    disabled_engines.add(engine)
+                    continue
                 prompt = ("上一轮输出未通过校验：" + detail +
                           "。请重新生成完整且精简的 JSON，严格满足所有字段和卡片数量，"
                           "source_url 必须原样复制 VERIFIED_URLS，不得添加其他网址。\n\n" + briefing)

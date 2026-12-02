@@ -140,12 +140,22 @@ def _infer_mainline_for_symbol(
         if sym_u in _roster(ml):
             return ml.id
 
+    # Match peer symbols sharing the same ROTATION_THEMES basket before falling back to title keywords.
+    peer_syms: set[str] = set()
+    for members in ROTATION_THEMES.values():
+        if sym_u in members:
+            peer_syms.update(m.upper() for m in members if m.upper() != sym_u)
+    if peer_syms:
+        for ml in mainlines:
+            if any(p in _roster(ml) for p in peer_syms):
+                return ml.id
+
     kw_map: list[tuple[tuple[str, ...], bool]] = [
         (("算力", "半导体", "芯片", "光"), spec_category in {"equity_ai", "equity_semi", "equity_optical", "equity_tech"} or sym_u in {"SOXX", "SMH", "QQQ"}),
-        (("电力", "新云", "基建", "公用"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST"}),
-        (("利率", "防御", "消费", "债", "地产"), sym_u in {"TLT", "ITB", "XHB", "XLP", "XLF", "KBE"}),
-        (("能源", "大宗", "黄金", "通胀", "地缘"), spec_category == "equity_defense" or sym_u in {"XLE", "XOP", "GLD", "LMT"}),
-        (("加密", "流动性", "Beta"), spec_category == "equity_crypto"),
+        (("电力", "新云", "基建", "公用", "电网", "核电"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST"}),
+        (("利率", "防御", "消费", "债", "美债", "地产", "住房", "建筑", "银行", "金融"), sym_u in {"TLT", "ITB", "XHB", "XLP", "XLF", "KBE"}),
+        (("能源", "油", "原油", "油气", "大宗", "黄金", "贵金属", "通胀", "地缘", "军工", "国防"), spec_category == "equity_defense" or sym_u in {"XLE", "XOP", "GLD", "LMT"}),
+        (("加密", "流动性", "Beta", "比特币"), spec_category == "equity_crypto"),
     ]
     for kws, matched in kw_map:
         if matched:
@@ -561,6 +571,7 @@ def _compute_conviction(
 def _build_setup_action_plan(
     *,
     sym: str,
+    spec_category: str = "",
     price: float | None,
     stop: float | None,
     target: float | None,
@@ -578,7 +589,7 @@ def _build_setup_action_plan(
     fmt_p = lambda v: f"${v:.{prec}f}"
 
     if tier == "D":
-        if is_crypto_observation_only(sym, ""):
+        if is_crypto_observation_only(sym, spec_category):
             return (
                 "仅作流动性风向标",
                 "加密高波动标的仅作美元流动性与风险偏好温度计观测。",
@@ -846,6 +857,7 @@ def _setup(
     )
     entry_zone, action_plan = _build_setup_action_plan(
         sym=sym,
+        spec_category=series.spec.category,
         price=price,
         stop=low,
         target=upper,

@@ -176,7 +176,7 @@ _VERIFIED_OFFICIAL_EVENTS: tuple[tuple[date, str, str, str, str, str, str], ...]
     ),
     (
         date(2026, 12, 9),
-        "14:00 ET (次日 03:00 UTC+8)",
+        "14:00 ET (北京时间 12-10 03:00)",
         "美联储 12 月 FOMC 利率决议与经济预测点阵图 (SEP)",
         "L1 央行议息",
         "terra",
@@ -648,7 +648,7 @@ async def _fetch_cik_submissions(
                         )
                         excerpt = ""
                         pdoc_str = str(pdoc or "").strip()
-                        if not out and pdoc_str and form_str in ("8-K", "6-K") and pdoc_str.lower().endswith((".htm", ".html", ".txt")):
+                        if not out and pdoc_str and form_str in ("8-K", "6-K", "425") and pdoc_str.lower().endswith((".htm", ".html", ".txt")):
                             excerpt = await _fetch_sec_doc_excerpt(
                                 client,
                                 f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nodash}/{pdoc_str}",
@@ -1309,7 +1309,8 @@ def build_holiday_safe_calendar(
         latest_sec = sec_filings[0]
         sec_m_tag = "M4" if latest_sec.sym in ("COIN", "MSTR") else ("M5" if latest_sec.sym == "LMT" else "M1")
         topic_hint = infer_sec_filing_topic(latest_sec)
-        topic_str = topic_hint or (f"Items: {latest_sec.items}" if latest_sec.items else "常规披露")
+        form_fallback = _SEC_FORM_LABELS.get(latest_sec.form.upper(), "常规披露")
+        topic_str = topic_hint or (f"Items: {latest_sec.items}" if latest_sec.items else form_fallback)
         excerpt_hint = f" 要点：{latest_sec.excerpt[:120]}" if latest_sec.excerpt else ""
         _push(
             CalendarEvent(

@@ -837,8 +837,88 @@ process.on('beforeExit', () => {
   assert.equal(vpsSched.skipped, true);
   assert.equal(proxyKvOps, 0, 'VPS origin mode must perform zero KV operations');
 
+  // 13. CNBC OFF_HOURS UNCH/POST_MKT rollover preserves verified cached regular chg + news noise & tag fixes
+  assert.equal(ctx.classifyNewsTag('恒生科技指数盘中下跌2%'), '全市场宏观');
+  assert.equal(ctx.classifyNewsTagForWire('纳斯达克100指数期货跌幅扩大至1%', '科技股走弱，英伟达盘前小幅回落'), '全市场宏观');
+  assert.equal(ctx.isBoilerplateNoise('早间要闻汇总'), true);
+  assert.equal(ctx.isBoilerplateNoise('北京：拓展空天技术关键应用 建设商业遥感、太空算力'), true);
+  assert.equal(ctx.isBoilerplateNoise('阿里云刘伟光：AI Coding在企业中的价值远未释放'), true);
+  assert.equal(ctx.isBoilerplateNoise('印度10年期国债收益率上行5个基点至7.34%'), true);
+  assert.equal(ctx.isBoilerplateNoise('美联储官员称利率路径仍取决于通胀数据'), false);
+
+  const flatReg = ctx.parseCnbcLiveQuote(
+    { symbol: 'SPY', code: 0, curmktstatus: 'REG_MKT', last: '739.05', change_pct: 'UNCH', last_time: '2026-12-01T15:59:00.000-0500' },
+    'SPY', '标普500 ETF', '2026-12-01T20:59:05Z', false
+  );
+  assert.equal(flatReg.chg, 0, 'REG_MKT UNCH should parse as 0%');
+  const postUnch = ctx.parseCnbcLiveQuote(
+    { symbol: 'SPY', code: 0, curmktstatus: 'POST_MKT', last: '739.05', change_pct: 'UNCH', last_time: '2026-12-01T21:10:00Z' },
+    'SPY', '标普500 ETF', '2026-12-02T04:55:00Z', false
+  );
+  assert.equal(postUnch.chg, null, 'POST_MKT UNCH should parse as null so cached close chg can be preserved');
+
+  ctx.resetWorkerCaches();
+  mockCache.store.clear();
+  const rolloverSeed = makeLiveSnapshot(120000, 100);
+  rolloverSeed.quotes = rolloverSeed.quotes.map((q) => {
+    if (q.sym === 'SPY') return { ...q, price: 739.05, chg: 0.84, source: 'yahoo_v8' };
+    if (q.sym === 'NVDA') return { ...q, price: 156.67, chg: 2.7, source: 'yahoo_v8' };
+    return q;
+  });
+  const RealDate = ctx.Date;
+  class OffHoursDate extends RealDate {
+    constructor(...args) {
+      super(...(args.length ? args : ['2026-12-02T04:55:00Z']));
+    }
+    static now() {
+      return RealDate.parse('2026-12-02T04:55:00Z');
+    }
+  }
+  ctx.Date = OffHoursDate;
+  try {
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('quote.cnbc.com')) {
+        const syms = decodeURIComponent(new URL(u).searchParams.get('symbols') || '').split('|').filter(Boolean);
+        return {
+          ok: true,
+          json: async () => ({
+            FormattedQuoteResult: {
+              FormattedQuote: syms.map((s) => {
+                if (s === 'SPY') {
+                  return { symbol: 'SPY', code: 0, curmktstatus: 'POST_MKT', last: '739.05', change_pct: 'UNCH', last_time: '2026-12-01T21:10:00Z' };
+                }
+                if (s === 'NVDA') {
+                  return { symbol: 'NVDA', code: 0, curmktstatus: 'POST_MKT', last: '156.67', change_pct: '+0.16%', last_time: '2026-12-01T21:15:00Z' };
+                }
+                return { symbol: s, code: 0, curmktstatus: 'POST_MKT', last: '100.00', change_pct: 'UNCH', last_time: '2026-12-01T21:10:00Z' };
+              }),
+            },
+          }),
+        };
+      }
+      return makeYahooResponse(100);
+    };
+    const rolledRes = await ctx.fetchAndStoreLive(
+      { DESK_STATE: { get: async () => null, put: async () => {} } },
+      {},
+      'https://test/api/live',
+      rolloverSeed,
+      false,
+      null,
+      true,
+      0
+    );
+    const spyRoll = rolledRes.quotes.find((q) => q.sym === 'SPY');
+    const nvdaRoll = rolledRes.quotes.find((q) => q.sym === 'NVDA');
+    assert.equal(spyRoll.chg, 0.84, 'OFF_HOURS CNBC UNCH must preserve verified cached SPY chg');
+    assert.equal(nvdaRoll.chg, 2.7, 'OFF_HOURS CNBC POST_MKT rollover at exact same close must preserve verified NVDA chg');
+  } finally {
+    ctx.Date = RealDate;
+  }
+
   testsCompleted = true;
-  console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode)');
+  console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode + rollover/news fixes)');
 })().catch((e) => {
   testsCompleted = true;
   console.error(e);

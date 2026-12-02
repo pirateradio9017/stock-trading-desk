@@ -55,7 +55,7 @@ _TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("M1 算力", (
         "英伟达", "nvidia", "nvda", "博通", "avgo", "amd", "芯片", "半导体", "算力", "gpu",
         "ai", "openai", "台积电", "tsm", "tsmc", "2330", "asml", "光模块", "lumentum",
-        "hbm", "dram", "存储芯片", "海力士", "sk海力士", "三星电子", "晶圆", "光刻机", "cowos", "恒生科技",
+        "hbm", "dram", "存储芯片", "海力士", "sk海力士", "三星电子", "晶圆", "光刻机", "cowos",
     )),
     ("能源大宗", ("原油", "布伦特", "wti", "opec", "炼油", "裂解价差", "霍尔木兹", "天然气", "黄金", "白银", "铜矿", "铜价", "大宗商品")),
     ("电力基建", ("电力", "核电", "电网", "数据中心", "iren", "nebius", "coreweave", "公用事业", "燃气轮机", "变电")),
@@ -64,14 +64,19 @@ _TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("全市场宏观", (
         "日经", "东证", "kospi", "韩股", "韩国股市", "韩国央行", "韩元", "台股", "台湾加权",
         "欧股", "欧洲股市", "欧元区", "德国dax", "法国cac", "英国富时", "英国央行",
-        "港股", "恒生", "恒指", "亚太股市", "亚太", "新兴市场", "标普期货", "纳指期货", "美股期货",
+        "港股", "恒生科技", "恒生", "恒指", "亚太股市", "亚太", "新兴市场",
+        "标普期货", "标普500指数期货", "纳指期货", "纳斯达克期货", "纳斯达克100指数期货", "道指期货", "美股期货",
     )),
 )
 _COMPILED_TAG_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (tag, _compile_kw_regex(kws)) for tag, kws in _TAG_RULES
 )
 _BOILERPLATE_TITLE_RE = re.compile(
-    r"(^提醒[：:]\s*日内请重点关注|^华尔街见闻早餐|网络视听.*版权|行业自律公约|"
+    r"(^提醒[：:]\s*日内请重点关注|^华尔街见闻早餐|"
+    r"^[【\[]?(?:早间|午间|晚间|盘前|盘后|隔夜)?(?:要闻|财经|市场)?(?:汇总|早报|晚报|速览)[】\]]?$|"
+    r"^(?:北京|上海|深圳|广州|杭州|成都|重庆|江苏|浙江|广东|四川|工信部|国家发改委|证监会)[：:]|"
+    r"阿里云|华为昇腾|印发.*行动计划|商业遥感|太空算力|印度\d+年期国债|"
+    r"网络视听.*版权|行业自律公约|"
     r"沪指|深成指|创业板指|北证50|两市成交额|A股三大股指|板块午后|涨停潮|"
     r"高考|作弊|相亲|婚恋|景区|赏秋|旅游客流|票房|春晚|明星|综艺|足球|篮球|奥运|世界杯|羽毛球|"
     r"象鼻|夹爪|宠物|气象台|天气预报|地震台网|台风预警|客服回应)",
@@ -137,6 +142,14 @@ def _classify_tag(text: str) -> str:
         if pattern.search(text or ""):
             return tag
     return "美股快讯"
+
+
+def _classify_wire_tag(title: str, summary: str = "") -> str:
+    """Classify primarily from the headline so secondary summary mentions don't hijack the topic."""
+    tag = _classify_tag(title)
+    if tag != "美股快讯" or not summary:
+        return tag
+    return _classify_tag(f"{title} {summary}")
 
 
 def _parse_dt_utc(raw_dt: Any, now_utc: datetime) -> datetime | None:
@@ -218,7 +231,7 @@ def _parse_wscn_payload(spec: FeedSpec, payload: dict[str, Any], now_utc: dateti
         if not title or not link:
             continue
         dt_utc = _parse_dt_utc(entry.get("display_time"), now_utc)
-        tag = _classify_tag(f"{title} {summary}")
+        tag = _classify_wire_tag(title, summary)
         out.append(
             RawWireItem(
                 event_id="",
@@ -264,7 +277,7 @@ def _parse_rss_payload(spec: FeedSpec, xml_text: str, now_utc: datetime) -> list
                 event_id="",
                 title=title[:130],
                 summary=summary,
-                tag=_classify_tag(f"{title} {summary}"),
+                tag=_classify_wire_tag(title, summary),
                 source=spec.name,
                 tier=spec.tier,
                 lang="zh" if is_zh else "en",
@@ -507,7 +520,10 @@ def build_chinese_news_response(
 ) -> NewsResponse:
     """Select verified pure-Chinese deduped items relevant to the US trading desk for `/api/news`."""
     relevant_pool = [item for item in deduped_items if _is_relevant_to_us_desk(item) and is_predominantly_chinese(item.title)]
-    irrelevant_pool = [item for item in deduped_items if not _is_relevant_to_us_desk(item) and is_predominantly_chinese(item.title)]
+    irrelevant_pool = [
+        item for item in deduped_items
+        if not _is_relevant_to_us_desk(item) and not _is_boilerplate_noise(item) and is_predominantly_chinese(item.title)
+    ]
 
     # Pass 1: US-desk relevant Chinese stories; Pass 2: backfill ONLY when < 10 relevant items.
     selected_raw: list[RawWireItem] = list(relevant_pool[:limit])

@@ -599,3 +599,275 @@ def test_cross_timezone_quote_freshness_and_noise_filter():
             badge='b', headline='h', plain_guide='p', next_gate='n',
             regime='r', stance='s', vix_note='v', tnx_note='t', btc_note='btc',
         )
+
+
+def test_cnbc_off_hours_rollover_preserves_verified_chg():
+    from unittest.mock import patch
+    from src.config import CORE_SYMBOLS, format_cn_timestamp
+    from src.ingestion.fast_live import fetch_fast_live, parse_cnbc_live_quote
+    from src.models.schemas import LiveResponse, QuoteItem
+
+    reg_flat = parse_cnbc_live_quote(
+        {"symbol": "SPY", "code": 0, "curmktstatus": "REG_MKT", "last": "739.05", "change_pct": "UNCH", "last_time": "2026-12-01T15:59:00.000-0500"},
+        "SPY", "标普500 ETF", "2026-12-01T20:59:05Z", is_premarket=False,
+    )
+    assert reg_flat is not None and reg_flat.chg == 0.0
+
+    post_unch = parse_cnbc_live_quote(
+        {"symbol": "SPY", "code": 0, "curmktstatus": "POST_MKT", "last": "739.05", "change_pct": "UNCH", "last_time": "2026-12-01T21:10:00Z"},
+        "SPY", "标普500 ETF", "2026-12-02T04:55:00Z", is_premarket=False,
+    )
+    assert post_unch is not None and post_unch.chg is None
+
+    now_utc = datetime(2026, 12, 2, 4, 55, 0, tzinfo=timezone.utc)  # OFF_HOURS (23:55 ET)
+    cached_quotes = [
+        QuoteItem(sym="SPY", name="标普500 ETF", price=739.05, chg=0.84, r5=1.1, r20=-1.7, source="yahoo_v8", tsUtc="2026-12-01T21:00:00Z"),
+        QuoteItem(sym="NVDA", name="英伟达", price=156.67, chg=2.70, r5=3.2, r20=-4.5, source="yahoo_v8", tsUtc="2026-12-01T21:00:00Z"),
+    ] + [
+        QuoteItem(sym=s.sym, name=s.name, price=100.0, chg=0.5, r5=1.0, r20=2.0, source="yahoo_v8", tsUtc="2026-12-01T21:00:00Z")
+        for s in CORE_SYMBOLS if s.sym not in ("SPY", "NVDA")
+    ]
+    cached = LiveResponse(
+        updatedAt=format_cn_timestamp(now_utc),
+        updatedAtEt="12-01 23:50 ET",
+        marketSession="OFF_HOURS",
+        count=len(cached_quotes),
+        quotes=cached_quotes,
+    )
+
+    async def fake_cnbc(_client, syms, timeout_sec=4.5):
+        out = []
+        for s in syms:
+            if s == "SPY":
+                out.append({"symbol": "SPY", "code": 0, "curmktstatus": "POST_MKT", "last": "739.05", "change_pct": "UNCH", "last_time": "2026-12-01T21:10:00Z"})
+            elif s == "NVDA":
+                out.append({
+                    "symbol": "NVDA", "code": 0, "curmktstatus": "POST_MKT", "last": "156.67", "change_pct": "+0.16%",
+                    "last_time": "2026-12-01T21:15:00Z",
+                    "ExtendedMktQuote": {"type": "POST_MKT", "last": "156.75", "change_pct": "+0.05%"},
+                })
+        return out
+
+    with (
+        patch("src.ingestion.fast_live._fetch_cnbc_batch", side_effect=fake_cnbc),
+        patch("src.ingestion.fast_live._fetch_nasdaq_batch", return_value=[]),
+        patch("src.ingestion.fast_live._fetch_yahoo_batch", return_value=[]),
+        patch("src.ingestion.fast_live._fetch_yahoo_gap_symbol", return_value=None),
+    ):
+        live = asyncio.run(fetch_fast_live(cached=cached, now_utc=now_utc))
+
+    qmap = {q.sym: q for q in live.quotes}
+    assert qmap["SPY"].chg == 0.84
+    assert qmap["NVDA"].chg == 2.70
+    assert qmap["NVDA"].ahPrice == 156.75
+
+
+def test_news_title_first_tagging_and_domestic_noise_filtering():
+    from src.ingestion.news_aggregator import (
+        RawWireItem,
+        _classify_tag,
+        _classify_wire_tag,
+        build_chinese_news_response,
+        select_research_wires,
+    )
+
+    now_utc = datetime(2026, 12, 2, 4, 55, tzinfo=timezone.utc)
+    assert _classify_tag("恒生科技指数盘中下跌2%") == "全市场宏观"
+    assert _classify_wire_tag("纳斯达克100指数期货跌幅扩大至1%", "科技股走弱，英伟达盘前小幅承压") == "全市场宏观"
+
+    wires = [
+        RawWireItem("b1", "早间要闻汇总", "1、美股收涨 2、英伟达发布新产品", _classify_wire_tag("早间要闻汇总", "英伟达"), "华尔街见闻", "L1_WIRE_ZH", "zh", now_utc, "2026-12-02 08:00 UTC+8", "https://wallstreetcn.com/b1", 100),
+        RawWireItem("b2", "北京：拓展空天技术关键应用 建设光学及雷达等商业遥感、太空算力", "地方产业规划", _classify_wire_tag("北京：拓展空天技术关键应用 建设商业遥感、太空算力"), "华尔街见闻", "L1_WIRE_ZH", "zh", now_utc, "2026-12-02 09:00 UTC+8", "https://wallstreetcn.com/b2", 100),
+        RawWireItem("b3", "阿里云刘伟光：AI Coding在企业中的价值远未释放", "大会演讲", _classify_wire_tag("阿里云刘伟光：AI Coding在企业中的价值远未释放"), "华尔街见闻", "L1_WIRE_ZH", "zh", now_utc, "2026-12-02 10:00 UTC+8", "https://wallstreetcn.com/b3", 100),
+        RawWireItem("b4", "印度10年期国债收益率上行5个基点至7.34%", "印度债市", _classify_wire_tag("印度10年期国债收益率上行5个基点至7.34%"), "华尔街见闻", "L1_WIRE_ZH", "zh", now_utc, "2026-12-02 10:10 UTC+8", "https://wallstreetcn.com/b4", 100),
+        RawWireItem("k1", "恒生科技指数盘中下跌2%", "亚太科技股情绪回落", _classify_wire_tag("恒生科技指数盘中下跌2%", "亚太科技股情绪回落"), "华尔街见闻", "L1_WIRE_ZH", "zh", now_utc, "2026-12-02 10:20 UTC+8", "https://wallstreetcn.com/k1", 100),
+        RawWireItem("k2", "纳斯达克100指数期货跌幅扩大至1%", "英伟达盘前小幅回调", _classify_wire_tag("纳斯达克100指数期货跌幅扩大至1%", "英伟达盘前小幅回调"), "华尔街见闻", "L1_WIRE_ZH", "zh", now_utc, "2026-12-02 10:30 UTC+8", "https://wallstreetcn.com/k2", 100),
+    ]
+    selected = select_research_wires(wires, now_utc)
+    assert {w.link for w in selected} == {"https://wallstreetcn.com/k1", "https://wallstreetcn.com/k2"}
+    resp = build_chinese_news_response(wires, now_utc, limit=10)
+    assert {it.link for it in resp.items} == {"https://wallstreetcn.com/k1", "https://wallstreetcn.com/k2"}
+    assert all(it.tag == "全市场宏观" for it in resp.items)
+
+
+def test_macro_canary_flags_extreme_yield_and_weak_ma50_breadth():
+    from src.ingestion.market_data import SymbolSeries
+    from src.research.quant_signals import evaluate_macro_canary
+
+    now_utc = datetime(2026, 12, 2, 4, 55, tzinfo=timezone.utc)
+    b = _make_test_bundle(now_utc, vix_price=18.5)
+    # Normalize baseline lights so Light 1 (credit), Light 2 (vol), Light 3 (trend) are all green first.
+    for sym in ("HYG", "LQD", "SPY", "^GSPC"):
+        q = b.market.get_quote(sym)
+        if q is not None:
+            q.r5 = 0.5
+            q.r20 = 2.0
+    q_tnx = b.market.get_quote("^TNX")
+    assert q_tnx is not None
+    q_tnx.price = 4.20
+    q_tnx.r5 = 0.20
+    assert evaluate_macro_canary(b.market).lights_on == 3
+
+    # 1) Extreme absolute 10Y yield >= 4.85% must flip Light 3 red even if 5D jump < 4%.
+    q_tnx.price = 5.05
+    q_tnx.r5 = 2.77
+    canary_rate = evaluate_macro_canary(b.market)
+    assert canary_rate.lights_on == 2
+    assert canary_rate.status == "cautious"
+    assert canary_rate.risk_budget_pct == 60
+    assert any("长端高利率压制" in d for d in canary_rate.details)
+
+    # 2) Normal yield (4.20%) but SPY r20 < 0 and US universe MA50 breadth <= 40% while BBI >= 55% ("短强中弱").
+    q_tnx.price = 4.20
+    q_tnx.r5 = 0.2
+    for sym in ("SPY", "^GSPC"):
+        q_s = b.market.get_quote(sym)
+        if q_s is not None:
+            q_s.r20 = -1.74
+    dates_60 = [f"2026-09-{i:02d}" for i in range(1, 31)] + [f"2026-10-{i:02d}" for i in range(1, 31)]
+    # Construct 60-bar series: drops early then rebounds last 5 bars -> above BBI but below MA50.
+    short_up_mid_down = [120.0] * 35 + [90.0] * 20 + [94.0, 95.0, 96.0, 97.5, 99.0]
+    for sym, ser in list(b.market.series_map.items()):
+        if ser.spec.region == "US" and (ser.spec.category.startswith("equity_") or ser.spec.category.endswith("etf")):
+            b.market.series_map[sym] = SymbolSeries(
+                spec=ser.spec,
+                dates=dates_60,
+                closes=list(short_up_mid_down),
+                quote=ser.quote.model_copy(update={"price": short_up_mid_down[-1]}) if ser.quote else None,
+            )
+    canary_breadth = evaluate_macro_canary(b.market)
+    assert canary_breadth.lights_on == 2
+    assert any("中期广度偏弱" in d for d in canary_breadth.details)
+    assert any("短强中弱" in d for d in canary_breadth.details)
+
+
+def test_crypto_proxy_coin_mstr_setup_plan_ledger_and_evolution_copy():
+    from src.models.schemas import ResearchSetup, SetupValuation
+    from src.research.evolution import _compute_calibrations_and_summary, _extract_entries_from_state
+    from src.research.quant_signals import is_crypto_observation_only
+    from src.research.setups import _build_setup_action_plan, _infer_mainline_for_symbol
+
+    assert is_crypto_observation_only("COIN") is True
+    assert is_crypto_observation_only("MSTR") is True
+    zone, plan = _build_setup_action_plan(
+        sym="COIN", price=165.0, stop=150.0, target=190.0, category="avoid",
+        tier="D", quant_profile=None, suggested_pct=0.0, net_rr=1.2,
+    )
+    assert zone == "仅作流动性风向标"
+    assert "流动性" in plan
+
+    now_utc = datetime(2026, 12, 2, 4, 55, tzinfo=timezone.utc)
+    b = _make_test_bundle(now_utc)
+    dec = evaluate_governance_window(now_utc, has_prev_state=False)
+    st = draft_to_state_response(build_deterministic_draft(b, None, dec), b, dec)
+    # Verify COIN/MSTR setups are excluded from evolution ledger entries.
+    coin_setup = ResearchSetup(
+        symbol="COIN", name="Coinbase", mainline="M5", category="avoid", category_label="风险警示",
+        summary="加密观察", valuation=SetupValuation(note="仅作流动性观测"),
+        last_price=165.0, source_url="https://finance.yahoo.com/quote/COIN/history/",
+        evidence_status="partial", scenario_note="加密风向标",
+        conviction_score=15, conviction_tier="D",
+    )
+    entries = _extract_entries_from_state(st.model_copy(update={"setups": [coin_setup]}), b.market, "2026-12-01")
+    assert all(e["symbol"] != "COIN" for e in entries)
+
+    # Archetype-specific caution hint + VETO_MISSED wording
+    live_entries = [
+        {
+            "recorded_date": "2026-11-26", "evaluated_date": "2026-12-01", "kind": "setup_veto",
+            "playbook_key": "ice_veto_guard", "symbol": "IREN", "label": "IREN 风险排雷",
+            "stance": "量价否决", "entry_price": 40.0, "exit_price": 46.35, "return_pct": 15.88,
+            "excess_vs_spy_pct": -14.5, "outcome": "VETO_MISSED", "status": "graded", "note": "否决后反涨",
+        },
+    ]
+    replay_entries = [
+        {
+            "recorded_date": f"2026-11-{10 + i:02d}", "evaluated_date": f"2026-11-{14 + i:02d}", "kind": "setup_long",
+            "playbook_key": "leader_momentum", "symbol": "NVDA", "label": "NVDA", "stance": "右侧",
+            "entry_price": 150.0, "exit_price": 144.0, "return_pct": -4.0, "excess_vs_spy_pct": -3.5,
+            "outcome": "LOSS", "status": "graded", "source_mode": "causal_replay", "note": "回落",
+        }
+        for i in range(6)
+    ]
+    evo, _ = _compute_calibrations_and_summary(now_utc=now_utc, live_entries=live_entries, replay_entries=replay_entries)
+    rules_blob = "\n".join(evo.adaptive_rules)
+    assert "收缩高位右侧追涨" in rules_blob
+    assert "纯回撤早抄底" not in rules_blob
+    assert "实盘踏空复盘" in rules_blob
+
+    # Setup mainline peer matching (XOP -> M5 via XLE peer; COHR -> M2 via LITE peer; LMT -> M5 via 油/军工)
+    m_base = st.mainlines
+    custom_mls = [
+        m_base[0].model_copy(update={"id": "M1", "title": "算力修复看博通承接", "anchor_sym": "AVGO", "stocks": "AVGO:博通, NVDA:英伟达"}),
+        m_base[1].model_copy(update={"id": "M2", "title": "光模块反弹待量能确认", "anchor_sym": "LITE", "stocks": "LITE:Lumentum, SMH:半导体ETF"}),
+        m_base[2].model_copy(update={"id": "M3", "title": "新云高波待止跌企稳", "anchor_sym": "NBIS", "stocks": "NBIS:Nebius, IREN:IREN"}),
+        m_base[3].model_copy(update={"id": "M4", "title": "住宅领跑仍受利率约束", "anchor_sym": "ITB", "stocks": "ITB:房屋建筑ETF, TLT:20Y美债"}),
+        m_base[4].model_copy(update={"id": "M5", "title": "油价冲高 油股待跟", "anchor_sym": "XLE", "stocks": "XLE:能源ETF, GLD:黄金ETF"}),
+    ]
+    ownership = {ml.anchor_sym.upper(): ml.id for ml in reversed(custom_mls)}
+    assert _infer_mainline_for_symbol("XOP", "sector_etf", custom_mls, ownership) == "M5"
+    assert _infer_mainline_for_symbol("LMT", "equity_defense", custom_mls, ownership) == "M5"
+    assert _infer_mainline_for_symbol("COHR", "equity_optical", custom_mls, ownership) == "M2"
+    assert _infer_mainline_for_symbol("XHB", "sector_etf", custom_mls, ownership) == "M4"
+
+
+def test_deepseek_402_falls_back_to_gemini_and_auditor_sanitizes_intraday_mainlines(monkeypatch):
+    from src.research.analyst import synthesize_research_state
+    from src.research.auditor import audit_and_repair_state
+
+    now_utc = datetime(2026, 12, 1, 15, 30, tzinfo=timezone.utc)  # INTRADAY
+    b = _make_test_bundle(now_utc)
+    b.market.live = b.market.live.model_copy(update={"marketSession": "INTRADAY"})
+    dec = evaluate_governance_window(now_utc, has_prev_state=False)
+    valid_draft = build_deterministic_draft(b, None, dec)
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-deepseek")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("DESK_LLM_PROVIDER", "auto")
+
+    calls: list[str] = []
+
+    def fail_deepseek(_key, _model, _prompt, _timeout):
+        calls.append("deepseek")
+        raise RuntimeError("DeepSeek HTTP 402 Insufficient Balance")
+
+    def ok_gemini(_key, _model, _prompt, _timeout):
+        calls.append("gemini")
+        return valid_draft
+
+    monkeypatch.setattr("src.research.analyst._call_deepseek_sync", fail_deepseek)
+    monkeypatch.setattr("src.research.analyst._call_gemini_sync", ok_gemini)
+
+    out = asyncio.run(synthesize_research_state(b, None, dec, use_llm=True))
+    assert out.engine_mode == "gemini"
+    assert calls == ["deepseek", "gemini"], "HTTP 402 on DeepSeek must skip remaining DeepSeek retries and fall back to Gemini"
+
+    # Auditor intraday sanitizer must clean mainlines[].watch_points & chain too
+    dirty_ml = out.draft_state.mainlines[0].model_copy(
+        update={
+            "chain": "亚欧芯片走强 | 今晚开盘看现货承接 | 确认主线方向",
+            "watch_points": "1. 待今晚开盘观察量比；2. 守住支撑位。",
+        }
+    )
+    dirty_state = out.draft_state.model_copy(update={"mainlines": [dirty_ml, *out.draft_state.mainlines[1:]]})
+    repaired, report = audit_and_repair_state(dirty_state, b, engine_mode="gemini", model_used="test")
+    assert report.passed is True
+    assert "今晚开盘" not in repaired.mainlines[0].chain
+    assert "今晚开盘" not in repaired.mainlines[0].watch_points
+
+
+def test_primary_sources_fomc_beijing_date_and_form_425_label():
+    from src.ingestion.primary_sources import SecFilingSignal, build_holiday_safe_calendar
+
+    filing_425 = SecFilingSignal(
+        sym="LITE", company="Lumentum Holdings Inc.", cik="0001633978", form="425",
+        filing_date="2026-12-01", accession_number="0001193125-26-000001",
+        items="", url="https://www.sec.gov/Archives/edgar/data/1633978/000119312526000001/0001193125-26-000001-index.htm",
+    )
+    events = build_holiday_safe_calendar(datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc), [filing_425])
+    fomc = next(ev for ev in events if "FOMC" in ev.title)
+    assert "北京时间 12-10 03:00" in fomc.time
+    sec_ev = next(ev for ev in events if "LITE 425" in ev.title)
+    assert "425 并购沟通申报" in sec_ev.desc
+    assert "常规披露" not in sec_ev.desc
+

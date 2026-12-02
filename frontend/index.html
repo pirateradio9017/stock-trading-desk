@@ -1105,7 +1105,8 @@
           s = s.replace(re, (match, pre, tok, offset, full) => {
             const tokPos = offset + pre.length;
             const prevCh = full[tokPos - 1] || "";
-            if (prevCh === "(" || prevCh === "（") return match;
+            const nextCh = full[tokPos + tok.length] || "";
+            if (prevCh === "(" || prevCh === "（" || (prevCh === "/" && (nextCh === ")" || nextCh === "）" || nextCh === "/"))) return match;
             const before = full.slice(Math.max(0, tokPos - 10), tokPos).replace(/\s+/g, "");
             if (aliases.some(a => before.includes(a))) return pre === " " ? "" : pre;
             return pre + cn;
@@ -2711,11 +2712,16 @@
         const corePairs = [["SPY", "TLT"], ["SPY", "NVDA"], ["SPY", "GLD"], ["NVDA", "BTC"]];
         if (rawLabels.length && mat.length) {
           barEl.innerHTML = corePairs.map(([a, b]) => {
-            const val = mat[rawLabels.indexOf(a)]?.[rawLabels.indexOf(b)];
-            const valid = Number.isFinite(val) && val !== 0 && Math.abs(val) <= 1;
+            const ia = rawLabels.indexOf(a);
+            const ib = rawLabels.indexOf(b);
+            const val = numOrNull(mat[ia]?.[ib]);
+            const nObs = numOrNull(samples[ia]?.[ib]);
+            const valid = val !== null && Math.abs(val) <= 1 && (nObs !== null ? nObs >= 8 : val !== 0);
             const pct = valid ? Math.abs(val) * 50 : 0;
+            const barLeft = valid && val < 0 ? 50 - pct : 50;
+            const barColor = valid && val < 0 ? dn : up;
             return `<div class="corr-reading"><div><strong>${esc(a + " / " + b)}</strong><b>${valid ? (val > 0 ? "+" : "") + val.toFixed(2) : "—"}</b></div>
-              <div class="corr-track"><i style="left:${val < 0 ? 50 - pct : 50}%;width:${pct}%;background:${val < 0 ? dn : up}"></i></div></div>`;
+              <div class="corr-track"><i style="left:${barLeft}%;width:${pct}%;background:${barColor}"></i></div></div>`;
           }).join("") + '<div class="corr-scale"><span>−1 反向对冲</span><span>0</span><span>同向共振 +1</span></div>';
         } else {
           barEl.innerHTML = '<div class="empty-box">暂无联动读数</div>';

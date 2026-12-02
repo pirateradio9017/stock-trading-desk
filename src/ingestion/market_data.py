@@ -262,7 +262,7 @@ def _parse_yahoo_chart(
 
     if market_session == "PRE_MARKET" and pre_price is not None:
         ah_price = pre_price
-        ah_chg = pre_chg if pre_chg is not None and price and price > 0 else pre_chg
+        ah_chg = pre_chg
         if ah_chg is None and price and price > 0:
             ah_chg = ((pre_price / price) - 1.0) * 100.0
     elif post_price is not None:
@@ -368,7 +368,7 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
     quote = QuoteItem(
         sym=spec.sym,
         name=spec.name,
-        price=_round_or_none(price, 2),
+        price=_round_or_none(price, 4 if price < 10 else 2),
         chg=_round_or_none(chg, 2),
         r5=r5,
         r20=r20,
@@ -441,7 +441,10 @@ async def _fetch_equity_valuations(
             logger.debug("Forward P/E unavailable for %s: %s", spec.sym, exc)
             return spec.sym, None
 
-    equities = [spec for spec in ALL_SYMBOLS if spec.category.startswith("equity_")]
+    equities = [
+        spec for spec in ALL_SYMBOLS
+        if spec.category.startswith("equity_") and (spec.region == "US" or spec.sym == "ASML")
+    ]
     results = await asyncio.gather(*(fetch(spec) for spec in equities))
     return {sym: valuation for sym, valuation in results if valuation is not None}
 
