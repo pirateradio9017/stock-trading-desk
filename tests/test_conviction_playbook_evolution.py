@@ -24,7 +24,6 @@ from src.research.evolution import (
     ledger_path_for,
     record_cycle_predictions,
 )
-from src.research.playbook import build_operating_playbook
 from src.research.setups import _setup, build_setups
 from src.research.state_machine import evaluate_governance_window
 from test_research import _make_test_bundle
@@ -180,36 +179,6 @@ def test_breakout_leader_conviction_ranking_and_hard_veto_gates() -> None:
     assert (nvda_ranked.conviction_score or 0) <= 39
 
 
-def test_operating_playbook_session_sop_and_empty_hand_discipline() -> None:
-    # 09:45 ET INTRADAY -> OPEN_30M SOP step must be active!
-    now_open = datetime(2026, 11, 30, 14, 45, tzinfo=timezone.utc)
-    bundle = _make_test_bundle(now_open, vix_price=28.0)
-    bundle.market.live = bundle.market.live.model_copy(update={"marketSession": "INTRADAY"})
-    dec = evaluate_governance_window(now_open, has_prev_state=False)
-    state = draft_to_state_response(build_deterministic_draft(bundle, None, dec), bundle, dec)
-
-    # Simulate zero actionable A/B setups + correlation cluster alert
-    veto_setups = [
-        s.model_copy(update={"conviction_tier": "D", "conviction_score": 25})
-        for s in build_setups(state.mainlines, bundle.market, macro_budget_pct=25)
-    ]
-    alert = QuantAlert(
-        kind="cluster_overlap",
-        severity="warn",
-        title="同源碰撞",
-        detail="高相关",
-        symbols=["NVDA", "AVGO"],
-    )
-    state_def = state.model_copy(update={"setups": veto_setups, "quant_alerts": [alert]})
-    pb = build_operating_playbook(state_def, bundle.market, dec)
-
-    assert pb.actionable_symbols == []
-    assert "空仓/底仓等待铁律" in pb.conviction_gate_rule
-    assert "NVDA×AVGO" in pb.cluster_cap_note
-    active_steps = [st for st in pb.session_sop if st.active]
-    assert len(active_steps) == 1 and active_steps[0].phase == "OPEN_30M"
-
-
 def test_closed_loop_evolution_ledger_grades_outcomes_and_injects_feedback(tmp_path: Path) -> None:
     # Cycle 1 on Day T0 (2026-11-25 post-close)
     t0 = datetime(2026, 11, 25, 21, 40, tzinfo=timezone.utc)
@@ -217,7 +186,6 @@ def test_closed_loop_evolution_ledger_grades_outcomes_and_injects_feedback(tmp_p
     state_file = tmp_path / "state.json"
 
     res0 = asyncio.run(run_research_cycle(b0, state_path=state_file, use_llm=False))
-    assert res0.state.playbook is not None
     assert res0.state.evolution is not None
     assert ledger_path_for(state_file).is_file()
     assert res0.state.evolution.live_pending_calls >= 1

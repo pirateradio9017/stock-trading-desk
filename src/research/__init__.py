@@ -27,10 +27,9 @@ from src.research.evolution import (
     evaluate_and_calibrate_evolution,
     record_cycle_predictions,
 )
-from src.research.playbook import build_operating_playbook
 from src.research.quant_signals import (
     compute_symbol_quant_profile,
-    evaluate_macro_canary,
+    evaluate_macro_environment,
     evaluate_quant_guard,
 )
 from src.research.rotation import THEMES, overseas_watch, ranked_baskets, rotation_candidates
@@ -164,7 +163,7 @@ async def run_research_cycle(
     else:
         candidates = prev_state.candidates if prev_state else evolved.candidates
         note = f"本轮仅 {len(ranks)}/{len(THEMES)} 个主题数据齐全，暂停横向排名。" + ("展示上期候补。" if prev_state else "展示初始研究候补。")
-    macro_canary = evaluate_macro_canary(bundle.market, fred_metrics=bundle.primary.fred_metrics)
+    macro_env = evaluate_macro_environment(bundle.market, fred_metrics=bundle.primary.fred_metrics)
     sec_funds = bundle.primary.sec_fundamentals
     evolved = evolved.model_copy(
         update={
@@ -189,12 +188,11 @@ async def run_research_cycle(
             "setups": build_setups(
                 evolved.mainlines,
                 bundle.market,
-                macro_budget_pct=macro_canary.risk_budget_pct,
+                macro_budget_pct=macro_env.risk_budget_pct,
                 sec_fundamentals=sec_funds,
                 calibration_map=cal_map,
             ),
             "anchor_reviews": build_anchor_reviews(evolved.mainlines, bundle.market, governance),
-            "macro_canary": macro_canary,
         }
     )
 
@@ -249,11 +247,11 @@ async def run_research_cycle(
     final_setups = build_setups(
         audited_state.mainlines,
         bundle.market,
-        macro_budget_pct=macro_canary.risk_budget_pct,
+        macro_budget_pct=macro_env.risk_budget_pct,
         sec_fundamentals=sec_funds,
         calibration_map=cal_map,
     )
-    pre_playbook_state = audited_state.model_copy(
+    pre_evo_state = audited_state.model_copy(
         update={
             "meta": meta_final,
             "setups": final_setups,
@@ -261,20 +259,18 @@ async def run_research_cycle(
             "red_team_review": red_team_review,
         }
     )
-    playbook = build_operating_playbook(pre_playbook_state, bundle.market, governance)
     final_evolution = record_cycle_predictions(
-        pre_playbook_state,
+        pre_evo_state,
         bundle.market,
         state_path=target_path,
         persist=persist,
         replay_entries=replay_entries,
     )
 
-    # Re-validate after recomputing setups/anchor_reviews, playbook, and evolution ledger.
+    # Re-validate after recomputing setups/anchor_reviews and evolution ledger.
     audited_state = StateResponse.model_validate(
-        pre_playbook_state.model_copy(
+        pre_evo_state.model_copy(
             update={
-                "playbook": playbook,
                 "evolution": final_evolution,
             }
         ).model_dump(mode="json")

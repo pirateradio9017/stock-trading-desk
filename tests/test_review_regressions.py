@@ -690,13 +690,13 @@ def test_news_title_first_tagging_and_domestic_noise_filtering():
     assert all(it.tag == "全市场宏观" for it in resp.items)
 
 
-def test_macro_canary_flags_extreme_yield_and_weak_ma50_breadth():
+def test_macro_env_flags_extreme_yield_and_weak_ma50_breadth():
     from src.ingestion.market_data import SymbolSeries
-    from src.research.quant_signals import evaluate_macro_canary
+    from src.research.quant_signals import evaluate_macro_environment
 
     now_utc = datetime(2026, 12, 2, 4, 55, tzinfo=timezone.utc)
     b = _make_test_bundle(now_utc, vix_price=18.5)
-    # Normalize baseline lights so Light 1 (credit), Light 2 (vol), Light 3 (trend) are all green first.
+    # Normalize baseline so credit, vol, and trend are all healthy first.
     for sym in ("HYG", "LQD", "SPY", "^GSPC"):
         q = b.market.get_quote(sym)
         if q is not None:
@@ -706,16 +706,16 @@ def test_macro_canary_flags_extreme_yield_and_weak_ma50_breadth():
     assert q_tnx is not None
     q_tnx.price = 4.20
     q_tnx.r5 = 0.20
-    assert evaluate_macro_canary(b.market).lights_on == 3
+    assert evaluate_macro_environment(b.market).status == "risk_on"
 
-    # 1) Extreme absolute 10Y yield >= 4.85% must flip Light 3 red even if 5D jump < 4%.
+    # 1) Extreme absolute 10Y yield >= 4.85% must flip macro environment to cautious even if 5D jump < 4%.
     q_tnx.price = 5.05
     q_tnx.r5 = 2.77
-    canary_rate = evaluate_macro_canary(b.market)
-    assert canary_rate.lights_on == 2
-    assert canary_rate.status == "cautious"
-    assert canary_rate.risk_budget_pct == 60
-    assert any("长端高利率压制" in d for d in canary_rate.details)
+    env_rate = evaluate_macro_environment(b.market)
+    assert env_rate.status == "cautious"
+    assert env_rate.risk_budget_pct == 60
+    assert any("长端高利率压制" in d for d in env_rate.details)
+    assert "金丝雀" not in env_rate.label
 
     # 2) Normal yield (4.20%) but SPY r20 < 0 and US universe MA50 breadth <= 40% while BBI >= 55% ("短强中弱").
     q_tnx.price = 4.20
@@ -725,7 +725,6 @@ def test_macro_canary_flags_extreme_yield_and_weak_ma50_breadth():
         if q_s is not None:
             q_s.r20 = -1.74
     dates_60 = [f"2026-09-{i:02d}" for i in range(1, 31)] + [f"2026-10-{i:02d}" for i in range(1, 31)]
-    # Construct 60-bar series: drops early then rebounds last 5 bars -> above BBI but below MA50.
     short_up_mid_down = [120.0] * 35 + [90.0] * 20 + [94.0, 95.0, 96.0, 97.5, 99.0]
     for sym, ser in list(b.market.series_map.items()):
         if ser.spec.region == "US" and (ser.spec.category.startswith("equity_") or ser.spec.category.endswith("etf")):
@@ -735,10 +734,10 @@ def test_macro_canary_flags_extreme_yield_and_weak_ma50_breadth():
                 closes=list(short_up_mid_down),
                 quote=ser.quote.model_copy(update={"price": short_up_mid_down[-1]}) if ser.quote else None,
             )
-    canary_breadth = evaluate_macro_canary(b.market)
-    assert canary_breadth.lights_on == 2
-    assert any("中期广度偏弱" in d for d in canary_breadth.details)
-    assert any("短强中弱" in d for d in canary_breadth.details)
+    env_breadth = evaluate_macro_environment(b.market)
+    assert env_breadth.status == "cautious"
+    assert any("中期广度偏弱" in d for d in env_breadth.details)
+    assert any("短强中弱" in d for d in env_breadth.details)
 
 
 def test_crypto_proxy_coin_mstr_setup_plan_ledger_and_evolution_copy():

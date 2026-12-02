@@ -23,5 +23,31 @@ systemctl daemon-reload
 systemctl restart stock-trading-desk.service
 
 sleep 2
+PORT="$(grep -E '^DESK_PORT=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ' || true)"
+PORT="${PORT:-8787}"
+
 echo "==> 健康检查:"
-curl -fsS http://127.0.0.1:8787/api/health | "${APP_DIR}/.venv/bin/python" -m json.tool
+curl -fsS "http://127.0.0.1:${PORT}/api/health" | "${APP_DIR}/.venv/bin/python" -m json.tool
+
+if [[ "${SKIP_REFRESH:-0}" != "1" ]]; then
+  ADMIN_TOKEN="$(grep -E '^DESK_ADMIN_TOKEN=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ' || true)"
+  if [[ -n "${ADMIN_TOKEN}" ]]; then
+    echo "==> 触发守护进程后台立即刷新一轮研判 (state/live/news)..."
+    if curl -fsS -X POST "http://127.0.0.1:${PORT}/api/admin/run-pipeline" \
+      -H "X-Admin-Token: ${ADMIN_TOKEN}" | "${APP_DIR}/.venv/bin/python" -m json.tool; then
+      echo "==> 后台研判已启动（约 60-90 秒后刷新线上 state.json，可用 journalctl -u stock-trading-desk -f 查看进度）。"
+    else
+      echo "[WARN] /api/admin/run-pipeline 触发失败，改用 systemd-run 后台执行一轮 pipeline..."
+      systemd-run --no-block --collect --unit="stock-desk-refresh-$(date +%s)" \
+        --property="WorkingDirectory=${APP_DIR}" \
+        --property="EnvironmentFile=${APP_DIR}/.env" \
+        "${APP_DIR}/.venv/bin/python" -m src.pipeline
+    fi
+  else
+    echo "==> 未配置 DESK_ADMIN_TOKEN，使用 systemd-run 后台立即刷新一轮研判 (约 60-90 秒)..."
+    systemd-run --no-block --collect --unit="stock-desk-refresh-$(date +%s)" \
+      --property="WorkingDirectory=${APP_DIR}" \
+      --property="EnvironmentFile=${APP_DIR}/.env" \
+      "${APP_DIR}/.venv/bin/python" -m src.pipeline
+  fi
+fi

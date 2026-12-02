@@ -599,36 +599,7 @@
       padding: 20px 14px; text-align: center; color: var(--muted); font-size: 12.5px;
     }
 
-    /* Canary & Quant Chips */
-    .canary-bar {
-      margin-top: 10px; padding: 10px 12px; border-radius: 12px;
-      background: var(--sub); border: 1px solid var(--border);
-      display: grid; gap: 6px;
-    }
-    .canary-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .canary-head { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-    .canary-dots { display: inline-flex; align-items: center; gap: 4px; }
-    .canary-dot { width: 8px; height: 8px; border-radius: 50%; background: #D7D1C5; flex-shrink: 0; }
-    .canary-dot.on { background: var(--sage); }
-    .canary-dot.warn { background: var(--ochre); }
-    .canary-dot.off { background: var(--terra); }
-    .canary-dot.mid { background: var(--slate); }
-    .canary-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--mono); font-size: 11px; color: var(--muted); }
-    .canary-lights { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 2px; }
-    .canary-lamp {
-      padding: 6px 8px; border-radius: 8px;
-      background: var(--card); border: 1px solid var(--border);
-      display: grid; gap: 3px; min-width: 0; align-content: start;
-    }
-    .canary-lamp.is-off { background: var(--terra-bg); border-color: rgba(184,74,57,.28); }
-    .canary-lamp-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
-    .canary-lamp-name { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: var(--ink); min-width: 0; white-space: nowrap; }
-    .canary-lamp.is-off .canary-lamp-name { color: var(--terra); }
-    .canary-lamp-tag { flex: 0 0 auto; font-size: 10px; font-weight: 700; line-height: 1.2; padding: 1px 6px; border-radius: 999px; background: var(--sage-bg); color: var(--sage); }
-    .canary-lamp.is-off .canary-lamp-tag { background: rgba(184,74,57,.14); color: var(--terra); }
-    .canary-lamp.is-mid .canary-lamp-tag { background: var(--slate-bg); color: var(--slate); }
-    .canary-lamp-val { font-family: var(--mono); font-size: 10.5px; line-height: 1.45; color: var(--muted); overflow-wrap: break-word; }
-
+    /* Quant Chips */
     .quant-strip { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin: 4px 0; }
     .q-chip {
       display: inline-flex; align-items: center; gap: 3px;
@@ -744,7 +715,7 @@
       }
     }
     @media (max-width: 720px) {
-      .hero-grid, .canary-lights, .cal-grid { grid-template-columns: 1fr; }
+      .hero-grid, .cal-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 640px) {
       .wrap { padding: 14px 12px 44px; }

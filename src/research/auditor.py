@@ -539,7 +539,11 @@ def audit_and_repair_state(
     )
 
     # Deterministic quant-guardrails (correlation cluster overlap, volume-price conflict, high vol)
-    quant_alerts = evaluate_quant_guard(repaired_state, bundle.market)
+    quant_alerts = evaluate_quant_guard(
+        repaired_state,
+        bundle.market,
+        fred_metrics=bundle.primary.fred_metrics,
+    )
     for alert in quant_alerts:
         if alert.severity in ("warn", "high"):
             warnings.append(f"{alert.title}：{alert.detail}")

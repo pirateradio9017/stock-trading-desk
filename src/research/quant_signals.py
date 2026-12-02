@@ -38,7 +38,6 @@ from src.config import (
 )
 from src.ingestion.market_data import MarketSnapshot, ScreenerMover, SymbolSeries
 from src.models.schemas import (
-    MacroCanary,
     QuantAlert,
     QuantTechnicals,
     ReferenceRiskGuide,
@@ -1151,11 +1150,26 @@ def _compute_us_universe_breadth(market: MarketSnapshot) -> tuple[float | None, 
     return bbi_pct, ma50_pct, bbi_tot
 
 
-def evaluate_macro_canary(
+@dataclass(frozen=True)
+class MacroEnvironment:
+    """Internal deterministic macro-risk & US breadth context (credit, vol term, rate, SPY/breadth)."""
+
+    status: Literal["risk_on", "cautious", "defensive"]
+    label: str
+    risk_budget_pct: int
+    vix_term_ratio: float | None
+    rate_spread_10y_3m: float | None
+    breadth_above_bbi_pct: float | None
+    breadth_above_ma50_pct: float | None
+    breadth_count: int
+    details: tuple[str, ...]
+
+
+def evaluate_macro_environment(
     market: MarketSnapshot,
     fred_metrics: dict[str, tuple[str, float]] | None = None,
-) -> MacroCanary:
-    """Evaluate 3-light deterministic Macro Canary (HYG credit + VIX term + SPY/TNX trend + US breadth)."""
+) -> MacroEnvironment:
+    """Evaluate internal macro risk environment (HYG/OAS credit + VIX/VIX3M + SPY/TNX/breadth)."""
     fred = fred_metrics or {}
     q_vix = market.get_quote("^VIX")
     q_vix3m = market.get_quote("^VIX3M")
@@ -1179,7 +1193,7 @@ def evaluate_macro_canary(
     spread_10y_3m = round(tnx_p - irx_p, 2) if (tnx_p is not None and irx_p is not None) else None
     breadth_bbi, breadth_ma50, breadth_n = _compute_us_universe_breadth(market)
 
-    # Light 1: Credit Canary (HYG vs LQD & FRED HY OAS)
+    # 1. Credit spread stress (HYG vs LQD & FRED HY OAS)
     fred_oas = fred.get("BAMLH0A0HYM2")
     hyg_lqd_5d = (
         (q_hyg.r5 - q_lqd.r5)
@@ -1199,23 +1213,23 @@ def evaluate_macro_canary(
     )
     credit_ok = not credit_bad
     credit_detail = (
-        f"信用灯 {'绿' if credit_ok else '红'}："
+        f"信用{'健康' if credit_ok else '承压'}："
         + (f"FRED OAS {fred_oas[1]:.2f}% · " if fred_oas else "")
         + (f"HYG-LQD 5日 {hyg_lqd_5d:+.2f}%" if hyg_lqd_5d is not None else "HYG 信用代理待补")
     )
 
-    # Light 2: Volatility Term Structure Canary (VIX / VIX3M + absolute VIX)
+    # 2. Volatility term structure stress (VIX / VIX3M + absolute VIX)
     if vix_term_ratio is not None:
         vol_ok = vix_term_ratio < 1.0 and (vix_p is None or vix_p < 25.0)
-        vol_detail = f"期权期限灯 {'绿' if vol_ok else '红'}：VIX {vix_p:.2f} / VIX3M {vix3m_p:.2f} = {vix_term_ratio:.2f}"
+        vol_detail = f"期权期限{'正常' if vol_ok else '倒挂/高压'}：VIX {vix_p:.2f} / VIX3M {vix3m_p:.2f} = {vix_term_ratio:.2f}"
     elif vix_p is not None:
         vol_ok = vix_p < 22.0
-        vol_detail = f"波动率灯 {'绿' if vol_ok else '红'}：VIX {vix_p:.2f}（VIX3M 暂缺，回退绝对阈值 22）"
+        vol_detail = f"波动率{'正常' if vol_ok else '偏高'}：VIX {vix_p:.2f}（VIX3M 暂缺，回退绝对阈值 22）"
     else:
         vol_ok = True
-        vol_detail = "波动率灯 中性：VIX 数据待更新"
+        vol_detail = "波动率中性：VIX 数据待更新"
 
-    # Light 3: Broad Equity Trend & Rate Spike Guard (SPY/SPX trend + ^TNX 5D spike)
+    # 3. Broad equity trend, rate pressure & US universe breadth
     spy_series = market.series_map.get("SPY") or market.series_map.get("^GSPC")
     spy_above_ma20 = None
     if spy_series and len(spy_series.closes) >= 20:
@@ -1249,7 +1263,7 @@ def evaluate_macro_canary(
         stress_tags.append("中期广度偏弱")
     stress_note = f"（{' / '.join(stress_tags)}）" if stress_tags else ""
     trend_detail = (
-        f"大盘与利率灯 {'绿' if trend_ok else '红'}："
+        f"大盘与利率{'顺风' if trend_ok else '逆风'}："
         + (f"基准近20日 {spy_r20:+.2f}%" if spy_r20 is not None else "基准趋势待补")
         + (f" · 10Y美债 {tnx_p:.2f}%" if tnx_p is not None else "")
         + (f" · 10Y-3M {spread_10y_3m:+.2f}%" if spread_10y_3m is not None else "")
@@ -1269,38 +1283,30 @@ def evaluate_macro_canary(
             b_tag = "中性"
         details.append(f"美股跟踪广度({breadth_n}只) {b_tag}：站上BBI {breadth_bbi:.0f}%{ma50_part}")
 
-    lights_on = int(credit_ok) + int(vol_ok) + int(trend_ok)
-    if lights_on == 3:
+    healthy_count = int(credit_ok) + int(vol_ok) + int(trend_ok)
+    if healthy_count == 3:
         status: Literal["risk_on", "cautious", "defensive"] = "risk_on"
-        label = "金丝雀三灯全亮 · 偏顺风"
-        tone: Literal["sage", "ochre", "terra", "slate"] = "sage"
+        label = "宏观环境偏顺风"
         risk_budget_pct = 100
-        summary = "信用、波动率期限与大盘趋势三灯同步健康，允许按既定单笔风险预算正常跟踪核心主线。"
-    elif lights_on == 2:
+    elif healthy_count == 2:
         status = "cautious"
-        label = "金丝雀黄灯警戒 · 降波精选"
-        tone = "ochre"
+        label = "宏观局部逆风 · 降波精选"
         risk_budget_pct = 60
-        summary = "宏观三灯出现 1 盏熄灭信号，建议将总体观察风险预算收缩至 60%，精选低波或强催化龙头。"
     else:
         status = "defensive"
-        label = f"金丝雀红灯防守 · {lights_on}/3 亮"
-        tone = "terra"
+        label = "宏观高压防守"
         risk_budget_pct = 25
-        summary = "两盏及以上宏观金丝雀灯熄灭，收缩高 Beta 进攻敞口至 25% 以下，优先防御对照与等待右侧确认。"
 
-    return MacroCanary(
-        lights_on=lights_on,
+    return MacroEnvironment(
         status=status,
         label=label,
-        tone=tone,
         risk_budget_pct=risk_budget_pct,
         vix_term_ratio=vix_term_ratio,
         rate_spread_10y_3m=spread_10y_3m,
         breadth_above_bbi_pct=breadth_bbi,
         breadth_above_ma50_pct=breadth_ma50,
-        summary=summary,
-        details=details,
+        breadth_count=breadth_n,
+        details=tuple(details),
     )
 
 
@@ -1327,7 +1333,11 @@ def _pairwise_return_corr(s_a: SymbolSeries, s_b: SymbolSeries) -> tuple[float |
     return (round(val, 2) if val is not None else None), n_obs
 
 
-def evaluate_quant_guard(state: StateResponse, market: MarketSnapshot) -> list[QuantAlert]:
+def evaluate_quant_guard(
+    state: StateResponse,
+    market: MarketSnapshot,
+    fred_metrics: dict[str, tuple[str, float]] | None = None,
+) -> list[QuantAlert]:
     """Run deterministic post-synthesis quant guardrails (cluster overlap, volume-price, overheat, structure, vol)."""
     alerts: list[QuantAlert] = []
     mainlines = state.mainlines[:5]
@@ -1365,16 +1375,17 @@ def evaluate_quant_guard(state: StateResponse, market: MarketSnapshot) -> list[Q
                 )
 
     # 2. Macro defensive vs multi-offensive stance check
-    if state.macro_canary is not None and state.macro_canary.status == "defensive":
+    macro_env = evaluate_macro_environment(market, fred_metrics=fred_metrics)
+    if macro_env.status == "defensive":
         sage_mls = [m for m in mainlines if m.action_tone == "sage"]
         if len(sage_mls) >= 3:
             alerts.append(
                 QuantAlert(
                     kind="structure_conflict",
                     severity="high",
-                    title=f"宏观红灯防守与 {len(sage_mls)} 条进攻主线冲突",
+                    title=f"宏观高压防守与 {len(sage_mls)} 条进攻主线冲突",
                     detail=(
-                        f"宏观金丝雀处于红灯防守（风险预算 {state.macro_canary.risk_budget_pct}%），"
+                        f"当前宏观环境处于高压防守（{'；'.join(macro_env.details[:3])}），"
                         f"但仍有 {', '.join(m.id for m in sage_mls)} 处于偏进攻定调，注意压缩高 Beta 敞口。"
                     ),
                     symbols=[m.anchor_sym.upper() for m in sage_mls],
@@ -1501,20 +1512,20 @@ def format_quant_briefing_lines(
     symbols: tuple[str, ...] | None = None,
     sec_fundamentals: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
-    """Format compact, deterministic quant signals (Canary, Breadth, RRG, Institutional signals, SEC L1 quality)."""
-    canary = evaluate_macro_canary(market, fred_metrics=fred_metrics)
+    """Format compact, deterministic quant signals (Macro internals, Breadth, RRG, Institutional signals, SEC quality)."""
+    macro_env = evaluate_macro_environment(market, fred_metrics=fred_metrics)
     lines: list[str] = [
         "\n=== 4b. 量化团队确定性风控与量价门控（严格因果 · 实测计算） ===",
-        f"  宏观金丝雀灯: {canary.label} ({canary.lights_on}/3 亮) | 建议参考风险预算={canary.risk_budget_pct}%",
-        f"  三灯与广度明细: {' | '.join(canary.details)}",
+        f"  宏观风控环境: {macro_env.label}",
+        f"  利率/信用/广度明细: {' | '.join(macro_env.details)}",
     ]
-    if canary.vix_term_ratio is not None:
+    if macro_env.vix_term_ratio is not None:
         lines.append(
-            f"  波动率期限结构: VIX/VIX3M = {canary.vix_term_ratio:.3f} "
-            f"({'现货倒挂·急性对冲压力' if canary.vix_term_ratio >= 1.0 else '正斜率·未倒挂'})"
+            f"  波动率期限结构: VIX/VIX3M = {macro_env.vix_term_ratio:.3f} "
+            f"({'现货倒挂·急性对冲压力' if macro_env.vix_term_ratio >= 1.0 else '正斜率·未倒挂'})"
         )
-    if canary.rate_spread_10y_3m is not None:
-        lines.append(f"  短长端利差: 10Y-3M (^TNX-^IRX) = {canary.rate_spread_10y_3m:+.2f}%")
+    if macro_env.rate_spread_10y_3m is not None:
+        lines.append(f"  短长端利差: 10Y-3M (^TNX-^IRX) = {macro_env.rate_spread_10y_3m:+.2f}%")
 
     # Sector RRG relative rotation summary
     rrg_map = compute_theme_rrg_map(market)

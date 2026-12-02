@@ -52,7 +52,7 @@ from src.research.evolution import format_evolution_briefing_lines
 from src.research.quant_signals import (
     compute_atr_ruler,
     compute_symbol_quant_profile,
-    evaluate_macro_canary,
+    evaluate_macro_environment,
     filter_quality_movers,
     format_quant_briefing_lines,
 )
@@ -543,7 +543,7 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
      - 评估利率敏感板块（如住宅建筑 `ITB`）或高 Beta 资产（如加密矿企/算力云）时，必须交叉对照实测 `10Y 美债`、`30Y 按揭利率`、`FRED HY OAS` 与 SEC 增发公告，识别“多日顺风但宏观逆风/盈亏比偏低”的潜在诱多陷阱。
      - **物理机制双问与量化门控纪律**：
        - 每条主线的 `reasoning.hypothesis` 与 `reasoning.invalidation` 须尽量点明**谁在边际被动买卖/再平衡（对手盘来源）**，以及**哪个具体宏观或量价结构变化会让该逻辑永久失效**。
-       - 严格对照第 4b 节的**宏观金丝雀灯（含美股市场广度）、JdK RRG 板块象限、`VIX/VIX3M` 期限结构、`BBI`、`MACD(5,15,5)`、`ATR14`、量价否决门（含 10 日派发群）、60 日残差动量 IR、VCP 挤压、放飞线 V2 过热（Z35/CMF 背离）、SMC 结构与 Spring 扫损、AVWAP/POC 套牢盘压力及 SEC XBRL 财务质量评级（A–D）**：
+       - 严格对照第 4b 节的**宏观风控环境（利率/信用/美股市场广度）、JdK RRG 板块象限、`VIX/VIX3M` 期限结构、`BBI`、`MACD(5,15,5)`、`ATR14`、量价否决门（含 10 日派发群）、60 日残差动量 IR、VCP 挤压、放飞线 V2 过热（Z35/CMF 背离）、SMC 结构与 Spring 扫损、AVWAP/POC 套牢盘压力及 SEC XBRL 财务质量评级（A–D）**：
          - 凡触发量价否决的锚定标的，**严禁**给出盲目进攻定调（`action_tone="sage"`），必须在 `watch_points` 写明放量企稳确认门槛；右侧放量突破/承接确认须要求 `量比 ≥ 1.15x`（理想 `≥ 1.2x`），**严禁把 `< 1.0x`（如 `量比过 0.8`）写成放量确认条件**；引用资产区间涨跌幅时须严格对齐 `5日`/`20日`/`30日` 口径，严禁将比特币等仅有 `20日` 数据的资产误标为 `30D`；
          - 凡触发**放飞线过热/CMF 背离**或处于 **SMC 空头结构（`BEAR_BOS`/`BEAR_LH_LL` 且无 Spring 扫损）** 的标的，严禁盲目追高给 `sage`，须警示回踩风险；
          - 若当前时段为 `INTRADAY`（美股盘中），**严禁**在 `headline`/`plain_guide`/`next_gate` 写“今晚开盘看/美股未开盘”，并区分「盘中节奏量比(推算)」与全天收盘实测成交；
@@ -638,23 +638,23 @@ def build_deterministic_draft(
     )
     spx_r20 = spx_r20_opt if spx_r20_opt is not None else 0.0
 
-    # Regime determination from Macro Canary (VIX/VIX3M term + HYG credit + SPY/TNX trend)
-    canary = evaluate_macro_canary(market, fred_metrics=bundle.primary.fred_metrics)
+    # Regime determination from internal macro environment (VIX/VIX3M term + HYG credit + SPY/TNX/breadth)
+    macro_env = evaluate_macro_environment(market, fred_metrics=bundle.primary.fred_metrics)
     if (
-        canary.status == "defensive"
+        macro_env.status == "defensive"
         or (vix_p is not None and vix_p >= 22.0)
         or (spx_r20_opt is not None and spx_r20_opt <= -5.0)
     ):
         regime = "高波避险去杠杆"
-        badge = f"{canary.label} · 防御与长债占优"
+        badge = f"{macro_env.label} · 防御与长债占优"
         stance = "防守优先，严控高 Beta 追高，等待波动率回落与右侧企稳确认"
-    elif canary.status == "risk_on" and (vix_p is not None and vix_p < 16.5) and (spx_r20_opt is not None and spx_r20_opt >= 2.0):
+    elif macro_env.status == "risk_on" and (vix_p is not None and vix_p < 16.5) and (spx_r20_opt is not None and spx_r20_opt >= 2.0):
         regime = "低波风险偏好扩张"
-        badge = f"{canary.label} · 科技与成长领涨"
+        badge = f"{macro_env.label} · 科技与成长领涨"
         stance = "顺势聚焦核心强势主线，以 ATR 加速位与证伪位动态跟踪"
     else:
         regime = "高位震荡 · 结构轮动"
-        badge = f"{canary.label} · 攻守双线拉锯"
+        badge = f"{macro_env.label} · 攻守双线拉锯"
         stance = "精选右侧共振链条，回避触发量价否决标的"
 
     next_cal = bundle.primary.calendar_events[0] if bundle.primary.calendar_events else None
@@ -1383,7 +1383,6 @@ def draft_to_state_response(
         calendar=calendar_events,
         history=init_history,
         analytics=analytics,
-        macro_canary=evaluate_macro_canary(market, fred_metrics=bundle.primary.fred_metrics),
     )
 
 
@@ -1493,7 +1492,7 @@ _VERIFIER_SYSTEM_PROMPT = """你是独立只读红队冷审官（Verifier Lite�
 2. 代理指标误用：是否把价格动量代理（电力/半导体动量分）误称为基本面或订单确认？
 3. 量价否决与过热门违背：是否有锚定标的触发「量价否决」、放飞线过热/CMF背离，或处于 SMC 空头结构无 Spring 反转，却仍给出盲目进攻定调（`sage`）？
 4. 同源相关性集中：M1–M5 中是否存在多条主线实质押注同一高相关风险因子却未提示合并控仓？
-5. 宏观逆风忽视：当宏观金丝雀灯熄灭、市场广度偏弱或 VIX/VIX3M 倒挂、10Y 美债高位施压时，是否仍盲目追高利率敏感或高 Beta 标的？
+5. 宏观逆风忽视：当宏观环境承压、市场广度偏弱或 VIX/VIX3M 倒挂、10Y 美债高位施压时，是否仍盲目追高利率敏感或高 Beta 标的？
 6. 估值与财务质量忽视：高波动或 SEC 财务质量偏弱标的（C/D 级）是否被当作稳健核心主线盲目看多？
 全部用简洁简体中文输出 JSON，严禁泄露内部代码字段名。"""
 
@@ -1505,14 +1504,14 @@ def _build_verifier_prompt(
     *,
     evolution_summary: EvolutionSummary | None = None,
 ) -> str:
-    canary = state.macro_canary or evaluate_macro_canary(bundle.market, fred_metrics=bundle.primary.fred_metrics)
+    macro_env = evaluate_macro_environment(bundle.market, fred_metrics=bundle.primary.fred_metrics)
     breadth_txt = (
-        f" | 广度(BBI/MA50)={canary.breadth_above_bbi_pct:.0f}%/{canary.breadth_above_ma50_pct or 0:.0f}%"
-        if canary.breadth_above_bbi_pct is not None
+        f" | 广度(BBI/MA50)={macro_env.breadth_above_bbi_pct:.0f}%/{macro_env.breadth_above_ma50_pct or 0:.0f}%"
+        if macro_env.breadth_above_bbi_pct is not None
         else ""
     )
     lines: list[str] = [
-        f"时段={decision.market_session} | 窗口={decision.window} | 宏观金丝雀={canary.label} ({canary.lights_on}/3, 风险预算={canary.risk_budget_pct}%{breadth_txt})",
+        f"时段={decision.market_session} | 窗口={decision.window} | 宏观环境={macro_env.label}{breadth_txt}",
         f"主结论标题: {state.meta.headline}",
         f"行动指引: {state.meta.plain_guide}",
         f"下一闸口: {state.meta.next_gate}",

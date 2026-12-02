@@ -330,22 +330,6 @@ class ReferenceRiskGuide(_DeskModel):
     note: str = ""
 
 
-class MacroCanary(_DeskModel):
-    """Deterministic 3-light macro regime & volatility-term risk budget signal."""
-
-    lights_on: int = Field(ge=0, le=3)
-    status: Literal["risk_on", "cautious", "defensive"]
-    label: str = Field(min_length=1)
-    tone: Tone
-    risk_budget_pct: int = Field(ge=0, le=100)
-    vix_term_ratio: FiniteFloat | None = Field(default=None, gt=0)
-    rate_spread_10y_3m: FiniteFloat | None = None
-    breadth_above_bbi_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
-    breadth_above_ma50_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
-    summary: str = Field(min_length=1)
-    details: list[str] = Field(default_factory=list)
-
-
 class QuantAlert(_DeskModel):
     """Deterministic quant-guard warning (correlation cluster overlap, volume-price conflict, high vol)."""
 
@@ -537,31 +521,6 @@ class ConvictionPillars(_DeskModel):
     evolution_adj: int = Field(default=0, ge=-8, le=8)
 
 
-class PlaybookStep(_DeskModel):
-    """Session-aware operating playbook SOP step."""
-
-    phase: Literal["PRE_MARKET", "OPEN_30M", "INTRADAY", "POST_CLOSE"]
-    title: str = Field(min_length=1)
-    active: bool = False
-    rule: str = Field(min_length=1)
-
-
-class OperatingPlaybook(_DeskModel):
-    """Deterministic research & risk-discipline operating playbook (read-only guidance, never places orders)."""
-
-    stance_title: str = Field(min_length=1)
-    tone: Tone
-    max_total_exposure_pct: int = Field(ge=0, le=100)
-    single_trade_risk_pct: FiniteFloat = Field(ge=0, le=5)
-    cluster_cap_note: str = ""
-    conviction_gate_rule: str = Field(min_length=1)
-    actionable_symbols: list[str] = Field(default_factory=list)
-    vetoed_symbols: list[str] = Field(default_factory=list)
-    session_sop: list[PlaybookStep] = Field(default_factory=list)
-    hard_donts: list[str] = Field(default_factory=list)
-    profit_taking_rule: str = ""
-
-
 class PlaybookCalibration(_DeskModel):
     """Empirical rolling performance & Bayesian-shrunk conviction score adjustment per tactical archetype."""
 
@@ -709,10 +668,8 @@ class StateResponse(_DeskModel):
     analytics: AnalyticsData
     setups: list[ResearchSetup] = Field(default_factory=list, max_length=16)
     anchor_reviews: list[AnchorReview] = Field(default_factory=list, max_length=5)
-    macro_canary: MacroCanary | None = None
     quant_alerts: list[QuantAlert] = Field(default_factory=list)
     red_team_review: RedTeamReview | None = None
-    playbook: OperatingPlaybook | None = None
     evolution: EvolutionSummary | None = None
 
 

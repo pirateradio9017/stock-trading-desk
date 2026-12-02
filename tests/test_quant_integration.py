@@ -31,7 +31,7 @@ from src.research.quant_signals import (
     compute_net_reward_risk,
     compute_reference_risk_guide,
     compute_symbol_quant_profile,
-    evaluate_macro_canary,
+    evaluate_macro_environment,
     evaluate_quant_guard,
     filter_quality_movers,
 )
@@ -142,7 +142,7 @@ def test_p1_yahoo_ohlcv_parsing_and_quant_macro_symbols() -> None:
     assert prof.ice_veto is False
 
 
-def test_p1_vix3m_term_inversion_and_irx_spread_in_macro_proxies_and_canary() -> None:
+def test_p1_vix3m_term_inversion_and_irx_spread_in_macro_proxies_and_env() -> None:
     now_utc = datetime(2026, 11, 26, 15, 0, tzinfo=timezone.utc)
     bundle = _make_test_bundle(now_utc, vix_price=20.5)
 
@@ -167,11 +167,11 @@ def test_p1_vix3m_term_inversion_and_irx_spread_in_macro_proxies_and_canary() ->
     assert "VIX/VIX3M" in sent.m1_sub
     assert "10Y-3M" in rate.m1_sub
 
-    canary = evaluate_macro_canary(bundle.market)
-    assert canary.vix_term_ratio == pytest.approx(20.5 / 18.5, abs=0.002)
-    assert canary.rate_spread_10y_3m == pytest.approx(4.68 - 4.18, abs=0.01)
-    assert canary.lights_on <= 2
-    assert canary.risk_budget_pct <= 60
+    env = evaluate_macro_environment(bundle.market)
+    assert env.vix_term_ratio == pytest.approx(20.5 / 18.5, abs=0.002)
+    assert env.rate_spread_10y_3m == pytest.approx(4.68 - 4.18, abs=0.01)
+    assert env.status in ("cautious", "defensive")
+    assert env.risk_budget_pct <= 60
 
 
 def test_p2_ice_god_volume_price_veto_three_rules_and_risk_guide() -> None:

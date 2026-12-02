@@ -262,15 +262,16 @@ def test_state_response_full_round_trip() -> None:
         rotation_note="",
         overseas_watch="",
         theme_comparison=[],
-        macro_canary=None,
         quant_alerts=[],
         red_team_review=None,
-        playbook=None,
         evolution=None,
     )
     payload["candidates"][0].update(as_of=None, excess5=None)
     assert model.model_dump() == payload
     assert StateResponse.model_validate_json(model.model_dump_json()) == model
+    # Legacy persisted state.json files carrying retired macro_canary/playbook keys must still deserialize cleanly.
+    legacy_payload = {**payload, "macro_canary": {"lights_on": 3}, "playbook": {"stance_title": "old"}}
+    assert StateResponse.model_validate(legacy_payload) == model
 
 
 def test_mainline_directional_accel_and_flip() -> None:
