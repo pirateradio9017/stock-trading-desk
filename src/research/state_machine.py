@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from src.config import (
+    SYMBOL_SPEC_MAP,
     TZ_CN,
     TZ_ET,
     format_cn_timestamp,
@@ -24,6 +26,7 @@ from src.config import (
     is_us_market_holiday,
     load_settings,
 )
+from src.ingestion import classify_quote_freshness
 from src.ingestion.market_data import MarketSnapshot
 from src.models.schemas import (
     CandidateItem,
@@ -32,6 +35,7 @@ from src.models.schemas import (
     MainlineItem,
     MarketSession,
     QuantTechnicals,
+    RulerStatus,
     StateResponse,
 )
 from src.research.quant_signals import compute_atr_ruler, compute_symbol_quant_profile
@@ -189,7 +193,7 @@ def default_state_path() -> Path:
 
 
 def load_previous_state(state_path: Path | None = None) -> StateResponse | None:
-    """Load and validate previous state.json if it exists; return None on cold start or corruption."""
+    """Load and validate previous state.json; return None when missing and raise ValueError on parse/schema failure."""
     path = state_path or default_state_path()
     if not path.exists():
         return None
@@ -294,34 +298,103 @@ def _refresh_technicals(anchor_sym: str, market: MarketSnapshot) -> QuantTechnic
     return compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc, bench_series=bench_series).to_schema()
 
 
-def _ensure_ruler_levels(
+def _resolve_ruler_levels(
     anchor_sym: str,
-    accel: float,
-    flip: float,
+    accel: float | None,
+    flip: float | None,
     market: MarketSnapshot,
-) -> tuple[float, float]:
+    *,
+    prev_mainline: MainlineItem | None = None,
+    prev_synced_at: str | None = None,
+) -> tuple[float | None, float | None, RulerStatus, str | None, str]:
+    """Resolve directional ruler levels without fabricating constants or certifying stale/missing quotes (H3)."""
     q = market.get_quote(anchor_sym)
-    price = q.price if (q and q.price and q.price > 0) else None
-    a = float(accel) if (math.isfinite(accel) and accel > 0) else 0.0
-    f = float(flip) if (math.isfinite(flip) and flip > 0) else 0.0
+    price = q.price if (q and q.price is not None and math.isfinite(q.price) and q.price > 0) else None
+    is_fresh, _, fresh_reason = classify_quote_freshness(
+        q,
+        now_utc=market.fetched_at_utc,
+        market_session=market.live.marketSession,
+    )
+    a = float(accel) if (accel is not None and math.isfinite(accel) and accel > 0) else 0.0
+    f = float(flip) if (flip is not None and math.isfinite(flip) and flip > 0) else 0.0
 
-    if price is not None:
+    if price is not None and is_fresh:
         s = market.series_map.get(anchor_sym)
         atr14 = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc).atr14 if s is not None else None
         fb_a, fb_f = compute_atr_ruler(price, atr14=atr14, r5=q.r5 if q else None)
+        if fb_a is None or fb_f is None:
+            return None, None, "unverifiable", None, "本轮缺失现价，价位不可验证"
         if a <= 0 or a < price * 0.6 or a > price * 1.4:
             a = fb_a
         if f <= 0 or f < price * 0.6 or f > price * 1.4:
             f = fb_f
         if abs(a - f) < max(0.01, price * 0.005):
             a, f = fb_a, fb_f
-    else:
-        if a <= 0:
-            a = 105.0
-        if f <= 0 or abs(a - f) < 0.01:
-            f = round(max(0.01, a * 0.92), 2)
+        return (
+            round(a, 2),
+            round(f, 2),
+            "anchored",
+            q.tsUtc if q else None,
+            f"{q.source} 现价 {price:.2f}" if q else f"实测现价 {price:.2f}",
+        )
 
-    return round(a, 2), round(f, 2)
+    if price is not None and not is_fresh:
+        if a > 0 and f > 0 and a != f:
+            return (
+                round(a, 2),
+                round(f, 2),
+                "stale_unverified",
+                q.tsUtc if q else None,
+                f"过时报价未核验（{fresh_reason}）",
+            )
+        if (
+            prev_mainline is not None
+            and prev_mainline.anchor_sym.upper() == anchor_sym.upper()
+            and prev_mainline.accel is not None
+            and prev_mainline.flip is not None
+            and prev_mainline.accel > 0
+            and prev_mainline.flip > 0
+            and prev_mainline.accel != prev_mainline.flip
+        ):
+            return (
+                round(float(prev_mainline.accel), 2),
+                round(float(prev_mainline.flip), 2),
+                "stale_unverified",
+                q.tsUtc if q else (prev_mainline.ruler_as_of or prev_synced_at),
+                f"过时报价未核验（{fresh_reason}）",
+            )
+        return None, None, "unverifiable", None, f"报价过时且无有效历史标尺（{fresh_reason}）"
+
+    if (
+        prev_mainline is not None
+        and prev_mainline.anchor_sym.upper() == anchor_sym.upper()
+        and prev_mainline.accel is not None
+        and prev_mainline.flip is not None
+        and prev_mainline.accel > 0
+        and prev_mainline.flip > 0
+        and prev_mainline.accel != prev_mainline.flip
+    ):
+        orig_as_of = prev_mainline.ruler_as_of or prev_synced_at or prev_mainline.first_seen
+        orig_source = prev_mainline.ruler_source or f"上期主线快照({prev_mainline.first_seen})"
+        return (
+            round(float(prev_mainline.accel), 2),
+            round(float(prev_mainline.flip), 2),
+            "historical_unverified",
+            orig_as_of,
+            orig_source,
+        )
+
+    return None, None, "unverifiable", None, "本轮缺失现价且无有效历史标尺"
+
+
+def _ensure_ruler_levels(
+    anchor_sym: str,
+    accel: float | None,
+    flip: float | None,
+    market: MarketSnapshot,
+) -> tuple[float | None, float | None]:
+    a, f, _, _, _ = _resolve_ruler_levels(anchor_sym, accel, flip, market)
+    return a, f
 
 
 def _prev_state_et_date(prev_state: StateResponse) -> date | None:
@@ -368,10 +441,118 @@ def _prev_state_et_date(prev_state: StateResponse) -> date | None:
     return None
 
 
-def _match_mainline(target: MainlineItem, pool: list[MainlineItem]) -> MainlineItem | None:
+_THESIS_BOILERPLATE_RE = re.compile(
+    r"\[[^\]]*\]|【[^】]*】|\$\d[\d,.]*|[+-]?\d+(?:\.\d+)?%?|20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\b\d{2}-\d{2}\b",
+)
+
+_THESIS_STOPWORDS: frozenset[str] = frozenset({
+    "观察", "跟踪", "确认", "防守", "突破", "主线", "标的", "链条", "资金", "市场",
+    "盘后", "盘前", "盘中", "现价", "今日", "昨日", "关注", "逻辑", "结构", "维持",
+    "继续", "同步", "核心", "龙头", "板块", "带动", "表现", "走势", "支撑", "阻力",
+    "波动", "区间", "催化", "验证", "风险", "机会", "判断", "策略", "关键", "短期",
+    "短线", "中期", "当前", "近期", "持续", "形成", "围绕", "重点", "等待", "回落",
+    "反弹", "走强", "承压", "偏强", "弱势", "方向", "量价", "趋势", "节奏", "配置",
+    "仓位", "锚定", "观察位", "证伪位", "加速位", "预期", "影响", "变化", "延续",
+    "the", "and", "for", "with", "from", "into", "that", "this", "stock", "price",
+})
+
+
+def _strip_stock_identity_terms(text: str, m: MainlineItem) -> str:
+    """Remove anchor/member tickers and company names so thesis similarity measures catalyst/chain, not stock identity."""
+    out = _THESIS_BOILERPLATE_RE.sub(" ", text or "")
+    syms = {m.anchor_sym.strip().upper(), *(s.upper() for s in _extract_syms(m.stocks))}
+    for sym in sorted(syms, key=len, reverse=True):
+        if not sym:
+            continue
+        out = re.sub(rf"(?<![A-Za-z0-9]){re.escape(sym)}(?![A-Za-z0-9])", " ", out, flags=re.I)
+        spec = SYMBOL_SPEC_MAP.get(sym)
+        if spec and spec.name:
+            base_name = re.sub(r"\s*ETF\b", "", spec.name, flags=re.I).strip()
+            if len(base_name) >= 2:
+                out = re.sub(re.escape(base_name), " ", out, flags=re.I)
+    for stop in _THESIS_STOPWORDS:
+        if len(stop) >= 2 and re.search(r"[\u4e00-\u9fff]", stop):
+            out = out.replace(stop, " ")
+    return out
+
+
+def _extract_thesis_tokens(text: str, m: MainlineItem) -> set[str]:
+    """Extract CJK 2-grams and English domain words from non-ticker thesis text."""
+    cleaned = _strip_stock_identity_terms(text, m)
+    tokens: set[str] = set()
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9_-]{1,}", cleaned):
+        lw = word.lower()
+        if len(lw) >= 2 and lw not in _THESIS_STOPWORDS:
+            tokens.add(lw)
+    for seq in re.findall(r"[\u4e00-\u9fff]{2,}", cleaned):
+        for i in range(len(seq) - 1):
+            bg = seq[i : i + 2]
+            if bg not in _THESIS_STOPWORDS:
+                tokens.add(bg)
+    return tokens
+
+
+def _dice_similarity(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return (2.0 * len(a & b)) / (len(a) + len(b))
+
+
+def _make_thesis_id(anchor_sym: str, title: str, chain: str, *, version: int = 1) -> str:
+    """Create a stable deterministic thesis identifier separating thesis lineage from stock identity."""
+    norm = re.sub(r"\s+", " ", f"{title.strip()}|{chain.strip()[:120]}").lower()
+    digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:8]
+    return f"{anchor_sym.strip().upper()}-T{version}-{digest}"
+
+
+def _assess_thesis_continuity(prev_m: MainlineItem, cand_m: MainlineItem) -> tuple[bool, float, str]:
+    """Judge whether two mainlines on the same anchor share the same research thesis vs a distinct new thesis."""
+    if prev_m.anchor_sym.upper() != cand_m.anchor_sym.upper():
+        return False, 0.0, "different_anchor"
+    if prev_m.thesis_id and cand_m.thesis_id:
+        if prev_m.thesis_id == cand_m.thesis_id:
+            return True, 1.0, "same_thesis_id"
+        return False, 0.0, "explicit_thesis_id_changed"
+
+    title_prev = _extract_thesis_tokens(prev_m.title, prev_m)
+    title_cand = _extract_thesis_tokens(cand_m.title, cand_m)
+    chain_prev = _extract_thesis_tokens(f"{prev_m.title} {prev_m.chain}", prev_m)
+    chain_cand = _extract_thesis_tokens(f"{cand_m.title} {cand_m.chain}", cand_m)
+    full_prev = _extract_thesis_tokens(
+        f"{prev_m.title} {prev_m.chain} {prev_m.plain} {prev_m.summary}", prev_m
+    )
+    full_cand = _extract_thesis_tokens(
+        f"{cand_m.title} {cand_m.chain} {cand_m.plain} {cand_m.summary}", cand_m
+    )
+
+    title_sim = _dice_similarity(title_prev, title_cand)
+    chain_sim = _dice_similarity(chain_prev, chain_cand)
+    full_sim = _dice_similarity(full_prev, full_cand)
+    combined = max(chain_sim, 0.70 * full_sim + 0.30 * title_sim)
+
+    tone_flipped = {prev_m.action_tone, cand_m.action_tone} == {"sage", "terra"}
+    if tone_flipped:
+        same = combined >= 0.35
+        return same, round(combined, 3), ("same_thesis_tone_shift" if same else "thesis_flipped_and_diverged")
+
+    same = combined >= 0.18 or (title_sim >= 0.35 and full_sim >= 0.12)
+    return same, round(combined, 3), ("same_thesis" if same else "distinct_catalyst_chain")
+
+
+def _match_mainline_by_anchor(target: MainlineItem, pool: list[MainlineItem]) -> MainlineItem | None:
     for item in pool:
         if item.anchor_sym.upper() == target.anchor_sym.upper():
             return item
+    return None
+
+
+def _match_mainline(target: MainlineItem, pool: list[MainlineItem]) -> MainlineItem | None:
+    """Match a mainline only when BOTH anchor stock identity AND research thesis identity align."""
+    for item in pool:
+        if item.anchor_sym.upper() == target.anchor_sym.upper():
+            same_thesis, _, _ = _assess_thesis_continuity(target, item)
+            if same_thesis:
+                return item
     return None
 
 
@@ -411,7 +592,10 @@ def evolve_state(
         evolved_mainlines: list[MainlineItem] = []
         for idx, m in enumerate(draft_state.mainlines[:5], start=1):
             score = int(max(10, min(98, round(m.score))))
-            accel, flip = _ensure_ruler_levels(m.anchor_sym, m.accel, m.flip, market)
+            accel, flip, ruler_status, ruler_as_of, ruler_source = _resolve_ruler_levels(
+                m.anchor_sym, m.accel, m.flip, market
+            )
+            thesis_id = m.thesis_id or _make_thesis_id(m.anchor_sym, m.title, m.chain, version=1)
             evolved_mainlines.append(
                 m.model_copy(
                     update={
@@ -421,6 +605,13 @@ def evolve_state(
                         "status": _format_status(et_today_iso, score, m.status),
                         "accel": accel,
                         "flip": flip,
+                        "ruler_status": ruler_status,
+                        "ruler_as_of": ruler_as_of,
+                        "ruler_source": ruler_source,
+                        "thesis_id": thesis_id,
+                        "thesis_version": 1,
+                        "thesis_effective_at": et_today_iso,
+                        "thesis_history": list(m.thesis_history),
                         "spark": _refresh_spark(m.anchor_sym, m.spark, market),
                         "technicals": _refresh_technicals(m.anchor_sym, market) or m.technicals,
                     }
@@ -485,39 +676,48 @@ def evolve_state(
     prev_date = _prev_state_et_date(prev_state)
     day_advanced = prev_date is not None and et_today > prev_date and et_today.weekday() < 5 and not is_us_market_holiday(et_today)
 
-    # Case 2: Locked governance window (anti-jitter lock preserves M1-M5 structural slots)
+    # Case 2: Locked governance window (anti-jitter lock preserves BOTH M1-M5 stock slots AND thesis identity)
     if not decision.allow_structural_rebalance:
         locked_mainlines: list[MainlineItem] = []
+        blocked_thesis_swaps: list[str] = []
         for idx, prev_m in enumerate(prev_state.mainlines[:5], start=1):
-            matched = _match_mainline(prev_m, draft_state.mainlines)
-            if matched is not None:
-                raw_delta = matched.score - prev_m.score
+            prev_thesis_id = prev_m.thesis_id or _make_thesis_id(
+                prev_m.anchor_sym, prev_m.title, prev_m.chain, version=prev_m.thesis_version
+            )
+            prev_eff_at = prev_m.thesis_effective_at or prev_m.first_seen
+            anchor_cand = _match_mainline_by_anchor(prev_m, draft_state.mainlines)
+            same_thesis = False
+            if anchor_cand is not None:
+                same_thesis, _, _ = _assess_thesis_continuity(prev_m, anchor_cand)
+
+            if anchor_cand is not None and same_thesis:
+                raw_delta = anchor_cand.score - prev_m.score
                 clamped_delta = max(-5, min(5, raw_delta))
                 new_score = int(max(10, min(98, prev_m.score + clamped_delta)))
-                same_anchor = matched.anchor_sym.upper() == prev_m.anchor_sym.upper()
-                new_action = matched.action if same_anchor else prev_m.action
-                new_action_tone = matched.action_tone if same_anchor else prev_m.action_tone
-                new_chain = matched.chain if same_anchor else prev_m.chain
-                new_plain = matched.plain if same_anchor else prev_m.plain
-                new_summary = matched.summary if same_anchor else prev_m.summary
-                new_watch = matched.watch_points if same_anchor else prev_m.watch_points
-                new_url = (matched.source_url or prev_m.source_url) if same_anchor else prev_m.source_url
-                new_reasoning = (matched.reasoning or prev_m.reasoning) if same_anchor else prev_m.reasoning
-                cand_accel = matched.accel if same_anchor else prev_m.accel
-                cand_flip = matched.flip if same_anchor else prev_m.flip
-                matched_syms = _extract_syms(matched.stocks)
+                new_action = anchor_cand.action
+                new_action_tone = anchor_cand.action_tone
+                new_chain = anchor_cand.chain
+                new_plain = anchor_cand.plain
+                new_summary = anchor_cand.summary
+                new_watch = anchor_cand.watch_points
+                new_url = anchor_cand.source_url or prev_m.source_url
+                new_reasoning = anchor_cand.reasoning or prev_m.reasoning
+                cand_accel = anchor_cand.accel
+                cand_flip = anchor_cand.flip
+                matched_syms = _extract_syms(anchor_cand.stocks)
                 new_stocks = (
-                    matched.stocks
+                    anchor_cand.stocks
                     if (
-                        same_anchor
-                        and len(matched_syms) >= 2
+                        len(matched_syms) >= 2
                         and any(s.upper() == prev_m.anchor_sym.upper() for s in matched_syms)
                     )
                     else prev_m.stocks
                 )
-                matched_status = _strip_status_prefix(matched.status) if same_anchor else ""
+                matched_status = _strip_status_prefix(anchor_cand.status)
                 status_body = matched_status if matched_status else f"防抖锁定保持骨架（{decision.window}）"
             else:
+                # Either anchor not present OR same anchor proposed a materially different thesis during lock:
+                # preserve prior thesis completely without silent replacement.
                 new_score = prev_m.score
                 new_action = prev_m.action
                 new_action_tone = prev_m.action_tone
@@ -530,9 +730,22 @@ def evolve_state(
                 cand_accel = prev_m.accel
                 cand_flip = prev_m.flip
                 new_stocks = prev_m.stocks
-                status_body = _strip_status_prefix(prev_m.status) or f"防抖锁定保持骨架（{decision.window}）"
+                base_body = _strip_status_prefix(prev_m.status) or f"防抖锁定保持骨架（{decision.window}）"
+                if anchor_cand is not None and not same_thesis:
+                    blocked_thesis_swaps.append(f"{prev_m.anchor_sym}({anchor_cand.title})")
+                    lock_tag = "锁定期拦截同锚点新论点切换（待调仓窗口评估）"
+                    status_body = base_body if lock_tag in base_body else f"{lock_tag} · {base_body}"
+                else:
+                    status_body = base_body
 
-            accel, flip = _ensure_ruler_levels(prev_m.anchor_sym, cand_accel, cand_flip, market)
+            accel, flip, ruler_status, ruler_as_of, ruler_source = _resolve_ruler_levels(
+                prev_m.anchor_sym,
+                cand_accel,
+                cand_flip,
+                market,
+                prev_mainline=prev_m,
+                prev_synced_at=prev_state.serverSyncedAt,
+            )
             locked_mainlines.append(
                 prev_m.model_copy(
                     update={
@@ -545,6 +758,13 @@ def evolve_state(
                         "stocks": new_stocks,
                         "accel": accel,
                         "flip": flip,
+                        "ruler_status": ruler_status,
+                        "ruler_as_of": ruler_as_of,
+                        "ruler_source": ruler_source,
+                        "thesis_id": prev_thesis_id,
+                        "thesis_version": prev_m.thesis_version,
+                        "thesis_effective_at": prev_eff_at,
+                        "thesis_history": list(prev_m.thesis_history),
                         "spark": _refresh_spark(prev_m.anchor_sym, prev_m.spark, market),
                         "plain": new_plain,
                         "summary": new_summary,
@@ -622,6 +842,11 @@ def evolve_state(
             and history_note[0].strip()
             and not history_note[0].strip().startswith("定量研判同步")
         )
+        swap_note = (
+            f"；已拦截同锚点新论点静默替换：{', '.join(blocked_thesis_swaps)}"
+            if blocked_thesis_swaps
+            else ""
+        )
         if has_live_note and history_note is not None:
             session_type_map = {
                 "OFF_HOURS": "亚盘/夜盘巡检",
@@ -636,7 +861,7 @@ def evolve_state(
                 type=insp_type,
                 tone="sage",
                 title=history_note[0].strip(),
-                detail=history_note[1].strip(),
+                detail=history_note[1].strip() + swap_note,
                 lesson=history_note[2].strip() or "按跨时区实盘催化剂动态校准关键观察位与风险边界。",
             )
         else:
@@ -645,7 +870,7 @@ def evolve_state(
                 type="防抖锁定",
                 tone="slate",
                 title=f"{decision.badge_suffix} · 维持 M1-M5 主线骨架",
-                detail=f"{decision.reason}。最新行情与跨市场动态已同步，主线排名与归属等待收盘后研究窗口统一复核。",
+                detail=f"{decision.reason}。最新行情与跨市场动态已同步，主线排名与归属等待收盘后研究窗口统一复核{swap_note}。",
                 lesson="遵守时段纪律：盘中噪音与休市无量期不随意切换主线，避免追涨杀跌导致观察框架漂移。",
             )
         history = list(prev_state.history)
@@ -683,15 +908,45 @@ def evolve_state(
     new_anchors: set[str] = set()
 
     for idx, m in enumerate(draft_state.mainlines[:5], start=1):
-        matched_prev = _match_mainline(m, prev_state.mainlines)
+        prev_same_anchor = _match_mainline_by_anchor(m, prev_state.mainlines)
+        same_thesis = False
+        if prev_same_anchor is not None:
+            same_thesis, _, _ = _assess_thesis_continuity(prev_same_anchor, m)
         anchor_upper = m.anchor_sym.upper()
         new_anchors.add(anchor_upper)
 
-        if matched_prev is not None and matched_prev.anchor_sym.upper() == anchor_upper:
-            first_seen = matched_prev.first_seen
+        if prev_same_anchor is not None and same_thesis:
+            first_seen = prev_same_anchor.first_seen
+            thesis_version = prev_same_anchor.thesis_version
+            thesis_id = prev_same_anchor.thesis_id or _make_thesis_id(
+                prev_same_anchor.anchor_sym,
+                prev_same_anchor.title,
+                prev_same_anchor.chain,
+                version=thesis_version,
+            )
+            thesis_effective_at = prev_same_anchor.thesis_effective_at or prev_same_anchor.first_seen
+            thesis_history = list(prev_same_anchor.thesis_history)
             status_body = _strip_status_prefix(m.status)
+        elif prev_same_anchor is not None and not same_thesis:
+            # Same stock identity, NEW thesis identity during allowed rebalance window:
+            # Do NOT inherit prior first_seen; bump version, record effective date & lineage.
+            first_seen = et_today_iso
+            thesis_version = prev_same_anchor.thesis_version + 1
+            thesis_id = _make_thesis_id(m.anchor_sym, m.title, m.chain, version=thesis_version)
+            thesis_effective_at = et_today_iso
+            prior_eff = prev_same_anchor.thesis_effective_at or prev_same_anchor.first_seen
+            prior_entry = f"v{prev_same_anchor.thesis_version}({prior_eff}): {prev_same_anchor.title[:48]}"
+            thesis_history = [*list(prev_same_anchor.thesis_history)[-9:], prior_entry]
+            promoted_titles.append(f"{m.title}({m.anchor_sym} v{thesis_version})")
+            status_body = (
+                f"同锚点论点换代 v{thesis_version}({et_today_iso}生效) · {_strip_status_prefix(m.status)}"
+            )
         else:
             first_seen = et_today_iso
+            thesis_version = 1
+            thesis_id = m.thesis_id or _make_thesis_id(m.anchor_sym, m.title, m.chain, version=1)
+            thesis_effective_at = et_today_iso
+            thesis_history = []
             promoted_titles.append(f"{m.title}({m.anchor_sym})")
             from_cand = prev_cand_anchors.get(anchor_upper)
             status_body = (
@@ -701,7 +956,14 @@ def evolve_state(
             )
 
         score = int(max(10, min(98, round(m.score))))
-        accel, flip = _ensure_ruler_levels(m.anchor_sym, m.accel, m.flip, market)
+        accel, flip, ruler_status, ruler_as_of, ruler_source = _resolve_ruler_levels(
+            m.anchor_sym,
+            m.accel,
+            m.flip,
+            market,
+            prev_mainline=prev_same_anchor if same_thesis else None,
+            prev_synced_at=prev_state.serverSyncedAt if same_thesis else None,
+        )
         rebalanced_mainlines.append(
             m.model_copy(
                 update={
@@ -711,6 +973,13 @@ def evolve_state(
                     "status": _format_status(first_seen, score, status_body),
                     "accel": accel,
                     "flip": flip,
+                    "ruler_status": ruler_status,
+                    "ruler_as_of": ruler_as_of,
+                    "ruler_source": ruler_source,
+                    "thesis_id": thesis_id,
+                    "thesis_version": thesis_version,
+                    "thesis_effective_at": thesis_effective_at,
+                    "thesis_history": thesis_history,
                     "spark": _refresh_spark(m.anchor_sym, m.spark, market),
                     "technicals": _refresh_technicals(m.anchor_sym, market) or m.technicals,
                 }

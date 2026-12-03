@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date, timedelta
 from statistics import median
@@ -753,6 +754,7 @@ def _build_valuation_tag_and_score(
     ah_chg: float | None,
     tnx_yield: float | None,
     llm_val_tag: str = "",
+    ah_session: str | None = None,
 ) -> tuple[str, int]:
     """Build grounded institutional valuation tag + 0-96 valuation/quality cushion score."""
     sym = series.spec.sym
@@ -764,9 +766,10 @@ def _build_valuation_tag_and_score(
     rev = valuation.rev_yoy_pct
     ice_veto = bool(quant_profile and quant_profile.ice_veto)
 
-    if ah_chg is not None and ah_chg <= -5.5:
+    if ah_chg is not None and ah_chg <= -5.5 and ah_session in ("AFTER_HOURS", "PRE_MARKET"):
         pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
-        return llm_val_tag or f"财报/盘后破位警示 ({pe_bit}盘后跌{abs(ah_chg):.1f}%)", 28
+        sess_cn = "盘前" if ah_session == "PRE_MARKET" else "盘后"
+        return llm_val_tag or f"财报/{sess_cn}破位警示 ({pe_bit}{sess_cn}跌{abs(ah_chg):.1f}%)", 28
 
     if is_crypto_observation_only(sym, series.spec.category):
         return llm_val_tag or "加密高波观察锚 (美元流动性映射 · 不配股票仓位)", 26
@@ -848,6 +851,69 @@ def _build_valuation_tag_and_score(
     return f"{head} ({detail})", score
 
 
+def _validate_extended_quote_for_session(
+    q: Any,
+    market: MarketSnapshot,
+    market_date: date,
+) -> tuple[float | None, float | None, Literal["PRE_MARKET", "AFTER_HOURS"] | None, str | None, str | None, str | None]:
+    """Validate extended-hours quote against current market session & trading date (M6).
+
+    Prevents pre-market quotes from triggering '盘后重挫' during after-hours, and prevents
+    prior-evening after-hours quotes from leaking into next morning's pre-market.
+    """
+    if q is None or q.ahPrice is None or q.ahPrice <= 0:
+        return None, None, None, None, None, None
+
+    mkt_session = market.live.marketSession
+    if mkt_session == "INTRADAY":
+        return None, None, None, None, None, None
+
+    ah_session: Literal["PRE_MARKET", "AFTER_HOURS"] | None = getattr(q, "ahSession", None)
+    ah_ts: str | None = getattr(q, "ahTsUtc", None)
+    ah_trade_date: str | None = getattr(q, "ahTradeDate", None)
+    ah_source: str | None = getattr(q, "ahSource", None) or getattr(q, "source", None)
+
+    # Infer session/date from ahTsUtc when reading legacy quotes without explicit ahSession
+    if ah_ts:
+        try:
+            from datetime import datetime, timezone
+
+            dt_ext = datetime.fromisoformat(ah_ts.replace("Z", "+00:00"))
+            if dt_ext.tzinfo is None:
+                dt_ext = dt_ext.replace(tzinfo=timezone.utc)
+            et_ext = dt_ext.astimezone(TZ_ET)
+            if ah_trade_date is None:
+                ah_trade_date = et_ext.date().isoformat()
+            if ah_session is None:
+                if et_ext.hour < 9 or (et_ext.hour == 9 and et_ext.minute < 30):
+                    ah_session = "PRE_MARKET"
+                elif et_ext.hour >= 16:
+                    ah_session = "AFTER_HOURS"
+        except ValueError:
+            pass
+
+    if ah_session is None:
+        # Backward compatibility for minimal fixtures in OFF_HOURS/AFTER_HOURS lacking ahSession & ahTsUtc
+        if mkt_session in ("AFTER_HOURS", "OFF_HOURS", "HOLIDAY"):
+            ah_session = "AFTER_HOURS"
+        else:
+            return None, None, None, None, None, None
+
+    if mkt_session == "PRE_MARKET":
+        if ah_session != "PRE_MARKET":
+            return None, None, None, None, None, None
+        if ah_trade_date is not None and ah_trade_date != market_date.isoformat():
+            return None, None, None, None, None, None
+    else:
+        # AFTER_HOURS / OFF_HOURS / HOLIDAY: only accept AFTER_HOURS from a recent trading day
+        if ah_session != "AFTER_HOURS":
+            return None, None, None, None, None, None
+        if ah_trade_date is not None and not _recent_market_date(ah_trade_date, market_date):
+            return None, None, None, None, None, None
+
+    return q.ahPrice, q.ahChg, ah_session, ah_ts, ah_trade_date, ah_source
+
+
 def _setup(
     series: SymbolSeries,
     mainline_id: str,
@@ -869,8 +935,12 @@ def _setup(
     latest = max(closes, default="")
     has_price = bool(q and q.price and _recent_market_date(latest, market_date))
     price = q.price if q and has_price else None
-    ah_price = q.ahPrice if (q and has_price and q.ahPrice and q.ahPrice > 0) else None
-    ah_chg = q.ahChg if (q and has_price and q.ahChg is not None) else None
+    if q and has_price:
+        ah_price, ah_chg, ah_session, ah_ts_utc, ah_trade_date, ah_source = _validate_extended_quote_for_session(
+            q, market, market_date
+        )
+    else:
+        ah_price, ah_chg, ah_session, ah_ts_utc, ah_trade_date, ah_source = None, None, None, None, None, None
     high = series.high_52w if has_price else None
     drawdown = round(100 * (1 - price / high), 2) if price and high and price <= high else None
 
@@ -972,11 +1042,12 @@ def _setup(
         quant_profile=quant_profile,
     )
 
-    # Hard post-market crash & mainline/candidate demotion gate (prevents recommending stocks like CRM -10.7% AH)
-    if ah_chg is not None and ah_chg <= -5.5:
+    # Hard extended-hours crash gate: ONLY matching-session valid quotes can trigger session-accurate veto (M6)
+    if ah_chg is not None and ah_chg <= -5.5 and ah_session in ("AFTER_HOURS", "PRE_MARKET"):
         category = "avoid"
         ah_px_str = f"${ah_price:.2f}" if ah_price else ""
-        summary = f"盘后重挫 {ah_chg:+.2f}%{' 至 ' + ah_px_str if ah_px_str else ''}，基本面催化向下破位，严禁左侧抄底接飞刀。"
+        sess_cn = "盘前" if ah_session == "PRE_MARKET" else "盘后"
+        summary = f"{sess_cn}重挫 {ah_chg:+.2f}%{' 至 ' + ah_px_str if ah_px_str else ''}，基本面催化向下破位，严禁左侧抄底接飞刀。"
     elif force_avoid_reason:
         category = "avoid"
         summary = force_avoid_reason
@@ -1050,9 +1121,9 @@ def _setup(
             cues.append(f"{stage} {sp_chg:+.2f}%")
         elif ext_note_str:
             cues.append(ext_note_str)
-        elif q and q.ahChg is not None and market.live.marketSession in ("PRE_MARKET", "AFTER_HOURS", "OFF_HOURS"):
-            lbl = "盘前" if market.live.marketSession == "PRE_MARKET" else "盘后"
-            cues.append(f"{lbl} {q.ahChg:+.2f}%")
+        elif ah_chg is not None and ah_session in ("PRE_MARKET", "AFTER_HOURS"):
+            lbl = "盘前" if ah_session == "PRE_MARKET" else "盘后"
+            cues.append(f"{lbl} {ah_chg:+.2f}%")
         peer = _OVERSEAS_PEER_MAP.get(sym)
         if peer and market.live.marketSession in ("PRE_MARKET", "OFF_HOURS", "HOLIDAY"):
             pq = market.get_quote(peer[0])
@@ -1103,7 +1174,15 @@ def _setup(
         conv_score = min(conv_score, 35)
         conv_label = _CONVICTION_TIER_LABELS["D"]
         if risk_guide is not None and risk_guide.eligible:
-            risk_guide = risk_guide.model_copy(update={"eligible": False, "suggested_notional_pct": 0.0})
+            risk_guide = risk_guide.model_copy(
+                update={
+                    "eligible": False,
+                    "risk_cap_notional_pct": 0.0,
+                    "allocated_notional_pct": 0.0,
+                    "suggested_notional_pct": 0.0,
+                    "implied_risk_pct": 0.0,
+                }
+            )
 
     entry_zone, action_plan = _build_setup_action_plan(
         sym=sym,
@@ -1127,6 +1206,7 @@ def _setup(
         ah_chg=ah_chg,
         tnx_yield=tnx_yield,
         llm_val_tag=hint_val_tag,
+        ah_session=ah_session,
     )
 
     catalyst_note = hint_thesis or summary
@@ -1171,8 +1251,82 @@ def _setup(
         valuation_score=val_score if has_price else None,
         ah_price=ah_price,
         ah_chg=ah_chg,
+        ah_session=ah_session,
+        ah_ts_utc=ah_ts_utc,
+        ah_trade_date=ah_trade_date,
+        ah_source=ah_source,
         catalyst_note=catalyst_note if has_price else "",
     )
+
+
+_RISK_CAP_NOTE_RE = re.compile(r"参考仓位上限\s*(\d+(?:\.\d+)?)%")
+_ALLOC_CLAUSE_RE = re.compile(r"[；;]\s*组合实际分配[^。]*")
+
+
+def _resolve_stock_risk_cap(it: ResearchSetup) -> tuple[float | None, float | None]:
+    """Return (single_stock_risk_cap_pct, stop_distance_pct) without allowing legacy overwrites to lift the cap."""
+    rg = it.risk_guide
+    stop_dist_pct: float | None = None
+    if rg is not None and rg.stop_distance_pct is not None and rg.stop_distance_pct > 0:
+        stop_dist_pct = float(rg.stop_distance_pct)
+    elif (
+        it.last_price is not None
+        and it.invalidation_price is not None
+        and 0 < it.invalidation_price < it.last_price
+    ):
+        stop_dist_pct = round(((it.last_price - it.invalidation_price) / it.last_price) * 100.0, 2)
+
+    if rg is None:
+        return None, stop_dist_pct
+    if not rg.eligible:
+        return 0.0, stop_dist_pct
+    if rg.risk_cap_notional_pct is not None:
+        return float(rg.risk_cap_notional_pct), stop_dist_pct
+
+    # Backward-compatible recovery for legacy snapshots where suggested_notional_pct was overwritten.
+    candidates: list[float] = []
+    m = _RISK_CAP_NOTE_RE.search(rg.note or "")
+    if m:
+        try:
+            candidates.append(float(m.group(1)))
+        except ValueError:
+            pass
+    if rg.effective_risk_pct is not None and rg.effective_risk_pct > 0 and stop_dist_pct and stop_dist_pct > 0:
+        raw_cap = (float(rg.effective_risk_pct) / (stop_dist_pct / 100.0))
+        if "放飞线过热减半" in (rg.note or ""):
+            raw_cap *= 0.5
+        candidates.append(round(raw_cap, 1))
+    if candidates:
+        return round(min(candidates), 1), stop_dist_pct
+    if rg.suggested_notional_pct is not None:
+        return float(rg.suggested_notional_pct), stop_dist_pct
+    return None, stop_dist_pct
+
+
+def _sync_risk_guide_note(
+    note: str,
+    *,
+    risk_cap_pct: float | None,
+    allocated_pct: int,
+    implied_risk_pct: float | None,
+    effective_risk_pct: float | None,
+) -> str:
+    """Keep risk_guide.note coherent with both single-stock risk cap and actual portfolio allocation."""
+    base = _ALLOC_CLAUSE_RE.sub("", (note or "").strip()).rstrip("。；; ")
+    if not base:
+        if risk_cap_pct is not None:
+            base = f"单股风险上限 {risk_cap_pct:.1f}%"
+        else:
+            base = "组合仓位纪律分配"
+    if allocated_pct > 0:
+        risk_bit = ""
+        if implied_risk_pct is not None:
+            if effective_risk_pct is not None:
+                risk_bit = f"（对应单笔风险 {implied_risk_pct:.2f}% ≤ {effective_risk_pct:.2f}%）"
+            else:
+                risk_bit = f"（对应单笔风险 {implied_risk_pct:.2f}%）"
+        return f"{base}；组合实际分配 {allocated_pct}%{risk_bit}。"
+    return f"{base}；组合实际分配 0%（剩余预算留作现金/观察）。"
 
 
 def _allocate_portfolio_positions(
@@ -1182,67 +1336,142 @@ def _allocate_portfolio_positions(
     target_portfolio_pct: int | None = None,
     llm_setup_hints: dict[str, dict[str, Any]] | None = None,
 ) -> list[ResearchSetup]:
-    """Allocate coherent top-down integer portfolio weights that sum strictly to target_portfolio_pct."""
-    hints = llm_setup_hints or {}
-    default_budget = max(30, min(80, int(round(macro_budget_pct * 0.85))))
-    if target_portfolio_pct is not None and target_portfolio_pct > 0:
-        lo_cap = max(25, macro_budget_pct - 20)
-        hi_cap = min(85, macro_budget_pct + 20)
-        total_budget = max(lo_cap, min(hi_cap, int(target_portfolio_pct)))
-    else:
-        total_budget = default_budget
+    """Allocate top-down integer portfolio weights capped by both target_portfolio_pct and per-stock risk caps.
 
-    # Eligible active positions: Tier A/B, non-avoid, non-veto, non-crypto, up to top 7 names
+    - Only `target_portfolio_pct is None` uses the macro-derived default budget.
+    - Explicit `target_portfolio_pct` (including 0 or small positive integers like 1) is an exact upper bound.
+    - Every eligible stock is capped individually by `floor(min(18.0, risk_cap_notional_pct))` so integer rounding
+      can never push any position above its single-stock risk limit; unallocated budget remains cash.
+    """
+    hints = llm_setup_hints or {}
+    if target_portfolio_pct is None:
+        total_budget = (
+            0
+            if macro_budget_pct <= 0
+            else max(30, min(80, int(round(macro_budget_pct * 0.85))))
+        )
+    else:
+        total_budget = max(0, min(100, int(target_portfolio_pct)))
+
+    risk_caps: dict[int, float | None] = {}
+    stop_dists: dict[int, float | None] = {}
+    int_caps: dict[int, int] = {}
     eligible_indices: list[int] = []
     raw_weights: dict[int, float] = {}
+
     for idx, it in enumerate(items):
+        cap_pct, stop_pct = _resolve_stock_risk_cap(it)
+        risk_caps[idx] = cap_pct
+        stop_dists[idx] = stop_pct
         vetoed = bool(it.technicals and it.technicals.ice_veto)
         is_cryp = is_crypto_observation_only(it.symbol)
+        rg_ok = it.risk_guide is None or it.risk_guide.eligible
+        hard_cap = min(18.0, cap_pct) if cap_pct is not None else 18.0
+        int_cap = max(0, int(math.floor(hard_cap + 1e-9)))
+        int_caps[idx] = int_cap
         if (
             it.conviction_tier in ("A", "B")
             and it.category != "avoid"
             and not vetoed
             and not is_cryp
+            and rg_ok
+            and int_cap >= 1
             and (it.reward_risk is None or it.reward_risk >= 1.0)
             and len(eligible_indices) < 7
         ):
             h = hints.get(it.symbol.upper()) or {}
             h_pct = float(h.get("alloc_pct") or 0.0)
-            base_w = h_pct if h_pct >= 3.0 else (14.0 if it.conviction_tier == "A" else (6.0 if it.category == "hedge" else 9.0))
+            base_w = (
+                h_pct
+                if h_pct >= 1.0
+                else (14.0 if it.conviction_tier == "A" else (6.0 if it.category == "hedge" else 9.0))
+            )
             if it.technicals and (it.technicals.fly_overheat or it.technicals.fly_cmf_div):
                 base_w *= 0.6
             eligible_indices.append(idx)
-            raw_weights[idx] = max(3.0, base_w)
+            raw_weights[idx] = max(1.0, min(float(int_cap), base_w))
 
     alloc_map: dict[int, int] = {i: 0 for i in range(len(items))}
-    if eligible_indices:
-        # Cap total_budget if very few eligible positions exist (max 18% per single stock)
-        eff_budget = min(total_budget, len(eligible_indices) * 16)
-        w_sum = sum(raw_weights.values())
-        exact = {idx: (raw_weights[idx] / w_sum) * eff_budget for idx in eligible_indices}
-        floored = {idx: max(3, min(18, int(exact[idx]))) for idx in eligible_indices}
-        diff = eff_budget - sum(floored.values())
-        order = sorted(eligible_indices, key=lambda idx: (exact[idx] - floored[idx], raw_weights[idx]), reverse=(diff > 0))
-        step = 1 if diff > 0 else -1
-        cursor = 0
-        guard = 0
-        while diff != 0 and order and guard < 100:
-            target_i = order[cursor % len(order)]
-            nxt = floored[target_i] + step
-            if 3 <= nxt <= 18:
-                floored[target_i] = nxt
-                diff -= step
-            cursor += 1
-            guard += 1
-        for idx, pct_val in floored.items():
-            alloc_map[idx] = pct_val
+    if total_budget > 0 and eligible_indices:
+        max_allocatable = sum(int_caps[idx] for idx in eligible_indices)
+        eff_budget = min(total_budget, max_allocatable)
+        if eff_budget > 0:
+            # Capped water-filling: distribute eff_budget proportionally within [0, int_caps[idx]]
+            exact: dict[int, float] = {idx: 0.0 for idx in eligible_indices}
+            active = list(eligible_indices)
+            remaining = float(eff_budget)
+            while active and remaining > 1e-9:
+                w_sum = sum(raw_weights[i] for i in active)
+                if w_sum <= 0:
+                    break
+                locked: list[int] = []
+                for i in active:
+                    share = remaining * (raw_weights[i] / w_sum)
+                    if share >= int_caps[i] - 1e-9:
+                        exact[i] = float(int_caps[i])
+                        locked.append(i)
+                if locked:
+                    for i in locked:
+                        remaining -= exact[i]
+                        active.remove(i)
+                else:
+                    for i in active:
+                        exact[i] = remaining * (raw_weights[i] / w_sum)
+                    remaining = 0.0
+
+            floored = {idx: min(int_caps[idx], int(math.floor(exact[idx] + 1e-9))) for idx in eligible_indices}
+            diff = eff_budget - sum(floored.values())
+            order = sorted(
+                eligible_indices,
+                key=lambda idx: (exact[idx] - floored[idx], raw_weights[idx], -idx),
+                reverse=True,
+            )
+            for target_i in order:
+                if diff <= 0:
+                    break
+                if floored[target_i] + 1 <= int_caps[target_i]:
+                    floored[target_i] += 1
+                    diff -= 1
+            for idx, pct_val in floored.items():
+                alloc_map[idx] = pct_val
 
     out: list[ResearchSetup] = []
     for idx, it in enumerate(items):
         pct = alloc_map.get(idx, 0)
+        cap_pct = risk_caps.get(idx)
+        stop_pct = stop_dists.get(idx)
+        implied_risk = (
+            round(float(pct) * (stop_pct / 100.0), 2)
+            if (stop_pct is not None and stop_pct > 0)
+            else (0.0 if pct == 0 else None)
+        )
         h = hints.get(it.symbol.upper()) or {}
         raw_role = re.sub(r"\s*[（(]\s*\d+%?\s*[)）]\s*$", "", str(h.get("role_label") or "").strip()).strip()
         overheat = bool(it.technicals and (it.technicals.fly_overheat or it.technicals.fly_cmf_div))
+
+        if it.risk_guide is not None:
+            upd_rg = it.risk_guide.model_copy(
+                update={
+                    "risk_cap_notional_pct": cap_pct if cap_pct is not None else it.risk_guide.risk_cap_notional_pct,
+                    "suggested_notional_pct": cap_pct if cap_pct is not None else it.risk_guide.suggested_notional_pct,
+                    "allocated_notional_pct": float(pct),
+                    "stop_distance_pct": stop_pct if stop_pct is not None else it.risk_guide.stop_distance_pct,
+                    "implied_risk_pct": implied_risk,
+                    "note": (
+                        _sync_risk_guide_note(
+                            it.risk_guide.note,
+                            risk_cap_pct=cap_pct,
+                            allocated_pct=pct,
+                            implied_risk_pct=implied_risk,
+                            effective_risk_pct=it.risk_guide.effective_risk_pct,
+                        )
+                        if it.risk_guide.eligible
+                        else it.risk_guide.note
+                    ),
+                }
+            )
+        else:
+            upd_rg = None
 
         if pct > 0:
             if overheat:
@@ -1264,13 +1493,7 @@ def _allocate_portfolio_positions(
                 role = raw_role or "卫星博弈"
                 tone = "ochre"
             pos_label = f"{role} ({pct}%)"
-            upd_rg = (
-                it.risk_guide.model_copy(update={"suggested_notional_pct": float(pct)})
-                if (it.risk_guide is not None and it.risk_guide.eligible)
-                else it.risk_guide
-            )
         else:
-            upd_rg = it.risk_guide
             if is_crypto_observation_only(it.symbol):
                 pos_label = "0% 观察风向标"
                 tone = "slate"
@@ -1504,7 +1727,13 @@ def build_anchor_reviews(
                 for base, day in zip(anchor_days, anchor_days[5:])
             ]
             anchor_r5, alternative_r5 = returns[-1]
-            weak_anchor = anchor_r5 < 0 or (0 < line.flip < line.accel and anchor_closes[anchor_days[-1]] <= line.flip)
+            weak_anchor = anchor_r5 < 0 or (
+                line.ruler_status == "anchored"
+                and line.flip is not None
+                and line.accel is not None
+                and 0 < line.flip < line.accel
+                and anchor_closes[anchor_days[-1]] <= line.flip
+            )
             alt_val = (getattr(market, "valuations", None) or {}).get(symbol)
             alt_has_cushion = bool(
                 alt_val

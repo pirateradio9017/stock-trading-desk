@@ -90,6 +90,7 @@ def _make_test_bundle(
         "MSTR": (80.0, 3.0, -10.2, -40.0),
     }
 
+    quote_ts_utc = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for idx, spec in enumerate(CORE_SYMBOLS):
         p, chg, r5, r20 = overrides.get(
             spec.sym,
@@ -105,7 +106,7 @@ def _make_test_bundle(
             r5=r5,
             r20=r20,
             source="yahoo_v8",
-            tsUtc="2026-11-26T10:00:00Z",
+            tsUtc=quote_ts_utc,
         )
         quotes.append(q)
         series_map[spec.sym] = SymbolSeries(spec=spec, dates=base_dates, closes=closes, quote=q)
@@ -133,7 +134,7 @@ def _make_test_bundle(
             r5=r5,
             r20=r20,
             source="yahoo_v8",
-            tsUtc="2026-11-26T10:00:00Z",
+            tsUtc=quote_ts_utc,
         )
         series_map[sym] = SymbolSeries(spec=spec, dates=base_dates, closes=closes, quote=q)
 

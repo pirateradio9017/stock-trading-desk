@@ -114,12 +114,12 @@ class _DraftMainline(BaseModel):
     chain: str = Field(description="4步深度二阶因果传导链，严格用 ' | ' 分隔：第1步写最新盘后/亚盘/公告增量事实与精确价位涨跌反差 | 第2步写跨市场或上下游同业二阶印证 | 第3步写企业预算迁移、并购套利锁死或监管豁免的底层机制 | 第4步落脚到核心标的赔率安全垫与关键防守/突破位")
     stocks: str = Field(description="3-4组 'SYM:生态位与最新盘面注记'，英文逗号分隔（括号内严禁使用英文逗号），首位必须与 anchor_sym 一致且所有 SYM 存在于 Briefing 实测列表；示例：'VST:核电基荷首选(日内涨2.43%盘后$133.29), GEV:电网变压器龙头(盘后$814.60), NBIS:纯血AI云(盘后回升$100.63)'")
     anchor_sym: str = Field(description="核心锚定标的代码，必须来自给定行情列表")
-    accel: float = Field(description="向上突破/加速确认位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 flip）")
-    flip: float = Field(description="逻辑证伪/防守翻转位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 accel）")
+    accel: float | None = Field(default=None, description="向上突破/加速确认位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 flip；缺失现价时填 null）")
+    flip: float | None = Field(default=None, description="逻辑证伪/防守翻转位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 accel；缺失现价时填 null）")
     plain: str = Field(description="首屏粗体一针见血判断（两句以内）：拿昨晚盘后或今早亚盘最震撼的真实例证/反差说话，直接讲透为什么这条链才是真金白银赢家或为什么必须规避离场，严禁套话")
     summary: str = Field(description="折叠层补充证据与估值/同业分化对比（两到三句）：补充同链条成员估值折价、52周回撤、SEC公告或前期演变细节，不重复 plain")
     watch_points: str = Field(description="定制化盯盘节点，用 ' | ' 分隔具体事件时点/资金迁移观察与关键结构位（如'周四10:00 ET参议院直播听证 | 亚盘芯片溢价能否延续至美股盘前 | TSM $358防守位'），严禁五张卡机械套用'1. 过X需量比≥1.15x'模板")
-    source_url: str = Field(description="必须从 Briefing 的 VERIFIED_URLS 中原样选取一条最相关 URL")
+    source_url: str = Field(description="必须从 Briefing 的 VERIFIED_URLS 中原样选取一条最相关 URL；若引用跨行业宏观线索，须在 summary/chain 中说明推断环节，勿将通用行情页冒充单公司催化实证")
     reasoning: _DraftReasoning | None = None
 
 
@@ -577,7 +577,7 @@ def build_research_context(
     for ev in bundle.primary.calendar_events[:8]:
         lines.append(f"  {ev.day} {ev.time} | {ev.title} [{ev.tag}] — {ev.desc[:120]}")
 
-    lines.append("\n=== 11. VERIFIED_URLS（所有 source_url 必须从此列表中原样选取） ===")
+    lines.append("\n=== 11. VERIFIED_URLS（所有 source_url 必须从此列表中原样选取；通用行情页仅作参考，跨行业宏观线索须写明推断环节） ===")
     for label, url in _collect_context_urls(bundle):
         lines.append(f"  - {label}: {url}")
 
@@ -660,7 +660,7 @@ def _calc_ruler(
     price: float | None,
     r5: float | None,
     atr14: float | None = None,
-) -> tuple[float, float]:
+) -> tuple[float | None, float | None]:
     return compute_atr_ruler(price, atr14=atr14, r5=r5)
 
 
@@ -995,9 +995,13 @@ def build_deterministic_draft(
         summary += "【传导假设】" + chain.replace("|", "→") + "；价格强弱不证明订单、现金流或机构买入。"
 
         ruler_basis = "ATR(14) 波动区间" if (anchor_profile and anchor_profile.atr14) else "价格比例"
+        if accel is not None and flip is not None:
+            ruler_line = f"锚定 {anchor}：{accel} / {flip} 为按 {ruler_basis} 生成的观察阈值，并非已验证技术支撑阻力。"
+        else:
+            ruler_line = f"锚定 {anchor}：本轮缺失实测现价，价位标尺暂不可验证（待取得有效报价后重新校准）。"
         watch_points = (
-            f"锚定 {anchor}：{accel} / {flip} 为按 {ruler_basis} 生成的观察阈值，并非已验证技术支撑阻力。"
-            "【反证】观察突破后能否持续、关联标的是否同向；反向运行则降低短线假设信心。"
+            ruler_line
+            + "【反证】观察突破后能否持续、关联标的是否同向；反向运行则降低短线假设信心。"
             "【下一验证】下一交易日复核篮子相对强弱；取得公司公告后核对收入、订单及现金流，证据不足时保持观察。"
         )
         mainlines.append(
@@ -1343,14 +1347,150 @@ def _extract_syms(stocks: str) -> list[str]:
     return [p.split(":", 1)[0].strip() for p in parts if ":" in p]
 
 
-def _mainline_evidence(anchor: str, url: str, bundle: IngestionBundle, stocks: str = "") -> list[ResearchEvidence]:
+_AMBIGUOUS_TICKERS = frozenset({
+    "NET", "NOW", "S", "MP", "LEN", "ALL", "KEY", "ON", "LOW", "FAST", "COST", "AI", "IT", "CAN", "ARE", "OR", "DO",
+})
+
+_COMPANY_ALIASES: dict[str, tuple[str, ...]] = {
+    "NVDA": ("nvidia", "英伟达"),
+    "AVGO": ("broadcom", "博通"),
+    "TSM": ("tsmc", "taiwan semiconductor", "台积电"),
+    "ASML": ("asml", "阿斯麦"),
+    "MU": ("micron", "美光"),
+    "WDC": ("western digital", "西部数据"),
+    "STX": ("seagate", "希捷"),
+    "MRVL": ("marvell", "迈威尔"),
+    "ANET": ("arista",),
+    "LITE": ("lumentum",),
+    "COHR": ("coherent", "相干"),
+    "AMD": ("advanced micro devices", "超威半导体"),
+    "SNOW": ("snowflake",),
+    "CRM": ("salesforce",),
+    "PLTR": ("palantir",),
+    "NOW": ("servicenow",),
+    "DDOG": ("datadog",),
+    "NET": ("cloudflare",),
+    "CRWD": ("crowdstrike",),
+    "PANW": ("palo alto", "派拓"),
+    "FTNT": ("fortinet", "飞塔"),
+    "ZS": ("zscaler",),
+    "S": ("sentinelone",),
+    "VST": ("vistra",),
+    "GEV": ("ge vernova", "vernova"),
+    "CEG": ("constellation energy",),
+    "NBIS": ("nebius",),
+    "CRWV": ("coreweave",),
+    "IREN": ("iris energy",),
+    "OKLO": ("oklo",),
+    "SMR": ("nuscale",),
+    "CCJ": ("cameco",),
+    "IONQ": ("ionq",),
+    "RGTI": ("rigetti",),
+    "QBTS": ("d-wave",),
+    "QUBT": ("quantum computing inc",),
+    "ARQQ": ("arqit",),
+    "AAPL": ("apple", "苹果"),
+    "MSFT": ("microsoft", "微软"),
+    "AMZN": ("amazon", "亚马逊"),
+    "GOOGL": ("alphabet", "google", "谷歌"),
+    "META": ("meta platforms",),
+    "TSLA": ("tesla", "特斯拉"),
+    "LMT": ("lockheed", "洛克希德"),
+    "RTX": ("raytheon", "雷神"),
+    "RKLB": ("rocket lab",),
+    "ASTS": ("ast spacemobile",),
+    "KTOS": ("kratos",),
+    "DHI": ("d.r. horton", "dr horton", "霍顿房屋"),
+    "LEN": ("lennar", "莱纳建筑"),
+    "COIN": ("coinbase",),
+    "MSTR": ("microstrategy", "strategy inc"),
+    "LLY": ("eli lilly", "礼来"),
+    "MRNA": ("moderna",),
+    "JPM": ("jpmorgan", "jp morgan", "摩根大通"),
+    "BAC": ("bank of america", "美国银行"),
+    "MS": ("morgan stanley", "摩根士丹利"),
+    "XOM": ("exxon", "埃克森"),
+    "CVX": ("chevron", "雪佛龙"),
+    "OXY": ("occidental", "西方石油"),
+    "NEM": ("newmont", "纽蒙特"),
+    "FCX": ("freeport", "自由港"),
+    "MP": ("mp materials",),
+    "BTC-USD": ("bitcoin", "比特币"),
+    "GC=F": ("gold", "黄金"),
+    "CL=F": ("wti", "crude oil", "原油"),
+    "BZ=F": ("brent", "布伦特"),
+    "TLT": ("treasury", "美债", "长债"),
+}
+
+_MACRO_DOMAIN_TERMS: tuple[str, ...] = (
+    "fed", "fomc", "powell", "treasury", "yield", "inflation", "cpi", "pce", "ppi", "ism", "pmi",
+    "payroll", "unemployment", "jobless", "tariff", "mortgage", "oil", "opec", "gold", "dollar",
+    "rate cut", "rate hike", "bond", "credit", "spread", "recession", "gdp", "boj", "ecb", "kospi",
+    "美联储", "联储", "鲍威尔", "美债", "收益率", "通胀", "利率", "降息", "加息", "关税", "出口管制",
+    "按揭", "房贷", "原油", "黄金", "美元", "非农", "初请失业金", "失业", "信用利差", "流动性", "韩股", "台股", "亚太",
+)
+
+
+def text_matches_company(text: str, members: set[str]) -> bool:
+    """Strictly check whether `text` references any member ticker/company without lowercase word collisions."""
+    raw = (text or "").strip()
+    if not raw or not members:
+        return False
+    low = raw.lower()
+    for sym in members:
+        sym_u = sym.strip().upper()
+        if not sym_u:
+            continue
+        aliases = _COMPANY_ALIASES.get(sym_u, ())
+        if any(alias in low for alias in aliases):
+            return True
+        spec = SYMBOL_SPEC_MAP.get(sym_u)
+        if spec:
+            clean_name = re.sub(r"\s*ETF\b", "", spec.name, flags=re.I).strip()
+            if len(clean_name) >= 3 and clean_name.lower() in low:
+                return True
+        if sym_u in _AMBIGUOUS_TICKERS or len(sym_u) <= 1:
+            if re.search(rf"(?:\$|[\(（:]\s*){re.escape(sym_u)}(?:\s*[\)）]|(?![A-Za-z0-9]))", raw):
+                return True
+        elif re.fullmatch(r"[A-Z]{2,6}", sym_u):
+            # Case-sensitive uppercase ticker boundary prevents matching ordinary English words (e.g. 'net', 'now').
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(sym_u)}(?![A-Za-z0-9])", raw):
+                return True
+    return False
+
+
+def is_macro_relevant_to_mainline(text: str, tag: str, mainline_context: str) -> bool:
+    """Determine if cross-sector/macro evidence has a clear transmission overlap with the mainline claim."""
+    ev_low = f"{text} {tag}".lower()
+    ctx_low = (mainline_context or "").lower()
+    if not ev_low.strip() or not ctx_low.strip():
+        return False
+    ev_terms = {t for t in _MACRO_DOMAIN_TERMS if t in ev_low}
+    if not ev_terms:
+        return False
+    ctx_terms = {t for t in _MACRO_DOMAIN_TERMS if t in ctx_low}
+    return bool(ev_terms & ctx_terms)
+
+
+def _mainline_evidence(
+    anchor: str,
+    url: str,
+    bundle: IngestionBundle,
+    stocks: str = "",
+    mainline_context: str = "",
+) -> list[ResearchEvidence]:
     evidence: list[ResearchEvidence] = []
     quote = bundle.market.get_quote(anchor)
     if quote and quote.price is not None:
         evidence.append(ResearchEvidence(
-            kind="market", text=f"{anchor} 日线参考价 {_fmt_num(quote.price)}，5 日变化 {_fmt_pct(quote.r5)}。",
-            source="Yahoo Finance", as_of=quote.tsUtc,
+            kind="market",
+            text=f"{anchor} 日线参考价 {_fmt_num(quote.price)}，5 日变化 {_fmt_pct(quote.r5)}。",
+            source="Yahoo Finance",
+            as_of=quote.tsUtc,
             source_url=f"https://finance.yahoo.com/quote/{anchor}",
+            url_valid=True,
+            source_traceable="generic_quote_page",
+            claim_support="market_reference_only",
         ))
     sig = bundle.market.live.session_rotation
     if sig and sig.themes:
@@ -1378,6 +1518,9 @@ def _mainline_evidence(anchor: str, url: str, bundle: IngestionBundle, stocks: s
                 source="Nasdaq",
                 as_of=hit.trade_utc,
                 source_url=f"https://www.nasdaq.com/market-activity/{kind}/{hit.sym.lower()}",
+                url_valid=True,
+                source_traceable="generic_quote_page",
+                claim_support="market_reference_only",
             ))
     if anchor.upper() in {"NVDA", "TSM", "ASML", "AVGO", "SMH", "SOXX"}:
         for overseas_sym, label in (("2330.TW", "台积电台股"), ("000660.KS", "SK海力士"), ("ASML.AS", "阿斯麦欧股")):
@@ -1389,39 +1532,100 @@ def _mainline_evidence(anchor: str, url: str, bundle: IngestionBundle, stocks: s
                     source="Yahoo Finance",
                     as_of=oq.tsUtc,
                     source_url=f"https://finance.yahoo.com/quote/{overseas_sym}",
+                    url_valid=True,
+                    source_traceable="generic_quote_page",
+                    claim_support="macro_inferred",
+                    inference_note=f"跨市场映射推断：{overseas_sym} 亚欧现货表现需经产业链映射传导至美股 {anchor}，不等于单公司公告证实。",
                 ))
                 break
-    members = set(_extract_syms(stocks)) | {anchor}
+    members = {s.upper() for s in _extract_syms(stocks)} | {anchor.upper()}
     for filing in bundle.primary.sec_filings:
-        if filing.url == url or filing.sym in members:
+        if filing.url == url or filing.sym.upper() in members:
+            matches_member = filing.sym.upper() in members
+            has_excerpt = bool((filing.excerpt or "").strip())
+            if matches_member and has_excerpt:
+                f_support = "company_catalyst_supported"
+                f_note = None
+            elif matches_member:
+                f_support = "unverified_relevance"
+                f_note = "仅采集到 SEC 申报索引，未抓取正文摘录，尚不能单独证实催化影响。"
+            else:
+                f_support = "unverified_relevance"
+                f_note = f"SEC 申报主体为 {filing.sym}，与当前主线核心标的未直接匹配，关联性待核验。"
             evidence.append(ResearchEvidence(
                 kind="filing",
                 text=format_sec_filing_evidence(filing, max_excerpt=180),
                 source="SEC EDGAR",
                 as_of=str(filing.filing_date),
                 source_url=filing.url,
+                url_valid=True,
+                source_traceable="current_cycle",
+                claim_support=f_support,
+                inference_note=f_note,
             ))
             break
     for report in bundle.news.research_items:
-        symbols = "|".join(re.escape(sym) for sym in sorted(members) if len(sym) >= 2)
-        names = [SYMBOL_SPEC_MAP[sym].name for sym in members if sym in SYMBOL_SPEC_MAP]
+        if not report.link:
+            continue
         headline = report.title
-        chip_release = (report.source == "NVIDIA 官方博客" and "NVDA" in members
-                        and re.search(r"data cent(?:er|re)|accelerator|GPU|networking|inference|Blackwell|Rubin",
-                                      headline, re.I))
-        if report.link and (report.link == url or chip_release or any(len(n) >= 3 and n in headline for n in names)
-                            or (symbols and re.search(rf"(?<![A-Za-z0-9])(?:{symbols})(?![A-Za-z0-9])", headline, re.I))):
+        body_blob = f"{report.title} {report.summary}"
+        chip_release = (
+            report.source == "NVIDIA 官方博客"
+            and "NVDA" in members
+            and bool(re.search(r"data cent(?:er|re)|accelerator|GPU|networking|inference|Blackwell|Rubin", headline, re.I))
+        )
+        direct_match = chip_release or text_matches_company(body_blob, members)
+        if direct_match:
             evidence.append(ResearchEvidence(
-                kind="report", text=report.title[:450], source=report.source[:120],
-                as_of=report.pub_date_cn, source_url=report.link,
+                kind="report",
+                text=report.title[:450],
+                source=report.source[:120],
+                as_of=report.pub_date_cn,
+                source_url=report.link,
+                url_valid=True,
+                source_traceable="current_cycle",
+                claim_support="company_catalyst_supported",
+                inference_note=None,
             ))
+            break
+        if report.link == url:
+            if is_macro_relevant_to_mainline(body_blob, report.tag, mainline_context):
+                evidence.append(ResearchEvidence(
+                    kind="report",
+                    text=report.title[:450],
+                    source=report.source[:120],
+                    as_of=report.pub_date_cn,
+                    source_url=report.link,
+                    url_valid=True,
+                    source_traceable="current_cycle",
+                    claim_support="macro_inferred",
+                    inference_note=f"跨行业宏观线索：正文未直接提及 {anchor}，需经「宏观/行业变量→{anchor}主线传导」推断环节，不构成单公司催化直接证实。",
+                ))
+            else:
+                evidence.append(ResearchEvidence(
+                    kind="report",
+                    text=report.title[:450],
+                    source=report.source[:120],
+                    as_of=report.pub_date_cn,
+                    source_url=report.link,
+                    url_valid=True,
+                    source_traceable="current_cycle",
+                    claim_support="unverified_relevance",
+                    inference_note=f"正文未直接提及锚定标的 {anchor} 且缺少明确宏观传导链条，关联性待核验。",
+                ))
             break
     for sym in dict.fromkeys(_extract_syms(stocks)):
         peer = bundle.market.get_quote(sym)
         if sym != anchor and peer and peer.chg is not None and len(evidence) < 5:
             evidence.append(ResearchEvidence(
-                kind="market", text=f"{sym} 当日 {peer.chg:+.2f}%，5 日变化 {_fmt_pct(peer.r5)}。",
-                source="Yahoo Finance", as_of=peer.tsUtc, source_url=f"https://finance.yahoo.com/quote/{sym}",
+                kind="market",
+                text=f"{sym} 当日 {peer.chg:+.2f}%，5 日变化 {_fmt_pct(peer.r5)}。",
+                source="Yahoo Finance",
+                as_of=peer.tsUtc,
+                source_url=f"https://finance.yahoo.com/quote/{sym}",
+                url_valid=True,
+                source_traceable="generic_quote_page",
+                claim_support="market_reference_only",
             ))
     return evidence
 
@@ -1462,21 +1666,31 @@ def draft_to_state_response(
             anchor = next((s for s in syms if market.get_quote(s) is not None), "NVDA")
 
         q_anchor = market.get_quote(anchor)
-        a_price = q_anchor.price if q_anchor else None
+        a_price = q_anchor.price if (q_anchor and q_anchor.price is not None and q_anchor.price > 0) else None
         anchor_series = market.series_map.get(anchor)
         anchor_profile = (
             compute_symbol_quant_profile(anchor_series, now_utc=market.fetched_at_utc)
             if anchor_series
             else None
         )
-        accel = float(dm.accel)
-        flip = float(dm.flip)
-        if accel <= 0 or flip <= 0 or accel == flip:
-            accel, flip = _calc_ruler(
-                a_price,
-                q_anchor.r5 if q_anchor else None,
-                atr14=anchor_profile.atr14 if anchor_profile else None,
-            )
+        accel: float | None = float(dm.accel) if (dm.accel is not None and math.isfinite(dm.accel)) else None
+        flip: float | None = float(dm.flip) if (dm.flip is not None and math.isfinite(dm.flip)) else None
+        if a_price is not None:
+            if accel is None or flip is None or accel <= 0 or flip <= 0 or accel == flip:
+                accel, flip = _calc_ruler(
+                    a_price,
+                    q_anchor.r5 if q_anchor else None,
+                    atr14=anchor_profile.atr14 if anchor_profile else None,
+                )
+            ruler_status = "anchored" if (accel is not None and flip is not None) else "unverifiable"
+            ruler_as_of = q_anchor.tsUtc if (q_anchor and ruler_status == "anchored") else None
+            ruler_source = f"{q_anchor.source} 现价 {a_price:.2f}" if (q_anchor and ruler_status == "anchored") else "本轮缺失现价，价位不可验证"
+        else:
+            accel = None
+            flip = None
+            ruler_status = "unverifiable"
+            ruler_as_of = None
+            ruler_source = "本轮缺失现价，价位不可验证"
 
         spark = market.symbol_sparks.get(anchor)
         if not spark or len(spark) != 11:
@@ -1494,8 +1708,11 @@ def draft_to_state_response(
                 chain=dm.chain,
                 stocks=dm.stocks,
                 anchor_sym=anchor,
-                accel=round(accel, 2),
-                flip=round(flip, 2),
+                accel=round(accel, 2) if accel is not None else None,
+                flip=round(flip, 2) if flip is not None else None,
+                ruler_status=ruler_status,
+                ruler_as_of=ruler_as_of,
+                ruler_source=ruler_source,
                 spark=[round(float(x), 2) for x in spark],
                 plain=dm.plain,
                 summary=dm.summary,
@@ -1503,7 +1720,13 @@ def draft_to_state_response(
                 source_url=dm.source_url,
                 reasoning=MainlineReasoning(
                     **(dm.reasoning.model_dump() if anchor == dm.anchor_sym and dm.reasoning else {}),
-                    evidence=_mainline_evidence(anchor, dm.source_url, bundle, dm.stocks),
+                    evidence=_mainline_evidence(
+                        anchor,
+                        dm.source_url,
+                        bundle,
+                        dm.stocks,
+                        mainline_context=f"{dm.title} {dm.chain} {dm.plain} {dm.summary}",
+                    ),
                 ),
                 technicals=(
                     anchor_profile.to_schema()
@@ -1785,9 +2008,13 @@ def _build_verifier_prompt(
                 extra_bits.append("放飞过热")
             extra_str = (" | " + " | ".join(extra_bits)) if extra_bits else ""
             t_txt = f" | {bbi} | ATR倍数={m.technicals.atr_ratio} | {veto}{extra_str}"
+        if m.accel is not None and m.flip is not None:
+            ruler_txt = f"accel={m.accel}/flip={m.flip}({m.ruler_status})"
+        else:
+            ruler_txt = "价位不可验证(缺现价)"
         lines.append(
             f"  {m.id} {m.title} | anchor={m.anchor_sym} | action={m.action}({m.action_tone}) | "
-            f"accel={m.accel}/flip={m.flip}{t_txt} | plain={m.plain}"
+            f"{ruler_txt}{t_txt} | plain={m.plain}"
         )
     if state.quant_alerts:
         lines.append("确定性量化风控告警:")

@@ -12,9 +12,11 @@ import httpx
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_HTML = PROJECT_ROOT / "frontend" / "index.html"
+CALENDAR_JSON = PROJECT_ROOT / "src" / "us_market_calendar.json"
 WORKER_DIR = PROJECT_ROOT / "worker"
 WORKER_INDEX_JS = WORKER_DIR / "src" / "index.js"
 WORKER_SPA_JS = WORKER_DIR / "src" / "spa_html.js"
+WORKER_CALENDAR_JS = WORKER_DIR / "src" / "calendar_data.js"
 DATA_DIR = PROJECT_ROOT / "data"
 
 DEFAULT_WORKER_NAME = "stock-trading-desk"
@@ -33,6 +35,26 @@ def sync_spa_module() -> Path:
     return WORKER_SPA_JS
 
 
+def sync_calendar_module() -> Path:
+    """Generate worker/src/calendar_data.js from the canonical src/us_market_calendar.json source."""
+    if not CALENDAR_JSON.is_file():
+        raise FileNotFoundError(f"Missing canonical US market calendar: {CALENDAR_JSON}")
+    cal = json.loads(CALENDAR_JSON.read_text(encoding="utf-8"))
+    WORKER_CALENDAR_JS.parent.mkdir(parents=True, exist_ok=True)
+    module_src = (
+        f"// Auto-generated from src/us_market_calendar.json by scripts/deploy_worker.py\n"
+        f"const US_MARKET_CALENDAR = {json.dumps(cal, ensure_ascii=False, indent=2)};\n"
+        f"export default US_MARKET_CALENDAR;\n"
+    )
+    WORKER_CALENDAR_JS.write_text(module_src, encoding="utf-8")
+    return WORKER_CALENDAR_JS
+
+
+def sync_worker_assets() -> tuple[Path, Path]:
+    """Synchronize all generated Worker ES modules (SPA HTML + unified market calendar)."""
+    return sync_spa_module(), sync_calendar_module()
+
+
 def deploy_worker_rest(
     *,
     account_id: str,
@@ -45,9 +67,10 @@ def deploy_worker_rest(
     if not account_id or not api_token:
         raise ValueError("CF_ACCOUNT_ID and CF_API_TOKEN are required")
 
-    sync_spa_module()
+    sync_worker_assets()
     index_js = WORKER_INDEX_JS.read_text(encoding="utf-8")
     spa_js = WORKER_SPA_JS.read_text(encoding="utf-8")
+    calendar_js = WORKER_CALENDAR_JS.read_text(encoding="utf-8")
 
     headers = {"Authorization": f"Bearer {api_token}"}
     base = f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
@@ -83,6 +106,7 @@ def deploy_worker_rest(
             "metadata": ("metadata.json", json.dumps(metadata), "application/json"),
             "index.js": ("index.js", index_js.encode("utf-8"), "application/javascript+module"),
             "spa_html.js": ("spa_html.js", spa_js.encode("utf-8"), "application/javascript+module"),
+            "calendar_data.js": ("calendar_data.js", calendar_js.encode("utf-8"), "application/javascript+module"),
         }
         resp = client.put(
             f"{base}/workers/scripts/{worker_name}",
@@ -148,9 +172,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-data", action="store_true", help="Skip pushing local data/*.json to KV")
     args = parser.parse_args(argv)
 
-    spa_path = sync_spa_module()
+    spa_path, cal_path = sync_worker_assets()
     if args.sync_only:
         print(f"Synced SPA module: {spa_path}")
+        print(f"Synced Calendar module: {cal_path}")
         return 0
 
     account_id = os.getenv("CF_ACCOUNT_ID", "").strip()

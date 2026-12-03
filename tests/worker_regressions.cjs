@@ -4,8 +4,12 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 let source = fs.readFileSync(path.join(__dirname, '../worker/src/index.js'), 'utf8');
+const calJsonPath = path.join(__dirname, '../src/us_market_calendar.json');
+const calJson = JSON.parse(fs.readFileSync(calJsonPath, 'utf8'));
 source = source
-  .replace(/^import .*;\s*$/m, 'const INDEX_HTML = "<!doctype html><html><body>test</body></html>"; const SPA_HTML = INDEX_HTML;')
+  .replace(/^import INDEX_HTML from "\.\/spa_html\.js";\s*$/m, 'const INDEX_HTML = "<!doctype html><html><body>test</body></html>"; const SPA_HTML = INDEX_HTML;')
+  .replace(/^import US_MARKET_CALENDAR from "\.\/calendar_data\.js";\s*$/m, `const US_MARKET_CALENDAR = ${JSON.stringify(calJson)};`)
+  .replace(/^export class (\w+)/gm, 'globalThis.$1 = class $1')
   .replace('export default {', 'globalThis.worker = {');
 
 function createMockCache() {
@@ -304,7 +308,7 @@ process.on('beforeExit', () => {
   assert.equal(cnbcCalls, 2, 'Live refresh should issue exactly 2 CNBC batch requests');
   assert.equal(yahooCalls, 2, 'Only the 2 KR stocks not on CNBC should fall back to Yahoo');
   assert.equal(totalFetchCount, 4, 'Full 52-symbol refresh must stay at 4 subrequests (well under CF 50 limit)');
-  assert.equal(kvPutCount, 1, 'Refresh should persist fresh live quotes to KV');
+  assert.equal(kvPutCount, 2, 'Ordered refresh should persist both immutable kv_v version key and live mirror to KV');
 
   // Next hit serves fresh quotes from warm cache with 0 additional fetches
   const warmResp = await ctx.worker.fetch(new Request('https://test/api/live'), liveEnv, swrCtx);
@@ -474,7 +478,7 @@ process.on('beforeExit', () => {
   assert.equal(swrNewsResp.headers.get('x-desk-cache'), 'KV-STALE');
   assert.equal((await swrNewsResp.json()).items[0].event_id, 'wscn-a');
   await Promise.all(newsBg);
-  assert.equal(newsBgPuts, 1);
+  assert.equal(newsBgPuts, 2, 'Ordered news publish writes immutable kv_v version key + legacy news mirror');
 
   const freshNewsResp = await ctx.worker.fetch(new Request('https://test/api/news'), newsEnv, {});
   assert.equal(freshNewsResp.headers.get('x-desk-cache'), 'MEM-HIT');
@@ -951,8 +955,351 @@ process.on('beforeExit', () => {
     assert.equal(ctx.classifyNewsTag('美股网络安全公司盘前普涨，Cloudflare涨近10%，派拓网络涨超7%'), 'M1 算力');
   }
 
+  // 16. H1: Partial rotation-only refresh must NEVER advance batch updatedAt/updatedAtEt; only updated quotes gain ahTsUtc; legacy cache remains readable
+  {
+    ctx.resetWorkerCaches();
+    mockCache.store.clear();
+    const preMarketNow = new Date('2026-12-03T11:30:00Z'); // 06:30 ET PRE_MARKET
+    const batchTime = new Date(preMarketNow.getTime() - 5 * 60_000); // 5m old (< 15m CRON_LIVE_ACTIVE_MS -> partial rotation path)
+    const syms = vm.runInContext('LIVE_SYMBOLS', ctx);
+    // Legacy cached live snapshot WITHOUT batchUpdatedAt/rotationUpdatedAt/ahTsUtc fields
+    const legacyCachedLive = {
+      updatedAt: ctx.formatCnTimestamp(batchTime),
+      updatedAtEt: '12-03 06:25 ET',
+      marketSession: 'PRE_MARKET',
+      session_rotation: null,
+      count: syms.length,
+      quotes: syms.map(([sym, name], i) => ({
+        sym,
+        name,
+        price: 100 + i,
+        chg: 0.5,
+        ahPrice: null,
+        ahChg: null,
+        r5: 1.0,
+        r20: 2.0,
+        source: 'cnbc_batch',
+        tsUtc: '2026-12-02', // date-only prior close
+      })),
+    };
+    const freshNews = {
+      updatedAt: ctx.formatCnTimestamp(batchTime),
+      count: 1,
+      items: [{ event_id: 'n1', title: '美股盘前新鲜测试快讯', summary: 'ok', tag: '美股快讯', source: '华尔街见闻', pubDate: '2026-12-03 19:25 UTC+8', link: 'https://example.com/n1' }],
+    };
+    const h1Kv = new Map([
+      ['live', legacyCachedLive],
+      ['news', freshNews],
+      ['state', { serverSyncedAt: ctx.formatCnTimestamp(batchTime), history: [] }],
+    ]);
+    const h1Env = {
+      DESK_STATE: {
+        get: async (k) => h1Kv.get(k) || null,
+        put: async (k, v) => h1Kv.set(k, JSON.parse(v)),
+      },
+    };
+    const RealDateH1 = ctx.Date;
+    class FixedPreMarketDate extends RealDateH1 {
+      constructor(...args) {
+        super(...(args.length ? args : [preMarketNow.getTime()]));
+      }
+      static now() {
+        return preMarketNow.getTime();
+      }
+    }
+    ctx.Date = FixedPreMarketDate;
+    try {
+      ctx.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('quote.cnbc.com')) {
+          return {
+            ok: true,
+            json: async () => ({
+              FormattedQuoteResult: {
+                FormattedQuote: [
+                  { symbol: 'SPY', code: 0, last: '700.00', curmktstatus: 'PRE_MKT', ExtendedMktQuote: { type: 'PRE_MKT', last: '703.50', change_pct: '+0.50%', last_time: '2026-12-03T06:29:40.000-0500' } },
+                  { symbol: 'LITE', code: 0, last: '500.00', curmktstatus: 'PRE_MKT', ExtendedMktQuote: { type: 'PRE_MKT', last: '520.00', change_pct: '+4.00%', last_time: '2026-12-03T06:29:42.000-0500' } },
+                  { symbol: 'COHR', code: 0, last: '200.00', curmktstatus: 'PRE_MKT', ExtendedMktQuote: { type: 'PRE_MKT', last: '208.00', change_pct: '+4.00%', last_time: '2026-12-03T06:29:44.000-0500' } },
+                ],
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404 };
+      };
+      const bg = [];
+      const res = await ctx.runScheduledMaintenance(h1Env, { waitUntil: (p) => bg.push(p) }, preMarketNow);
+      await Promise.all(bg);
+      assert.equal(res.refreshedLive, false, 'Partial rotation refresh must not report full live refresh');
+      assert.equal(res.refreshedSessionRotation, true);
+      const updated = h1Kv.get('live');
+      assert.equal(updated.updatedAt, legacyCachedLive.updatedAt, 'Batch updatedAt MUST remain unchanged on rotation-only refresh');
+      assert.equal(updated.updatedAtEt, legacyCachedLive.updatedAtEt, 'Batch updatedAtEt MUST remain unchanged on rotation-only refresh');
+      assert.equal(updated.batchUpdatedAt, legacyCachedLive.updatedAt);
+      assert.ok(updated.rotationUpdatedAt && updated.rotationUpdatedAt !== updated.batchUpdatedAt, 'Rotation timestamp must record the partial refresh independently');
+      const liteQ = updated.quotes.find((q) => q.sym === 'LITE');
+      const nvdaQ = updated.quotes.find((q) => q.sym === 'NVDA');
+      assert.equal(liteQ.ahPrice, 520);
+      assert.equal(liteQ.ahTsUtc, '2026-12-03T11:29:42Z', 'Updated pre-market quote gets its own ahTsUtc');
+      assert.equal(liteQ.tsUtc, '2026-12-02', 'Regular close date-only tsUtc remains intact');
+      assert.equal(nvdaQ.ahPrice, null, 'Untouched quote must not be fabricated');
+      assert.equal(nvdaQ.ahTsUtc, undefined, 'Untouched legacy quote keeps original fields');
+      assert.equal(nvdaQ.tsUtc, '2026-12-02');
+
+      // Date-only CNBC quote must stay YYYY-MM-DD (no fabricated T21:00:00Z)
+      const dateOnlyQ = ctx.parseCnbcLiveQuote(
+        { symbol: 'SPY', code: 0, curmktstatus: 'CLOSED', last: '700.00', change_pct: '+0.10%', last_time: '2026-12-02' },
+        'SPY', '标普500 ETF', '2026-12-03T11:30:00Z', false
+      );
+      assert.equal(dateOnlyQ.tsUtc, '2026-12-02');
+    } finally {
+      ctx.Date = RealDateH1;
+    }
+  }
+
+  // 17. M4: Unified calendar module parity + out-of-coverage verification flag
+  {
+    assert.equal(ctx.detectMarketSession(new Date('2028-07-03T17:05:00Z')).marketSession, 'AFTER_HOURS', '2028-07-03 13:05 EDT must be AFTER_HOURS (early close)');
+    assert.equal(ctx.detectMarketSession(new Date('2028-07-03T17:05:00Z')).calendarVerified, true);
+    assert.equal(ctx.detectMarketSession(new Date('2029-11-23T18:30:00Z')).calendarVerified, false, '2029 falls outside 2026-2028 verified coverage');
+    assert.equal(ctx.detectMarketSession(new Date('2029-11-23T18:30:00Z')).marketSession, 'INTRADAY', 'Out-of-coverage date falls back to regular 16:00 ET close');
+    assert.equal(ctx.isPostCloseRebalanceDue({ history: [] }, new Date('2028-07-03T17:35:00Z')).due, true, 'Early-close rebalance triggers at 13:35 EDT on 2028-07-03');
+  }
+
+  // 18. M5: Versioned KV commit pointer isolates failed partial release + failed news refresh reports refreshedNews=false
+  {
+    ctx.resetWorkerCaches();
+    mockCache.store.clear();
+    const committedKv = new Map([
+      ['release_manifest', {
+        version: 1,
+        releaseId: 'rel-v1',
+        committedAtUtc: '2026-12-03T14:00:00Z',
+        keys: { state: 'v:rel-v1:state', live: 'v:rel-v1:live', news: 'v:rel-v1:news' },
+      }],
+      ['v:rel-v1:state', { serverSyncedAt: '2026/12/03 22:00:00 UTC+8', mainlines: [{ id: 'M1', title: 'v1' }] }],
+      ['v:rel-v1:live', makeLiveSnapshot(60_000, 100)],
+      ['v:rel-v1:news', { updatedAt: '2026/12/03 22:00:00 UTC+8', count: 1, items: [{ event_id: 'v1', title: 'v1测试新闻条目', summary: 'v1', tag: '美股快讯', source: '华尔街见闻', pubDate: '2026-12-03 22:00 UTC+8', link: 'https://example.com/v1' }] }],
+      // Uncommitted staged v2 state left behind after a partial KV publish failure
+      ['v:rel-v2:state', { serverSyncedAt: '2026/12/03 22:30:00 UTC+8', mainlines: [{ id: 'M1', title: 'v2-uncommitted' }] }],
+    ]);
+    const commitEnv = {
+      DESK_STATE: {
+        get: async (k) => committedKv.get(k) || null,
+        put: async (k, v) => committedKv.set(k, JSON.parse(v)),
+      },
+    };
+    const stResp = await ctx.worker.fetch(new Request('https://test/api/state?force=1'), commitEnv, {});
+    const stBody = await stResp.json();
+    assert.equal(stBody.mainlines[0].title, 'v1', 'Worker must serve committed release_manifest v1 and ignore uncommitted v2 staged keys');
+
+    // News fetch failure in runScheduledMaintenance must report refreshedNews=false & channels.news.ok=false
+    const failNewsNow = new Date('2026-12-03T16:00:00Z');
+    const freshLiveForNewsTest = makeLiveSnapshot(60_000, 100);
+    freshLiveForNewsTest.updatedAt = ctx.formatCnTimestamp(new Date(failNewsNow.getTime() - 60_000));
+    freshLiveForNewsTest.batchUpdatedAt = freshLiveForNewsTest.updatedAt;
+    const staleNewsForFailTest = {
+      updatedAt: ctx.formatCnTimestamp(new Date(failNewsNow.getTime() - 60 * 60_000)),
+      count: 1,
+      items: [{ event_id: 'old-n', title: '美股旧快讯测试条目', summary: 'old', tag: '美股快讯', source: '华尔街见闻', pubDate: '2026-12-03 23:00 UTC+8', link: 'https://example.com/old' }],
+    };
+    const failNewsKv = new Map([
+      ['live', freshLiveForNewsTest],
+      ['news', staleNewsForFailTest],
+      ['state', { serverSyncedAt: ctx.formatCnTimestamp(failNewsNow), history: [] }],
+    ]);
+    const failNewsEnv = {
+      DESK_STATE: {
+        get: async (k) => failNewsKv.get(k) || null,
+        put: async (k, v) => failNewsKv.set(k, JSON.parse(v)),
+      },
+    };
+    ctx.fetch = async (url) => {
+      if (String(url).includes('wscn')) {
+        throw new Error('simulated_wscn_network_down');
+      }
+      return { ok: false, status: 503 };
+    };
+    const failNewsRes = await ctx.runScheduledMaintenance(failNewsEnv, {}, failNewsNow);
+    assert.equal(failNewsRes.refreshedNews, false, 'Failed news fetch MUST NOT report refreshedNews=true');
+    assert.equal(failNewsRes.channels.news.attempted, true);
+    assert.equal(failNewsRes.channels.news.ok, false);
+    assert.ok(failNewsRes.channels.news.error, 'Failed news fetch should record error detail');
+    assert.equal(failNewsRes.channels.news.updatedAt, staleNewsForFailTest.updatedAt, 'Failed news refresh must preserve prior successful timestamp');
+  }
+
+  // 19. M5: Out-of-order concurrent async KV writes (t_old < t_new where t_new completes FIRST, t_old completes SECOND)
+  //     AND PublishCoordinator Durable Object linearizable CAS must BOTH keep the newer sample visible.
+  {
+    const kvBacking = new Map();
+    const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+    const orderedEnv = {
+      DESK_STATE: {
+        get: async (k) => (kvBacking.has(k) ? JSON.parse(kvBacking.get(k)) : null),
+        put: async (k, v) => {
+          // Simulate Task A (older sample) finishing MUCH later than Task B (newer sample) even on legacy key!
+          if (String(k).includes('taskA') || (k === 'live' && JSON.parse(v).updatedAt.includes('22:00:00'))) {
+            await delay(40);
+          } else {
+            await delay(5);
+          }
+          kvBacking.set(k, v);
+        },
+        list: async ({ prefix = '', limit = 1000 } = {}) => {
+          const names = Array.from(kvBacking.keys())
+            .filter((k) => k.startsWith(prefix))
+            .sort()
+            .slice(0, limit)
+            .map((name) => ({ name }));
+          return { keys: names };
+        },
+      },
+    };
+
+    const olderLive = makeLiveSnapshot(180_000, 100);
+    olderLive.updatedAt = '2026/12/03 22:00:00 UTC+8';
+    olderLive.batchUpdatedAt = olderLive.updatedAt;
+    const newerLive = makeLiveSnapshot(60_000, 200);
+    newerLive.updatedAt = '2026/12/03 22:05:00 UTC+8';
+    newerLive.batchUpdatedAt = newerLive.updatedAt;
+
+    // Launch older Task A first, newer Task B second; B finishes first, A finishes last (out of order)!
+    const pA = ctx.publishOrderedKvJson(orderedEnv, 'live', olderLive, {}, 'taskA');
+    const pB = ctx.publishOrderedKvJson(orderedEnv, 'live', newerLive, {}, 'taskB');
+    await Promise.all([pA, pB]);
+
+    // Even if a distributed race overwrote mutable legacy 'live' with olderLive, readCommittedKvJson resolves kv_v: to newerLive!
+    kvBacking.set('live', JSON.stringify(olderLive));
+    const visible = await ctx.readCommittedKvJson(orderedEnv, 'live');
+    assert.equal(visible.updatedAt, '2026/12/03 22:05:00 UTC+8', 'Out-of-order older task finishing last MUST NOT regress visible live payload');
+    assert.equal(visible.quotes[0].price, 200);
+
+    // Durable Object PublishCoordinator CAS path also rejects older sample completing after newer sample
+    const doStore = new Map();
+    const coord = new ctx.PublishCoordinator({
+      storage: {
+        get: async (k) => doStore.get(k),
+        put: async (k, v) => doStore.set(k, v),
+      },
+    });
+    const doEnv = {
+      PUBLISH_COORDINATOR: {
+        idFromName: (name) => name,
+        get: () => coord,
+      },
+      DESK_STATE: orderedEnv.DESK_STATE,
+    };
+    const rNew = await ctx.publishOrderedKvJson(doEnv, 'live', newerLive, {}, 'doNew');
+    const rOld = await ctx.publishOrderedKvJson(doEnv, 'live', olderLive, {}, 'doOld');
+    assert.equal(rNew.committed, true);
+    assert.equal(rOld.committed, false, 'PublishCoordinator DO must reject older sample after newer commit');
+    const visibleDo = await ctx.readCommittedKvJson(doEnv, 'live');
+    assert.equal(visibleDo.updatedAt, '2026/12/03 22:05:00 UTC+8');
+  }
+
+  // 20. M6: Worker parseCnbcLiveQuote enforces strict extended-session isolation (PRE_MKT rejected in AFTER_HOURS)
+  {
+    const cnbcWrong = {
+      code: '0',
+      symbol: 'NVDA',
+      last: '100.00',
+      change_pct: '1.0',
+      curmktstatus: 'POST_MKT',
+      last_time: '2026-12-03T16:00:00.000-0500',
+      ExtendedMktQuote: {
+        type: 'PRE_MKT',
+        last: '90.00',
+        change_pct: '-10.0%',
+        last_time: '2026-12-03T08:00:00.000-0500',
+      },
+    };
+    const qAfter = ctx.parseCnbcLiveQuote(cnbcWrong, 'NVDA', '英伟达', '2026-12-03T22:00:00Z', 'AFTER_HOURS');
+    assert.equal(qAfter.ahPrice, null, 'Worker MUST ignore PRE_MKT quote during AFTER_HOURS');
+    assert.equal(qAfter.ahSession, null);
+
+    const cnbcPre = { ...cnbcWrong, ExtendedMktQuote: { ...cnbcWrong.ExtendedMktQuote, last_time: '2026-12-03T08:00:00.000-0500' } };
+    const qPre = ctx.parseCnbcLiveQuote(cnbcPre, 'NVDA', '英伟达', '2026-12-03T13:15:00Z', 'PRE_MARKET');
+    assert.equal(qPre.ahPrice, 90);
+    assert.equal(qPre.ahSession, 'PRE_MARKET');
+    assert.equal(qPre.ahTradeDate, '2026-12-03');
+  }
+
+  // 21. M4 & M8: Frontend helper logic (punctuated US tickers BRK.B/BRK-B, date-only/closed/intraday stale, & M8 fallback verification badges)
+  {
+    const html = fs.readFileSync(path.join(__dirname, '../frontend/index.html'), 'utf8');
+    const extractFn = (name) => {
+      const m = html.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n      \\}`));
+      assert.ok(m, `Expected frontend helper function ${name} in frontend/index.html`);
+      return m[0];
+    };
+    const feCtx = vm.createContext({
+      Date,
+      Intl,
+      Number,
+      String,
+      Object,
+      Array,
+      numOrNull: (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null),
+    });
+    const feCode = [
+      extractFn('stripSystemBoilerplate'),
+      extractFn('extractVerificationChips'),
+      extractFn('isNonUsEquitySymbol'),
+      extractFn('formatQuoteTimeLabel'),
+      extractFn('classifyQuoteFreshness'),
+    ].join('\n');
+    vm.runInContext(feCode, feCtx);
+
+    // M4: BRK.B / BRK-B are US equities (NOT raw/futures) and MUST get stale '旧成交' badge during INTRADAY
+    assert.equal(feCtx.isNonUsEquitySymbol('BRK.B'), false);
+    assert.equal(feCtx.isNonUsEquitySymbol('BRK-B'), false);
+    assert.equal(feCtx.isNonUsEquitySymbol('NQ=F'), true);
+    assert.equal(feCtx.isNonUsEquitySymbol('BTC-USD'), true);
+    assert.equal(feCtx.isNonUsEquitySymbol('2330.TW'), true);
+
+    const nowMs = Date.parse('2026-12-03T15:00:00Z'); // 10:00 ET INTRADAY
+    const staleBrk = feCtx.classifyQuoteFreshness({ sym: 'BRK.B', price: 450, tsUtc: '2026-12-03T14:40:00Z' }, 'INTRADAY', nowMs);
+    assert.equal(staleBrk.status, 'stale_intraday');
+    assert.equal(staleBrk.label, '旧成交');
+
+    const dateOnlyClosed = feCtx.classifyQuoteFreshness({ sym: 'TSM', price: 370, tsUtc: '2026-12-02' }, 'OFF_HOURS', nowMs);
+    assert.equal(dateOnlyClosed.status, 'date_only');
+    assert.equal(dateOnlyClosed.label, '交易日 12-02');
+
+    const dateOnlyIntradayStale = feCtx.classifyQuoteFreshness({ sym: 'TSM', price: 370, tsUtc: '2026-12-02' }, 'INTRADAY', nowMs);
+    assert.equal(dateOnlyIntradayStale.status, 'stale_date_only');
+    assert.equal(dateOnlyIntradayStale.label, '盘中陈旧');
+
+    const closedCarry = feCtx.classifyQuoteFreshness({ sym: 'NVDA', price: 150, tsUtc: '2026-12-02T21:00:00Z' }, 'OFF_HOURS', nowMs);
+    assert.equal(closedCarry.status, 'closed_carryover');
+    assert.equal(closedCarry.label, '');
+
+    // M8: Quantitative fallback copy preserves verification qualifications & distinguishes 3 verification tiers
+    const stripped = feCtx.stripSystemBoilerplate('【量价观察，非事件核验】价格强弱不证明订单、现金流或机构买入；采集到申报索引不代表已核验正文或盈利影响，并非已验证技术支撑阻力');
+    assert.ok(stripped.includes('仅量价信号'), 'stripSystemBoilerplate must retain compact quant-only qualifier');
+    assert.ok(stripped.includes('仅申报索引'), 'stripSystemBoilerplate must retain filing-index-only qualifier');
+    assert.ok(stripped.includes('观察阈值'), 'stripSystemBoilerplate must retain threshold qualifier');
+
+    const chipsFallback = feCtx.extractVerificationChips({
+      plain: '【量价观察，非事件核验】NVDA 动量走强',
+      summary: '采集到申报索引不代表已核验正文或盈利影响',
+      watch_points: '突破 $150，并非已验证技术支撑阻力',
+      citation_audit: { claim_support: 'unverified_relevance', note: '仅采集索引未取正文' },
+    });
+    assert.ok(chipsFallback.includes('仅有量价信号'));
+    assert.ok(chipsFallback.includes('只采集到申报索引'));
+    assert.ok(!chipsFallback.includes('已核对正文'));
+
+    const chipsVerified = feCtx.extractVerificationChips({
+      plain: 'NVDA 财报催化兑现',
+      citation_audit: { claim_support: 'company_catalyst_supported', note: 'SEC 8-K 正文对应' },
+    });
+    assert.ok(chipsVerified.includes('已核对正文'));
+    assert.ok(!chipsVerified.includes('仅有量价信号'));
+  }
+
   testsCompleted = true;
-  console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode + rollover/news fixes)');
+  console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode + rollover/news fixes + H1/M4/M5/M6/M8 v2 handoff checks)');
 })().catch((e) => {
   testsCompleted = true;
   console.error(e);

@@ -1,6 +1,14 @@
 import INDEX_HTML from "./spa_html.js";
+import US_MARKET_CALENDAR from "./calendar_data.js";
 
 const APP_VERSION = "2.0.0";
+const RELEASE_MANIFEST_KEY = "release_manifest";
+const CALENDAR_VERIFIED_START = String(US_MARKET_CALENDAR?.verified_range?.start || "2026-01-01");
+const CALENDAR_VERIFIED_END = String(US_MARKET_CALENDAR?.verified_range?.end || "2028-12-31");
+const EARLY_CLOSE_ET_DATES = new Set(
+  Array.isArray(US_MARKET_CALENDAR?.early_close_dates) ? US_MARKET_CALENDAR.early_close_dates : []
+);
+const EXTRA_HOLIDAY_ET_DATES = new Set(Object.keys(US_MARKET_CALENDAR?.extra_holidays || {}));
 const CACHE_TTL_MS = 90_000;
 
 const WORKER_CONFIG = {
@@ -296,6 +304,7 @@ const ET_DATE_FMT = new Intl.DateTimeFormat("en-CA", {
 function resetWorkerCaches() {
   ISOLATE_CACHE.clear();
   IN_FLIGHT.clear();
+  ISOLATE_WATERMARK.clear();
   cachedHtmlEtag = null;
 }
 
@@ -426,6 +435,16 @@ async function getCachedPayload(cacheKey, keyName) {
 }
 
 async function putCachedPayload(cacheKey, keyName, data, maxEdgeSec, ctx, isFallback = false) {
+  // M5: Never allow a delayed older refresh to regress an already-newer cached payload in isolate/edge cache.
+  const prevMem = ISOLATE_CACHE.get(keyName);
+  if (
+    prevMem &&
+    prevMem.data &&
+    (keyName === "live" || keyName === "news") &&
+    comparePayloadOrder(keyName, data, prevMem.data) < 0
+  ) {
+    return prevMem;
+  }
   const cachedAt = Date.now();
   const body = JSON.stringify(data);
   const etag = makeWeakEtag(keyName, body);
@@ -564,9 +583,25 @@ function easterSundayUtc(year) {
   return new Date(Date.UTC(year, month - 1, day));
 }
 
+function formatEtIsoDate(year, month, day) {
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function isDateInVerifiedCalendarRange(year, month, day) {
+  const iso = formatEtIsoDate(year, month, day);
+  return iso >= CALENDAR_VERIFIED_START && iso <= CALENDAR_VERIFIED_END;
+}
+
+function getMarketCloseMinutesEt(year, month, day) {
+  return EARLY_CLOSE_ET_DATES.has(formatEtIsoDate(year, month, day)) ? 13 * 60 : 16 * 60;
+}
+
 function isNyseHolidayEt(year, month, day) {
   const d = new Date(Date.UTC(year, month - 1, day));
   const wd = d.getUTCDay();
+  if (wd === 0 || wd === 6) return false;
+  const iso = formatEtIsoDate(year, month, day);
+  if (EXTRA_HOLIDAY_ET_DATES.has(iso)) return true;
   const observed = (m, dy) => {
     const dt = new Date(Date.UTC(year, m - 1, dy));
     if (dt.getUTCDay() === 6) dt.setUTCDate(dt.getUTCDate() - 1);
@@ -589,38 +624,39 @@ function isNyseHolidayEt(year, month, day) {
   const gfKey = `${goodFriday.getUTCFullYear()}-${goodFriday.getUTCMonth() + 1}-${goodFriday.getUTCDate()}`;
 
   const key = `${year}-${month}-${day}`;
-  if (wd === 0 || wd === 6) return false;
   const fixed = new Set([
     observed(1, 1),
     nthWeekday(1, 1, 3),
     nthWeekday(2, 1, 3),
     gfKey,
     lastWeekday(5, 1),
-    observed(6, 19),
     observed(7, 4),
     nthWeekday(9, 1, 1),
     nthWeekday(11, 4, 4),
     observed(12, 25),
   ]);
+  if (year >= 2022) {
+    fixed.add(observed(6, 19));
+  }
   return fixed.has(key);
 }
 
 function detectMarketSession(date = new Date()) {
   const et = getEtParts(date);
   const etShort = `${et.mm}-${et.dd} ${et.hh}:${et.min} ET`;
+  const calendarVerified = isDateInVerifiedCalendarRange(et.year, et.month, et.day);
   if (isNyseHolidayEt(et.year, et.month, et.day)) {
-    return { marketSession: "HOLIDAY", updatedAtEt: etShort };
+    return { marketSession: "HOLIDAY", updatedAtEt: etShort, calendarVerified };
   }
   if (et.weekday === "Sat" || et.weekday === "Sun") {
-    return { marketSession: "OFF_HOURS", updatedAtEt: etShort };
+    return { marketSession: "OFF_HOURS", updatedAtEt: etShort, calendarVerified };
   }
   const mins = et.hour * 60 + et.minute;
-  if (mins >= 240 && mins < 570) return { marketSession: "PRE_MARKET", updatedAtEt: etShort };
-  const early = new Set(["2026-11-27", "2026-12-24", "2027-11-26", "2028-7-3", "2028-11-24"]);
-  const close = early.has(`${et.year}-${et.month}-${et.day}`) ? 780 : 960;
-  if (mins >= 570 && mins < close) return { marketSession: "INTRADAY", updatedAtEt: etShort };
-  if (mins >= close && mins < (close === 780 ? 1020 : 1200)) return { marketSession: "AFTER_HOURS", updatedAtEt: etShort };
-  return { marketSession: "OFF_HOURS", updatedAtEt: etShort };
+  if (mins >= 240 && mins < 570) return { marketSession: "PRE_MARKET", updatedAtEt: etShort, calendarVerified };
+  const close = getMarketCloseMinutesEt(et.year, et.month, et.day);
+  if (mins >= 570 && mins < close) return { marketSession: "INTRADAY", updatedAtEt: etShort, calendarVerified };
+  if (mins >= close && mins < (close === 780 ? 1020 : 1200)) return { marketSession: "AFTER_HOURS", updatedAtEt: etShort, calendarVerified };
+  return { marketSession: "OFF_HOURS", updatedAtEt: etShort, calendarVerified };
 }
 
 function isActiveMarketSession(date = new Date()) {
@@ -716,12 +752,50 @@ async function fetchYahooSymbol(sym, name, nowIso, isPreMarketOverride) {
         chg = ((price / prevClose) - 1) * 100;
       }
     }
-    const pre = typeof isPreMarketOverride === "boolean"
-      ? isPreMarketOverride
-      : detectMarketSession(new Date(nowIso)).marketSession === "PRE_MARKET";
-    const usePre = (pre && finiteOrNull(meta.preMarketPrice) !== null) || finiteOrNull(meta.postMarketPrice) === null;
-    let ahPrice = finiteOrNull(usePre ? meta.preMarketPrice : meta.postMarketPrice);
-    let ahChg = finiteOrNull(usePre ? meta.preMarketChangePercent : meta.postMarketChangePercent);
+    const effSession = typeof isPreMarketOverride === "string"
+      ? isPreMarketOverride.toUpperCase()
+      : (typeof isPreMarketOverride === "boolean"
+        ? (isPreMarketOverride ? "PRE_MARKET" : detectMarketSession(new Date(nowIso)).marketSession)
+        : detectMarketSession(new Date(nowIso)).marketSession);
+    const nowEtParts = getEtParts(new Date(nowIso));
+    const nowEtDateStr = `${nowEtParts.year}-${nowEtParts.mm}-${nowEtParts.dd}`;
+
+    // M6: Strict extended-hours session isolation (never fall back PRE <-> POST across sessions).
+    let ahPrice = null;
+    let ahChg = null;
+    let ahTsUtc = null;
+    let ahSession = null;
+    let ahTradeDate = null;
+    let ahSource = null;
+    if (effSession === "PRE_MARKET") {
+      const prePx = finiteOrNull(meta.preMarketPrice);
+      const preRawTs = Number(meta.preMarketTime);
+      const preDt = Number.isFinite(preRawTs) && preRawTs > 0 ? new Date(preRawTs * 1000) : null;
+      const preEt = preDt ? getEtParts(preDt) : null;
+      const preDateStr = preEt ? `${preEt.year}-${preEt.mm}-${preEt.dd}` : null;
+      if (prePx !== null && prePx > 0 && (!preDateStr || preDateStr === nowEtDateStr)) {
+        ahPrice = prePx;
+        ahChg = finiteOrNull(meta.preMarketChangePercent);
+        ahTsUtc = preDt ? formatUtcIso(preDt) : null;
+        ahSession = "PRE_MARKET";
+        ahTradeDate = preDateStr;
+        ahSource = "yahoo_v8";
+      }
+    } else if (effSession === "AFTER_HOURS" || effSession === "OFF_HOURS" || effSession === "HOLIDAY") {
+      const postPx = finiteOrNull(meta.postMarketPrice);
+      const postRawTs = Number(meta.postMarketTime);
+      const postDt = Number.isFinite(postRawTs) && postRawTs > 0 ? new Date(postRawTs * 1000) : null;
+      const postEt = postDt ? getEtParts(postDt) : null;
+      const postDateStr = postEt ? `${postEt.year}-${postEt.mm}-${postEt.dd}` : null;
+      if (postPx !== null && postPx > 0) {
+        ahPrice = postPx;
+        ahChg = finiteOrNull(meta.postMarketChangePercent);
+        ahTsUtc = postDt ? formatUtcIso(postDt) : null;
+        ahSession = "AFTER_HOURS";
+        ahTradeDate = postDateStr;
+        ahSource = "yahoo_v8";
+      }
+    }
     if (ahChg === null && ahPrice !== null && price !== null && price > 0) {
       ahChg = ((ahPrice / price) - 1) * 100;
     }
@@ -739,7 +813,10 @@ async function fetchYahooSymbol(sym, name, nowIso, isPreMarketOverride) {
       }
     }
     const regTs = Number(meta.regularMarketTime);
-    const quoteTs = Number.isFinite(regTs) && regTs > 0 ? formatUtcIso(new Date(regTs * 1000)) : nowIso;
+    const sortedDates = Array.from(seenDates.keys()).sort();
+    const quoteTs = Number.isFinite(regTs) && regTs > 0
+      ? formatUtcIso(new Date(regTs * 1000))
+      : (sortedDates.length ? sortedDates[sortedDates.length - 1] : nowIso);
     const priceDigits = price !== null && price < 10 ? 4 : 2;
     const ahDigits = ahPrice !== null && ahPrice < 10 ? 4 : 2;
     return {
@@ -749,10 +826,14 @@ async function fetchYahooSymbol(sym, name, nowIso, isPreMarketOverride) {
       chg: roundOrNull(chg, 2),
       ahPrice: roundOrNull(ahPrice, ahDigits),
       ahChg: roundOrNull(ahChg, 2),
+      ahSession,
+      ahTradeDate,
+      ahSource,
       r5: roundOrNull(r5, 2),
       r20: roundOrNull(r20, 2),
       source: "yahoo_v8",
       tsUtc: quoteTs,
+      ahTsUtc,
     };
   } catch (_) {
     return null;
@@ -980,20 +1061,45 @@ function parseCnbcLiveQuote(item, canonicalSym, displayName, nowIso, isPreMarket
     ? chgNum
     : (chgRawOrig === "UNCH" && mktStatus === "REG_MKT" ? 0 : null);
 
+  const effSession = typeof isPreMarket === "string"
+    ? isPreMarket.toUpperCase()
+    : (isPreMarket ? "PRE_MARKET" : detectMarketSession(new Date(nowIso)).marketSession);
+  const nowEtParts = getEtParts(new Date(nowIso));
+  const nowEtDateStr = `${nowEtParts.year}-${nowEtParts.mm}-${nowEtParts.dd}`;
+
   let ahPrice = null;
   let ahChg = null;
+  let ahTsUtc = null;
+  let ahSession = null;
+  let ahTradeDate = null;
+  let ahSource = null;
   const ext = item.ExtendedMktQuote;
-  if (ext && typeof ext === "object") {
+  if (ext && typeof ext === "object" && effSession !== "INTRADAY") {
     const extType = String(ext.type || "").trim().toUpperCase();
-    const extAllowed = isPreMarket ? extType === "PRE_MKT" : (extType === "POST_MKT" || extType === "PRE_MKT");
+    // M6: Strict session isolation — PRE_MKT only in PRE_MARKET, POST_MKT only in AFTER_HOURS/OFF_HOURS/HOLIDAY
+    const extAllowed = effSession === "PRE_MARKET" ? extType === "PRE_MKT" : extType === "POST_MKT";
+    const mappedSession = effSession === "PRE_MARKET" ? "PRE_MARKET" : "AFTER_HOURS";
     if (extAllowed) {
       const ep = parsePosPriceVal(ext.last);
       const ec = parsePctChangeVal(ext.change_pct);
-      if (ep !== null && ep / price >= 0.15 && ep / price <= 3.5) {
+      const extStamp = parseIsoTimestamp(ext.last_time);
+      let extDateStr = null;
+      if (extStamp) {
+        const etP = getEtParts(extStamp);
+        extDateStr = `${etP.year}-${etP.mm}-${etP.dd}`;
+      } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(ext.last_time || "").trim())) {
+        extDateStr = String(ext.last_time).trim();
+      }
+      const dateOk = !(mappedSession === "PRE_MARKET" && extDateStr && extDateStr !== nowEtDateStr);
+      if (dateOk && ep !== null && ep / price >= 0.15 && ep / price <= 3.5) {
         const candChg = ec !== null ? ec : ((ep / price - 1) * 100);
         if (Math.abs(candChg) <= MAX_EXTENDED_ABS_CHG_PCT) {
           ahPrice = ep;
           ahChg = candChg;
+          ahSession = mappedSession;
+          ahTradeDate = extDateStr;
+          ahSource = "cnbc_batch";
+          if (extStamp) ahTsUtc = formatUtcIso(extStamp);
         }
       }
     }
@@ -1006,7 +1112,7 @@ function parseCnbcLiveQuote(item, canonicalSym, displayName, nowIso, isPreMarket
   } else if (item.last_time_msec && Number.isFinite(Number(item.last_time_msec)) && Number(item.last_time_msec) > 1_000_000_000_000) {
     tsUtc = formatUtcIso(new Date(Number(item.last_time_msec)));
   } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(item.last_time || "").trim())) {
-    tsUtc = `${String(item.last_time).trim()}T21:00:00Z`;
+    tsUtc = String(item.last_time).trim();
   }
 
   const priceDigits = price < 10 ? 4 : 2;
@@ -1018,10 +1124,14 @@ function parseCnbcLiveQuote(item, canonicalSym, displayName, nowIso, isPreMarket
     chg: roundOrNull(chg, 2),
     ahPrice: roundOrNull(ahPrice, ahDigits),
     ahChg: roundOrNull(ahChg, 2),
+    ahSession,
+    ahTradeDate,
+    ahSource,
     r5: null,
     r20: null,
     source: "cnbc_batch",
     tsUtc,
+    ahTsUtc,
   };
 }
 
@@ -1132,14 +1242,224 @@ async function safeKvJson(env, key) {
   }
 }
 
-function safeKvPut(env, key, value, ctx) {
-  if (!env || !env.DESK_STATE || typeof env.DESK_STATE.put !== "function") return;
-  try {
-    const putPromise = env.DESK_STATE.put(key, typeof value === "string" ? value : JSON.stringify(value));
-    scheduleBackground(ctx, putPromise);
-  } catch (_) {
-    // Ignore KV write scheduling errors.
+function parseCnTimestampUtcMs(tsStr) {
+  if (!tsStr || typeof tsStr !== "string") return null;
+  const m = tsStr.match(/^(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return null;
+  const utcMs = Date.UTC(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    Number(m[4]) - 8,
+    Number(m[5]),
+    Number(m[6] || 0)
+  );
+  return Number.isFinite(utcMs) ? utcMs : null;
+}
+
+function isValidReleaseManifest(obj) {
+  return Boolean(
+    obj &&
+    typeof obj === "object" &&
+    typeof obj.releaseId === "string" &&
+    obj.releaseId.length > 0 &&
+    obj.keys &&
+    typeof obj.keys === "object"
+  );
+}
+
+const MONOTONIC_MAX_MS = 9_999_999_999_999;
+const MONOTONIC_KV_PREFIX = "kv_v:";
+const MONOTONIC_KV_TTL_SEC = 7 * 86400;
+const ISOLATE_WATERMARK = new Map();
+
+function getPayloadOrderTuple(logicalKey, payload) {
+  if (!payload || typeof payload !== "object") return [-Infinity, -Infinity];
+  if (logicalKey === "live") {
+    const batchMs = parseCnTimestampUtcMs(payload.batchUpdatedAt || payload.updatedAt) ?? -Infinity;
+    const rotMs =
+      parseCnTimestampUtcMs(payload.rotationUpdatedAt) ??
+      (payload.session_rotation?.sampled_utc ? (parseIsoTimestamp(payload.session_rotation.sampled_utc)?.getTime() ?? -Infinity) : -Infinity);
+    const sampledMs = payload.sampledAtUtc ? (parseIsoTimestamp(payload.sampledAtUtc)?.getTime() ?? -Infinity) : -Infinity;
+    const primary = Math.max(batchMs, sampledMs);
+    const secondary = Number.isFinite(rotMs) ? rotMs : primary;
+    return [primary, secondary];
   }
+  if (logicalKey === "news") {
+    const ts = parseCnTimestampUtcMs(payload.updatedAt) ?? -Infinity;
+    return [ts, ts];
+  }
+  const st = parseCnTimestampUtcMs(payload.serverSyncedAt) ?? -Infinity;
+  return [st, st];
+}
+
+function compareOrderTuples(a, b) {
+  if (a[0] !== b[0]) return a[0] > b[0] ? 1 : -1;
+  if (a[1] !== b[1]) return a[1] > b[1] ? 1 : -1;
+  return 0;
+}
+
+function comparePayloadOrder(logicalKey, a, b) {
+  return compareOrderTuples(getPayloadOrderTuple(logicalKey, a), getPayloadOrderTuple(logicalKey, b));
+}
+
+function makeMonotonicVersionKey(logicalKey, payload, writerTag = "w") {
+  const [pMs, sMs] = getPayloadOrderTuple(logicalKey, payload);
+  const safeP = Number.isFinite(pMs) && pMs >= 0 ? Math.min(MONOTONIC_MAX_MS, Math.floor(pMs)) : 0;
+  const safeS = Number.isFinite(sMs) && sMs >= 0 ? Math.min(MONOTONIC_MAX_MS, Math.floor(sMs)) : safeP;
+  const invP = String(MONOTONIC_MAX_MS - safeP).padStart(13, "0");
+  const invS = String(MONOTONIC_MAX_MS - safeS).padStart(13, "0");
+  const cleanTag = String(writerTag || "w").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16) || "w";
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${MONOTONIC_KV_PREFIX}${logicalKey}:${invP}:${invS}:${cleanTag}_${rand}`;
+}
+
+async function readOrderedKvVersion(env, logicalKey) {
+  if (!env || !env.DESK_STATE || typeof env.DESK_STATE.list !== "function") return null;
+  try {
+    const prefix = `${MONOTONIC_KV_PREFIX}${logicalKey}:`;
+    const listed = await env.DESK_STATE.list({ prefix, limit: 3 });
+    const keys = Array.isArray(listed?.keys) ? listed.keys : [];
+    const isValid = logicalKey === "live" ? isValidLivePayload : logicalKey === "news" ? isValidNewsPayload : Boolean;
+    for (const entry of keys) {
+      const name = typeof entry === "string" ? entry : entry?.name;
+      if (!name) continue;
+      const val = await safeKvJson(env, name);
+      if (isValid(val)) return val;
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+async function readCoordinatorJson(env, logicalKey) {
+  if (!env || !env.PUBLISH_COORDINATOR || typeof env.PUBLISH_COORDINATOR.idFromName !== "function") return null;
+  try {
+    const stub = env.PUBLISH_COORDINATOR.get(env.PUBLISH_COORDINATOR.idFromName(logicalKey));
+    const req = new Request(`https://coordinator.internal/read?key=${encodeURIComponent(logicalKey)}`, { method: "GET" });
+    const resp = await stub.fetch(req);
+    if (!resp.ok) return null;
+    const body = await resp.json();
+    return body && body.found ? body.payload : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function commitCoordinatorJson(env, logicalKey, payload) {
+  if (!env || !env.PUBLISH_COORDINATOR || typeof env.PUBLISH_COORDINATOR.idFromName !== "function") return null;
+  try {
+    const stub = env.PUBLISH_COORDINATOR.get(env.PUBLISH_COORDINATOR.idFromName(logicalKey));
+    const orderTuple = getPayloadOrderTuple(logicalKey, payload);
+    const req = new Request("https://coordinator.internal/commit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: logicalKey, orderTuple, payload }),
+    });
+    const resp = await stub.fetch(req);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+async function readCommittedKvJson(env, logicalKey) {
+  const isValid = logicalKey === "live" ? isValidLivePayload : logicalKey === "news" ? isValidNewsPayload : Boolean;
+
+  // Path 1: Strongly-consistent Durable Object coordinator (if configured).
+  const doVal = await readCoordinatorJson(env, logicalKey);
+  if (logicalKey === "state" && doVal) return doVal;
+
+  const manifest = await safeKvJson(env, RELEASE_MANIFEST_KEY);
+  const versionedKey = isValidReleaseManifest(manifest) && typeof manifest.keys[logicalKey] === "string"
+    ? manifest.keys[logicalKey]
+    : null;
+
+  if (logicalKey === "state") {
+    if (versionedKey) {
+      const versionedState = await safeKvJson(env, versionedKey);
+      if (versionedState) return versionedState;
+    }
+    return await safeKvJson(env, "state");
+  }
+
+  // Path 2 (M5): Race-free resolution across immutable reverse-timestamp keys (`kv_v:`),
+  // coordinated release manifest (`v:<rid>:<key>`), and legacy mutable mirror (`<key>`).
+  const [orderedVal, versionedVal, directVal] = await Promise.all([
+    readOrderedKvVersion(env, logicalKey),
+    versionedKey ? safeKvJson(env, versionedKey) : Promise.resolve(null),
+    safeKvJson(env, logicalKey),
+  ]);
+
+  const candidates = [doVal, orderedVal, versionedVal, directVal].filter((v) => isValid(v));
+  if (candidates.length === 0) {
+    return doVal || orderedVal || versionedVal || directVal || null;
+  }
+  candidates.sort((a, b) => comparePayloadOrder(logicalKey, b, a));
+  return candidates[0];
+}
+
+function safeKvPut(env, key, value, ctx, options = undefined) {
+  if (!env || !env.DESK_STATE || typeof env.DESK_STATE.put !== "function") return Promise.resolve(false);
+  try {
+    const serialized = typeof value === "string" ? value : JSON.stringify(value);
+    const putPromise = options
+      ? env.DESK_STATE.put(key, serialized, options)
+      : env.DESK_STATE.put(key, serialized);
+    const wrapped = Promise.resolve(putPromise).then(() => true, () => false);
+    scheduleBackground(ctx, wrapped);
+    return wrapped;
+  } catch (_) {
+    return Promise.resolve(false);
+  }
+}
+
+/**
+ * Publish a logical KV payload with monotonic ordering guarantees (M5).
+ *
+ * - If `env.PUBLISH_COORDINATOR` Durable Object is bound, commits linearly via single-threaded CAS.
+ * - Otherwise writes an immutable reverse-timestamp key (`kv_v:<logicalKey>:<invP>:<invS>:<tag>`)
+ *   so two concurrent async writers finishing out of order NEVER overwrite each other, and readers
+ *   resolving via `KV.list({ prefix, limit: 1 })` always see the highest-timestamp sample.
+ * - Also updates legacy top-level `<logicalKey>` mirror only when monotonic vs isolate watermark.
+ */
+function publishOrderedKvJson(env, logicalKey, payload, ctx, writerTag = "worker") {
+  if (!env || (!env.DESK_STATE && !env.PUBLISH_COORDINATOR)) return Promise.resolve({ committed: false });
+  const orderTuple = getPayloadOrderTuple(logicalKey, payload);
+  const work = (async () => {
+    const doRes = await commitCoordinatorJson(env, logicalKey, payload);
+    if (doRes && typeof doRes.committed === "boolean") {
+      if (doRes.committed && env.DESK_STATE && typeof env.DESK_STATE.put === "function") {
+        const vKey = makeMonotonicVersionKey(logicalKey, payload, writerTag);
+        const body = JSON.stringify(payload);
+        await Promise.allSettled([
+          env.DESK_STATE.put(vKey, body, { expirationTtl: MONOTONIC_KV_TTL_SEC }),
+          env.DESK_STATE.put(logicalKey, body),
+        ]);
+      }
+      return doRes;
+    }
+
+    if (!env.DESK_STATE || typeof env.DESK_STATE.put !== "function") {
+      return { committed: false };
+    }
+    const body = JSON.stringify(payload);
+    const vKey = makeMonotonicVersionKey(logicalKey, payload, writerTag);
+    // Immutable key write: cannot overwrite any newer sample regardless of completion order.
+    await env.DESK_STATE.put(vKey, body, { expirationTtl: MONOTONIC_KV_TTL_SEC });
+
+    const prevWm = ISOLATE_WATERMARK.get(logicalKey);
+    const isNewerLocal = !prevWm || compareOrderTuples(orderTuple, prevWm) >= 0;
+    if (isNewerLocal) {
+      ISOLATE_WATERMARK.set(logicalKey, orderTuple);
+      await env.DESK_STATE.put(logicalKey, body);
+    }
+    return { committed: true, versionKey: vKey, updatedMirror: isNewerLocal };
+  })().catch(() => ({ committed: false }));
+  scheduleBackground(ctx, work);
+  return work;
 }
 
 function parseCnTimestampAgeMs(tsStr, nowMs = Date.now()) {
@@ -1196,7 +1516,7 @@ const CNBC_MACRO_SYMS = CNBC_MACRO_MAP.map(([, cnbc]) => cnbc);
 async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = false, budgetMsOverride = null, force = false, maxYahooOverride = null) {
   let cached = cachedSeed || null;
   if (checkKvFirst) {
-    const kvLatest = await safeKvJson(env, "live");
+    const kvLatest = await readCommittedKvJson(env, "live");
     if (isValidLivePayload(kvLatest)) {
       cached = kvLatest;
       const freshMs = getLiveFreshWindowMs();
@@ -1242,7 +1562,7 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
     const canon = CNBC_TO_CANONICAL.get(rawSym) || rawSym;
     const idx = LIVE_INDEX_BY_SYM.get(canon);
     if (idx !== undefined) {
-      const q = parseCnbcLiveQuote(item, canon, LIVE_NAME_MAP.get(canon) || canon, nowIso, isPreMarket);
+      const q = parseCnbcLiveQuote(item, canon, LIVE_NAME_MAP.get(canon) || canon, nowIso, marketSession);
       if (q && q.price !== null) {
         fetched[idx] = q;
         cnbcStatusBySym[canon] = String(item?.curmktstatus || "").trim().toUpperCase();
@@ -1261,7 +1581,7 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
     if (!canon) continue;
     const idx = LIVE_INDEX_BY_SYM.get(canon);
     if (idx !== undefined && !fetched[idx]) {
-      const q = parseCnbcLiveQuote(item, canon, LIVE_NAME_MAP.get(canon) || canon, nowIso, isPreMarket);
+      const q = parseCnbcLiveQuote(item, canon, LIVE_NAME_MAP.get(canon) || canon, nowIso, marketSession);
       if (q && q.price !== null) {
         fetched[idx] = q;
         cnbcStatusBySym[canon] = String(item?.curmktstatus || "").trim().toUpperCase();
@@ -1282,7 +1602,7 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
       deadlineMs,
       (symIdx) => {
         const [sym, name] = LIVE_SYMBOLS[symIdx];
-        return fetchYahooSymbol(sym, name, nowIso, isPreMarket);
+        return fetchYahooSymbol(sym, name, nowIso, marketSession);
       }
     );
     for (let i = 0; i < missingOrder.length; i++) {
@@ -1325,11 +1645,34 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
   for (const [sym, p] of edgePrints.entries()) {
     sessionPrints.set(sym, p);
   }
+  const nowEtParts = getEtParts(now);
+  const nowEtDateStr = `${nowEtParts.year}-${nowEtParts.mm}-${nowEtParts.dd}`;
   const applyPremarketPrint = (q) => {
     if (!isPreMarket || !q) return q;
     const sp = sessionPrints.get(q.sym);
     if (sp && finiteOrNull(sp.price) !== null && finiteOrNull(sp.change) !== null) {
-      return { ...q, ahPrice: sp.price, ahChg: sp.change };
+      const spDt = parseIsoTimestamp(sp.trade_utc);
+      const spEt = spDt ? getEtParts(spDt) : nowEtParts;
+      return {
+        ...q,
+        ahPrice: sp.price,
+        ahChg: sp.change,
+        ahSession: "PRE_MARKET",
+        ahTradeDate: `${spEt.year}-${spEt.mm}-${spEt.dd}`,
+        ahSource: "session_rotation",
+        ahTsUtc: sp.trade_utc || q.ahTsUtc || null,
+      };
+    }
+    if (q.ahSession === "AFTER_HOURS") {
+      return {
+        ...q,
+        ahPrice: null,
+        ahChg: null,
+        ahSession: null,
+        ahTradeDate: null,
+        ahSource: null,
+        ahTsUtc: null,
+      };
     }
     return q;
   };
@@ -1372,6 +1715,7 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
       r20: null,
       source: "yahoo_v8",
       tsUtc: nowIso,
+      ahTsUtc: null,
     };
   });
   // Preserve extra regional benchmarks cached by the Python pipeline (APAC/EU).
@@ -1381,9 +1725,34 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
     }
   }
 
+  const nowCn = formatCnTimestamp(now);
+  const hasCachedBatch = Boolean(cached && (cached.batchUpdatedAt || cached.updatedAt));
+  const batchUpdatedAt = freshCount > 0 || !hasCachedBatch
+    ? nowCn
+    : (cached.batchUpdatedAt || cached.updatedAt);
+  const batchUpdatedAtEt = freshCount > 0 || !hasCachedBatch
+    ? updatedAtEt
+    : (cached.batchUpdatedAtEt || cached.updatedAtEt);
+
+  let rotationUpdatedAt = null;
+  let rotationUpdatedAtEt = null;
+  if (hasFreshRotation || edgePrints.size > 0) {
+    const rotDate = reusableRotation?.sampled_utc ? new Date(reusableRotation.sampled_utc) : now;
+    const validRotDate = Number.isFinite(rotDate.getTime()) ? rotDate : now;
+    rotationUpdatedAt = formatCnTimestamp(validRotDate);
+    rotationUpdatedAtEt = detectMarketSession(validRotDate).updatedAtEt;
+  } else if (reusableRotation && cached) {
+    rotationUpdatedAt = cached.rotationUpdatedAt || null;
+    rotationUpdatedAtEt = cached.rotationUpdatedAtEt || null;
+  }
+
   const payload = {
-    updatedAt: formatCnTimestamp(now),
-    updatedAtEt,
+    updatedAt: batchUpdatedAt,
+    updatedAtEt: batchUpdatedAtEt,
+    batchUpdatedAt,
+    batchUpdatedAtEt,
+    rotationUpdatedAt,
+    rotationUpdatedAtEt,
     marketSession,
     session_rotation: reusableRotation,
     count: quotes.length,
@@ -1393,7 +1762,7 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
   if (freshCount > 0 || hasFreshRotation || edgePrints.size > 0) {
     await putCachedPayload(cacheKey, "live", payload, WORKER_CONFIG.LIVE_EDGE_MAX_SEC, ctx);
     if (shouldPersistToKv(cached, WORKER_CONFIG.KV_LIVE_WRITE_MIN_MS, now.getTime())) {
-      safeKvPut(env, "live", payload, ctx);
+      publishOrderedKvJson(env, "live", payload, ctx, "live");
     }
   }
   return payload;
@@ -1420,7 +1789,7 @@ async function resolveLive(env, ctx, force, requestUrl) {
     }
   }
 
-  const cached = await safeKvJson(env, "live");
+  const cached = await readCommittedKvJson(env, "live");
   const hasValidKv = isValidLivePayload(cached);
   const bestSeed = hasValidKv ? cached : seed;
 
@@ -1522,7 +1891,7 @@ function isValidNewsPayload(payload) {
 async function fetchAndStoreNews(env, ctx, cacheKey, cachedSeed, checkKvFirst = false) {
   let cached = cachedSeed || null;
   if (checkKvFirst) {
-    const kvLatest = await safeKvJson(env, "news");
+    const kvLatest = await readCommittedKvJson(env, "news");
     if (isValidNewsPayload(kvLatest)) {
       cached = kvLatest;
       if (isFreshTimestamp(kvLatest.updatedAt, WORKER_CONFIG.NEWS_FRESH_MS)) {
@@ -1612,7 +1981,7 @@ async function fetchAndStoreNews(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
   if (items.length > 0) {
     await putCachedPayload(cacheKey, "news", payload, WORKER_CONFIG.NEWS_EDGE_MAX_SEC, ctx);
     if (shouldPersistToKv(cached, WORKER_CONFIG.KV_NEWS_WRITE_MIN_MS)) {
-      safeKvPut(env, "news", payload, ctx);
+      publishOrderedKvJson(env, "news", payload, ctx, "news");
     }
   }
   return payload;
@@ -1648,7 +2017,7 @@ async function resolveNews(env, ctx, force, requestUrl) {
     }
   }
 
-  const cached = await safeKvJson(env, "news");
+  const cached = await readCommittedKvJson(env, "news");
   const hasValidKv = isValidNewsPayload(cached);
 
   if (!force && hasValidKv) {
@@ -1700,7 +2069,7 @@ async function getNewsPayload(env, ctx, force) {
 }
 
 async function fetchAndCacheState(env, ctx, cacheKey) {
-  const state = await safeKvJson(env, "state");
+  const state = await readCommittedKvJson(env, "state");
   if (!state) return null;
   return putCachedPayload(cacheKey, "state", state, WORKER_CONFIG.STATE_EDGE_MAX_SEC, ctx);
 }
@@ -1733,21 +2102,13 @@ async function resolveState(env, ctx, force, requestUrl) {
   };
 }
 
-const EARLY_CLOSE_ET_DATES = new Set([
-  "2026-11-27",
-  "2026-12-24",
-  "2027-11-26",
-  "2028-7-3",
-  "2028-11-24",
-]);
-
 const REBALANCE_HISTORY_TYPES = new Set(["晋升主线", "降级淘汰", "主线复盘"]);
 
 function isPostCloseRebalanceDue(stateObj, now = new Date()) {
   const et = getEtParts(now);
   if (et.weekday === "Sat" || et.weekday === "Sun") return { due: false, forceRebalance: false };
   if (isNyseHolidayEt(et.year, et.month, et.day)) return { due: false, forceRebalance: false };
-  const closeMin = EARLY_CLOSE_ET_DATES.has(`${et.year}-${et.month}-${et.day}`) ? 13 * 60 : 16 * 60;
+  const closeMin = getMarketCloseMinutesEt(et.year, et.month, et.day);
   const nowMin = et.hour * 60 + et.minute;
   if (nowMin < closeMin + 30 || nowMin >= closeMin + 150) {
     return { due: false, forceRebalance: false };
@@ -1859,7 +2220,7 @@ function evaluateResearchDispatch(stateObj, dispatchMeta, now = new Date()) {
 
 async function maybeDispatchResearchWorkflow(env, ctx, now = new Date()) {
   const [stateObj, dispatchMeta] = await Promise.all([
-    safeKvJson(env, "state"),
+    readCommittedKvJson(env, "state"),
     safeKvJson(env, "dispatch_meta"),
   ]);
   const decision = evaluateResearchDispatch(stateObj, dispatchMeta, now);
@@ -1934,19 +2295,43 @@ async function runScheduledMaintenance(env, ctx, now = new Date()) {
   }));
 
   const [cachedLive, cachedNews] = await Promise.all([
-    safeKvJson(env, "live"),
-    safeKvJson(env, "news"),
+    readCommittedKvJson(env, "live"),
+    readCommittedKvJson(env, "news"),
   ]);
 
   const tasks = [];
-  const liveAge = isValidLivePayload(cachedLive) ? parseCnTimestampAgeMs(cachedLive.updatedAt, now.getTime()) : null;
-  const newsAge = isValidNewsPayload(cachedNews) ? parseCnTimestampAgeMs(cachedNews.updatedAt, now.getTime()) : null;
+  const prevLiveBatchAt = isValidLivePayload(cachedLive)
+    ? (cachedLive.batchUpdatedAt || cachedLive.updatedAt)
+    : null;
+  const prevNewsAt = isValidNewsPayload(cachedNews) ? cachedNews.updatedAt : null;
+  const liveAge = prevLiveBatchAt ? parseCnTimestampAgeMs(prevLiveBatchAt, now.getTime()) : null;
+  const newsAge = prevNewsAt ? parseCnTimestampAgeMs(prevNewsAt, now.getTime()) : null;
   let refreshedLive = false;
   let refreshedNews = false;
   let refreshedSessionRotation = false;
+  const channels = {
+    live: {
+      attempted: false,
+      ok: false,
+      updatedAt: prevLiveBatchAt,
+      error: null,
+    },
+    rotation: {
+      attempted: false,
+      ok: false,
+      updatedAt: cachedLive?.rotationUpdatedAt || cachedLive?.session_rotation?.sampled_utc || null,
+      error: null,
+    },
+    news: {
+      attempted: false,
+      ok: false,
+      updatedAt: prevNewsAt,
+      error: null,
+    },
+  };
 
   if (liveAge === null || liveAge < 0 || liveAge >= liveMaxAgeMs) {
-    refreshedLive = true;
+    channels.live.attempted = true;
     tasks.push(
       fetchAndStoreLive(
         env,
@@ -1959,53 +2344,149 @@ async function runScheduledMaintenance(env, ctx, now = new Date()) {
         WORKER_CONFIG.MAX_YAHOO_CRON_FALLBACK_CALLS
       )
         .then((res) => {
+          const nextBatchAt = res ? (res.batchUpdatedAt || res.updatedAt) : null;
+          const hasAnyPrice = Boolean(res && Array.isArray(res.quotes) && res.quotes.some((q) => q && q.price !== null));
+          const liveSucceeded = Boolean(
+            res &&
+            res !== cachedLive &&
+            isValidLivePayload(res) &&
+            hasAnyPrice &&
+            nextBatchAt &&
+            nextBatchAt !== prevLiveBatchAt
+          );
+          if (liveSucceeded) {
+            refreshedLive = true;
+            channels.live.ok = true;
+            channels.live.updatedAt = nextBatchAt;
+          } else {
+            channels.live.error = "upstream_unavailable_or_unchanged";
+          }
           if (res?.session_rotation?.sampled_utc && res.session_rotation.sampled_utc !== cachedLive?.session_rotation?.sampled_utc) {
             refreshedSessionRotation = true;
+            channels.rotation.attempted = true;
+            channels.rotation.ok = true;
+            channels.rotation.updatedAt = res.rotationUpdatedAt || res.session_rotation.sampled_utc;
           }
           return res;
         })
-        .catch(() => null)
+        .catch((err) => {
+          channels.live.error = err?.message || err?.name || "live_refresh_failed";
+          return null;
+        })
     );
   } else if ((marketSession === "PRE_MARKET" || marketSession === "INTRADAY") && isValidLivePayload(cachedLive)) {
+    channels.rotation.attempted = true;
     tasks.push(
       fetchEdgeSessionRotation(now, marketSession, cachedLive.session_rotation || null, {
         force: true,
         allowNasdaqFallback: true,
       })
         .then((edgeRes) => {
-          if (!edgeRes || (!edgeRes.rotation && (!edgeRes.prints || edgeRes.prints.size === 0))) return;
+          if (!edgeRes || (!edgeRes.rotation && (!edgeRes.prints || edgeRes.prints.size === 0))) {
+            channels.rotation.error = "no_session_prints";
+            return;
+          }
           const prints = edgeRes.prints instanceof Map ? edgeRes.prints : new Map();
+          let updatedQuoteCount = 0;
+          const nowEtP = getEtParts(now);
           const updatedQuotes = cachedLive.quotes.map((q) => {
             if (marketSession !== "PRE_MARKET" || !q) return q;
             const sp = prints.get(q.sym);
             if (sp && finiteOrNull(sp.price) !== null && finiteOrNull(sp.change) !== null) {
-              return { ...q, ahPrice: sp.price, ahChg: sp.change };
+              updatedQuoteCount++;
+              const spDt = parseIsoTimestamp(sp.trade_utc);
+              const spEt = spDt ? getEtParts(spDt) : nowEtP;
+              return {
+                ...q,
+                ahPrice: sp.price,
+                ahChg: sp.change,
+                ahSession: "PRE_MARKET",
+                ahTradeDate: `${spEt.year}-${spEt.mm}-${spEt.dd}`,
+                ahSource: "session_rotation",
+                ahTsUtc: sp.trade_utc || formatUtcIso(now),
+              };
+            }
+            if (q.ahSession === "AFTER_HOURS") {
+              return {
+                ...q,
+                ahPrice: null,
+                ahChg: null,
+                ahSession: null,
+                ahTradeDate: null,
+                ahSource: null,
+                ahTsUtc: null,
+              };
             }
             return q;
           });
+          const hasNewRotation = Boolean(
+            edgeRes.rotation &&
+            edgeRes.rotation.sampled_utc &&
+            edgeRes.rotation.sampled_utc !== cachedLive?.session_rotation?.sampled_utc
+          );
+          if (!hasNewRotation && updatedQuoteCount === 0) {
+            channels.rotation.error = "rotation_unchanged";
+            return;
+          }
+
+          const preservedBatchAt = cachedLive.batchUpdatedAt || cachedLive.updatedAt;
+          const preservedBatchAtEt = cachedLive.batchUpdatedAtEt || cachedLive.updatedAtEt;
+          const rotTs = edgeRes.rotation?.sampled_utc ? new Date(edgeRes.rotation.sampled_utc) : now;
+          const validRotDate = Number.isFinite(rotTs.getTime()) ? rotTs : now;
+          const rotUpdatedAt = formatCnTimestamp(validRotDate);
           const nextLive = {
             ...cachedLive,
-            updatedAt: formatCnTimestamp(now),
-            updatedAtEt,
+            updatedAt: preservedBatchAt,
+            updatedAtEt: preservedBatchAtEt,
+            batchUpdatedAt: preservedBatchAt,
+            batchUpdatedAtEt: preservedBatchAtEt,
+            rotationUpdatedAt: rotUpdatedAt,
+            rotationUpdatedAtEt: detectMarketSession(validRotDate).updatedAtEt,
             marketSession,
             session_rotation: edgeRes.rotation || cachedLive.session_rotation || null,
             quotes: updatedQuotes,
           };
           refreshedSessionRotation = true;
-          safeKvPut(env, "live", nextLive, ctx);
+          channels.rotation.ok = true;
+          channels.rotation.updatedAt = rotUpdatedAt;
+          publishOrderedKvJson(env, "live", nextLive, ctx, "cron_rot");
         })
-        .catch(() => null)
+        .catch((err) => {
+          channels.rotation.error = err?.message || err?.name || "rotation_refresh_failed";
+          return null;
+        })
     );
   }
   if (newsAge === null || newsAge < 0 || newsAge >= newsMaxAgeMs) {
-    refreshedNews = true;
+    channels.news.attempted = true;
     tasks.push(
-      fetchAndStoreNews(env, ctx, null, cachedNews, false).catch(() => null)
+      fetchAndStoreNews(env, ctx, null, cachedNews, false)
+        .then((res) => {
+          const newsSucceeded = Boolean(
+            res &&
+            res !== cachedNews &&
+            isValidNewsPayload(res) &&
+            res.updatedAt &&
+            res.updatedAt !== prevNewsAt
+          );
+          if (newsSucceeded) {
+            refreshedNews = true;
+            channels.news.ok = true;
+            channels.news.updatedAt = res.updatedAt;
+          } else {
+            channels.news.error = "upstream_failed_or_empty";
+          }
+          return res;
+        })
+        .catch((err) => {
+          channels.news.error = err?.message || err?.name || "news_refresh_failed";
+          return null;
+        })
     );
   }
 
   await Promise.allSettled(tasks);
-  return { refreshedLive, refreshedNews, refreshedSessionRotation, dispatch };
+  return { refreshedLive, refreshedNews, refreshedSessionRotation, channels, dispatch };
 }
 
 async function proxyToVpsOrigin(request, env) {
@@ -2116,11 +2597,11 @@ export default {
             force
               ? resolveLive(env, ctx, true, request.url).then((r) => r.payload)
               : getCachedPayload(buildCacheKey(request.url, "/api/live"), "live")
-                  .then((h) => (h && h.data ? h.data : safeKvJson(env, "live"))),
+                  .then((h) => (h && h.data ? h.data : readCommittedKvJson(env, "live"))),
             force
               ? resolveNews(env, ctx, true, request.url).then((r) => r.payload)
               : getCachedPayload(buildCacheKey(request.url, "/api/news"), "news")
-                  .then((h) => (h && h.data ? h.data : safeKvJson(env, "news"))),
+                  .then((h) => (h && h.data ? h.data : readCommittedKvJson(env, "news"))),
             safeKvJson(env, "dispatch_meta"),
           ]);
           const stateObj = stateRes.payload;
@@ -2136,7 +2617,8 @@ export default {
               stateAgeMinutes = Math.max(0, Math.round((Date.now() - dt.getTime()) / 60_000));
             }
           }
-          const liveAgeMs = live?.updatedAt ? parseCnTimestampAgeMs(live.updatedAt) : null;
+          const liveBatchTs = live ? (live.batchUpdatedAt || live.updatedAt || null) : null;
+          const liveAgeMs = liveBatchTs ? parseCnTimestampAgeMs(liveBatchTs) : null;
           return jsonResponse(
             {
               ok: true,
@@ -2145,6 +2627,9 @@ export default {
               stateUpdatedAt,
               stateAgeMinutes,
               liveUpdatedAt: live ? live.updatedAt || null : null,
+              batchUpdatedAt: liveBatchTs,
+              rotationUpdatedAt: live ? live.rotationUpdatedAt || null : null,
+              newsUpdatedAt: news ? news.updatedAt || null : null,
               liveAgeSeconds: liveAgeMs !== null && liveAgeMs >= 0 ? Math.round(liveAgeMs / 1000) : null,
               rotSampled: live?.session_rotation?.sampled_utc || null,
               rotThemes: Array.isArray(live?.session_rotation?.themes) ? live.session_rotation.themes.length : 0,
@@ -2243,3 +2728,42 @@ export default {
     }
   },
 };
+
+/**
+ * Optional Cloudflare Durable Object for single-writer linearizable KV publish serialization (M5).
+ * When bound as `env.PUBLISH_COORDINATOR`, compares [primaryMs, secondaryMs] atomically before commit.
+ */
+export class PublishCoordinator {
+  constructor(state) {
+    this.state = state;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/read") {
+      const key = url.searchParams.get("key") || "live";
+      const stored = await this.state.storage.get(`latest:${key}`);
+      return new Response(
+        JSON.stringify(stored ? { found: true, orderTuple: stored.orderTuple, payload: stored.payload } : { found: false }),
+        { headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (request.method === "POST" && url.pathname === "/commit") {
+      const { key, orderTuple, payload } = await request.json();
+      const slotKey = `latest:${key || "live"}`;
+      const existing = await this.state.storage.get(slotKey);
+      if (existing && Array.isArray(existing.orderTuple) && compareOrderTuples(orderTuple, existing.orderTuple) < 0) {
+        return new Response(
+          JSON.stringify({ committed: false, reason: "stale_sample_rejected", latestOrderTuple: existing.orderTuple }),
+          { headers: { "Content-Type": "application/json" } }
+        );
+      }
+      await this.state.storage.put(slotKey, { orderTuple, payload });
+      return new Response(
+        JSON.stringify({ committed: true, latestOrderTuple: orderTuple }),
+        { headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  }
+}

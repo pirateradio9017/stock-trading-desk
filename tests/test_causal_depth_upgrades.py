@@ -357,8 +357,12 @@ def test_setup_structural_rr_postmarket_veto_and_coherent_portfolio_sizing() -> 
     assert crm_s.position_pct == 0.0
     assert "0%" in crm_s.position_label
 
-    active_cnt = sum(1 for s in setups if s.position_pct > 0)
+    active = [s for s in setups if s.position_pct > 0]
     total_pct = int(round(sum(s.position_pct for s in setups)))
-    expected_cap = min(70, active_cnt * 16)
-    assert total_pct == expected_cap
+    assert len(active) >= 1
+    assert 0 < total_pct <= 70
+    for s in active:
+        if s.risk_guide is not None and s.risk_guide.risk_cap_notional_pct is not None:
+            assert s.position_pct <= s.risk_guide.risk_cap_notional_pct + 1e-9
+            assert s.risk_guide.allocated_notional_pct == s.position_pct
 

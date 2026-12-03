@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+import uuid
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from src.research import ResearchResult, load_previous_state, run_research_cycle
 logger = logging.getLogger(__name__)
 
 DEFAULT_CF_KV_NAMESPACE_ID = "abc99f1cc4ae4314a085daa5d0006076"
+RELEASE_MANIFEST_KEY = "release_manifest"
 _KV_RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _REBALANCE_HISTORY_TYPES = frozenset({"晋升主线", "降级淘汰", "主线复盘"})
 _HISTORY_TS_RE = re.compile(r"^(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?")
@@ -166,6 +168,62 @@ def atomic_write_json(path: Path, payload: BaseModel | dict[str, Any]) -> Path:
     return path
 
 
+def _make_release_id(now_utc: datetime | None = None) -> str:
+    ts = now_utc or datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return f"{ts.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+
+
+def _is_release_manifest(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and isinstance(obj.get("releaseId"), str)
+        and bool(obj["releaseId"].strip())
+        and isinstance(obj.get("keys"), dict)
+    )
+
+
+async def read_committed_kv_bundle(
+    client: httpx.AsyncClient,
+    *,
+    account_id: str,
+    api_token: str,
+    namespace_id: str = DEFAULT_CF_KV_NAMESPACE_ID,
+    logical_keys: tuple[str, ...] = ("state", "live", "news"),
+    retry_delays: tuple[float, ...] = (0.25, 0.6),
+) -> dict[str, Any]:
+    """Read a consistent committed KV release via `release_manifest`, falling back to legacy keys."""
+    base = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        f"/storage/kv/namespaces/{namespace_id}/values"
+    )
+    headers = {"Authorization": f"Bearer {api_token}"}
+
+    manifest_resp = await _get_kv_state_with_retry(
+        client, f"{base}/{RELEASE_MANIFEST_KEY}", headers, retry_delays=retry_delays
+    )
+    manifest: dict[str, Any] | None = None
+    if manifest_resp.status_code != 404:
+        manifest_resp.raise_for_status()
+        parsed_manifest = manifest_resp.json()
+        if _is_release_manifest(parsed_manifest):
+            manifest = parsed_manifest
+
+    out: dict[str, Any] = {"releaseId": manifest["releaseId"] if manifest else None}
+    for k in logical_keys:
+        target_key = manifest["keys"].get(k, k) if manifest else k
+        resp = await _get_kv_state_with_retry(
+            client, f"{base}/{target_key}", headers, retry_delays=retry_delays
+        )
+        if resp.status_code == 404:
+            out[k] = None
+        else:
+            resp.raise_for_status()
+            out[k] = resp.json()
+    return out
+
+
 async def publish_to_cloudflare_kv(
     *,
     state: StateResponse | None = None,
@@ -176,8 +234,19 @@ async def publish_to_cloudflare_kv(
     namespace_id: str = DEFAULT_CF_KV_NAMESPACE_ID,
     timeout_sec: float = 20.0,
     retry_delays: tuple[float, ...] = (0.35, 0.9),
+    release_id: str | None = None,
+    publish_report: dict[str, Any] | None = None,
 ) -> dict[str, bool]:
-    """Push validated state, live, and/or news payloads into Cloudflare Workers KV with retries."""
+    """Push validated payloads into Cloudflare Workers KV.
+
+    - Coordinated research releases (`state is not None`): write all payloads to versioned
+      keys (`v:<release_id>:<key>`) first, then atomically flip the single `release_manifest`
+      commit pointer only after every staged write succeeds. If any key fails, the commit
+      pointer is untouched so readers continue reading the prior complete committed release.
+    - Independent channel refreshes (`state is None`, e.g. live/news fallback): write each
+      channel independently to its top-level key and record per-channel success/timestamps
+      in `publish_report` without touching `release_manifest` or `state`.
+    """
     if not account_id or not api_token:
         raise ValueError("CF_ACCOUNT_ID and CF_API_TOKEN are required for KV publishing")
 
@@ -190,31 +259,198 @@ async def publish_to_cloudflare_kv(
         "Content-Type": "application/json; charset=utf-8",
     }
     entries: dict[str, bytes] = {}
+    channel_timestamps: dict[str, str] = {}
     if state is not None:
         entries["state"] = json.dumps(state.model_dump(mode="json"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        channel_timestamps["state"] = state.serverSyncedAt
     if live is not None:
         entries["live"] = json.dumps(live.model_dump(mode="json"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        channel_timestamps["live"] = live.batchUpdatedAt or live.updatedAt
     if news is not None:
         entries["news"] = json.dumps(news.model_dump(mode="json"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        channel_timestamps["news"] = news.updatedAt
     if not entries:
         raise ValueError("At least one payload (state, live, or news) is required for KV publishing")
 
+    keys = list(entries.keys())
+    now_iso = format_utc_iso(datetime.now(timezone.utc))
+
     async with httpx.AsyncClient(timeout=_kv_timeout(timeout_sec)) as client:
-        keys = list(entries.keys())
-        outcomes = await asyncio.gather(
-            *(
-                _put_kv_value_with_retry(
-                    client,
-                    f"{base}/{key}",
-                    key,
-                    entries[key],
-                    headers,
-                    retry_delays=retry_delays,
-                )
-                for key in keys
+        if state is not None:
+            rid = release_id or _make_release_id()
+            staged_map = {k: f"v:{rid}:{k}" for k in keys}
+            # Phase 1: stage all versioned payloads; abort before commit pointer if any write fails.
+            stage_results = await asyncio.gather(
+                *(
+                    _put_kv_value_with_retry(
+                        client,
+                        f"{base}/{staged_map[key]}",
+                        staged_map[key],
+                        entries[key],
+                        headers,
+                        retry_delays=retry_delays,
+                    )
+                    for key in keys
+                ),
+                return_exceptions=True,
             )
+            channel_outcomes: dict[str, dict[str, Any]] = {}
+            first_exc: Exception | None = None
+            for key, res in zip(keys, stage_results):
+                if isinstance(res, Exception):
+                    channel_outcomes[key] = {
+                        "ok": False,
+                        "key": staged_map[key],
+                        "updatedAt": channel_timestamps.get(key),
+                        "error": str(res),
+                    }
+                    if first_exc is None:
+                        first_exc = res
+                else:
+                    channel_outcomes[key] = {
+                        "ok": True,
+                        "key": staged_map[key],
+                        "updatedAt": channel_timestamps.get(key),
+                        "committedAtUtc": now_iso,
+                    }
+            if publish_report is not None:
+                publish_report.update(
+                    {
+                        "mode": "versioned_commit",
+                        "releaseId": rid,
+                        "committed": False,
+                        "channels": channel_outcomes,
+                    }
+                )
+            if first_exc is not None:
+                raise first_exc
+
+            # Phase 2: single atomic commit pointer flip.
+            manifest_payload = {
+                "version": 1,
+                "releaseId": rid,
+                "committedAtUtc": now_iso,
+                "keys": staged_map,
+                "channelTimestamps": channel_timestamps,
+            }
+            manifest_bytes = json.dumps(manifest_payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            await _put_kv_value_with_retry(
+                client,
+                f"{base}/{RELEASE_MANIFEST_KEY}",
+                RELEASE_MANIFEST_KEY,
+                manifest_bytes,
+                headers,
+                retry_delays=retry_delays,
+            )
+            if publish_report is not None:
+                publish_report["committed"] = True
+                publish_report["committedAtUtc"] = now_iso
+                publish_report["manifestKey"] = RELEASE_MANIFEST_KEY
+            return {k: True for k in keys}
+
+        # Independent channel refresh (live / news without coordinated state commit)
+        # Write immutable reverse-timestamp keys (`kv_v:<key>:...`) alongside channel keys to eliminate overwrite races (M5).
+        secondary_ts_map: dict[str, str | None] = {
+            "live": live.rotationUpdatedAt if live is not None else None,
+            "news": news.updatedAt if news is not None else None,
+        }
+        vkey_map = {
+            key: _monotonic_version_key(key, channel_timestamps.get(key), secondary_ts_map.get(key), writer_tag="py")
+            for key in keys
+        }
+
+        async def _put_channel_ordered(key: str) -> None:
+            vk = vkey_map[key]
+            await _put_kv_value_with_retry(
+                client,
+                f"{base}/{vk}?expiration_ttl={_MONOTONIC_KV_TTL_SEC}",
+                vk,
+                entries[key],
+                headers,
+                retry_delays=retry_delays,
+            )
+            await _put_kv_value_with_retry(
+                client,
+                f"{base}/{key}",
+                key,
+                entries[key],
+                headers,
+                retry_delays=retry_delays,
+            )
+
+        indep_results = await asyncio.gather(
+            *(_put_channel_ordered(key) for key in keys),
+            return_exceptions=True,
         )
-    return dict(zip(keys, outcomes))
+        outcomes_bool: dict[str, bool] = {}
+        channel_meta: dict[str, dict[str, Any]] = {}
+        first_err: Exception | None = None
+        for key, res in zip(keys, indep_results):
+            if isinstance(res, Exception):
+                outcomes_bool[key] = False
+                channel_meta[key] = {
+                    "ok": False,
+                    "key": key,
+                    "versionKey": vkey_map[key],
+                    "updatedAt": channel_timestamps.get(key),
+                    "error": str(res),
+                }
+                if first_err is None:
+                    first_err = res
+            else:
+                outcomes_bool[key] = True
+                channel_meta[key] = {
+                    "ok": True,
+                    "key": key,
+                    "versionKey": vkey_map[key],
+                    "updatedAt": channel_timestamps.get(key),
+                    "publishedAtUtc": now_iso,
+                }
+        if publish_report is not None:
+            publish_report.update(
+                {
+                    "mode": "independent",
+                    "channels": channel_meta,
+                }
+            )
+        if first_err is not None:
+            raise first_err
+        return outcomes_bool
+
+
+_MONOTONIC_MAX_MS = 9_999_999_999_999
+_MONOTONIC_KV_PREFIX = "kv_v:"
+_MONOTONIC_KV_TTL_SEC = 7 * 86400
+
+
+def _cn_ts_to_utc_ms(ts_str: str | None) -> int | None:
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    m = re.match(r"^(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?", ts_str.strip())
+    if not m:
+        return None
+    try:
+        dt_cn = datetime(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6) or 0),
+            tzinfo=TZ_CN,
+        )
+        return int(dt_cn.astimezone(timezone.utc).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _monotonic_version_key(logical_key: str, primary_ts: str | None, secondary_ts: str | None = None, writer_tag: str = "py") -> str:
+    p_ms = _cn_ts_to_utc_ms(primary_ts) or int(datetime.now(timezone.utc).timestamp() * 1000)
+    s_ms = _cn_ts_to_utc_ms(secondary_ts) or p_ms
+    inv_p = f"{max(0, _MONOTONIC_MAX_MS - p_ms):013d}"
+    inv_s = f"{max(0, _MONOTONIC_MAX_MS - s_ms):013d}"
+    tag = re.sub(r"[^A-Za-z0-9_-]", "", writer_tag)[:16] or "py"
+    return f"{_MONOTONIC_KV_PREFIX}{logical_key}:{inv_p}:{inv_s}:{tag}_{uuid.uuid4().hex[:6]}"
 
 
 def _write_snapshot(
@@ -223,15 +459,18 @@ def _write_snapshot(
     bundle: IngestionBundle,
     research: ResearchResult,
 ) -> Path:
-    """Persist an auditable point-in-time snapshot under data/snapshots/."""
+    """Persist a full, auditable point-in-time judgment snapshot under data/snapshots/."""
     et_now = now_utc.astimezone(TZ_ET)
     snap_dir = data_dir / "snapshots"
     snap_name = f"{et_now.strftime('%Y-%m-%d_%H%M%S')}_et.json"
     audit_passed = sum(1 for c in research.audit.checks if c.passed)
     audit_total = len(research.audit.checks)
+    publish_batch_id = f"batch-{et_now.strftime('%Y%m%dT%H%M%S')}-et"
     snapshot_payload = {
+        "publishBatchId": publish_batch_id,
         "generatedAtUtc": format_utc_iso(now_utc),
         "etTime": et_now.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "serverSyncedAt": research.state.serverSyncedAt,
         "engineMode": research.engine_mode,
         "modelUsed": research.model_used,
         "fallbackReason": research.fallback_reason,
@@ -244,6 +483,14 @@ def _write_snapshot(
         "auditRepairs": research.audit.repairs,
         "auditSummary": research.audit.summary,
         "meta": research.state.meta.model_dump(mode="json"),
+        "mainlines": [m.model_dump(mode="json") for m in research.state.mainlines],
+        "candidates": [c.model_dump(mode="json") for c in research.state.candidates],
+        "setups": [s.model_dump(mode="json") for s in research.state.setups],
+        "evolution": (
+            research.state.evolution.model_dump(mode="json")
+            if research.state.evolution is not None
+            else None
+        ),
     }
     return atomic_write_json(snap_dir / snap_name, snapshot_payload)
 
@@ -269,23 +516,44 @@ async def run_pipeline(
     kv_id = os.getenv("CF_KV_NAMESPACE_ID", "").strip() or DEFAULT_CF_KV_NAMESPACE_ID
     restored_state: StateResponse | None = None
 
-    # CI runners are ephemeral: recover the durable accepted state before governance.
+    # CI runners are ephemeral: recover the durable accepted state (versioned manifest first, legacy fallback).
     if publish_kv:
         if not settings.cf_account_id or not settings.cf_api_token:
             raise ValueError("Cloudflare credentials required before ingestion")
-        url = (f"https://api.cloudflare.com/client/v4/accounts/{settings.cf_account_id}"
-               f"/storage/kv/namespaces/{kv_id}/values/state")
+        base_kv_url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{settings.cf_account_id}"
+            f"/storage/kv/namespaces/{kv_id}/values"
+        )
+        auth_headers = {"Authorization": f"Bearer {settings.cf_api_token}"}
         async with httpx.AsyncClient(timeout=_kv_timeout(20.0)) as client:
-            response = await _get_kv_state_with_retry(
-                client, url, {"Authorization": f"Bearer {settings.cf_api_token}"}
+            manifest_resp = await _get_kv_state_with_retry(
+                client, f"{base_kv_url}/{RELEASE_MANIFEST_KEY}", auth_headers
             )
-        if response.status_code == 404:
-            if (target_dir / "state.json").exists():
-                raise ValueError("Remote state missing while local state exists; refusing divergent publication")
-        else:
-            response.raise_for_status()
-            restored_state = StateResponse.model_validate(response.json())
-            atomic_write_json(target_dir / "state.json", restored_state)
+            state_key = "state"
+            direct_state_json: Any = None
+            if manifest_resp.status_code != 404:
+                manifest_resp.raise_for_status()
+                maybe_manifest = manifest_resp.json()
+                if _is_release_manifest(maybe_manifest) and isinstance(maybe_manifest["keys"].get("state"), str):
+                    state_key = maybe_manifest["keys"]["state"]
+                elif isinstance(maybe_manifest, dict) and "mainlines" in maybe_manifest:
+                    # Compatible with single-response mock clients returning StateResponse directly.
+                    direct_state_json = maybe_manifest
+
+            if direct_state_json is not None:
+                restored_state = StateResponse.model_validate(direct_state_json)
+                atomic_write_json(target_dir / "state.json", restored_state)
+            else:
+                response = await _get_kv_state_with_retry(
+                    client, f"{base_kv_url}/{state_key}", auth_headers
+                )
+                if response.status_code == 404:
+                    if (target_dir / "state.json").exists():
+                        raise ValueError("Remote state missing while local state exists; refusing divergent publication")
+                else:
+                    response.raise_for_status()
+                    restored_state = StateResponse.model_validate(response.json())
+                    atomic_write_json(target_dir / "state.json", restored_state)
 
     effective_force_rebalance = force_rebalance
     if catchup_rebalance and not force_rebalance:
@@ -329,6 +597,7 @@ async def run_pipeline(
     snap_path = _write_snapshot(target_dir, bundle.fetched_at_utc, bundle, research)
 
     kv_status: dict[str, bool] = {}
+    kv_report: dict[str, Any] = {}
     if publish_kv:
         kv_status = await publish_to_cloudflare_kv(
             state=research.state,
@@ -337,6 +606,7 @@ async def run_pipeline(
             account_id=settings.cf_account_id,
             api_token=settings.cf_api_token,
             namespace_id=kv_id,
+            publish_report=kv_report,
         )
 
     audit_passed = sum(1 for c in research.audit.checks if c.passed)
@@ -356,6 +626,7 @@ async def run_pipeline(
         "news_path": str(news_path),
         "snapshot_path": str(snap_path),
         "kv_published": kv_status,
+        "kv_publish_report": kv_report,
     }
 
 

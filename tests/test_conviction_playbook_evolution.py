@@ -228,10 +228,28 @@ def test_closed_loop_evolution_ledger_grades_outcomes_and_injects_feedback(tmp_p
 
 
 def test_spa_bundle_synced_and_contains_layered_ui_sections() -> None:
-    from scripts.deploy_worker import FRONTEND_HTML, WORKER_SPA_JS
+    import json
+    from scripts.deploy_worker import (
+        CALENDAR_JSON,
+        FRONTEND_HTML,
+        WORKER_CALENDAR_JS,
+        WORKER_SPA_JS,
+    )
 
     html = FRONTEND_HTML.read_text(encoding="utf-8")
     spa_js = WORKER_SPA_JS.read_text(encoding="utf-8")
+    expected_spa = f"const INDEX_HTML = {json.dumps(html, ensure_ascii=False)};\nexport default INDEX_HTML;\n"
+    assert spa_js == expected_spa, "worker/src/spa_html.js is out of sync with frontend/index.html"
+
+    cal_obj = json.loads(CALENDAR_JSON.read_text(encoding="utf-8"))
+    cal_js = WORKER_CALENDAR_JS.read_text(encoding="utf-8")
+    expected_cal = (
+        f"// Auto-generated from src/us_market_calendar.json by scripts/deploy_worker.py\n"
+        f"const US_MARKET_CALENDAR = {json.dumps(cal_obj, ensure_ascii=False, indent=2)};\n"
+        f"export default US_MARKET_CALENDAR;\n"
+    )
+    assert cal_js == expected_cal, "worker/src/calendar_data.js is out of sync with src/us_market_calendar.json"
+
     for marker in (
         "今日主线判断",
         "真金白银信任度",

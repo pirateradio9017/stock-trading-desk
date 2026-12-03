@@ -189,8 +189,9 @@ def parse_cnbc_live_quote(
     now_iso: str,
     *,
     is_premarket: bool,
+    market_session: str | None = None,
 ) -> QuoteItem | None:
-    """Parse one CNBC FormattedQuote dict into a validated QuoteItem."""
+    """Parse one CNBC FormattedQuote dict into a validated QuoteItem with strict extended-session isolation (M6)."""
     if not isinstance(item, dict):
         return None
     try:
@@ -208,21 +209,61 @@ def parse_cnbc_live_quote(
     if chg is None and raw_chg == "UNCH" and mkt_status == "REG_MKT":
         chg = 0.0
 
+    now = datetime.fromisoformat(now_iso)
+    now_et_date = now.astimezone(TZ_ET).date().isoformat()
+    eff_session = (market_session or ("PRE_MARKET" if is_premarket else "AFTER_HOURS")).upper()
+
     ah_price: float | None = None
     ah_chg: float | None = None
+    ah_ts_utc: str | None = None
+    ah_session: str | None = None
+    ah_trade_date: str | None = None
+    ah_source: str | None = None
     ext = item.get("ExtendedMktQuote")
-    if isinstance(ext, dict):
+    if isinstance(ext, dict) and eff_session != "INTRADAY":
         ext_type = str(ext.get("type") or "").strip().upper()
-        ext_allowed = (ext_type == "PRE_MKT") if is_premarket else (ext_type in {"POST_MKT", "PRE_MKT"})
+        # Strict session matching (M6): never accept PRE_MKT during after-hours/off-hours or POST_MKT during pre-market.
+        if eff_session == "PRE_MARKET":
+            ext_allowed = ext_type == "PRE_MKT"
+            mapped_session = "PRE_MARKET"
+        else:
+            ext_allowed = ext_type == "POST_MKT"
+            mapped_session = "AFTER_HOURS"
+
         if ext_allowed:
             ep = _clean_float(ext.get("last"))
             raw_ec = str(ext.get("change_pct") or "").replace("%", "").replace(",", "").strip().upper()
             ec = 0.0 if raw_ec == "UNCH" else _clean_float(raw_ec)
-            if ep is not None and ep > 0 and 0.15 <= (ep / price) <= 3.5:
+            ext_dt = _parse_iso_ts(ext.get("last_time"))
+            ext_trade_date: str | None = None
+            if ext_dt is not None:
+                if ext_dt > now + timedelta(seconds=30):
+                    ext_dt = None
+                else:
+                    ext_trade_date = ext_dt.astimezone(TZ_ET).date().isoformat()
+            else:
+                raw_ext_ts = str(ext.get("last_time") or "").strip()
+                if len(raw_ext_ts) == 10:
+                    try:
+                        ext_trade_date = date.fromisoformat(raw_ext_ts).isoformat()
+                    except ValueError:
+                        ext_trade_date = None
+
+            # Reject stale prior-day extended quote during live PRE_MARKET
+            date_ok = True
+            if mapped_session == "PRE_MARKET" and ext_trade_date is not None and ext_trade_date != now_et_date:
+                date_ok = False
+
+            if date_ok and ep is not None and ep > 0 and 0.15 <= (ep / price) <= 3.5:
                 cand_chg = ec if ec is not None else ((ep / price) - 1.0) * 100.0
                 if abs(cand_chg) <= 250.0:
                     ah_price = ep
                     ah_chg = cand_chg
+                    ah_session = mapped_session
+                    ah_trade_date = ext_trade_date
+                    ah_source = "cnbc_batch"
+                    if ext_dt is not None:
+                        ah_ts_utc = format_utc_iso(ext_dt)
 
     parsed_iso = _parse_iso_ts(item.get("last_time"))
     if parsed_iso is None and item.get("last_time_msec"):
@@ -232,7 +273,6 @@ def parse_cnbc_live_quote(
                 parsed_iso = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
         except (TypeError, ValueError, OSError, OverflowError):
             pass
-    now = datetime.fromisoformat(now_iso)
     if parsed_iso is not None:
         if parsed_iso > now + timedelta(seconds=30):
             return None
@@ -253,10 +293,14 @@ def parse_cnbc_live_quote(
         chg=round(chg, 2) if chg is not None else None,
         ahPrice=_round_px(ah_price),
         ahChg=round(ah_chg, 2) if ah_chg is not None else None,
+        ahSession=ah_session,
+        ahTradeDate=ah_trade_date,
+        ahSource=ah_source,
         r5=None,
         r20=None,
         source="cnbc_batch",
         tsUtc=ts_utc,
+        ahTsUtc=ah_ts_utc,
     )
 
 
@@ -444,6 +488,7 @@ async def fetch_fast_live(
                     SYMBOL_NAME_MAP.get(canon, canon),
                     now_iso,
                     is_premarket=is_premarket,
+                    market_session=market_session,
                 )
                 if q is not None and q.price is not None:
                     fetched_by_sym[canon] = q
@@ -464,6 +509,7 @@ async def fetch_fast_live(
                 SYMBOL_NAME_MAP.get(canon, canon),
                 now_iso,
                 is_premarket=is_premarket,
+                market_session=market_session,
             )
             if q is not None and q.price is not None:
                 fetched_by_sym[canon] = q
@@ -556,7 +602,30 @@ async def fetch_fast_live(
             return q
         sp = session_prints.get(q.sym)
         if sp is not None and sp.price is not None:
-            return q.model_copy(update={"ahPrice": sp.price, "ahChg": sp.change})
+            sp_dt = _parse_iso_ts(sp.trade_utc)
+            sp_trade_date = sp_dt.astimezone(TZ_ET).date().isoformat() if sp_dt else ts_now.astimezone(TZ_ET).date().isoformat()
+            return q.model_copy(
+                update={
+                    "ahPrice": sp.price,
+                    "ahChg": sp.change,
+                    "ahSession": "PRE_MARKET",
+                    "ahTradeDate": sp_trade_date,
+                    "ahSource": "session_rotation",
+                    "ahTsUtc": sp.trade_utc,
+                }
+            )
+        # In PRE_MARKET, never keep stale AFTER_HOURS extended quotes attached from prior evening
+        if q.ahSession == "AFTER_HOURS":
+            return q.model_copy(
+                update={
+                    "ahPrice": None,
+                    "ahChg": None,
+                    "ahSession": None,
+                    "ahTradeDate": None,
+                    "ahSource": None,
+                    "ahTsUtc": None,
+                }
+            )
         return q
 
     live_sym_set = {spec.sym for spec in LIVE_SPECS}
@@ -606,10 +675,38 @@ async def fetch_fast_live(
         if sym not in live_sym_set:
             quotes.append(_apply_premarket(old))
 
+    now_cn = format_cn_timestamp(ts_now)
+    now_et = format_et_short(ts_now)
+    if fresh_count > 0 or cached is None:
+        batch_cn = now_cn
+        batch_et = now_et
+    else:
+        batch_cn = cached.batchUpdatedAt or cached.updatedAt
+        batch_et = cached.batchUpdatedAtEt or cached.updatedAtEt
+
+    if has_fresh_rotation or edge_prints:
+        rot_dt = (
+            _parse_iso_ts(reusable_rotation.sampled_utc)
+            if (reusable_rotation and reusable_rotation.sampled_utc)
+            else None
+        ) or ts_now
+        rot_cn: str | None = format_cn_timestamp(rot_dt)
+        rot_et: str | None = format_et_short(rot_dt)
+    elif reusable_rotation is not None and cached is not None:
+        rot_cn = cached.rotationUpdatedAt
+        rot_et = cached.rotationUpdatedAtEt
+    else:
+        rot_cn = None
+        rot_et = None
+
     return LiveResponse(
         session_rotation=reusable_rotation,
-        updatedAt=format_cn_timestamp(ts_now),
-        updatedAtEt=format_et_short(ts_now),
+        updatedAt=batch_cn,
+        updatedAtEt=batch_et,
+        batchUpdatedAt=batch_cn,
+        batchUpdatedAtEt=batch_et,
+        rotationUpdatedAt=rot_cn,
+        rotationUpdatedAtEt=rot_et,
         marketSession=market_session,
         count=len(quotes),
         quotes=quotes,

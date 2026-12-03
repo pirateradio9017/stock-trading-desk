@@ -8,7 +8,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote as url_quote
 
 import httpx
@@ -36,6 +36,7 @@ from src.config import (
     format_utc_iso,
     get_market_close,
     get_market_session,
+    is_us_trading_day,
 )
 from src.ingestion.session_rotation import fetch_session_snapshot
 from src.models.schemas import (
@@ -316,34 +317,55 @@ def _parse_yahoo_chart(
 
     ah_price: float | None = None
     ah_chg: float | None = None
+    ah_ts_utc: str | None = None
+    ah_session: Literal["PRE_MARKET", "AFTER_HOURS"] | None = None
+    ah_trade_date: str | None = None
+    ah_source: str | None = None
     pre_price = _finite_or_none(meta.get("preMarketPrice"))
     pre_chg = _finite_or_none(meta.get("preMarketChangePercent"))
+    pre_ts = meta.get("preMarketTime")
     post_price = _finite_or_none(meta.get("postMarketPrice"))
     post_chg = _finite_or_none(meta.get("postMarketChangePercent"))
+    post_ts = meta.get("postMarketTime")
+    now_et_date = now_utc.astimezone(TZ_ET).date().isoformat()
 
-    if market_session == "PRE_MARKET" and pre_price is not None:
-        ah_price = pre_price
-        ah_chg = pre_chg
-        if ah_chg is None and price and price > 0:
-            ah_chg = ((pre_price / price) - 1.0) * 100.0
-    elif post_price is not None:
-        ah_price = post_price
-        ah_chg = post_chg
-        if ah_chg is None and price and price > 0:
-            ah_chg = ((post_price / price) - 1.0) * 100.0
-    elif pre_price is not None:
-        ah_price = pre_price
-        ah_chg = pre_chg
-        if ah_chg is None and price and price > 0:
-            ah_chg = ((pre_price / price) - 1.0) * 100.0
+    # M6: Strict session isolation — never substitute postMarketPrice into PRE_MARKET or preMarketPrice into AFTER_HOURS.
+    if market_session == "PRE_MARKET":
+        if pre_price is not None and pre_price > 0:
+            pre_dt = datetime.fromtimestamp(int(pre_ts), tz=timezone.utc) if (isinstance(pre_ts, (int, float)) and pre_ts > 0) else None
+            pre_trade_date = pre_dt.astimezone(TZ_ET).date().isoformat() if pre_dt else None
+            if pre_trade_date is None or pre_trade_date == now_et_date:
+                ah_price = pre_price
+                ah_chg = pre_chg
+                ah_session = "PRE_MARKET"
+                ah_trade_date = pre_trade_date
+                ah_source = "yahoo_v8"
+                if pre_dt is not None:
+                    ah_ts_utc = format_utc_iso(pre_dt)
+                if ah_chg is None and price and price > 0:
+                    ah_chg = ((pre_price / price) - 1.0) * 100.0
+    elif market_session in ("AFTER_HOURS", "OFF_HOURS", "HOLIDAY"):
+        if post_price is not None and post_price > 0:
+            post_dt = datetime.fromtimestamp(int(post_ts), tz=timezone.utc) if (isinstance(post_ts, (int, float)) and post_ts > 0) else None
+            post_trade_date = post_dt.astimezone(TZ_ET).date().isoformat() if post_dt else None
+            ah_price = post_price
+            ah_chg = post_chg
+            ah_session = "AFTER_HOURS"
+            ah_trade_date = post_trade_date
+            ah_source = "yahoo_v8"
+            if post_dt is not None:
+                ah_ts_utc = format_utc_iso(post_dt)
+            if ah_chg is None and price and price > 0:
+                ah_chg = ((post_price / price) - 1.0) * 100.0
 
     reg_ts = meta.get("regularMarketTime")
     if isinstance(reg_ts, (int, float)) and reg_ts > 0:
         ts_dt = datetime.fromtimestamp(int(reg_ts), tz=timezone.utc)
+        ts_str = format_utc_iso(ts_dt)
     elif dates:
-        ts_dt = datetime.combine(date.fromisoformat(dates[-1]), datetime.min.time(), tzinfo=TZ_ET)
+        ts_str = dates[-1]
     else:
-        ts_dt = now_utc
+        ts_str = format_utc_iso(now_utc)
 
     r5 = _compute_return(closes, 5, price)
     r20 = _compute_return(closes, 20, price)
@@ -355,10 +377,14 @@ def _parse_yahoo_chart(
         chg=_round_or_none(chg, 2),
         ahPrice=_round_or_none(ah_price, 4 if (ah_price is not None and ah_price < 10) else 2),
         ahChg=_round_or_none(ah_chg, 2),
+        ahSession=ah_session,
+        ahTradeDate=ah_trade_date,
+        ahSource=ah_source,
         r5=r5,
         r20=r20,
         source="yahoo_v8",
-        tsUtc=format_utc_iso(ts_dt),
+        tsUtc=ts_str,
+        ahTsUtc=ah_ts_utc,
     )
     high_52w = _finite_or_none(meta.get("fiftyTwoWeekHigh"))
     if (high_52w is None or high_52w <= 0) and len(highs) >= 20:
@@ -646,60 +672,115 @@ def _build_spark_labels(series_map: dict[str, SymbolSeries], now_utc: datetime) 
     return [(base - timedelta(days=10 - i)).strftime("%m-%d") for i in range(11)]
 
 
+def _is_valid_single_return_period(d_prev: date, d_curr: date) -> bool:
+    """Return True iff (d_prev, d_curr) spans a single trading period without skipping any intermediate trading day."""
+    if d_curr <= d_prev:
+        return False
+    if d_curr.weekday() >= 5:
+        return (d_curr - d_prev).days == 1
+    cursor = d_prev + timedelta(days=1)
+    while cursor < d_curr:
+        if is_us_trading_day(cursor):
+            return False
+        cursor += timedelta(days=1)
+    return True
+
+
+def compute_aligned_pairwise_corr(
+    s_a: SymbolSeries,
+    s_b: SymbolSeries,
+    *,
+    window: int = 20,
+    min_samples: int = 8,
+) -> tuple[float | None, int]:
+    """Compute Pearson return correlation using only aligned single-period (start_date, end_date) returns.
+
+    Excludes multi-day cumulative returns caused by missing intermediate trading days while
+    preserving normal weekends and NYSE full-day holidays.
+    """
+    map_a: dict[date, float] = {}
+    for d_str, c in zip(s_a.dates, s_a.closes):
+        if c is None or not math.isfinite(c) or c <= 0:
+            continue
+        try:
+            map_a[date.fromisoformat(d_str)] = float(c)
+        except ValueError:
+            continue
+
+    map_b: dict[date, float] = {}
+    for d_str, c in zip(s_b.dates, s_b.closes):
+        if c is None or not math.isfinite(c) or c <= 0:
+            continue
+        try:
+            map_b[date.fromisoformat(d_str)] = float(c)
+        except ValueError:
+            continue
+
+    common_dates = sorted(set(map_a) & set(map_b))
+    if len(common_dates) < 2:
+        return None, 0
+
+    ret_a: list[float] = []
+    ret_b: list[float] = []
+    for d_prev, d_curr in zip(common_dates, common_dates[1:]):
+        if not _is_valid_single_return_period(d_prev, d_curr):
+            continue
+        pa0, pa1 = map_a[d_prev], map_a[d_curr]
+        pb0, pb1 = map_b[d_prev], map_b[d_curr]
+        if pa0 <= 0 or pb0 <= 0:
+            continue
+        ra = (pa1 / pa0) - 1.0
+        rb = (pb1 / pb0) - 1.0
+        if math.isfinite(ra) and math.isfinite(rb):
+            ret_a.append(ra)
+            ret_b.append(rb)
+
+    if window > 0 and len(ret_a) > window:
+        ret_a = ret_a[-window:]
+        ret_b = ret_b[-window:]
+
+    n_obs = len(ret_a)
+    if n_obs < min_samples:
+        return None, n_obs
+
+    sa = pd.Series(ret_a, dtype="float64")
+    sb = pd.Series(ret_b, dtype="float64")
+    if sa.std() == 0 or sb.std() == 0:
+        return None, n_obs
+    val = _finite_or_none(sa.corr(sb))
+    if val is None:
+        return None, n_obs
+    return round(max(-1.0, min(1.0, val)), 2), n_obs
+
+
 def _build_corr_matrix_with_samples(
     series_map: dict[str, SymbolSeries],
 ) -> tuple[list[list[float]], list[list[int]]]:
-    """Compute a 6x6 symmetric Pearson correlation matrix and aligned return-day sample counts."""
+    """Compute a 6x6 symmetric Pearson correlation matrix and aligned single-period sample counts."""
     n = len(CORR_SYMBOLS)
-    close_series: dict[str, pd.Series] = {}
-    for sym in CORR_SYMBOLS:
-        s = series_map.get(sym)
-        if s and len(s.dates) >= 9:
-            close_series[sym] = pd.Series(s.closes, index=pd.to_datetime(s.dates)).sort_index()
-
     matrix: list[list[float]] = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
     samples: list[list[int]] = [[0 for _ in range(n)] for _ in range(n)]
+
     for i, sym_i in enumerate(CORR_SYMBOLS):
-        si = close_series.get(sym_i)
-        if si is not None:
-            samples[i][i] = min(20, max(0, len(si) - 1))
-    if len(close_series) < 2:
-        return matrix, samples
+        si = series_map.get(sym_i)
+        if si is not None and len(si.dates) >= 2:
+            _, self_n = compute_aligned_pairwise_corr(si, si, window=20, min_samples=1)
+            samples[i][i] = self_n
 
     for i in range(n):
-        sym_i = CORR_SYMBOLS[i]
-        si = close_series.get(sym_i)
-        if si is None:
+        si = series_map.get(CORR_SYMBOLS[i])
+        if si is None or len(si.dates) < 2:
             continue
         for j in range(i + 1, n):
-            sym_j = CORR_SYMBOLS[j]
-            sj = close_series.get(sym_j)
-            if sj is None:
+            sj = series_map.get(CORR_SYMBOLS[j])
+            if sj is None or len(sj.dates) < 2:
                 continue
-            common_idx = si.index.intersection(sj.index)
-            if len(common_idx) < 9:
-                samples[i][j] = max(0, len(common_idx) - 1)
-                samples[j][i] = samples[i][j]
-                continue
-            window_idx = common_idx[-21:]
-            ret_i = si.loc[window_idx].pct_change(fill_method=None).dropna()
-            ret_j = sj.loc[window_idx].pct_change(fill_method=None).dropna()
-            aligned_idx = ret_i.index.intersection(ret_j.index)
-            n_obs = len(aligned_idx)
+            val, n_obs = compute_aligned_pairwise_corr(si, sj, window=20, min_samples=8)
             samples[i][j] = n_obs
             samples[j][i] = n_obs
-            if n_obs < 8:
-                continue
-            ri = ret_i.loc[aligned_idx]
-            rj = ret_j.loc[aligned_idx]
-            if ri.std() == 0 or rj.std() == 0:
-                continue
-            raw = ri.corr(rj)
-            val = _finite_or_none(raw)
             if val is not None:
-                clamped = round(max(-1.0, min(1.0, val)), 2)
-                matrix[i][j] = clamped
-                matrix[j][i] = clamped
+                matrix[i][j] = val
+                matrix[j][i] = val
     return matrix, samples
 
 
@@ -836,7 +917,13 @@ async def fetch_market_snapshot(
                     spec=s.spec,
                     dates=s.dates,
                     closes=s.closes,
-                    quote=s.quote.model_copy(update={"ahPrice": sprint.price, "ahChg": sprint.change}),
+                    quote=s.quote.model_copy(
+                        update={
+                            "ahPrice": sprint.price,
+                            "ahChg": sprint.change,
+                            "ahTsUtc": sprint.trade_utc,
+                        }
+                    ),
                     high_52w=s.high_52w,
                     opens=s.opens,
                     highs=s.highs,
@@ -879,10 +966,27 @@ async def fetch_market_snapshot(
                 )
             )
 
+    batch_cn = format_cn_timestamp(ts_now)
+    batch_et = format_et_short(ts_now)
+    rot_cn: str | None = None
+    rot_et: str | None = None
+    if session_rotation is not None:
+        rot_dt = ts_now
+        try:
+            rot_dt = datetime.fromisoformat(session_rotation.sampled_utc.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+        rot_cn = format_cn_timestamp(rot_dt)
+        rot_et = format_et_short(rot_dt)
+
     live = LiveResponse(
         session_rotation=session_rotation,
-        updatedAt=format_cn_timestamp(ts_now),
-        updatedAtEt=format_et_short(ts_now),
+        updatedAt=batch_cn,
+        updatedAtEt=batch_et,
+        batchUpdatedAt=batch_cn,
+        batchUpdatedAtEt=batch_et,
+        rotationUpdatedAt=rot_cn,
+        rotationUpdatedAtEt=rot_et,
         marketSession=market_session,
         count=len(quotes),
         quotes=quotes,

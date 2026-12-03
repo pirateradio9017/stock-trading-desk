@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import math
 import re
 from dataclasses import dataclass, field
@@ -9,16 +10,19 @@ from typing import Any
 from urllib.parse import urlparse
 
 from src.config import CORR_LABELS
-from src.ingestion import IngestionBundle
+from src.ingestion import IngestionBundle, classify_quote_freshness
 from src.models.schemas import (
     AnalyticsData,
     CalendarEvent,
     CandidateItem,
+    CitationAudit,
     HistoryEntry,
     MacroDimItem,
     MainlineItem,
+    ResearchEvidence,
     StateResponse,
 )
+from src.research.analyst import is_macro_relevant_to_mainline, text_matches_company
 from src.research.quant_signals import (
     compute_atr_ruler,
     compute_symbol_quant_profile,
@@ -97,32 +101,253 @@ def _is_trusted_url(url: str, verified_urls: set[str]) -> bool:
     return False  # A reputable hostname does not verify an invented document path.
 
 
-def _collect_verified_urls(bundle: IngestionBundle) -> set[str]:
-    urls: set[str] = set()
+def _is_generic_quote_url(url: str) -> bool:
+    """Return True if URL is a generic market quote, valuation profile, or EDGAR directory page."""
+    s = (url or "").strip()
+    if not _is_valid_http_url(s):
+        return False
+    parsed = urlparse(s)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    if host == "finance.yahoo.com" and path.startswith("/quote/"):
+        return True
+    if host in ("www.nasdaq.com", "nasdaq.com") and path.startswith("/market-activity/"):
+        return True
+    if host in ("www.sec.gov", "sec.gov") and (
+        path.startswith("/edgar/searchedgar/") or path.startswith("/edgar/browse/")
+    ):
+        return True
+    return False
+
+
+def _extract_mainline_members(m: MainlineItem) -> set[str]:
+    members: set[str] = set()
+    if m.anchor_sym:
+        members.add(m.anchor_sym.strip().upper())
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", m.stocks or "")
+    depth = 0
+    buf: list[str] = []
+    parts: list[str] = []
+    for ch in cleaned:
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）") and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    for part in parts:
+        if ":" in part:
+            sym = part.split(":", 1)[0].strip().upper()
+            if sym:
+                members.add(sym)
+    return members
+
+
+_PCT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9.])([+-]?\d+(?:\.\d+)?)\s*%")
+_MONEY_USD_RE = re.compile(
+    r"(?:\$\s*(\d+(?:\.\d+)?)\s*(billion|million|trillion|[bmt])\b|(\d+(?:\.\d+)?)\s*(亿美元|万美元|兆美元|万亿美元))",
+    re.IGNORECASE,
+)
+_ISO_DATE_TOKEN_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+_MARKET_RETURN_PREFIX_RE = re.compile(r"(?:5日|20日|近\d+日|5D|20D|R5|R20|回撤|止损|仓位|风险|折价|溢价|涨跌)\s*[:：]?\s*$", re.IGNORECASE)
+
+
+def _extract_pct_claims(text: str, *, skip_market_return_context: bool = False) -> list[float]:
+    vals: list[float] = []
+    for m in _PCT_TOKEN_RE.finditer(text or ""):
+        if skip_market_return_context:
+            prefix = (text or "")[max(0, m.start() - 12) : m.start()]
+            if _MARKET_RETURN_PREFIX_RE.search(prefix):
+                continue
+        try:
+            vals.append(abs(float(m.group(1))))
+        except ValueError:
+            continue
+    return vals
+
+
+def _extract_money_millions(text: str) -> list[tuple[float, str]]:
+    """Extract dollar figures normalized to USD millions along with original display token."""
+    out: list[tuple[float, str]] = []
+    unit_scale = {
+        "m": 1.0,
+        "million": 1.0,
+        "b": 1000.0,
+        "billion": 1000.0,
+        "t": 1_000_000.0,
+        "trillion": 1_000_000.0,
+        "万美元": 0.01,
+        "亿美元": 100.0,
+        "兆美元": 1_000_000.0,
+        "万亿美元": 1_000_000.0,
+    }
+    for m in _MONEY_USD_RE.finditer(text or ""):
+        if m.group(1) and m.group(2):
+            num = float(m.group(1))
+            scale = unit_scale.get(m.group(2).lower(), 1.0)
+            out.append((num * scale, m.group(0).strip()))
+        elif m.group(3) and m.group(4):
+            num = float(m.group(3))
+            scale = unit_scale.get(m.group(4), 1.0)
+            out.append((num * scale, m.group(0).strip()))
+    return out
+
+
+def _verify_claim_numbers_and_dates(
+    claim_text: str,
+    source_text: str,
+    source_event_date: str | None,
+    *,
+    strict_missing_source_nums: bool = False,
+) -> tuple[bool | None, list[str]]:
+    """Verify extractable numeric values & event dates in a claim against the matched source document (M1).
+
+    Returns (numeric_verified, discrepancies):
+    - `True` when quantitative claims match numbers present in source_text.
+    - `False` when any asserted percentage, dollar figure, or event date contradicts source_text/event_date.
+    - `None` when no comparable numeric assertions exist in the claim.
+    """
+    discrepancies: list[str] = []
+    matched_any = False
+
+    claim_pcts = _extract_pct_claims(claim_text, skip_market_return_context=True)
+    source_pcts = _extract_pct_claims(source_text, skip_market_return_context=False)
+    if claim_pcts and (source_pcts or strict_missing_source_nums):
+        for cp in claim_pcts:
+            if any(abs(cp - sp) <= max(0.5, 0.06 * max(cp, sp)) for sp in source_pcts):
+                matched_any = True
+            else:
+                src_hint = ", ".join(f"{s:g}%" for s in source_pcts[:3]) if source_pcts else "原文无此百分比"
+                discrepancies.append(f"主张百分比 {cp:g}% 与来源({src_hint})不符")
+
+    claim_money = _extract_money_millions(claim_text)
+    source_money = _extract_money_millions(source_text)
+    if claim_money and (source_money or strict_missing_source_nums):
+        for cm_val, cm_tok in claim_money:
+            if any(abs(cm_val - sm_val) <= max(1.0, 0.06 * max(cm_val, sm_val)) for sm_val, _ in source_money):
+                matched_any = True
+            else:
+                src_hint = ", ".join(tok for _, tok in source_money[:3]) if source_money else "原文无此金额"
+                discrepancies.append(f"主张金额 {cm_tok} 与来源({src_hint})不符")
+
+    if source_event_date:
+        try:
+            src_day = date.fromisoformat(source_event_date[:10])
+            for dm in _ISO_DATE_TOKEN_RE.finditer(claim_text or ""):
+                try:
+                    c_day = date.fromisoformat(dm.group(1))
+                except ValueError:
+                    continue
+                if abs((c_day - src_day).days) > 4:
+                    discrepancies.append(f"主张日期 {dm.group(1)} 与来源事件日期 {src_day.isoformat()} 不符")
+        except ValueError:
+            pass
+
+    if discrepancies:
+        return False, discrepancies
+    if matched_any:
+        return True, []
+    return None, []
+
+
+def _build_current_source_index(bundle: IngestionBundle) -> dict[str, dict[str, Any]]:
+    """Index every URL fetched in the current cycle along with content, symbol & event_date for claim verification."""
+    index: dict[str, dict[str, Any]] = {}
     for f in bundle.primary.sec_filings:
         if _is_valid_http_url(f.url):
-            urls.add(f.url)
+            index[f.url] = {
+                "kind": "sec_filing",
+                "sym": f.sym.upper(),
+                "form": f.form,
+                "event_date": str(getattr(f, "filing_date", "") or getattr(f, "filed_date", "") or "")[:10] or None,
+                "title": f"{f.sym} {f.form}",
+                "excerpt": (f.excerpt or "").strip(),
+                "text": f"{f.sym} {f.form} {f.items or ''} {f.excerpt or ''}",
+                "tag": "SEC",
+            }
     for e in bundle.primary.edgar_stream:
-        u = e.get("link", "")
-        if _is_valid_http_url(u):
-            urls.add(u)
-    for m in bundle.primary.macro_proxies:
-        if _is_valid_http_url(m.source_url):
-            urls.add(m.source_url)
-    for c in bundle.primary.calendar_events:
-        if _is_valid_http_url(c.source_url):
-            urls.add(c.source_url)
-    for valuation in bundle.market.valuations.values():
-        if valuation.forward_pe is not None and _is_valid_http_url(valuation.source_url):
-            urls.add(valuation.source_url)
-    for fund in bundle.primary.sec_fundamentals.values():
-        u = str(fund.get("source_url") or "")
-        if _is_valid_http_url(u):
-            urls.add(u)
+        u = str(e.get("link") or "").strip()
+        if _is_valid_http_url(u) and u not in index:
+            title = str(e.get("title") or "")
+            summary = str(e.get("summary") or "")
+            raw_ev_d = str(e.get("published") or e.get("filed_date") or "")[:10]
+            index[u] = {
+                "kind": "edgar_stream",
+                "sym": str(e.get("sym") or "").upper(),
+                "event_date": raw_ev_d if _ISO_DATE_TOKEN_RE.match(raw_ev_d) else None,
+                "title": title,
+                "excerpt": summary.strip(),
+                "text": f"{title} {summary}",
+                "tag": "SEC",
+            }
     for n in bundle.news.research_items:
-        if _is_valid_http_url(n.link):
-            urls.add(n.link)
-    return urls
+        if _is_valid_http_url(n.link) and n.link not in index:
+            ev_d = n.pub_dt_utc.date().isoformat() if getattr(n, "pub_dt_utc", None) is not None else None
+            index[n.link] = {
+                "kind": "news",
+                "sym": "",
+                "event_date": ev_d,
+                "title": n.title,
+                "excerpt": n.summary,
+                "text": f"{n.title} {n.summary}",
+                "tag": n.tag,
+                "source": n.source,
+            }
+    for m_proxy in bundle.primary.macro_proxies:
+        if _is_valid_http_url(m_proxy.source_url) and m_proxy.source_url not in index:
+            index[m_proxy.source_url] = {
+                "kind": "macro_proxy",
+                "sym": "",
+                "event_date": str(m_proxy.m1_date or "")[:10] or None,
+                "title": m_proxy.title,
+                "excerpt": m_proxy.feature,
+                "text": f"{m_proxy.title} {m_proxy.feature} {m_proxy.plain}",
+                "tag": m_proxy.chain_id,
+            }
+    for c in bundle.primary.calendar_events:
+        if _is_valid_http_url(c.source_url) and c.source_url not in index:
+            index[c.source_url] = {
+                "kind": "calendar",
+                "sym": "",
+                "event_date": str(c.day or "")[:10] or None,
+                "title": c.title,
+                "excerpt": c.desc,
+                "text": f"{c.title} {c.desc}",
+                "tag": c.tag,
+            }
+    for sym, valuation in bundle.market.valuations.items():
+        if valuation.forward_pe is not None and _is_valid_http_url(valuation.source_url) and valuation.source_url not in index:
+            index[valuation.source_url] = {
+                "kind": "valuation",
+                "sym": sym.upper(),
+                "event_date": None,
+                "title": f"{sym} Forward P/E",
+                "excerpt": "",
+                "text": sym,
+                "tag": "valuation",
+            }
+    for sym, fund in bundle.primary.sec_fundamentals.items():
+        u = str(fund.get("source_url") or "").strip()
+        if _is_valid_http_url(u) and u not in index:
+            index[u] = {
+                "kind": "sec_fundamental",
+                "sym": sym.upper(),
+                "event_date": str(fund.get("filed_date") or "")[:10] or None,
+                "title": f"{sym} SEC XBRL",
+                "excerpt": "",
+                "text": sym,
+                "tag": "sec_fundamental",
+            }
+    return index
+
+
+def _collect_verified_urls(bundle: IngestionBundle) -> set[str]:
+    return set(_build_current_source_index(bundle).keys())
 
 
 def _fallback_url_for_anchor(anchor_sym: str, bundle: IngestionBundle) -> str:
@@ -131,9 +356,267 @@ def _fallback_url_for_anchor(anchor_sym: str, bundle: IngestionBundle) -> str:
         if f.sym.upper() == sym_u and _is_valid_http_url(f.url):
             return f.url
     for n in bundle.news.research_items:
-        if sym_u in n.title.upper() or sym_u in n.summary.upper():
+        if text_matches_company(f"{n.title} {n.summary}", {sym_u}) and _is_valid_http_url(n.link):
             return n.link
     return f"https://finance.yahoo.com/quote/{anchor_sym}"
+
+
+def _evaluate_mainline_citation(
+    m: MainlineItem,
+    source_index: dict[str, dict[str, Any]],
+    prior_verified_urls: set[str],
+    *,
+    was_unmatched_before_repair: bool = False,
+) -> CitationAudit:
+    """Classify a mainline citation across URL syntax, source traceability, and claim support."""
+    url = (m.source_url or "").strip()
+    if not _is_valid_http_url(url):
+        return CitationAudit(
+            url_syntax_valid=False,
+            source_traceability="unmatched",
+            claim_support="unverified_relevance",
+            note="URL 语法非法，未通过任何层级验证。",
+        )
+
+    members = _extract_mainline_members(m)
+    claim_context = f"{m.title} {m.chain} {m.plain} {m.summary}"
+
+    if _is_generic_quote_url(url):
+        return CitationAudit(
+            url_syntax_valid=True,
+            source_traceability="generic_quote_page",
+            claim_support="market_reference_only",
+            note=(
+                "原引用未命中本轮采集已回退至通用行情入口，仅作行情查阅，不能证明公司催化论点。"
+                if was_unmatched_before_repair
+                else "通用行情/估值或 EDGAR 检索入口：仅可追溯公开页面，不构成当前公司催化论点已获证实。"
+            ),
+        )
+
+    rec = source_index.get(url)
+    if rec is not None:
+        kind = rec["kind"]
+        ev_date = rec.get("event_date")
+        if kind == "sec_filing":
+            if rec["sym"] in members and rec["excerpt"]:
+                num_ok, num_errs = _verify_claim_numbers_and_dates(claim_context, rec["text"], ev_date)
+                if num_ok is False:
+                    return CitationAudit(
+                        url_syntax_valid=True,
+                        source_traceability="current_cycle_verified",
+                        claim_support="unverified_relevance",
+                        matched_symbol=rec["sym"],
+                        matched_event_date=ev_date,
+                        numeric_verified=False,
+                        numeric_discrepancies=num_errs,
+                        note=f"本轮 SEC {rec['sym']} {rec['form']} 同文档数值/日期核验冲突：{'；'.join(num_errs)}",
+                    )
+                return CitationAudit(
+                    url_syntax_valid=True,
+                    source_traceability="current_cycle_verified",
+                    claim_support="company_catalyst_supported",
+                    matched_symbol=rec["sym"],
+                    matched_event_date=ev_date,
+                    numeric_verified=num_ok,
+                    note=f"本轮 SEC {rec['sym']} {rec['form']} 一手申报含正文摘录，直接对应本主线核心标的。",
+                )
+            if rec["sym"] in members:
+                return CitationAudit(
+                    url_syntax_valid=True,
+                    source_traceability="current_cycle_verified",
+                    claim_support="unverified_relevance",
+                    matched_symbol=rec["sym"],
+                    matched_event_date=ev_date,
+                    note=f"本轮 SEC {rec['sym']} {rec['form']} 仅采集索引未取正文，尚不足以单独证实论点。",
+                )
+            return CitationAudit(
+                url_syntax_valid=True,
+                source_traceability="current_cycle_verified",
+                claim_support="unverified_relevance",
+                matched_symbol=rec["sym"],
+                matched_event_date=ev_date,
+                note=f"本轮 SEC 公告主体为 {rec['sym']}，与本主线锚定标的未直接匹配，关联性待核验。",
+            )
+
+        if kind in ("news", "edgar_stream"):
+            if text_matches_company(rec["text"], members):
+                num_ok, num_errs = _verify_claim_numbers_and_dates(claim_context, rec["text"], ev_date)
+                if num_ok is False:
+                    return CitationAudit(
+                        url_syntax_valid=True,
+                        source_traceability="current_cycle_verified",
+                        claim_support="unverified_relevance",
+                        matched_symbol=m.anchor_sym.upper(),
+                        matched_event_date=ev_date,
+                        numeric_verified=False,
+                        numeric_discrepancies=num_errs,
+                        note=f"来源同文档数值/日期核验冲突：{'；'.join(num_errs)}，不可标记为已证实。",
+                    )
+                return CitationAudit(
+                    url_syntax_valid=True,
+                    source_traceability="current_cycle_verified",
+                    claim_support="company_catalyst_supported",
+                    matched_symbol=m.anchor_sym.upper(),
+                    matched_event_date=ev_date,
+                    numeric_verified=num_ok,
+                    note="本轮采集正文提及主线核心标的，具备主题对应关系（媒体快讯仍建议复核一手原文）。",
+                )
+            if is_macro_relevant_to_mainline(rec["text"], rec.get("tag", ""), claim_context):
+                return CitationAudit(
+                    url_syntax_valid=True,
+                    source_traceability="current_cycle_verified",
+                    claim_support="macro_inferred",
+                    matched_event_date=ev_date,
+                    inference_link=f"跨行业宏观/市场线索（{rec['title'][:60]}）→ 经利率/风险偏好/行业景气传导 → 映射至 {m.anchor_sym} 主线",
+                    note="跨行业宏观证据已保留并标明推断环节，不构成单公司催化直接证实。",
+                )
+            return CitationAudit(
+                url_syntax_valid=True,
+                source_traceability="current_cycle_verified",
+                claim_support="unverified_relevance",
+                matched_event_date=ev_date,
+                note="来源在本轮采集中可追溯，但正文未提及锚定标的且缺乏与本主线论点的明确传导关系，不能标记为已证实。",
+            )
+
+        if kind in ("macro_proxy", "calendar"):
+            return CitationAudit(
+                url_syntax_valid=True,
+                source_traceability="current_cycle_verified",
+                claim_support="macro_inferred",
+                matched_event_date=ev_date,
+                inference_link=f"宏观指标/官方日程（{rec['title'][:60]}）→ 估值分母或周期预期传导 → 映射至 {m.anchor_sym} 主线",
+                note="宏观或官方日程线索：需经传导推断环节，不构成单公司微观催化直接证实。",
+            )
+
+        return CitationAudit(
+            url_syntax_valid=True,
+            source_traceability="current_cycle_verified",
+            claim_support="market_reference_only",
+            matched_symbol=rec.get("sym") or None,
+            matched_event_date=ev_date,
+            note="财务/估值快照参考，不构成当期公司事件催化证实。",
+        )
+
+    if url in prior_verified_urls:
+        return CitationAudit(
+            url_syntax_valid=True,
+            source_traceability="prior_cycle_carried",
+            claim_support="unverified_relevance",
+            note="上轮延续链接：本轮未重新采集校验，不可凭 URL 合法获得当前公司催化已证实标记。",
+        )
+
+    return CitationAudit(
+        url_syntax_valid=True,
+        source_traceability="unmatched",
+        claim_support="unverified_relevance",
+        note="链接语法合法但未命中本轮或上轮已采集信源，不可视为已证实。",
+    )
+
+
+def _audit_evidence_items(
+    m: MainlineItem,
+    source_index: dict[str, dict[str, Any]],
+    prior_verified_urls: set[str],
+) -> list[ResearchEvidence]:
+    """Audit each reasoning.evidence entry against the 3-tier verification model."""
+    if not m.reasoning or not m.reasoning.evidence:
+        return []
+    members = _extract_mainline_members(m)
+    claim_context = f"{m.title} {m.chain} {m.plain} {m.summary}"
+    audited: list[ResearchEvidence] = []
+    for ev in m.reasoning.evidence:
+        url = (ev.source_url or "").strip()
+        syntax_ok = _is_valid_http_url(url)
+        if not syntax_ok:
+            audited.append(ev.model_copy(update={
+                "url_valid": False,
+                "source_traceable": "unmatched",
+                "claim_support": "unverified_relevance",
+                "inference_note": "链接语法非法，关联性不可验证。",
+            }))
+            continue
+        if _is_generic_quote_url(url):
+            is_cross_mapping = ev.kind == "market" and "映射" in ev.text
+            audited.append(ev.model_copy(update={
+                "url_valid": True,
+                "source_traceable": "generic_quote_page",
+                "claim_support": "macro_inferred" if is_cross_mapping else "market_reference_only",
+                "inference_note": (
+                    ev.inference_note
+                    or f"跨市场行情映射：需经产业链传导推断至 {m.anchor_sym}，不构成单公司公告证实。"
+                ) if is_cross_mapping else ev.inference_note,
+            }))
+            continue
+        rec = source_index.get(url)
+        if rec is not None:
+            ev_date = rec.get("event_date")
+            matched_sym: str | None = rec.get("sym") or None
+            num_ok: bool | None = None
+            if rec["kind"] == "sec_filing":
+                if rec["sym"] in members and rec["excerpt"]:
+                    num_ok, num_errs = _verify_claim_numbers_and_dates(
+                        f"{ev.text} {ev.as_of or ''}", rec["text"], ev_date, strict_missing_source_nums=True
+                    )
+                    if num_ok is False:
+                        support = "unverified_relevance"
+                        note = f"同文档数值/日期核验冲突：{'；'.join(num_errs)}"
+                    else:
+                        support = "company_catalyst_supported"
+                        note = None
+                elif rec["sym"] in members:
+                    support = "unverified_relevance"
+                    note = "SEC 申报仅索引无正文，催化影响待核验。"
+                else:
+                    support = "unverified_relevance"
+                    note = f"SEC 公告主体 {rec['sym']} 与主线标的未直接匹配。"
+            elif rec["kind"] in ("news", "edgar_stream"):
+                if text_matches_company(rec["text"], members):
+                    matched_sym = m.anchor_sym.upper()
+                    num_ok, num_errs = _verify_claim_numbers_and_dates(
+                        f"{ev.text} {ev.as_of or ''}", rec["text"], ev_date, strict_missing_source_nums=bool(rec.get("excerpt"))
+                    )
+                    if num_ok is False:
+                        support = "unverified_relevance"
+                        note = f"同文档数值/日期核验冲突：{'；'.join(num_errs)}"
+                    else:
+                        support = "company_catalyst_supported"
+                        note = None
+                elif is_macro_relevant_to_mainline(f"{rec['text']} {ev.text}", rec.get("tag", ""), claim_context):
+                    support = "macro_inferred"
+                    note = ev.inference_note or f"跨行业宏观线索：需经宏观传导推断环节关联至 {m.anchor_sym}。"
+                else:
+                    support = "unverified_relevance"
+                    note = f"正文未直接提及 {m.anchor_sym} 或同链条标的且缺少明确传导关系，关联性待核验。"
+            elif rec["kind"] in ("macro_proxy", "calendar"):
+                support = "macro_inferred"
+                note = ev.inference_note or f"跨行业宏观/日程线索：需经传导推断环节关联至 {m.anchor_sym}。"
+            else:
+                support = "market_reference_only"
+                note = ev.inference_note
+            audited.append(ev.model_copy(update={
+                "url_valid": True,
+                "source_traceable": "current_cycle",
+                "claim_support": support,
+                "matched_symbol": matched_sym,
+                "matched_event_date": ev_date,
+                "numeric_verified": num_ok,
+                "inference_note": note,
+            }))
+        elif url in prior_verified_urls:
+            audited.append(ev.model_copy(update={
+                "url_valid": True,
+                "source_traceable": "prior_cycle",
+                "claim_support": "unverified_relevance",
+                "inference_note": "上轮延续证据链接，本轮未重新核验正文。",
+            }))
+        else:
+            audited.append(ev.model_copy(update={
+                "url_valid": True,
+                "source_traceable": "unmatched",
+                "claim_support": "unverified_relevance",
+                "inference_note": "未命中本轮或上轮采集信源，不可标记为已证实。",
+            }))
+    return audited
 
 
 def _scan_forbidden_tokens(obj: Any, path: str = "$") -> list[str]:
@@ -196,12 +679,19 @@ def audit_and_repair_state(
     repairs: list[str] = []
     warnings: list[str] = []
 
-    verified_urls = _collect_verified_urls(bundle)
+    current_source_index = _build_current_source_index(bundle)
+    verified_urls = set(current_source_index.keys())
     prior_verified_urls: set[str] = set()
+    prev_by_anchor: dict[str, MainlineItem] = {}
     if prev_state is not None:
         for pm in prev_state.mainlines:
-            if _is_valid_http_url(pm.source_url) and not pm.source_url.startswith("https://finance.yahoo.com/quote/"):
+            prev_by_anchor[pm.anchor_sym.upper()] = pm
+            if _is_valid_http_url(pm.source_url) and not _is_generic_quote_url(pm.source_url):
                 prior_verified_urls.add(pm.source_url)
+            if pm.reasoning and pm.reasoning.evidence:
+                for pev in pm.reasoning.evidence:
+                    if _is_valid_http_url(pev.source_url) and not _is_generic_quote_url(pev.source_url):
+                        prior_verified_urls.add(pev.source_url)
     accepted_urls = verified_urls | prior_verified_urls
 
     # --- Dimension 1: Data Freshness & Coverage ---
@@ -260,19 +750,29 @@ def audit_and_repair_state(
             chain_repaired = True
             repairs.append(f"M{idx}: 修正 spark 长度至11点")
 
-        # Directional price ruler sanity against live quote (ATR-adaptive repair)
+        # Directional price ruler sanity against live quote (anchored / stale_unverified / historical_unverified / unverifiable)
         q = bundle.market.get_quote(m.anchor_sym)
-        accel, flip = float(m.accel), float(m.flip)
-        if q and q.price and q.price > 0:
+        prev_m = prev_by_anchor.get(m.anchor_sym.upper())
+        raw_accel = float(m.accel) if (m.accel is not None and math.isfinite(m.accel)) else None
+        raw_flip = float(m.flip) if (m.flip is not None and math.isfinite(m.flip)) else None
+        q_has_price = bool(q and q.price is not None and math.isfinite(q.price) and q.price > 0)
+        q_is_fresh, _, q_fresh_reason = classify_quote_freshness(
+            q,
+            now_utc=bundle.market.fetched_at_utc,
+            market_session=bundle.market.live.marketSession,
+        )
+        if q_has_price and q_is_fresh and q is not None:
             price = float(q.price)
             out_of_band = (
-                accel <= 0
-                or flip <= 0
-                or abs(accel - flip) < max(0.01, price * 0.004)
-                or accel < price * 0.55
-                or accel > price * 1.45
-                or flip < price * 0.55
-                or flip > price * 1.45
+                raw_accel is None
+                or raw_flip is None
+                or raw_accel <= 0
+                or raw_flip <= 0
+                or abs(raw_accel - raw_flip) < max(0.01, price * 0.004)
+                or raw_accel < price * 0.55
+                or raw_accel > price * 1.45
+                or raw_flip < price * 0.55
+                or raw_flip > price * 1.45
             )
             if out_of_band:
                 anchor_series = bundle.market.series_map.get(m.anchor_sym)
@@ -286,21 +786,114 @@ def audit_and_repair_state(
                 updates["flip"] = rep_flip
                 ruler_repaired = True
                 repairs.append(
-                    f"M{idx}({m.anchor_sym}): 纠偏幻觉价位 ({accel}/{flip} -> {updates['accel']}/{updates['flip']} @现价 {price:.2f})"
+                    f"M{idx}({m.anchor_sym}): 纠偏幻觉价位 ({raw_accel}/{raw_flip} -> {updates['accel']}/{updates['flip']} @现价 {price:.2f})"
                 )
-        elif accel <= 0 or flip <= 0 or accel == flip:
-            updates["accel"] = 105.0
-            updates["flip"] = 95.0
-            ruler_repaired = True
-            repairs.append(f"M{idx}: 修正无效 accel/flip 标尺")
+            updates["ruler_status"] = "anchored"
+            updates["ruler_as_of"] = q.tsUtc
+            updates["ruler_source"] = f"{q.source} 实测现价 {price:.2f}"
+        elif q_has_price and not q_is_fresh and q is not None:
+            # Stale quote: NEVER certify as anchored to live price (H3)
+            if raw_accel is not None and raw_flip is not None and raw_accel > 0 and raw_flip > 0 and raw_accel != raw_flip:
+                updates["accel"] = round(raw_accel, 2)
+                updates["flip"] = round(raw_flip, 2)
+                updates["ruler_status"] = "stale_unverified"
+                updates["ruler_as_of"] = q.tsUtc
+                updates["ruler_source"] = f"过时报价未核验（{q_fresh_reason}）"
+            elif (
+                prev_m is not None
+                and prev_m.accel is not None
+                and prev_m.flip is not None
+                and prev_m.accel > 0
+                and prev_m.flip > 0
+                and prev_m.accel != prev_m.flip
+            ):
+                updates["accel"] = round(float(prev_m.accel), 2)
+                updates["flip"] = round(float(prev_m.flip), 2)
+                updates["ruler_status"] = "stale_unverified"
+                updates["ruler_as_of"] = q.tsUtc
+                updates["ruler_source"] = f"过时报价未核验（{q_fresh_reason}）"
+            else:
+                updates["accel"] = None
+                updates["flip"] = None
+                updates["ruler_status"] = "unverifiable"
+                updates["ruler_as_of"] = None
+                updates["ruler_source"] = f"报价过时且无有效历史标尺（{q_fresh_reason}）"
+                ruler_repaired = True
+            warnings.append(f"M{idx}({m.anchor_sym}): 报价已过时（{q_fresh_reason}），不得标为本轮实测现价")
+        else:
+            # Missing current live quote: NEVER fabricate 105/95 placeholders or claim anchored to current price.
+            hist_accel: float | None = None
+            hist_flip: float | None = None
+            hist_as_of: str | None = None
+            hist_source = ""
+            if (
+                prev_m is not None
+                and prev_m.accel is not None
+                and prev_m.flip is not None
+                and prev_m.accel > 0
+                and prev_m.flip > 0
+                and prev_m.accel != prev_m.flip
+            ):
+                hist_accel = round(float(prev_m.accel), 2)
+                hist_flip = round(float(prev_m.flip), 2)
+                hist_as_of = prev_m.ruler_as_of or (prev_state.serverSyncedAt if prev_state else None) or prev_m.first_seen
+                hist_source = prev_m.ruler_source or f"上期主线快照({prev_m.first_seen})"
+            elif (
+                raw_accel is not None
+                and raw_flip is not None
+                and raw_accel > 0
+                and raw_flip > 0
+                and raw_accel != raw_flip
+            ):
+                hist_accel = round(raw_accel, 2)
+                hist_flip = round(raw_flip, 2)
+                hist_as_of = m.ruler_as_of or m.first_seen
+                hist_source = m.ruler_source or f"历史标尺({m.first_seen})"
 
-        # Source URL verification (accept current-cycle URLs and carried-over prior verified URLs; prefix idempotently)
-        if not _is_trusted_url(m.source_url, accepted_urls):
+            if hist_accel is not None and hist_flip is not None:
+                updates["accel"] = hist_accel
+                updates["flip"] = hist_flip
+                updates["ruler_status"] = "historical_unverified"
+                updates["ruler_as_of"] = hist_as_of
+                updates["ruler_source"] = hist_source
+                warnings.append(
+                    f"M{idx}({m.anchor_sym}): 缺失本轮现价，沿用历史标尺 {hist_accel}/{hist_flip}"
+                    f"（原始时间 {hist_as_of} / 来源 {hist_source}，未按本轮现价验证）"
+                )
+            else:
+                updates["accel"] = None
+                updates["flip"] = None
+                updates["ruler_status"] = "unverifiable"
+                updates["ruler_as_of"] = None
+                updates["ruler_source"] = "本轮缺失现价且无有效历史标尺"
+                ruler_repaired = True
+                repairs.append(f"M{idx}({m.anchor_sym}): 缺失现价且无有效旧标尺，显式标为价位不可验证")
+                warnings.append(f"M{idx}({m.anchor_sym}): 缺失本轮现价且无有效历史标尺，价位不可验证")
+
+        # Source URL 3-tier verification (syntax valid -> source traceable -> claim support)
+        was_unmatched = not _is_trusted_url(m.source_url, accepted_urls)
+        if was_unmatched:
             updates["source_url"] = _fallback_url_for_anchor(m.anchor_sym, bundle)
             if not m.summary.startswith(_UNVERIFIED_URL_PREFIX):
                 updates["summary"] = _UNVERIFIED_URL_PREFIX + m.summary
             url_repaired = True
             repairs.append(f"M{idx}: 替换非白名单/无效信源 URL")
+
+        candidate_for_cite = m.model_copy(update=updates) if updates else m
+        citation_audit = _evaluate_mainline_citation(
+            candidate_for_cite,
+            current_source_index,
+            prior_verified_urls,
+            was_unmatched_before_repair=was_unmatched,
+        )
+        updates["citation_audit"] = citation_audit
+        if candidate_for_cite.reasoning is not None and candidate_for_cite.reasoning.evidence:
+            audited_ev = _audit_evidence_items(
+                candidate_for_cite,
+                current_source_index,
+                prior_verified_urls,
+            )
+            updates["reasoning"] = candidate_for_cite.reasoning.model_copy(update={"evidence": audited_ev})
 
         # Text hygiene
         for field_name, fallback_txt in (
@@ -488,31 +1081,92 @@ def audit_and_repair_state(
         )
     )
 
-    # --- Dimension 4: Price Ruler Sanity ---
-    dim4_ok = all(
-        m.accel > 0 and m.flip > 0 and m.accel != m.flip
-        for m in repaired_state.mainlines
+    # --- Dimension 4: Price Ruler Sanity (strict live-price & freshness anchoring gate) ---
+    total_mls = len(repaired_state.mainlines)
+    anchored_cnt = 0
+    stale_cnt = 0
+    historical_cnt = 0
+    unverifiable_cnt = 0
+    for m in repaired_state.mainlines:
+        q_chk = bundle.market.get_quote(m.anchor_sym)
+        q_fresh, _, _ = classify_quote_freshness(
+            q_chk,
+            now_utc=bundle.market.fetched_at_utc,
+            market_session=bundle.market.live.marketSession,
+        )
+        if (
+            q_fresh
+            and m.ruler_status == "anchored"
+            and m.accel is not None
+            and m.flip is not None
+            and m.accel > 0
+            and m.flip > 0
+            and m.accel != m.flip
+        ):
+            anchored_cnt += 1
+        elif m.ruler_status == "stale_unverified":
+            stale_cnt += 1
+        elif m.ruler_status == "historical_unverified" and m.accel is not None and m.flip is not None:
+            historical_cnt += 1
+        else:
+            unverifiable_cnt += 1
+
+    dim4_ok = total_mls > 0 and anchored_cnt == total_mls
+    dim4_detail = (
+        f"全部 {anchored_cnt}/{total_mls} 条主线 accel/flip 锚定本轮实测现价且非零分离"
+        if dim4_ok
+        else (
+            f"仅 {anchored_cnt}/{total_mls} 条锚定本轮实测现价"
+            f"（过时报价未核验 {stale_cnt} 条、历史标尺未按本轮现价验证 {historical_cnt} 条、缺报价不可验证 {unverifiable_cnt} 条）"
+        )
     )
     checks.append(
         AuditCheck(
             dim="方向性价位标尺",
             passed=dim4_ok,
-            detail="全部主线 accel/flip 锚定实测现价且非零分离" if dim4_ok else "存在无效价位标尺",
+            detail=dim4_detail,
             repaired=ruler_repaired,
         )
     )
 
-    # --- Dimension 5: Source URL Grounding ---
+    # --- Dimension 5: Three-Tier Citation Grounding (syntax / traceability / claim support) ---
     all_urls_valid = (
         all(_is_valid_http_url(m.source_url) for m in repaired_state.mainlines)
         and all(_is_valid_http_url(m.source_url) for m in repaired_state.macro)
         and all(_is_valid_http_url(c.source_url) for c in repaired_state.calendar)
     )
+    trace_current = sum(
+        1 for m in repaired_state.mainlines
+        if m.citation_audit and m.citation_audit.source_traceability == "current_cycle_verified"
+    )
+    trace_prior = sum(
+        1 for m in repaired_state.mainlines
+        if m.citation_audit and m.citation_audit.source_traceability == "prior_cycle_carried"
+    )
+    trace_generic = sum(
+        1 for m in repaired_state.mainlines
+        if m.citation_audit and m.citation_audit.source_traceability == "generic_quote_page"
+    )
+    claim_direct = sum(
+        1 for m in repaired_state.mainlines
+        if m.citation_audit and m.citation_audit.claim_support == "company_catalyst_supported"
+    )
+    claim_macro = sum(
+        1 for m in repaired_state.mainlines
+        if m.citation_audit and m.citation_audit.claim_support == "macro_inferred"
+    )
+    claim_unverified = total_mls - claim_direct - claim_macro
     checks.append(
         AuditCheck(
-            dim="来源地址匹配检查",
+            dim="来源地址与证据分级检查",
             passed=all_urls_valid,
-            detail="来源地址检查；正文事实与因果推断仍需核验" if all_urls_valid else "存在非法信源 URL",
+            detail=(
+                f"链接语法合法 · 本轮可追溯 {trace_current}/{total_mls}"
+                f"（上轮延续 {trace_prior}、通用行情页 {trace_generic}）"
+                f" · 正文支持论点 {claim_direct}、宏观推断 {claim_macro}、行情/待核验 {claim_unverified}"
+                if all_urls_valid
+                else "存在非法信源 URL"
+            ),
             repaired=url_repaired,
         )
     )

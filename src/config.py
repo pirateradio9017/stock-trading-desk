@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 APP_VERSION = "2.0.0"
@@ -453,7 +454,49 @@ SESSION_WINDOWS_ET: dict[str, tuple[time, time] | time] = {
     "AFTER_HOURS": (time(16, 0), time(20, 0)),
 }
 
-EXTRA_US_MARKET_HOLIDAYS: dict[date, str] = {}
+MARKET_CALENDAR_PATH = Path(__file__).resolve().parent / "us_market_calendar.json"
+
+
+def _load_us_market_calendar() -> dict[str, Any]:
+    raw = json.loads(MARKET_CALENDAR_PATH.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid market calendar payload in {MARKET_CALENDAR_PATH}")
+    return raw
+
+
+_US_MARKET_CALENDAR: dict[str, Any] = _load_us_market_calendar()
+MARKET_CALENDAR_VERIFIED_START: date = date.fromisoformat(
+    str(_US_MARKET_CALENDAR["verified_range"]["start"])
+)
+MARKET_CALENDAR_VERIFIED_END: date = date.fromisoformat(
+    str(_US_MARKET_CALENDAR["verified_range"]["end"])
+)
+EXTRA_US_MARKET_HOLIDAYS: dict[date, str] = {
+    date.fromisoformat(k): str(v)
+    for k, v in (_US_MARKET_CALENDAR.get("extra_holidays") or {}).items()
+}
+EARLY_CLOSE_DATES: frozenset[date] = frozenset(
+    date.fromisoformat(d_str)
+    for d_str in (_US_MARKET_CALENDAR.get("early_close_dates") or [])
+)
+
+
+def is_date_within_verified_calendar(d: date) -> bool:
+    """Return True if date `d` lies inside the explicitly verified NYSE early-close coverage window."""
+    return MARKET_CALENDAR_VERIFIED_START <= d <= MARKET_CALENDAR_VERIFIED_END
+
+
+def get_calendar_coverage_info() -> dict[str, Any]:
+    """Return canonical calendar source metadata and verified date bounds."""
+    return {
+        "source_path": str(MARKET_CALENDAR_PATH),
+        "verified_start": MARKET_CALENDAR_VERIFIED_START.isoformat(),
+        "verified_end": MARKET_CALENDAR_VERIFIED_END.isoformat(),
+        "early_close_dates": sorted(d.isoformat() for d in EARLY_CLOSE_DATES),
+        "out_of_range_policy": str(
+            _US_MARKET_CALENDAR.get("out_of_range_policy", "regular_close_fallback_unverified")
+        ),
+    }
 
 
 def _observed_holiday(d: date) -> date:
@@ -560,13 +603,13 @@ def _to_utc(dt: datetime | None) -> datetime:
     return dt.astimezone(TZ_UTC)
 
 
-EARLY_CLOSE_DATES = {
-    date(2026, 11, 27), date(2026, 12, 24),
-    date(2027, 11, 26), date(2028, 7, 3), date(2028, 11, 24),
-}
-
-
 def get_market_close(d: date) -> time:
+    """Return NYSE cash close time in ET (13:00 on verified early-close dates, 16:00 otherwise).
+
+    Dates outside [MARKET_CALENDAR_VERIFIED_START, MARKET_CALENDAR_VERIFIED_END] fall back to
+    regular 16:00 ET close; callers can inspect `is_date_within_verified_calendar(d)` to flag
+    unverified coverage years explicitly.
+    """
     return time(13, 0) if d in EARLY_CLOSE_DATES else time(16, 0)
 
 

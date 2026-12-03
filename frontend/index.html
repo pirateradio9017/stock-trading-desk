@@ -1186,14 +1186,33 @@
         return typeof v === "number" && Number.isFinite(v) ? v : null;
       }
 
-      /* Strip engineering meta-disclaimers from reader-facing copy while preserving factual content */
+      /* Compress verbose fallback qualifiers into concise verification tags instead of silently deleting them (M8) */
       function stripSystemBoilerplate(raw) {
         return String(raw || "")
-          .replace(/【量价观察，非事件核验】/g, "")
-          .replace(/（启发式动量评分）/g, "")
-          .replace(/，?并非已验证技术支撑阻力/g, "")
-          .replace(/；?价格强弱不证明订单、现金流或机构买入/g, "")
-          .replace(/；?采集到申报索引不代表已核验正文或盈利影响/g, "");
+          .replace(/【量价观察，非事件核验】/g, "【仅量价信号】")
+          .replace(/（启发式动量评分）/g, "（动量评分）")
+          .replace(/，?并非已验证技术支撑阻力/g, "（观察阈值）")
+          .replace(/；?价格强弱不证明订单、现金流或机构买入/g, "（未核验基本面）")
+          .replace(/；?采集到申报索引不代表已核验正文或盈利影响/g, "（仅申报索引）");
+      }
+
+      function extractVerificationChips(m) {
+        const blob = [m?.plain, m?.summary, m?.watch_points, m?.status].filter(Boolean).join(" ");
+        const chips = [];
+        const ca = m?.citation_audit || null;
+        if (/量价观察，非事件核验|仅量价信号|价格强弱不证明/.test(blob)) {
+          chips.push('<span class="q-chip warn" title="定量回退/量价观察模式：仅有量价信号，未作事件正文核验">仅有量价信号</span>');
+        }
+        if (/采集到申报索引|仅采集索引|仅申报索引/.test(blob) || (ca && /仅采集索引/.test(ca.note || ""))) {
+          chips.push('<span class="q-chip mid" title="只采集到 SEC 申报索引，尚未核验正文或盈利影响">只采集到申报索引</span>');
+        }
+        if (/并非已验证技术支撑阻力|观察阈值/.test(blob)) {
+          chips.push('<span class="q-chip" title="价尺属于定量观察阈值，并非已验证技术支撑阻力">观察阈值</span>');
+        }
+        if (ca && ca.claim_support === "company_catalyst_supported") {
+          chips.push('<span class="q-chip ok" title="来源正文已对应本主线核心标的与事实校验">已核对正文</span>');
+        }
+        return chips.join("");
       }
 
       function humanizeCopy(val) {
@@ -1697,11 +1716,23 @@
           return;
         }
         pill.classList.toggle("cached", Boolean(STORE.liveErr) || STORE.liveSource === "cache");
-        const quotesEt = STORE.live?.updatedAtEt || "待更新";
+        const batchEt = STORE.live?.batchUpdatedAtEt || STORE.live?.updatedAtEt || "待更新";
+        const batchCn = STORE.live?.batchUpdatedAt || STORE.live?.updatedAt || "";
+        const rotEt = STORE.live?.rotationUpdatedAtEt || "";
+        const rotCn = STORE.live?.rotationUpdatedAt || "";
         const calDay = (STORE.state?.meta?.updated_at_short || "").slice(0, 5);
-        const quotesShortEt = (calDay && quotesEt.startsWith(calDay + " ")) ? quotesEt.slice(6) : quotesEt;
-        const cnHm = STORE.live?.updatedAt ? ((STORE.live.updatedAt.match(/(\d{2}:\d{2})/) || [])[1] || "") : "";
-        txt.textContent = `行情实取 · ${quotesShortEt}${cnHm ? " (" + cnHm + " 北京)" : ""}`;
+        const batchShortEt = (calDay && batchEt.startsWith(calDay + " ")) ? batchEt.slice(6) : batchEt;
+        const cnHm = batchCn ? ((batchCn.match(/(\d{2}:\d{2})/) || [])[1] || "") : "";
+        const rotDiff = Boolean(rotEt && rotEt !== batchEt);
+        const rotShortEt = (calDay && rotEt.startsWith(calDay + " ")) ? rotEt.slice(6) : rotEt;
+        txt.textContent = rotDiff
+          ? `整批 ${batchShortEt} · 轮动 ${rotShortEt}`
+          : `整批行情 · ${batchShortEt}${cnHm ? " (" + cnHm + " 北京)" : ""}`;
+        const tipParts = [`整批报价采集：${batchEt}${batchCn ? " (" + batchCn + ")" : ""}`];
+        if (rotEt || rotCn) {
+          tipParts.push(`局部轮动刷新：${rotEt || ""}${rotCn ? " (" + rotCn + ")" : ""}`);
+        }
+        pill.title = tipParts.join(" | ");
       }
 
       /* Hero Brief: Judgment First, Details On-Demand */
@@ -1870,6 +1901,66 @@
         return { price: q.price, chg: q.chg, isPre: false };
       }
 
+      function isNonUsEquitySymbol(sym) {
+        const s = String(sym || "").trim().toUpperCase();
+        if (!s) return true;
+        // Futures (=F), indices (^GSPC/^TNX), crypto (-USD), FX (.NYB), and non-US regional exchanges (.TW/.KS/.AS/.HK/.TO/.L)
+        if (s.startsWith("^") || s.includes("=") || s.endsWith("-USD") || s.endsWith(".NYB")) return true;
+        if (/\.(?:TW|KS|AS|HK|TO|L|DE|PA|T)$/i.test(s)) return true;
+        // US share-class equities with punctuation (e.g., BRK.B, BRK-B, BF.B) ARE US equities!
+        return false;
+      }
+
+      function classifyQuoteFreshness(q, marketSession, nowMs = Date.now()) {
+        if (!q || numOrNull(q.price) === null) return { status: "missing", label: "", title: "缺少报价" };
+        const stamp = String(q.tsUtc || "").trim();
+        const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(stamp);
+        const nonUsEq = isNonUsEquitySymbol(q.sym);
+        if (isDateOnly) {
+          const etNowParts = Object.fromEntries(
+            new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" })
+              .formatToParts(new Date(nowMs))
+              .map(p => [p.type, p.value])
+          );
+          const todayEt = `${etNowParts.year}-${etNowParts.month}-${etNowParts.day}`;
+          if (marketSession === "INTRADAY" && !nonUsEq && stamp < todayEt) {
+            return { status: "stale_date_only", label: "盘中陈旧", title: `盘中仅有前日日期级报价 ${stamp}` };
+          }
+          return { status: "date_only", label: `交易日 ${stamp.slice(5)}`, title: `仅有日期口径，所属交易日 ${stamp}` };
+        }
+        const parsedMs = stamp.includes("T") ? Date.parse(stamp) : NaN;
+        if (!Number.isFinite(parsedMs)) {
+          return { status: "unknown", label: "", title: formatQuoteTimeLabel(q) };
+        }
+        const ageMs = nowMs - parsedMs;
+        if (marketSession === "INTRADAY" && !nonUsEq && ageMs >= 90000) {
+          return { status: "stale_intraday", label: "旧成交", title: `盘中成交已滞后 ${Math.floor(ageMs / 60000)} 分钟 (${stamp})` };
+        }
+        if (marketSession !== "INTRADAY") {
+          return { status: "closed_carryover", label: "", title: `休市沿用收盘报价 · ${formatQuoteTimeLabel(q)}` };
+        }
+        return { status: "fresh", label: "", title: formatQuoteTimeLabel(q) };
+      }
+
+      function formatQuoteTimeLabel(q) {
+        if (!q) return "";
+        const stamp = String(q.tsUtc || "").trim();
+        const parts = [];
+        if (/^\d{4}-\d{2}-\d{2}$/.test(stamp)) {
+          parts.push(`所属交易日 ${stamp}`);
+        } else if (stamp) {
+          parts.push(`常规报价 ${stamp}`);
+        }
+        const ahTs = String(q.ahTsUtc || "").trim();
+        const ahSess = q.ahSession === "PRE_MARKET" ? "盘前" : (q.ahSession === "AFTER_HOURS" ? "盘后" : "扩展时段");
+        if (ahTs) {
+          parts.push(`${ahSess} ${ahTs}`);
+        } else if (q.ahTradeDate) {
+          parts.push(`${ahSess}交易日 ${q.ahTradeDate}`);
+        }
+        return parts.join(" · ");
+      }
+
       /* Ticker Strip */
       function renderQuoteRibbon() {
         const el = document.getElementById("quoteRibbon");
@@ -1879,12 +1970,15 @@
           : (STORE.liveBusy ? "同步中..." : "等待行情");
         const qm = quoteMap();
         if (STORE.live?.marketSession === "INTRADAY") {
-          const stamp = qm.SPY?.price != null ? (qm.SPY.tsUtc || "") : "";
+          const stamp = qm.SPY?.price != null ? String(qm.SPY.tsUtc || "").trim() : "";
+          const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(stamp);
           const age = stamp.includes("T") ? Math.floor((Date.now() - Date.parse(stamp)) / 1000) : NaN;
-          const asOf = Number.isFinite(age) && age >= -30
-            ? (age < 60 ? `${Math.max(0, age)} 秒前` : `${Math.floor(age / 60)} 分钟前`)
-            : "时间待确认";
-          timeEl.textContent += ` · SPY 成交 ${asOf}`;
+          const asOf = isDateOnly
+            ? `交易日 ${stamp}`
+            : (Number.isFinite(age) && age >= -30
+              ? (age < 60 ? `${Math.max(0, age)} 秒前` : `${Math.floor(age / 60)} 分钟前`)
+              : "时间待确认");
+          timeEl.textContent += ` · SPY ${isDateOnly ? asOf : "成交 " + asOf}`;
         }
         const rotAct = getActiveSessionRotation();
         const breakoutSyms = (rotAct.sig?.themes || [])
@@ -1903,14 +1997,15 @@
         el.innerHTML = syms.map(sym => {
           const q = qm[sym];
           const eff = effectiveQuoteDisplay(q);
-          const isRaw = /[=^.-]/.test(sym);
-          const lbl = isRaw ? (ASSET_CN[sym] || q.name || sym) : sym;
-          const sub = !isRaw && ASSET_CN[sym] ? `<span class="muted" style="font-size:11px;">${esc(ASSET_CN[sym])}</span>` : "";
+          const isNonEq = isNonUsEquitySymbol(sym);
+          const lbl = isNonEq ? (ASSET_CN[sym] || q.name || sym) : sym;
+          const sub = !isNonEq && ASSET_CN[sym] ? `<span class="muted" style="font-size:11px;">${esc(ASSET_CN[sym])}</span>` : "";
           const preBadge = eff.isPre ? `<span class="pre-tag">盘前</span>` : "";
-          const age = Date.now() - Date.parse(q.tsUtc);
-          const oldTrade = STORE.live?.marketSession === "INTRADAY" && !isRaw && age >= 90000;
-          const tradeLabel = oldTrade ? '<span class="pre-tag">旧成交</span>' : "";
-          const detail = q.tsUtc ? `报价时间 ${q.tsUtc}` : "";
+          const freshInfo = classifyQuoteFreshness(q, STORE.live?.marketSession || "OFF_HOURS");
+          const tradeLabel = (!eff.isPre && freshInfo.label)
+            ? `<span class="pre-tag" title="${esc(freshInfo.title)}">${esc(freshInfo.label)}</span>`
+            : "";
+          const detail = freshInfo.title || formatQuoteTimeLabel(q);
           return `<div class="ticker-item" title="${esc(detail)}"><strong>${esc(lbl)}</strong>${sub}${preBadge}${tradeLabel}<span class="px">${esc(fmtPrice(sym, eff.price))}</span><span class="pct ${chgCls(eff.chg)}">${esc(fmtChg(eff.chg))}</span></div>`;
         }).join("");
       }
@@ -2163,7 +2258,8 @@
           const anchor = (m.anchor_sym || "").trim();
           const pairs = parseStocks(m.stocks);
           const tagsHtml = pairs.map(({ sym, name }) => {
-            const eff = effectiveQuoteDisplay(qm[sym]);
+            const qObj = qm[sym];
+            const eff = effectiveQuoteDisplay(qObj);
             const chg = eff ? fmtChg(eff.chg) : "";
             const cls = eff ? chgCls(eff.chg) : "chg-flat";
             const preLbl = eff?.isPre ? "盘前 " : "";
@@ -2172,10 +2268,38 @@
             const showName = isRaw || showSym === name ? "" : `<span class="muted">${esc(name)}</span>`;
             const isAnchor = sym.toUpperCase() === anchor.toUpperCase();
             const anchorStar = isAnchor ? `<span style="color:var(--sage);font-size:10px;" title="主线锚点标的">★</span>` : "";
-            return `<span class="stock-tag" data-sym="${esc(sym)}">${anchorStar}<strong>${esc(showSym)}</strong>${showName}<span class="member-price mono">${esc(eff ? fmtPrice(sym, eff.price) : "—")}</span><span class="pct ${cls}" style="background:none;padding:0;${chg ? "" : "display:none;"}">${esc(chg ? preLbl + chg : "")}</span></span>`;
+            const qTip = formatQuoteTimeLabel(qObj);
+            return `<span class="stock-tag" data-sym="${esc(sym)}"${qTip ? ` title="${esc(qTip)}"` : ""}>${anchorStar}<strong>${esc(showSym)}</strong>${showName}<span class="member-price mono">${esc(eff ? fmtPrice(sym, eff.price) : "—")}</span><span class="pct ${cls}" style="background:none;padding:0;${chg ? "" : "display:none;"}">${esc(chg ? preLbl + chg : "")}</span></span>`;
           }).join("");
 
           const src = safeUrl(m.source_url);
+          const ca = m.citation_audit || null;
+          const citeBadgeMap = {
+            company_catalyst_supported: ["ok", "正文对应"],
+            macro_inferred: ["mid", "宏观推断"],
+            market_reference_only: ["", "行情参考"],
+            unverified_relevance: ["warn", "关联待核"],
+          };
+          const citeBadge = ca ? (citeBadgeMap[ca.claim_support] || ["", "待核"]) : null;
+          const citeChipHtml = citeBadge
+            ? `<span class="q-chip ${citeBadge[0]}" style="margin-left:4px;" title="${esc([ca.note, ca.inference_link].filter(Boolean).join(" | "))}">${esc(citeBadge[1])}</span>`
+            : "";
+          const rulerStatus = m.ruler_status || ((m.accel != null && m.flip != null) ? "anchored" : "unverifiable");
+          let rulerHtml = "";
+          if (rulerStatus === "unverifiable" || m.accel == null || m.flip == null) {
+            const rTip = m.ruler_source || "本轮缺失现价，价位标尺不可验证";
+            rulerHtml = `<span class="q-chip warn" title="${esc(rTip)}">价位不可验证（缺现价）</span>`;
+          } else if (rulerStatus === "stale_unverified") {
+            const staleMeta = [m.ruler_as_of || "", m.ruler_source || "报价过时未核验"].filter(Boolean).join(" · ");
+            rulerHtml = `<span title="${esc("报价已过时，未按本轮实测现价验证：" + staleMeta)}">参考标尺 <strong>${esc(fmtLvl(m.accel))}</strong> / <strong>${esc(fmtLvl(m.flip))}</strong> <span class="q-chip warn" style="margin-left:3px;">报价过时未核验</span></span>`;
+          } else if (rulerStatus === "historical_unverified") {
+            const origMeta = [m.ruler_as_of || m.first_seen, m.ruler_source || "历史快照"].filter(Boolean).join(" · ");
+            rulerHtml = `<span title="${esc("历史标尺（未按本轮现价验证）：" + origMeta)}">历史标尺 <strong>${esc(fmtLvl(m.accel))}</strong> / <strong>${esc(fmtLvl(m.flip))}</strong> <span class="q-chip warn" style="margin-left:3px;">未按现价验证 · ${esc(String(m.ruler_as_of || m.first_seen || "").slice(0, 10))}</span></span>`;
+          } else {
+            const aTip = [m.ruler_as_of ? `现价时间 ${m.ruler_as_of}` : "", m.ruler_source || ""].filter(Boolean).join(" · ");
+            rulerHtml = `<span${aTip ? ` title="${esc(aTip)}"` : ""}>确认 <strong>${esc(fmtLvl(m.accel))}</strong> · 证伪 <strong>${esc(fmtLvl(m.flip))}</strong></span>`;
+          }
+          const verifyChipsHtml = extractVerificationChips(m);
           const r = m.reasoning;
           const verdict = humanizeCopy(m.plain || "");
           const statusSub = humanizeCopy(m.status || "").replace(/^防抖锁定保持骨架.*$/g, "").trim();
@@ -2186,6 +2310,14 @@
 
           /* L3 Deep Evidence & Reasoning Drawer (Deduplicated vs visible chain) */
           const l3Blocks = [];
+          if (ca && (ca.note || ca.inference_link)) {
+            const cParts = [ca.note, ca.inference_link ? `推断环节：${ca.inference_link}` : ""].filter(Boolean).join(" · ");
+            l3Blocks.push(`<p><strong>信源分级说明：</strong>${esc(cParts)}</p>`);
+          }
+          if (rulerStatus === "historical_unverified" || rulerStatus === "stale_unverified") {
+            const lblR = rulerStatus === "stale_unverified" ? "过时报价标尺说明" : "历史标尺来源";
+            l3Blocks.push(`<p><strong>${lblR}：</strong>原始时间 ${esc(m.ruler_as_of || m.first_seen || "未知")} · 来源 ${esc(m.ruler_source || "历史快照")}（未按本轮实测现价验证）</p>`);
+          }
           const cleanedSum = cleanMainlineSummary(m.summary, Boolean(r && (r.hypothesis || r.invalidation)));
           if (cleanedSum && cleanedSum !== verdict) {
             l3Blocks.push(`<p><strong>补充对比与演变：</strong>${esc(cleanedSum)}</p>`);
@@ -2209,9 +2341,12 @@
                 const dateTag = String(it.as_of || "").slice(0, 10);
                 const lbl = esc(it.source || "来源");
                 const { head, excerpt } = formatEvidenceText(it);
+                const evBadgeInfo = it.claim_support ? citeBadgeMap[it.claim_support] : null;
+                const evChip = evBadgeInfo ? ` <span class="q-chip ${evBadgeInfo[0]}">${esc(evBadgeInfo[1])}</span>` : "";
                 const linkHtml = u ? `<a class="src-link" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${lbl} ↗</a>` : `<span class="muted">${lbl}</span>`;
+                const infHtml = it.inference_note ? `<div class="ev-excerpt"><span class="ev-excerpt-txt">${esc(it.inference_note)}</span></div>` : "";
                 const excerptHtml = excerpt ? `<div class="ev-excerpt"><span class="ev-excerpt-txt">${esc(excerpt)}</span></div>` : "";
-                return `<div class="chain-node"><span class="chain-step-tag">${esc(dateTag)}</span><div class="ev-body"><div class="ev-main">${esc(head)} ${linkHtml}</div>${excerptHtml}</div></div>`;
+                return `<div class="chain-node"><span class="chain-step-tag">${esc(dateTag)}</span><div class="ev-body"><div class="ev-main">${esc(head)}${evChip} ${linkHtml}</div>${infHtml}${excerptHtml}</div></div>`;
               }).join("")}</div>`);
             }
           }
@@ -2228,6 +2363,8 @@
                   <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
                     <button type="button" class="m-title" data-mainline-filter="${esc(m.id)}">${esc(m.id)} · ${fmtHtml(m.title)}</button>
                     <span class="mono muted" style="font-size:11.5px;">${esc(m.score)}分</span>
+                    ${m.thesis_version > 1 ? `<span class="q-chip" title="${esc("论点版本生效日：" + (m.thesis_effective_at || m.first_seen))}">v${esc(m.thesis_version)}</span>` : ""}
+                    ${verifyChipsHtml}
                     ${vetoBadge}
                     <span class="${esc(sessPill.cls)}" data-ml-session="${esc(m.id)}"${sessPill.hidden ? " hidden" : ""}>${esc(sessPill.text)}</span>
                   </div>
@@ -2239,13 +2376,13 @@
               <div class="stock-row">
                 <div class="stock-tags">${tagsHtml}</div>
                 <div class="m-anchor">
-                  <span>确认 <strong>${esc(fmtLvl(m.accel))}</strong> · 证伪 <strong>${esc(fmtLvl(m.flip))}</strong></span>
+                  ${rulerHtml}
                 </div>
               </div>
               ${visibleChainHtml}
               <div class="m-watch">
                 <div><strong>盯盘节点：</strong>${esc(watchTxt)}</div>
-                ${src ? `<a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">一手源 ↗</a>` : ""}
+                ${src ? `<span style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex-shrink:0;"><a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">一手源 ↗</a>${citeChipHtml}</span>` : ""}
               </div>
               ${l3Blocks.length ? `<details class="quiet" style="margin-top:7px;">
                 <summary>展开补充对比、红队推演与技术诊断</summary>
@@ -2686,11 +2823,30 @@
             }
           }
           const qLive = qm[row.symbol];
-          const ahPx = numOrNull(qLive?.ahPrice) ?? numOrNull(row.ah_price);
-          const ahChgVal = numOrNull(qLive?.ahChg) ?? numOrNull(row.ah_chg);
-          const showAhSub = ahPx !== null && lp !== null && Math.abs(ahPx - lp) >= 0.01 && !isPre;
+          const liveSess = STORE.live?.marketSession || "OFF_HOURS";
+          const useLiveAh = qLive && numOrNull(qLive.ahPrice) !== null;
+          const ahPx = useLiveAh ? numOrNull(qLive.ahPrice) : numOrNull(row.ah_price);
+          const ahChgVal = useLiveAh ? numOrNull(qLive.ahChg) : numOrNull(row.ah_chg);
+          const ahSess = (useLiveAh ? qLive.ahSession : row.ah_session) || null;
+          const ahTsDisp = (useLiveAh ? qLive.ahTsUtc : row.ah_ts_utc) || "";
+          const ahDateDisp = (useLiveAh ? qLive.ahTradeDate : row.ah_trade_date) || "";
+          const ahSrcDisp = (useLiveAh ? qLive.ahSource : row.ah_source) || "";
+          const ahSessionMismatch =
+            (ahSess === "PRE_MARKET" && (liveSess === "AFTER_HOURS" || liveSess === "OFF_HOURS" || liveSess === "HOLIDAY")) ||
+            (ahSess === "AFTER_HOURS" && liveSess === "PRE_MARKET") ||
+            liveSess === "INTRADAY";
+          const showAhSub = ahPx !== null && lp !== null && Math.abs(ahPx - lp) >= 0.01 && !isPre && !ahSessionMismatch;
+          let ahSessLabel = "盘后终盘实测";
+          if (ahSess === "PRE_MARKET") {
+            ahSessLabel = "盘前实时";
+          } else if (liveSess === "AFTER_HOURS") {
+            ahSessLabel = "盘后进行中";
+          } else if (!ahSess) {
+            ahSessLabel = "盘后参考";
+          }
+          const ahTip = [ahSessLabel, ahDateDisp ? `交易日 ${ahDateDisp}` : "", ahTsDisp, ahSrcDisp].filter(Boolean).join(" · ");
           const ahSubHtml = showAhSub
-            ? `<div class="setup-ah-line">${esc(fmtPrice(row.symbol, ahPx))}${ahChgVal !== null ? ` <span style="color:${ahChgVal >= 0 ? "var(--up)" : "var(--down)"};">(${ahChgVal > 0 ? "+" : ""}${ahChgVal.toFixed(2)}%)</span>` : ""} · 盘后终盘实测</div>`
+            ? `<div class="setup-ah-line" title="${esc(ahTip)}">${esc(fmtPrice(row.symbol, ahPx))}${ahChgVal !== null ? ` <span style="color:${ahChgVal >= 0 ? "var(--up)" : "var(--down)"};">(${ahChgVal > 0 ? "+" : ""}${ahChgVal.toFixed(2)}%)</span>` : ""} · ${esc(ahSessLabel)}</div>`
             : "";
 
           const rrRatioDisp = numOrNull(row.reward_risk) ?? dispRr;
@@ -3124,29 +3280,35 @@
           return `<span class="q-chip ${cls}">${txt}</span>`;
         };
 
+        const pubC = evo.live_published_stats || null;
+        const allocC = evo.live_allocated_stats || null;
+        const repC = evo.replay_backtest_stats || null;
+        const fmtCohortFrac = c => c ? `${c.wins}/${c.decided} (${numOrNull(c.win_rate_pct) !== null ? c.win_rate_pct.toFixed(0) + "%" : "--"} · ${c.holding_sessions || 3}期)` : "--";
+
         box.innerHTML = `
           <div class="grid-4">
             <div class="evo-kpi">
-              <span>实盘预测账本</span>
-              <strong>${evo.live_total_graded} 笔已验</strong>
-              <small>在途跟踪 ${evo.live_pending_calls} 笔${numOrNull(evo.live_win_rate_pct) !== null ? ` · 胜率 ${evo.live_win_rate_pct.toFixed(0)}%` : ""}</small>
+              <span>实盘发布信号</span>
+              <strong>${pubC ? `${pubC.wins}/${pubC.decided}` : `${evo.live_total_graded} 笔已验`}</strong>
+              <small>在途 ${evo.live_pending_calls} 笔 · 胜率 ${numOrNull(pubC?.win_rate_pct ?? evo.live_win_rate_pct) !== null ? (pubC?.win_rate_pct ?? evo.live_win_rate_pct).toFixed(0) + "%" : "--"} · 3期</small>
             </div>
             <div class="evo-kpi">
-              <span>右侧优选胜率</span>
+              <span>非零建议仓位</span>
+              <strong style="color:var(--sage);">${allocC ? (numOrNull(allocC.win_rate_pct) !== null ? allocC.win_rate_pct.toFixed(0) + "%" : `${allocC.wins}/${allocC.decided}`) : "--"}</strong>
+              <small>${allocC ? `胜/决 ${allocC.wins}/${allocC.decided} · 样本 ${allocC.total} · ${allocC.holding_sessions || 3}期` : "仅含 position_pct > 0 的 A/B 仓位"}</small>
+            </div>
+            <div class="evo-kpi" title="${esc(evo.blended_rule_note || "")}">
+              <span>混合A/B参考胜率</span>
               <strong style="color:var(--sage);">${numOrNull(evo.conviction_ab_win_rate_pct) !== null ? evo.conviction_ab_win_rate_pct.toFixed(0) + "%" : "--"}</strong>
-              <small>平均3日超额 ${numOrNull(evo.conviction_ab_avg_excess_pct) !== null ? (evo.conviction_ab_avg_excess_pct >= 0 ? "+" : "") + evo.conviction_ab_avg_excess_pct.toFixed(2) + "pp" : "--"}</small>
+              <small>实盘2x+模拟1x · 超额 ${numOrNull(evo.conviction_ab_avg_excess_pct) !== null ? (evo.conviction_ab_avg_excess_pct >= 0 ? "+" : "") + evo.conviction_ab_avg_excess_pct.toFixed(2) + "pp" : "基准缺失"}</small>
             </div>
             <div class="evo-kpi">
-              <span>量价门排雷有效率</span>
-              <strong style="color:var(--terra);">${numOrNull(evo.veto_save_rate_pct) !== null ? evo.veto_save_rate_pct.toFixed(0) + "%" : "--"}</strong>
-              <small>近${evo.replay_window_days}日因果样本 ${evo.replay_samples} 笔</small>
-            </div>
-            <div class="evo-kpi">
-              <span>自适应权重校准</span>
-              <strong style="font-size:13.5px;line-height:1.35;">${esc(adjSummary)}</strong>
-              <small>贝叶斯收缩防过拟合</small>
+              <span>历史因果模拟 / 排雷</span>
+              <strong style="font-size:13.5px;line-height:1.35;">${repC ? fmtCohortFrac(repC) : `模拟 ${evo.replay_samples} 笔`}</strong>
+              <small>排雷率 ${numOrNull(evo.veto_save_rate_pct) !== null ? evo.veto_save_rate_pct.toFixed(0) + "%" : "--"} · 规则v${esc(evo.rules_version || "2.0")}</small>
             </div>
           </div>
+          ${evo.blended_rule_note ? `<div class="muted" style="font-size:11.5px;margin-top:6px;">${esc(evo.blended_rule_note)}</div>` : ""}
           ${cals.length ? `<div class="cal-grid">
             ${cals.map(c => {
               const adjCls = c.score_adj > 0 ? "ok" : c.score_adj < 0 ? "warn" : "";

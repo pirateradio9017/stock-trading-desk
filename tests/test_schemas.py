@@ -200,6 +200,15 @@ def test_live_response_round_trip_and_session_validation() -> None:
     }
     model = LiveResponse.model_validate(payload)
     payload["session_rotation"] = None
+    payload["batchUpdatedAt"] = None
+    payload["batchUpdatedAtEt"] = None
+    payload["rotationUpdatedAt"] = None
+    payload["rotationUpdatedAtEt"] = None
+    for q in payload["quotes"]:
+        q["ahSession"] = None
+        q["ahTradeDate"] = None
+        q["ahSource"] = None
+        q["ahTsUtc"] = None
     assert model.model_dump() == payload
     assert LiveResponse.model_validate_json(model.model_dump_json()) == model
 
@@ -254,6 +263,14 @@ def test_state_response_full_round_trip() -> None:
     payload["meta"]["market_brief"] = ""
     payload["mainlines"][0]["reasoning"] = None
     payload["mainlines"][0]["technicals"] = None
+    payload["mainlines"][0]["ruler_status"] = "anchored"
+    payload["mainlines"][0]["ruler_as_of"] = None
+    payload["mainlines"][0]["ruler_source"] = ""
+    payload["mainlines"][0]["citation_audit"] = None
+    payload["mainlines"][0]["thesis_id"] = None
+    payload["mainlines"][0]["thesis_version"] = 1
+    payload["mainlines"][0]["thesis_effective_at"] = None
+    payload["mainlines"][0]["thesis_history"] = []
     payload["analytics"]["corrSamples"] = []
     payload.update(
         session_rotation=None,

@@ -552,6 +552,82 @@ def compute_theme_rrg_map(market: MarketSnapshot) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _clean_aligned_ohlcv(
+    series: SymbolSeries,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[list[str], list[float], list[float], list[float], list[float], list[float], bool, bool, bool]:
+    """Jointly clean OHLCV rows by trading date and enforce strict historical replay cutoff (M3)."""
+    n_raw = len(series.closes)
+    has_dates = len(series.dates) == n_raw
+    has_hl_src = len(series.highs) == n_raw and len(series.lows) == n_raw
+    has_open_src = len(series.opens) == n_raw
+    has_vol_src = len(series.volumes) == n_raw
+
+    cutoff_date: str | None = None
+    if now_utc is not None and has_dates:
+        utc_dt = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+        today_et = utc_dt.astimezone(TZ_ET).date().isoformat()
+        if series.spec.category in _CONTINUOUS_24H_CATEGORIES:
+            cutoff_date = max(today_et, utc_dt.date().isoformat())
+        else:
+            cutoff_date = today_et
+
+    rows: list[tuple[str, float, float, float, float, float]] = []
+    seen_pos: dict[str, int] = {}
+    for i in range(n_raw):
+        d = str(series.dates[i]).strip() if has_dates else f"row-{i:06d}"
+        if has_dates:
+            if not d:
+                continue
+            if cutoff_date is not None and d > cutoff_date:
+                continue
+        c = _finite(series.closes[i])
+        if c is None or c <= 0:
+            continue
+
+        if has_hl_src:
+            h_raw = _finite(series.highs[i])
+            l_raw = _finite(series.lows[i])
+            h = max(h_raw, c) if (h_raw is not None and h_raw > 0) else c
+            lo = min(l_raw, c) if (l_raw is not None and l_raw > 0) else c
+        else:
+            h = c
+            lo = c
+
+        if has_open_src:
+            o_raw = _finite(series.opens[i])
+            op = o_raw if (o_raw is not None and o_raw > 0) else c
+        else:
+            op = c
+
+        if has_vol_src:
+            v_raw = _finite(series.volumes[i])
+            vol = max(0.0, v_raw) if v_raw is not None else 0.0
+        else:
+            vol = 0.0
+
+        row = (d, op, h, lo, c, vol)
+        if has_dates and d in seen_pos:
+            rows[seen_pos[d]] = row
+        else:
+            if has_dates:
+                seen_pos[d] = len(rows)
+            rows.append(row)
+
+    if has_dates and len(rows) > 1:
+        rows.sort(key=lambda r: r[0])
+
+    dates_c = [r[0] for r in rows] if has_dates else []
+    opens_c = [r[1] for r in rows]
+    highs_c = [r[2] for r in rows]
+    lows_c = [r[3] for r in rows]
+    closes_c = [r[4] for r in rows]
+    vols_c = [r[5] for r in rows]
+    has_vol = has_vol_src and sum(1 for v in vols_c[-20:] if v > 0) >= 10
+    return dates_c, opens_c, highs_c, lows_c, closes_c, vols_c, has_hl_src, has_open_src, has_vol
+
+
 def compute_symbol_quant_profile(
     series: SymbolSeries | None,
     *,
@@ -564,7 +640,17 @@ def compute_symbol_quant_profile(
 
     sym = series.spec.sym
     profile = SymbolQuantProfile(sym=sym)
-    closes_raw = [c for c in series.closes if _finite(c) is not None and c > 0]
+    (
+        dates_clean,
+        opens_clean,
+        highs_clean,
+        lows_clean,
+        closes_raw,
+        vols_clean,
+        has_hl,
+        has_open,
+        has_vol,
+    ) = _clean_aligned_ohlcv(series, now_utc=now_utc)
     n = len(closes_raw)
     if n < 5:
         return profile
@@ -573,28 +659,29 @@ def compute_symbol_quant_profile(
     last_close = float(close.iloc[-1])
     prec = 4 if last_close < 10 else 2
 
-    has_hl = len(series.highs) == len(series.closes) and len(series.lows) == len(series.closes)
-    has_open = len(series.opens) == len(series.closes)
-    has_vol = (
-        len(series.volumes) == len(series.closes)
-        and sum(1 for v in series.volumes[-20:] if v is not None and v > 0) >= 10
-    )
+    high = pd.Series(highs_clean, dtype="float64") if has_hl else close.copy()
+    low = pd.Series(lows_clean, dtype="float64") if has_hl else close.copy()
+    open_ = pd.Series(opens_clean, dtype="float64") if has_open else close.copy()
 
-    if has_hl:
-        high = pd.Series(series.highs, dtype="float64")
-        low = pd.Series(series.lows, dtype="float64")
-    else:
-        high = close.copy()
-        low = close.copy()
-    open_ = pd.Series(series.opens, dtype="float64") if has_open else close.copy()
+    clean_series = SymbolSeries(
+        spec=series.spec,
+        dates=dates_clean,
+        closes=closes_raw,
+        quote=series.quote,
+        high_52w=max(highs_clean) if highs_clean else series.high_52w,
+        opens=opens_clean if has_open else [],
+        highs=highs_clean if has_hl else [],
+        lows=lows_clean if has_hl else [],
+        volumes=vols_clean if has_vol else [],
+    )
 
     # Detect whether the latest bar is an in-progress session (incomplete cumulative volume)
     is_incomplete_intraday = False
     is_us_intraday_bar = False
-    if now_utc is not None and series.dates:
+    if now_utc is not None and dates_clean:
         today_et = now_utc.astimezone(TZ_ET).date().isoformat()
         today_utc = now_utc.date().isoformat()
-        last_bar_date = series.dates[-1]
+        last_bar_date = dates_clean[-1]
         if _is_us_equity_session_symbol(series):
             if get_market_session(now_utc) == "INTRADAY" and last_bar_date == today_et:
                 is_incomplete_intraday = True
@@ -655,11 +742,11 @@ def compute_symbol_quant_profile(
     # 4. Volume Ratio (prior-20d baseline + US intraday U-curve pacing), Dollar Vol, VR(26), and 4-rule Ice-God Veto
     vol_series: pd.Series | None = None
     if has_vol:
-        raw_vols = [max(0.0, float(v)) for v in series.volumes]
+        raw_vols = [max(0.0, float(v)) for v in vols_clean]
         # Normalize NYSE early-close half-days (e.g. Black Friday 3.5h session) to full-day equivalent volume
         adj_vols = [
-            raw_vols[i] * _volume_session_scale(series.dates[i], series)
-            if i < len(series.dates)
+            raw_vols[i] * _volume_session_scale(dates_clean[i], clean_series)
+            if i < len(dates_clean)
             else raw_vols[i]
             for i in range(len(raw_vols))
         ]
@@ -800,7 +887,21 @@ def compute_symbol_quant_profile(
         profile.clenow_slope, profile.clenow_r2 = _compute_clenow_latest(close, window=90)
 
     if bench_series is not None:
-        profile.resid_ir60, profile.beta60 = _compute_residual_momentum_latest(series, bench_series, window=60)
+        b_dates, b_opens, b_highs, b_lows, b_closes, b_vols, b_hl, b_op, b_vol = _clean_aligned_ohlcv(
+            bench_series, now_utc=now_utc
+        )
+        clean_bench = SymbolSeries(
+            spec=bench_series.spec,
+            dates=b_dates,
+            closes=b_closes,
+            quote=bench_series.quote,
+            high_52w=max(b_highs) if b_highs else bench_series.high_52w,
+            opens=b_opens if b_op else [],
+            highs=b_highs if b_hl else [],
+            lows=b_lows if b_hl else [],
+            volumes=b_vols if b_vol else [],
+        )
+        profile.resid_ir60, profile.beta60 = _compute_residual_momentum_latest(clean_series, clean_bench, window=60)
 
     # Minervini VCP & TTM Squeeze
     if has_hl and n >= 40 and atr14_val is not None:
@@ -944,10 +1045,10 @@ def compute_atr_ruler(
     price: float | None,
     atr14: float | None = None,
     r5: float | None = None,
-) -> tuple[float, float]:
-    """Compute ATR(14)-adaptive accel/flip directional levels with safe percentage fallback."""
+) -> tuple[float | None, float | None]:
+    """Compute ATR(14)-adaptive accel/flip directional levels, or (None, None) when live price is unavailable."""
     if price is None or not math.isfinite(price) or price <= 0:
-        return 105.0, 95.0
+        return None, None
 
     precision = 4 if price < 10 else 2
     if atr14 is not None and math.isfinite(atr14) and 0 < atr14 < price * 0.25:
@@ -1010,7 +1111,10 @@ def compute_reference_risk_guide(
         return ReferenceRiskGuide(
             eligible=False,
             effective_risk_pct=0.0,
+            risk_cap_notional_pct=0.0,
+            allocated_notional_pct=0.0,
             suggested_notional_pct=0.0,
+            implied_risk_pct=0.0,
             net_reward_risk=net_rr,
             est_cost_bps=roundtrip_cost_bps,
             vol_scaled=False,
@@ -1022,7 +1126,10 @@ def compute_reference_risk_guide(
         return ReferenceRiskGuide(
             eligible=False,
             effective_risk_pct=0.0,
+            risk_cap_notional_pct=0.0,
+            allocated_notional_pct=0.0,
             suggested_notional_pct=0.0,
+            implied_risk_pct=0.0,
             net_reward_risk=net_rr,
             est_cost_bps=roundtrip_cost_bps,
             vol_scaled=False,
@@ -1040,7 +1147,10 @@ def compute_reference_risk_guide(
         return ReferenceRiskGuide(
             eligible=False,
             effective_risk_pct=round(effective_risk * 100.0, 2),
+            risk_cap_notional_pct=0.0,
+            allocated_notional_pct=0.0,
             suggested_notional_pct=0.0,
+            implied_risk_pct=0.0,
             net_reward_risk=net_rr,
             est_cost_bps=roundtrip_cost_bps,
             vol_scaled=vol_scaled,
@@ -1052,7 +1162,10 @@ def compute_reference_risk_guide(
         return ReferenceRiskGuide(
             eligible=False,
             effective_risk_pct=round(effective_risk * 100.0, 2),
+            risk_cap_notional_pct=0.0,
+            allocated_notional_pct=0.0,
             suggested_notional_pct=0.0,
+            implied_risk_pct=0.0,
             net_reward_risk=net_rr,
             est_cost_bps=roundtrip_cost_bps,
             vol_scaled=vol_scaled,
@@ -1065,7 +1178,11 @@ def compute_reference_risk_guide(
         return ReferenceRiskGuide(
             eligible=False,
             effective_risk_pct=round(effective_risk * 100.0, 2),
+            risk_cap_notional_pct=None,
+            allocated_notional_pct=0.0,
             suggested_notional_pct=None,
+            stop_distance_pct=None,
+            implied_risk_pct=0.0,
             net_reward_risk=net_rr,
             est_cost_bps=roundtrip_cost_bps,
             vol_scaled=vol_scaled,
@@ -1073,11 +1190,16 @@ def compute_reference_risk_guide(
         )
 
     stop_dist_pct = (price - stop) / price
+    stop_dist_disp = round(stop_dist_pct * 100.0, 2)
     if stop_dist_pct <= 0.002:
         return ReferenceRiskGuide(
             eligible=False,
             effective_risk_pct=round(effective_risk * 100.0, 2),
+            risk_cap_notional_pct=0.0,
+            allocated_notional_pct=0.0,
             suggested_notional_pct=0.0,
+            stop_distance_pct=stop_dist_disp,
+            implied_risk_pct=0.0,
             net_reward_risk=net_rr,
             est_cost_bps=roundtrip_cost_bps,
             vol_scaled=vol_scaled,
@@ -1098,7 +1220,11 @@ def compute_reference_risk_guide(
         return ReferenceRiskGuide(
             eligible=False,
             effective_risk_pct=risk_pct_disp,
+            risk_cap_notional_pct=0.0,
+            allocated_notional_pct=0.0,
             suggested_notional_pct=0.0,
+            stop_distance_pct=stop_dist_disp,
+            implied_risk_pct=0.0,
             net_reward_risk=net_rr,
             est_cost_bps=roundtrip_cost_bps,
             vol_scaled=vol_scaled,
@@ -1108,7 +1234,11 @@ def compute_reference_risk_guide(
     return ReferenceRiskGuide(
         eligible=True,
         effective_risk_pct=risk_pct_disp,
+        risk_cap_notional_pct=pos_pct,
+        allocated_notional_pct=None,
         suggested_notional_pct=pos_pct,
+        stop_distance_pct=stop_dist_disp,
+        implied_risk_pct=None,
         net_reward_risk=net_rr,
         est_cost_bps=roundtrip_cost_bps,
         vol_scaled=vol_scaled,
@@ -1312,26 +1442,9 @@ def evaluate_macro_environment(
 
 
 def _pairwise_return_corr(s_a: SymbolSeries, s_b: SymbolSeries) -> tuple[float | None, int]:
-    if len(s_a.dates) < 11 or len(s_b.dates) < 11:
-        return None, 0
-    sa = pd.Series(s_a.closes, index=pd.to_datetime(s_a.dates)).sort_index()
-    sb = pd.Series(s_b.closes, index=pd.to_datetime(s_b.dates)).sort_index()
-    common = sa.index.intersection(sb.index)
-    if len(common) < 11:
-        return None, max(0, len(common) - 1)
-    window = common[-21:]
-    ra = sa.loc[window].pct_change(fill_method=None).dropna()
-    rb = sb.loc[window].pct_change(fill_method=None).dropna()
-    aligned = ra.index.intersection(rb.index)
-    n_obs = len(aligned)
-    if n_obs < 10:
-        return None, n_obs
-    xa = ra.loc[aligned]
-    xb = rb.loc[aligned]
-    if xa.std() == 0 or xb.std() == 0:
-        return None, n_obs
-    val = _finite(xa.corr(xb))
-    return (round(val, 2) if val is not None else None), n_obs
+    from src.ingestion.market_data import compute_aligned_pairwise_corr
+
+    return compute_aligned_pairwise_corr(s_a, s_b, window=20, min_samples=10)
 
 
 def evaluate_quant_guard(

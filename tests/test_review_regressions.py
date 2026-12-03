@@ -398,9 +398,10 @@ def test_kv_publish_retries_and_fallback_live_news_on_research_failure(tmp_path,
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
         async def put(self, url, **kwargs):
-            key = url.rsplit('/', 1)[-1]
-            attempts[key] = attempts.get(key, 0) + 1
-            if key == 'news' and attempts[key] == 1:
+            raw_key = url.rsplit('/', 1)[-1]
+            logical_key = raw_key.rsplit(':', 1)[-1]
+            attempts[logical_key] = attempts.get(logical_key, 0) + 1
+            if logical_key == 'news' and attempts[logical_key] == 1:
                 return httpx.Response(503, text='transient', request=httpx.Request('PUT', url))
             return httpx.Response(200, json={'success': True}, request=httpx.Request('PUT', url))
 
@@ -411,6 +412,7 @@ def test_kv_publish_retries_and_fallback_live_news_on_research_failure(tmp_path,
     ))
     assert res == {'state': True, 'live': True, 'news': True}
     assert attempts['news'] == 2
+    assert attempts[pipeline.RELEASE_MANIFEST_KEY] == 1
 
     # Persistent rejection must raise loudly (zero silent write drops).
     class RejectKvClient:
@@ -448,7 +450,10 @@ def test_kv_publish_retries_and_fallback_live_news_on_research_failure(tmp_path,
 
     with pytest.raises(RuntimeError, match='Model unavailable'):
         asyncio.run(pipeline.run_pipeline(data_dir=tmp_path, publish_kv=True, now_utc=b.fetched_at_utc))
-    assert set(pushed_keys) == {'live', 'news'}
+    assert 'live' in pushed_keys and 'news' in pushed_keys
+    assert any(k.startswith('kv_v:live:') for k in pushed_keys)
+    assert any(k.startswith('kv_v:news:') for k in pushed_keys)
+    assert not any(k == 'state' or k.endswith(':state') or k == pipeline.RELEASE_MANIFEST_KEY for k in pushed_keys)
     assert 'state' not in pushed_keys
     assert (tmp_path / 'live.json').is_file() and (tmp_path / 'news.json').is_file()
 

@@ -207,10 +207,14 @@ class QuoteItem(_DeskModel):
     chg: FiniteFloat | None = None
     ahPrice: FiniteFloat | None = Field(default=None, ge=0)
     ahChg: FiniteFloat | None = None
+    ahSession: Literal["PRE_MARKET", "AFTER_HOURS"] | None = None
+    ahTradeDate: IsoDateStr | None = None
+    ahSource: str | None = None
     r5: FiniteFloat | None = None
     r20: FiniteFloat | None = None
     source: str = Field(default="yahoo_v8", min_length=1)
     tsUtc: CleanTimestampStr
+    ahTsUtc: CleanTimestampStr | None = None
 
 
 class SessionPrint(_DeskModel):
@@ -240,6 +244,10 @@ class LiveResponse(_DeskModel):
     session_rotation: SessionRotation | None = None
     updatedAt: SyncedTimestampStr
     updatedAtEt: EtTimestampStr
+    batchUpdatedAt: SyncedTimestampStr | None = None
+    batchUpdatedAtEt: EtTimestampStr | None = None
+    rotationUpdatedAt: SyncedTimestampStr | None = None
+    rotationUpdatedAtEt: EtTimestampStr | None = None
     marketSession: MarketSession
     count: int = Field(ge=0)
     quotes: list[QuoteItem] = Field(default_factory=list)
@@ -269,12 +277,48 @@ class MetaInfo(_DeskModel):
     market_brief: str = ""
 
 
+EvidenceTraceability = Literal["current_cycle", "prior_cycle", "generic_quote_page", "unmatched"]
+ClaimSupportTier = Literal[
+    "company_catalyst_supported",
+    "macro_inferred",
+    "market_reference_only",
+    "unverified_relevance",
+]
+RulerStatus = Literal["anchored", "stale_unverified", "historical_unverified", "unverifiable"]
+
+
+class CitationAudit(_DeskModel):
+    """Three-tier citation verification result: URL syntax, source traceability, and claim support."""
+
+    url_syntax_valid: bool = False
+    source_traceability: Literal[
+        "current_cycle_verified",
+        "prior_cycle_carried",
+        "generic_quote_page",
+        "unmatched",
+    ] = "unmatched"
+    claim_support: ClaimSupportTier = "unverified_relevance"
+    matched_symbol: str | None = None
+    matched_event_date: str | None = None
+    numeric_verified: bool | None = None
+    numeric_discrepancies: list[str] = Field(default_factory=list)
+    inference_link: str = ""
+    note: str = ""
+
+
 class ResearchEvidence(_DeskModel):
     kind: Literal["market", "filing", "report"]
     text: str = Field(min_length=1, max_length=450)
     source: str = Field(min_length=1, max_length=120)
     as_of: str | None = Field(default=None, max_length=45)
     source_url: RequiredHttpUrl
+    url_valid: bool = True
+    source_traceable: EvidenceTraceability = "current_cycle"
+    claim_support: ClaimSupportTier = "unverified_relevance"
+    matched_symbol: str | None = None
+    matched_event_date: str | None = None
+    numeric_verified: bool | None = None
+    inference_note: str | None = Field(default=None, max_length=240)
 
 
 class MainlineReasoning(_DeskModel):
@@ -323,11 +367,28 @@ class ReferenceRiskGuide(_DeskModel):
 
     eligible: bool = False
     effective_risk_pct: FiniteFloat | None = Field(default=None, ge=0)
+    risk_cap_notional_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    allocated_notional_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
     suggested_notional_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    stop_distance_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    implied_risk_pct: FiniteFloat | None = Field(default=None, ge=0)
     net_reward_risk: FiniteFloat | None = Field(default=None, ge=0)
     est_cost_bps: FiniteFloat = Field(default=20.0, ge=0)
     vol_scaled: bool = False
     note: str = ""
+
+    @model_validator(mode="after")
+    def _check_allocation_within_risk_cap(self) -> ReferenceRiskGuide:
+        if (
+            self.risk_cap_notional_pct is not None
+            and self.allocated_notional_pct is not None
+            and self.allocated_notional_pct > self.risk_cap_notional_pct + 1e-6
+        ):
+            raise ValueError(
+                f"allocated_notional_pct ({self.allocated_notional_pct}) exceeds "
+                f"risk_cap_notional_pct ({self.risk_cap_notional_pct})"
+            )
+        return self
 
 
 class QuantAlert(_DeskModel):
@@ -369,18 +430,36 @@ class MainlineItem(_DeskModel):
     chain: str = Field(min_length=1)
     stocks: str = Field(min_length=1)
     anchor_sym: str = Field(min_length=1)
-    accel: FiniteFloat
-    flip: FiniteFloat
+    accel: FiniteFloat | None = None
+    flip: FiniteFloat | None = None
+    ruler_status: RulerStatus = "anchored"
+    ruler_as_of: SyncedTimestampStr | None = None
+    ruler_source: str = ""
     spark: list[FiniteFloat] = Field(min_length=2, max_length=60)
     plain: str = Field(min_length=1)
     summary: str = Field(min_length=1)
     watch_points: str = Field(min_length=1)
     source_url: OptionalHttpUrl = ""
+    citation_audit: CitationAudit | None = None
+    thesis_id: str | None = None
+    thesis_version: int = Field(default=1, ge=1)
+    thesis_effective_at: IsoDateStr | None = None
+    thesis_history: list[str] = Field(default_factory=list, max_length=10)
     reasoning: MainlineReasoning | None = None
     technicals: QuantTechnicals | None = None
 
     @model_validator(mode="after")
     def _check_directional_ruler(self) -> MainlineItem:
+        if self.accel is None and self.flip is None:
+            if self.ruler_status != "unverifiable":
+                raise ValueError("Missing accel/flip requires ruler_status='unverifiable'")
+            return self
+        if self.accel is None or self.flip is None:
+            raise ValueError("accel and flip must either both be set or both be None")
+        if self.ruler_status == "unverifiable":
+            raise ValueError("ruler_status='unverifiable' must not carry numeric accel/flip placeholders")
+        if self.accel <= 0 or self.flip <= 0:
+            raise ValueError("accel and flip must be positive when present")
         if self.accel == self.flip:
             raise ValueError("accel and flip must differ for a non-zero directional ruler")
         return self
@@ -528,9 +607,27 @@ class PlaybookCalibration(_DeskModel):
     label: str = Field(min_length=1)
     samples: int = Field(ge=0)
     win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    avg_return_pct: FiniteFloat | None = None
     avg_excess_pct: FiniteFloat | None = None
+    benchmark_matched_samples: int = Field(default=0, ge=0)
     score_adj: int = Field(default=0, ge=-8, le=8)
     status_note: str = ""
+
+
+class EvolutionCohortStats(_DeskModel):
+    """Explicit numerator/denominator and horizon statistics for a single evaluation cohort."""
+
+    label: str = ""
+    holding_sessions: int = Field(default=3, ge=1)
+    total: int = Field(default=0, ge=0)
+    wins: int = Field(default=0, ge=0)
+    losses: int = Field(default=0, ge=0)
+    neutral: int = Field(default=0, ge=0)
+    decided: int = Field(default=0, ge=0)
+    win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    avg_return_pct: FiniteFloat | None = None
+    avg_excess_pct: FiniteFloat | None = None
+    benchmark_matched_samples: int = Field(default=0, ge=0)
 
 
 class GradedCallItem(_DeskModel):
@@ -546,6 +643,12 @@ class GradedCallItem(_DeskModel):
     exit_price: FiniteFloat = Field(gt=0)
     return_pct: FiniteFloat
     excess_vs_spy_pct: FiniteFloat | None = None
+    benchmark_symbol: str | None = None
+    position_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
+    conviction_tier: Literal["A", "B", "C", "D"] | None = None
+    signal_version: int = Field(default=1, ge=1)
+    scoring_role: Literal["primary_first_call", "intraday_revision"] = "primary_first_call"
+    recalc_status: Literal["ok", "unrecalculable"] = "ok"
     outcome: Literal["WIN", "LOSS", "NEUTRAL", "VETO_SAVED", "VETO_MISSED"]
     source_mode: Literal["live_ledger", "causal_replay"] = "live_ledger"
     note: str = ""
@@ -554,14 +657,20 @@ class GradedCallItem(_DeskModel):
 class EvolutionSummary(_DeskModel):
     """Closed-loop review scorecard & self-evolving calibration state."""
 
+    rules_version: str = "2.0"
+    scoring_basis: str = "first_published_per_day"
     updated_at: CleanTimestampStr
     live_total_graded: int = Field(default=0, ge=0)
     live_pending_calls: int = Field(default=0, ge=0)
     live_win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
     replay_window_days: int = Field(default=20, ge=0)
     replay_samples: int = Field(default=0, ge=0)
+    live_published_stats: EvolutionCohortStats | None = None
+    live_allocated_stats: EvolutionCohortStats | None = None
+    replay_backtest_stats: EvolutionCohortStats | None = None
     conviction_ab_win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
     conviction_ab_avg_excess_pct: FiniteFloat | None = None
+    blended_rule_note: str = ""
     veto_save_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
     veto_avg_avoided_loss_pct: FiniteFloat | None = None
     calibrations: list[PlaybookCalibration] = Field(default_factory=list)
@@ -620,6 +729,10 @@ class ResearchSetup(_DeskModel):
     valuation_score: int | None = Field(default=None, ge=0, le=100)
     ah_price: FiniteFloat | None = Field(default=None, gt=0)
     ah_chg: FiniteFloat | None = None
+    ah_session: Literal["PRE_MARKET", "AFTER_HOURS"] | None = None
+    ah_ts_utc: CleanTimestampStr | None = None
+    ah_trade_date: IsoDateStr | None = None
+    ah_source: str | None = None
     catalyst_note: str = ""
 
     @model_validator(mode="after")

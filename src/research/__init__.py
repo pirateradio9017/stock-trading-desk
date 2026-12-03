@@ -267,7 +267,7 @@ async def run_research_cycle(
     )
     if synthesis.engine_mode in ("deepseek", "gemini"):
         total_alloc = int(round(sum(s.position_pct for s in final_setups if s.position_pct > 0)))
-        if total_alloc > 0:
+        if total_alloc > 0 or synthesis.portfolio_pct == 0:
             clean_stance = re.sub(r"^\d+%\s*(?:研究)?仓位\s*[·|｜:：-]\s*", "", meta_final.stance.strip()).strip()
             meta_final = meta_final.model_copy(update={"stance": f"{total_alloc}% 仓位 · {clean_stance}"})
     pre_evo_state = audited_state.model_copy(
