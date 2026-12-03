@@ -21,6 +21,7 @@ from src.config import (
     ROTATION_THEMES,
     SYMBOL_NAME_MAP,
     SYMBOL_SPEC_MAP,
+    THEMATIC_BASKET_SYMBOLS,
     SymbolSpec,
     TZ_ET,
     format_cn_timestamp,
@@ -72,7 +73,14 @@ _ROTATION_SYMBOLS: tuple[str, ...] = tuple(
     dict.fromkeys(("SPY", *(sym for syms in ROTATION_THEMES.values() for sym in syms)))
 )
 CNBC_EQUITY_SYMBOLS: tuple[str, ...] = tuple(
-    dict.fromkeys((*_ROTATION_SYMBOLS, *EXTRA_SESSION_SYMBOLS, *(s.sym for s in ECOSYSTEM_SYMBOLS)))
+    dict.fromkeys(
+        (
+            *_ROTATION_SYMBOLS,
+            *EXTRA_SESSION_SYMBOLS,
+            *(s.sym for s in ECOSYSTEM_SYMBOLS),
+            *(s.sym for s in THEMATIC_BASKET_SYMBOLS),
+        )
+    )
 )
 CNBC_MACRO_SYMBOLS: tuple[str, ...] = tuple(cnbc for _, cnbc in CNBC_MACRO_MAP)
 CNBC_TO_CANONICAL: dict[str, str] = {
@@ -85,7 +93,13 @@ CNBC_TO_CANONICAL: dict[str, str] = {
 def _ordered_live_specs() -> list[SymbolSpec]:
     seen: set[str] = set()
     out: list[SymbolSpec] = []
-    for spec in (*CORE_SYMBOLS, *BENCHMARK_SYMBOLS, *AUXILIARY_BENCHMARK_SYMBOLS, *ECOSYSTEM_SYMBOLS):
+    for spec in (
+        *CORE_SYMBOLS,
+        *BENCHMARK_SYMBOLS,
+        *AUXILIARY_BENCHMARK_SYMBOLS,
+        *ECOSYSTEM_SYMBOLS,
+        *THEMATIC_BASKET_SYMBOLS,
+    ):
         if spec.sym not in seen:
             seen.add(spec.sym)
             out.append(spec)
@@ -202,10 +216,13 @@ def parse_cnbc_live_quote(
         ext_allowed = (ext_type == "PRE_MKT") if is_premarket else (ext_type in {"POST_MKT", "PRE_MKT"})
         if ext_allowed:
             ep = _clean_float(ext.get("last"))
-            ec = _clean_float(ext.get("change_pct"))
-            if ep is not None and ep > 0:
-                ah_price = ep
-                ah_chg = ec if ec is not None else ((ep / price) - 1.0) * 100.0
+            raw_ec = str(ext.get("change_pct") or "").replace("%", "").replace(",", "").strip().upper()
+            ec = 0.0 if raw_ec == "UNCH" else _clean_float(raw_ec)
+            if ep is not None and ep > 0 and 0.15 <= (ep / price) <= 3.5:
+                cand_chg = ec if ec is not None else ((ep / price) - 1.0) * 100.0
+                if abs(cand_chg) <= 250.0:
+                    ah_price = ep
+                    ah_chg = cand_chg
 
     parsed_iso = _parse_iso_ts(item.get("last_time"))
     if parsed_iso is None and item.get("last_time_msec"):

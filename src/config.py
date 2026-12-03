@@ -163,16 +163,75 @@ QUANT_MACRO_SYMBOLS: tuple[SymbolSpec, ...] = (
 )
 
 ROTATION_THEMES = {
+    "量子计算与加密安全": ("IONQ", "RGTI", "QBTS", "QUBT", "ARQQ"),
+    "网络安全与零信任": ("CRWD", "PANW", "NET", "FTNT", "ZS", "S"),
     "晶圆制造与半导体设备": ("TSM", "ASML"),
     "光模块与高速互联": ("COHR", "LITE"),
     "芯片设计与计算": ("AMD", "NVDA", "AVGO"),
-    "住宅建筑与开发": ("ITB", "XHB"),
-    "银行与金融": ("XLF", "KBE"),
-    "能源与油气生产": ("XLE", "XOP"),
+    "存储与数据中心硬件": ("MU", "WDC", "STX"),
     "云算力基础设施": ("NBIS", "CRWV", "IREN"),
+    "企业软件与AI应用": ("PLTR", "SNOW", "CRM", "NOW", "DDOG"),
+    "大型科技平台": ("AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA"),
+    "核电与先进核能": ("CEG", "OKLO", "SMR", "CCJ"),
+    "公用事业与发电": ("XLU", "VST", "GEV"),
+    "商业航天与国防军工": ("LMT", "RTX", "RKLB", "ASTS", "KTOS"),
+    "黄金与贵金属矿企": ("GLD", "GDX", "NEM"),
+    "工业金属与战略矿产": ("FCX", "MP"),
+    "生物医药与创新药": ("LLY", "MRNA", "XBI", "IBB"),
+    "银行与资本市场": ("XLF", "JPM", "BAC", "MS"),
+    "能源与油气生产": ("XLE", "XOM", "CVX", "OXY"),
+    "住宅建筑与开发": ("ITB", "XHB", "DHI", "LEN"),
     "数字资产相关股票": ("COIN", "MSTR"),
-    "公用事业与发电": ("XLU", "VST"),
 }
+
+THEMATIC_BASKET_SYMBOLS: tuple[SymbolSpec, ...] = (
+    SymbolSpec("COHR", "相干公司", "equity_optical"),
+    SymbolSpec("XHB", "住宅建筑 ETF", "sector_etf"),
+    SymbolSpec("KBE", "银行 ETF", "sector_etf"),
+    SymbolSpec("XOP", "油气勘探 ETF", "sector_etf"),
+    SymbolSpec("VST", "Vistra 电力", "equity_power"),
+    SymbolSpec("IONQ", "IonQ量子", "equity_quantum"),
+    SymbolSpec("RGTI", "Rigetti量子", "equity_quantum"),
+    SymbolSpec("QBTS", "D-Wave量子", "equity_quantum"),
+    SymbolSpec("QUBT", "Quantum Computing", "equity_quantum"),
+    SymbolSpec("ARQQ", "Arqit量子安全", "equity_quantum"),
+    SymbolSpec("CRWD", "CrowdStrike", "equity_cyber"),
+    SymbolSpec("PANW", "派拓网络", "equity_cyber"),
+    SymbolSpec("NET", "Cloudflare", "equity_cyber"),
+    SymbolSpec("FTNT", "飞塔信息", "equity_cyber"),
+    SymbolSpec("ZS", "Zscaler", "equity_cyber"),
+    SymbolSpec("S", "SentinelOne", "equity_cyber"),
+    SymbolSpec("WDC", "西部数据", "equity_storage"),
+    SymbolSpec("STX", "希捷科技", "equity_storage"),
+    SymbolSpec("NOW", "ServiceNow", "equity_software"),
+    SymbolSpec("DDOG", "Datadog", "equity_software"),
+    SymbolSpec("MSFT", "微软", "equity_tech"),
+    SymbolSpec("AMZN", "亚马逊", "equity_tech"),
+    SymbolSpec("GOOGL", "谷歌", "equity_tech"),
+    SymbolSpec("META", "Meta", "equity_tech"),
+    SymbolSpec("TSLA", "特斯拉", "equity_tech"),
+    SymbolSpec("OKLO", "Oklo核电", "equity_power"),
+    SymbolSpec("SMR", "NuScale核电", "equity_power"),
+    SymbolSpec("CCJ", "Cameco铀业", "equity_power"),
+    SymbolSpec("RKLB", "Rocket Lab", "equity_space_defense"),
+    SymbolSpec("ASTS", "AST太空移动", "equity_space_defense"),
+    SymbolSpec("KTOS", "Kratos防务", "equity_space_defense"),
+    SymbolSpec("GDX", "金矿商 ETF", "sector_etf"),
+    SymbolSpec("NEM", "纽蒙特矿业", "equity_materials"),
+    SymbolSpec("FCX", "自由港铜金", "equity_materials"),
+    SymbolSpec("MP", "MP稀土材料", "equity_materials"),
+    SymbolSpec("LLY", "礼来制药", "equity_biotech"),
+    SymbolSpec("MRNA", "Moderna", "equity_biotech"),
+    SymbolSpec("XBI", "生物科技 ETF", "sector_etf"),
+    SymbolSpec("IBB", "纳指生科 ETF", "sector_etf"),
+    SymbolSpec("JPM", "摩根大通", "equity_financial"),
+    SymbolSpec("BAC", "美国银行", "equity_financial"),
+    SymbolSpec("MS", "摩根士丹利", "equity_financial"),
+    SymbolSpec("XOM", "埃克森美孚", "equity_energy"),
+    SymbolSpec("CVX", "雪佛龙", "equity_energy"),
+    SymbolSpec("OXY", "西方石油", "equity_energy"),
+    SymbolSpec("LEN", "莱纳建筑", "equity_housing"),
+)
 
 CORE_SYMBOL_MAP: dict[str, SymbolSpec] = {s.sym: s for s in CORE_SYMBOLS}
 BENCHMARK_SYMBOLS: tuple[SymbolSpec, ...] = (
@@ -184,13 +243,7 @@ ALL_SYMBOLS: tuple[SymbolSpec, ...] = (
     + AUXILIARY_BENCHMARK_SYMBOLS
     + ECOSYSTEM_SYMBOLS
     + QUANT_MACRO_SYMBOLS
-    + (
-        SymbolSpec("COHR", "相干公司", "equity_optical"),
-        SymbolSpec("XHB", "住宅建筑 ETF", "sector_etf"),
-        SymbolSpec("KBE", "银行 ETF", "sector_etf"),
-        SymbolSpec("XOP", "油气勘探 ETF", "sector_etf"),
-        SymbolSpec("VST", "Vistra 电力", "equity_power"),
-    )
+    + THEMATIC_BASKET_SYMBOLS
 )
 SYMBOL_SPEC_MAP: dict[str, SymbolSpec] = {s.sym: s for s in ALL_SYMBOLS}
 SYMBOL_NAME_MAP: dict[str, str] = {s.sym: s.name for s in ALL_SYMBOLS}

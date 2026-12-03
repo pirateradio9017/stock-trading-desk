@@ -84,6 +84,9 @@ _CORE_MUST_CONSIDER: tuple[tuple[str, str], ...] = (
     ("ASML", "M1"),
     ("AAPL", "M1"),
     ("LITE", "M1"),
+    ("CRWD", "M2"),
+    ("PANW", "M2"),
+    ("NET", "M2"),
     ("VST", "M4"),
     ("GEV", "M4"),
     ("CEG", "M4"),
@@ -182,10 +185,10 @@ def _infer_mainline_for_symbol(
                 return ml.id
 
     kw_map: list[tuple[tuple[str, ...], bool]] = [
-        (("算力", "半导体", "芯片", "光"), spec_category in {"equity_ai", "equity_semi", "equity_optical", "equity_tech"} or sym_u in {"SOXX", "SMH", "QQQ"}),
+        (("量子", "网安", "安全", "软件", "算力", "半导体", "芯片", "光", "存储"), spec_category in {"equity_ai", "equity_semi", "equity_optical", "equity_tech", "equity_quantum", "equity_cyber", "equity_storage", "equity_software"} or sym_u in {"SOXX", "SMH", "QQQ"}),
         (("电力", "新云", "基建", "公用", "电网", "核电", "能源"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST"}),
-        (("利率", "防御", "消费", "债", "美债", "地产", "住房", "建筑", "银行", "金融"), sym_u in {"TLT", "ITB", "XHB", "XLP", "XLF", "KBE"}),
-        (("能源", "油", "原油", "油气", "大宗", "黄金", "贵金属", "通胀", "地缘", "军工", "国防"), spec_category == "equity_defense" or sym_u in {"XLE", "XOP", "GLD", "LMT", "RTX"}),
+        (("利率", "防御", "消费", "债", "美债", "地产", "住房", "建筑", "银行", "金融", "医药", "生科"), spec_category in {"equity_housing", "equity_financial", "equity_biotech"} or sym_u in {"TLT", "ITB", "XHB", "XLP", "XLF", "KBE", "XBI", "IBB"}),
+        (("能源", "油", "原油", "油气", "大宗", "黄金", "贵金属", "矿", "稀土", "通胀", "地缘", "军工", "国防", "航天"), spec_category in {"equity_defense", "equity_space_defense", "equity_materials", "equity_energy"} or sym_u in {"XLE", "XOP", "GLD", "GDX", "LMT", "RTX"}),
         (("电力", "公用", "基建"), sym_u in {"XLE", "XOP"}),
         (("加密", "流动性", "Beta", "比特币"), spec_category == "equity_crypto"),
     ]

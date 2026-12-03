@@ -114,3 +114,130 @@ def test_session_print_preserves_price_and_setups_classify_quality_dips_and_rate
     assert itb_setup.category == "avoid"
     assert "4.85%" in itb_setup.summary
 
+
+def test_cyber_quantum_themes_sliding_alignment_unch_and_bad_tick_guard():
+    import re
+    from pathlib import Path
+    from src.config import PROJECT_ROOT, ROTATION_THEMES
+    from src.ingestion.session_rotation import parse_cnbc_print
+
+    # 1. Cyber + Quantum rank ahead when leading pre-market, even if 1 peer (ZS) lags >10m behind SPY
+    prints = {
+        "SPY": quote("SPY", -0.56, "Nov 27, 2026 6:14 AM ET"),
+        "IONQ": quote("IONQ", 9.62, "Nov 27, 2026 6:14 AM ET"),
+        "RGTI": quote("RGTI", 10.42, "Nov 27, 2026 6:14 AM ET"),
+        "QBTS": quote("QBTS", 8.96, "Nov 27, 2026 6:13 AM ET"),
+        "CRWD": quote("CRWD", 6.59, "Nov 27, 2026 6:14 AM ET"),
+        "PANW": quote("PANW", 7.91, "Nov 27, 2026 6:14 AM ET"),
+        "NET": quote("NET", 9.58, "Nov 27, 2026 6:13 AM ET"),
+        "FTNT": quote("FTNT", 4.59, "Nov 27, 2026 6:13 AM ET"),
+        "ZS": quote("ZS", 7.33, "Nov 27, 2026 6:00 AM ET"),  # 14m behind SPY -> trimmed cleanly, theme kept!
+        "TSM": quote("TSM", 0.29, "Nov 27, 2026 6:14 AM ET"),
+        "ASML": quote("ASML", 1.20, "Nov 27, 2026 6:13 AM ET"),
+    }
+    rot = compare_prints(prints, NOW, "PRE_MARKET")
+    assert [t.name for t in rot.themes[:3]] == [
+        "量子计算与加密安全",
+        "网络安全与零信任",
+        "晶圆制造与半导体设备",
+    ]
+    cyber_theme = rot.themes[1]
+    assert [m.sym for m in cyber_theme.members] == ["CRWD", "PANW", "NET", "FTNT"]
+
+    # 2. CNBC 'UNCH' parses as 0.0% in PRE_MARKET; extreme decimal-shift stub print (>3.5x reg close) is rejected
+    unch_p = parse_cnbc_print(
+        {
+            "symbol": "FTNT",
+            "last": "150.00",
+            "curmktstatus": "PRE_MKT",
+            "ExtendedMktQuote": {
+                "type": "PRE_MKT",
+                "last": "150.00",
+                "change_pct": "UNCH",
+                "last_time": "2026-11-27T06:14:20.000-0500",
+            },
+        },
+        NOW,
+        "PRE_MARKET",
+    )
+    assert unch_p is not None and unch_p.change == 0.0 and unch_p.price == 150.0
+
+    bad_stub = parse_cnbc_print(
+        {
+            "symbol": "WDC",
+            "last": "90.00",
+            "curmktstatus": "PRE_MKT",
+            "ExtendedMktQuote": {
+                "type": "PRE_MKT",
+                "last": "9,235.00",
+                "change_pct": "+10,161.11%",
+                "last_time": "2026-11-27T06:14:20.000-0500",
+            },
+        },
+        NOW,
+        "PRE_MARKET",
+    )
+    assert bad_stub is None
+
+    # 3. Ensure Python ROTATION_THEMES and Cloudflare Worker ROTATION_THEMES_EDGE stay 100% synchronized
+    worker_js = (PROJECT_ROOT / "worker" / "src" / "index.js").read_text(encoding="utf-8")
+    m = re.search(r"const ROTATION_THEMES_EDGE = \[(.*?)\n\];", worker_js, re.DOTALL)
+    assert m is not None
+    edge_pairs = re.findall(r'\["([^"]+)",\s*\[([^\]]+)\]\]', m.group(1))
+    edge_dict = {
+        name: tuple(s.strip().strip('"') for s in syms_raw.split(",") if s.strip())
+        for name, syms_raw in edge_pairs
+    }
+    assert edge_dict == ROTATION_THEMES
+
+
+def test_mainline_full_site_integration_and_noise_control():
+    from src.ingestion import IngestionBundle
+    from src.research.analyst import _mainline_evidence, build_deterministic_draft, build_research_context
+    from src.research.state_machine import evaluate_governance_window
+    from tests.test_research import _make_test_bundle
+
+    base_bundle = _make_test_bundle(NOW)
+    market = base_bundle.market
+    # Inject strong premarket Cyber + Quantum breakouts and a noisy <1.2pp flat theme
+    prints = {
+        "SPY": quote("SPY", -0.55, "Nov 27, 2026 6:14 AM ET"),
+        "CRWD": quote("CRWD", 6.80, "Nov 27, 2026 6:14 AM ET"),
+        "PANW": quote("PANW", 7.40, "Nov 27, 2026 6:14 AM ET"),
+        "NET": quote("NET", 8.90, "Nov 27, 2026 6:14 AM ET"),
+        "IONQ": quote("IONQ", 9.50, "Nov 27, 2026 6:14 AM ET"),
+        "RGTI": quote("RGTI", 10.10, "Nov 27, 2026 6:14 AM ET"),
+        "TSM": quote("TSM", -0.20, "Nov 27, 2026 6:14 AM ET"),
+        "ASML": quote("ASML", -0.10, "Nov 27, 2026 6:14 AM ET"),
+    }
+    rot = compare_prints(prints, NOW, "PRE_MARKET")
+    market.live = market.live.model_copy(update={"marketSession": "PRE_MARKET", "session_rotation": rot})
+    bundle = IngestionBundle(
+        fetched_at_utc=NOW,
+        market=market,
+        primary=base_bundle.primary,
+        news=base_bundle.news,
+    )
+    gov = evaluate_governance_window(NOW, has_prev_state=False)
+    ctx_txt = build_research_context(bundle, None, gov)
+    assert "★ 量子计算与加密安全" in ctx_txt
+    assert "★ 网络安全与零信任" in ctx_txt
+    assert "其余窄幅波动主题（未超控噪阈值" in ctx_txt and "晶圆制造与半导体设备" in ctx_txt
+
+    # Peer member NET inside an M2 mainline receives verified session evidence (>=1.2pp), while noisy TSM (<1.2pp) does not
+    ev_cyber = _mainline_evidence("SNOW", "https://finance.yahoo.com/quote/SNOW", bundle, "SNOW:数据云, NET:边缘安全")
+    assert any("网络安全与零信任" in e.text and "NET" in e.text for e in ev_cyber)
+    ev_noisy = _mainline_evidence("NVDA", "https://finance.yahoo.com/quote/NVDA", bundle, "NVDA:GPU, TSM:代工")
+    assert not any("晶圆制造与半导体设备" in e.text for e in ev_noisy)
+
+    # Deterministic challenger gate: Cyber promotes into M1-M5 when liquid quotes + multi-day/session momentum confirm
+    from src.config import SymbolSpec
+    from src.ingestion.market_data import SymbolSeries
+    from src.models.schemas import QuoteItem
+    for sym, r5_v, r20_v in (("CRWD", 5.2, 8.4), ("PANW", 4.8, 7.6), ("NET", 6.5, 11.0), ("FTNT", 3.9, 6.1)):
+        q_c = QuoteItem(sym=sym, name=sym, price=250.0, chg=2.1, r5=r5_v, r20=r20_v, source="yahoo_v8", tsUtc="2026-11-26T10:00:00Z")
+        market.series_map[sym] = SymbolSeries(spec=SymbolSpec(sym, sym, "equity_cyber"), dates=["2026-11-20"] * 25, closes=[240.0] * 25, quote=q_c)
+    draft = build_deterministic_draft(bundle, None, gov)
+    assert len(draft.mainlines) == 5
+    assert any(m.anchor_sym == "CRWD" for m in draft.mainlines)
+

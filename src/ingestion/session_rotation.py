@@ -11,6 +11,8 @@ from src.models.schemas import SessionPrint, SessionRotation, SessionTheme
 
 CNBC_BATCH_URL = "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
 EXTRA_SESSION_SYMBOLS = ("QQQ", "TLT", "XLP", "SOXX", "SMH", "AAPL", "LMT", "HYG", "LQD", "GLD")
+MAX_EXTENDED_ABS_CHG_PCT = 250.0
+MAX_ALIGNMENT_SPREAD = timedelta(minutes=10)
 
 
 def _parse_iso_ts(raw):
@@ -26,12 +28,41 @@ def _parse_iso_ts(raw):
     return dt if dt.tzinfo is not None else None
 
 
+def _parse_pct_change(raw):
+    if raw is None or isinstance(raw, bool):
+        return None
+    cleaned = str(raw).replace("%", "").replace(",", "").strip()
+    if not cleaned:
+        return None
+    if cleaned.upper() == "UNCH":
+        return 0.0
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _clean_pos_price(raw):
+    if raw is None or isinstance(raw, bool):
+        return None
+    cleaned = str(raw).replace("$", "").replace(",", "").strip()
+    if not cleaned:
+        return None
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return None
+    return val if (math.isfinite(val) and val > 0) else None
+
+
 def parse_cnbc_print(item, now, session):
     if not isinstance(item, dict):
         return None
     sym = str(item.get("symbol") or "").strip().upper()
     if not sym:
         return None
+    reg_px = _clean_pos_price(item.get("last"))
     if session == "PRE_MARKET":
         ext = item.get("ExtendedMktQuote")
         if not isinstance(ext, dict):
@@ -39,14 +70,16 @@ def parse_cnbc_print(item, now, session):
         ext_type = str(ext.get("type") or item.get("curmktstatus") or "").strip().upper()
         if ext_type != "PRE_MKT":
             return None
-        px_raw = str(ext.get("last") or "").replace("$", "").replace(",", "").strip()
-        chg_raw = str(ext.get("change_pct") or "").replace("%", "").replace(",", "").strip()
+        price = _clean_pos_price(ext.get("last"))
+        change = _parse_pct_change(ext.get("change_pct"))
         stamp = _parse_iso_ts(ext.get("last_time"))
+        if price is not None and reg_px is not None and (price / reg_px > 3.5 or price / reg_px < 0.15):
+            return None
     elif session == "INTRADAY":
         if str(item.get("curmktstatus") or "").strip().upper() != "REG_MKT":
             return None
-        px_raw = str(item.get("last") or "").replace("$", "").replace(",", "").strip()
-        chg_raw = str(item.get("change_pct") or "").replace("%", "").replace(",", "").strip()
+        price = reg_px
+        change = _parse_pct_change(item.get("change_pct"))
         stamp = _parse_iso_ts(item.get("last_time"))
         if stamp is None and item.get("last_time_msec"):
             try:
@@ -57,14 +90,9 @@ def parse_cnbc_print(item, now, session):
                 stamp = None
     else:
         return None
-    if not px_raw or not chg_raw or stamp is None:
+    if price is None or change is None or stamp is None:
         return None
-    try:
-        price = float(px_raw)
-        change = float(chg_raw)
-    except ValueError:
-        return None
-    if not (math.isfinite(change) and math.isfinite(price) and price > 0):
+    if abs(change) > MAX_EXTENDED_ABS_CHG_PCT:
         return None
     stamp_et = stamp.astimezone(TZ_ET)
     if (stamp_et.date() != now.astimezone(TZ_ET).date() or get_market_session(stamp) != session
@@ -83,15 +111,11 @@ def parse_print(sym, data, now, session):
     trade = data.get("primaryData") or {}
     try:
         stamp = datetime.strptime(trade["lastTradeTimestamp"], "%b %d, %Y %I:%M %p ET").replace(tzinfo=TZ_ET)
-        chg_str = str(trade["percentageChange"]).removesuffix("%").replace(",", "").strip()
-        px_str = str(trade["lastSalePrice"]).strip("$").replace(",", "").strip()
-        if not chg_str or not px_str:
-            return None
-        change = float(chg_str)
-        price = float(px_str)
+        change = _parse_pct_change(trade.get("percentageChange"))
+        price = _clean_pos_price(trade.get("lastSalePrice"))
     except (TypeError, KeyError, ValueError, AttributeError):
         return None
-    if not (math.isfinite(change) and math.isfinite(price) and price > 0):
+    if change is None or price is None or abs(change) > MAX_EXTENDED_ABS_CHG_PCT:
         return None
     if (stamp.date() != now.astimezone(TZ_ET).date() or get_market_session(stamp) != session
             or not -timedelta(seconds=30) <= now - stamp <= timedelta(minutes=20)):
@@ -100,23 +124,81 @@ def parse_print(sym, data, now, session):
     return SessionPrint(sym=sym, change=round(change, 2), trade_utc=format_utc_iso(stamp), price=round(price, px_digits))
 
 
+def select_aligned_members(base, candidates, min_required=2, max_spread=MAX_ALIGNMENT_SPREAD):
+    """Select the largest subset of theme prints within `max_spread` of `base` and each other."""
+    if base is None:
+        return []
+    t_base = datetime.fromisoformat(base.trade_utc)
+    near = []
+    for p in candidates:
+        if p is None:
+            continue
+        t = datetime.fromisoformat(p.trade_utc)
+        if abs(t - t_base) <= max_spread:
+            near.append((p, t))
+    if len(near) < min_required:
+        return []
+
+    starts = {t_base - max_spread}
+    for _, t in near:
+        starts.add(max(t_base - max_spread, min(t_base, t)))
+
+    best_subset = []
+    best_span_sec = float("inf")
+    for left in sorted(starts):
+        right = left + max_spread
+        subset = [(p, t) for p, t in near if left <= t <= right]
+        if len(subset) < min_required:
+            continue
+        all_ts = [t_base, *(t for _, t in subset)]
+        span_sec = (max(all_ts) - min(all_ts)).total_seconds()
+        if len(subset) > len(best_subset) or (len(subset) == len(best_subset) and span_sec < best_span_sec):
+            best_subset = subset
+            best_span_sec = span_sec
+
+    return [p for p, _ in best_subset]
+
+
 def compare_prints(prints, now, session):
     base = prints.get("SPY")
     rows = []
     for name, symbols in ROTATION_THEMES.items():
-        members = [prints.get(s) for s in symbols]
-        if not base or not all(members):
+        min_req = min(2, len(symbols))
+        candidates = [prints.get(s) for s in symbols]
+        members = select_aligned_members(base, candidates, min_required=min_req)
+        if len(members) < min_req:
             continue
-        times = [datetime.fromisoformat(p.trade_utc) for p in [base, *members]]
-        if max(times) - min(times) > timedelta(minutes=10):
-            continue
-        change = mean(p.change for p in members)
-        rows.append(SessionTheme(name=name, members=members, change=round(change, 2),
-                                 excess=round(change-base.change, 2),
+        change = round(mean(p.change for p in members), 2) or 0.0
+        excess = round(change - base.change, 2) or 0.0
+        rows.append(SessionTheme(name=name, members=members, change=change,
+                                 excess=excess,
                                  outperformers=sum(p.change > base.change for p in members)))
     rows.sort(key=lambda r: (-r.excess, r.name))
     return SessionRotation(session=session, sampled_utc=format_utc_iso(now),
                            benchmark=base, themes=rows, universe=len(ROTATION_THEMES))
+
+
+def select_fallback_symbols(prints, rotation):
+    """Prioritize SPY and missing symbols from themes that are 1 print short or when overall coverage is sparse."""
+    resolved_names = {t.name for t in (rotation.themes if rotation else [])}
+    urgent = []
+    secondary = []
+    if "SPY" not in prints:
+        urgent.append("SPY")
+    for name, symbols in ROTATION_THEMES.items():
+        if name in resolved_names:
+            continue
+        have = [s for s in symbols if s in prints]
+        missing = [s for s in symbols if s not in prints]
+        if len(have) >= 1:
+            urgent.extend(missing)
+        else:
+            secondary.extend(missing)
+
+    ordered = list(dict.fromkeys(urgent))
+    if not rotation or len(rotation.themes) < 6:
+        ordered = list(dict.fromkeys([*ordered, *secondary]))
+    return ordered[:18]
 
 
 def _fetch_cnbc_batch_sync(symbols, now, session):
@@ -161,11 +243,11 @@ async def fetch_session_snapshot(now, session):
 
     prints = await asyncio.to_thread(_fetch_cnbc_batch_sync, batch_symbols, now, session)
     rotation = compare_prints(prints, now + timedelta(seconds=loop.time() - start), session)
-    if len(rotation.themes) >= 2:
+    missing = select_fallback_symbols(prints, rotation)
+    if not missing:
         return rotation, prints
 
-    # Fallback to Nasdaq per-symbol endpoint for any missing rotation symbols.
-    missing = [s for s in rotation_symbols if s not in prints] or rotation_symbols
+    # Surgical Nasdaq per-symbol fallback for SPY or near-complete / sparse themes.
     sem = asyncio.Semaphore(6)
 
     async def fetch(sym):

@@ -53,16 +53,18 @@ def _compile_kw_regex(keywords: tuple[str, ...]) -> re.Pattern[str]:
 _TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("加密联动", ("比特币", "bitcoin", "btc", "以太坊", "加密", "crypto", "coinbase", "mstr")),
     ("M1 算力", (
-        "英伟达", "nvidia", "nvda", "博通", "avgo", "amd", "美光", "micron", "迈威尔", "marvell", "mrvl",
-        "arista", "anet", "芯片", "半导体", "算力", "gpu", "asic",
+        "英伟达", "nvidia", "nvda", "博通", "avgo", "amd", "美光", "micron", "西部数据", "wdc", "希捷", "stx",
+        "迈威尔", "marvell", "mrvl", "arista", "anet", "芯片", "半导体", "算力", "gpu", "asic",
+        "量子计算", "量子概念", "后量子", "pqc", "ionq", "rigetti", "rgti", "d-wave", "qbts", "qubt", "arqit", "sealsq",
+        "网络安全", "网安", "零信任", "crowdstrike", "crwd", "派拓", "palo alto", "panw", "cloudflare", "zscaler", "fortinet", "ftnt", "sentinelone",
         "ai", "openai", "anthropic", "c3.ai", "snowflake", "salesforce", "palantir", "netskope", "甲骨文", "oracle",
         "台积电", "tsm", "tsmc", "2330", "asml", "光模块", "lumentum", "coherent",
         "hbm", "dram", "nand", "存储芯片", "海力士", "sk海力士", "三星电子", "晶圆", "光刻机", "cowos",
     )),
-    ("能源大宗", ("原油", "布伦特", "wti", "opec", "eia", "炼油", "裂解价差", "霍尔木兹", "天然气", "黄金", "白银", "铜矿", "铜价", "大宗商品")),
-    ("电力基建", ("电力", "核电", "电网", "变压器", "数据中心", "vistra", "vst", "vernova", "gev", "constellation", "ceg", "iren", "nebius", "coreweave", "vertiv", "公用事业", "燃气轮机", "变电")),
+    ("能源大宗", ("原油", "布伦特", "wti", "opec", "eia", "炼油", "裂解价差", "霍尔木兹", "天然气", "黄金", "金矿", "gdx", "白银", "铜矿", "铜价", "稀土", "大宗商品")),
+    ("电力基建", ("电力", "核电", "小型模块化", "铀矿", "电网", "变压器", "数据中心", "vistra", "vst", "vernova", "gev", "constellation", "ceg", "oklo", "nuscale", "cameco", "iren", "nebius", "coreweave", "vertiv", "公用事业", "燃气轮机", "变电")),
     ("宏观利率", ("美联储", "fed", "fomc", "鲍威尔", "欧央行", "ecb", "日央行", "boj", "植田", "降息", "加息", "通胀", "cpi", "pce", "ppi", "非农", "adp", "初请失业金", "失业率", "jolts", "ism", "美债", "国债收益率", "收益率", "日元", "美元指数", "按揭利率", "房贷利率")),
-    ("并购监管", ("sec", "8-k", "425", "反垄断", "关税", "制裁", "出口管制", "出口禁令", "商务部", "参议院", "众议院", "国会", "质询", "禁令", "镓", "锗", "锑", "稀土", "301调查", "并购", "收购", "换股", "摊薄", "裁决", "听证会", "军工", "国防")),
+    ("并购监管", ("sec", "8-k", "425", "反垄断", "关税", "制裁", "出口管制", "出口禁令", "商务部", "参议院", "众议院", "国会", "质询", "禁令", "镓", "锗", "锑", "301调查", "并购", "收购", "换股", "摊薄", "裁决", "听证会", "军工", "国防", "商业航天", "rocket lab", "rklb", "asts")),
     ("全市场宏观", (
         "日经", "东证", "kospi", "韩股", "韩国股市", "韩国央行", "韩元", "台股", "台湾加权",
         "欧股", "欧洲股市", "欧元区", "德国dax", "法国cac", "英国富时", "英国央行",

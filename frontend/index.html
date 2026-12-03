@@ -705,10 +705,29 @@
       padding: 6px 10px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); font-size: 12.5px;
     }
     .session-rank-row.is-top { border-color: #C7D8D0; background: #F4F8F6; }
-    .session-rank-name { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .session-rank-name { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 3px 6px; min-width: 0; }
     .session-rank-idx { font: 700 11px var(--mono); color: var(--muted); }
     .session-rank-syms { font: 500 11px var(--mono); color: var(--muted); }
     .session-rank-vals { display: inline-flex; align-items: baseline; gap: 8px; font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+    .session-more { margin: 4px 0 4px; font-size: 12px; }
+    .session-more > summary { cursor: pointer; color: var(--muted); user-select: none; padding: 2px 0; }
+    .ml-pulse-bar {
+      display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;
+      margin: 0 0 10px; padding: 7px 10px; border-radius: 8px;
+      background: var(--sub); border: 1px solid var(--border); border-left: 3px solid var(--sage); font-size: 12px;
+    }
+    .ml-pulse-items { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: 1 1 260px; min-width: 0; }
+    .ml-pulse-kicker { font-weight: 700; color: var(--ink); white-space: nowrap; margin-right: 2px; }
+    .ml-pulse-chip {
+      display: inline-flex; align-items: baseline; gap: 5px; padding: 2px 8px;
+      border-radius: 999px; background: var(--card); border: 1px solid var(--border); font-size: 11.5px;
+    }
+    .ml-pulse-link {
+      border: 0; background: none; color: var(--sage); font: 600 11.5px var(--sans);
+      cursor: pointer; padding: 2px 4px; white-space: nowrap;
+    }
+    .ml-pulse-link:hover { text-decoration: underline; }
+    .m-session-pill { font-size: 11px; padding: 1px 7px; font-family: var(--mono); }
     .pre-tag { font-size: 10px; font-weight: 700; color: var(--ochre); background: var(--ochre-bg); padding: 1px 5px; border-radius: 4px; }
 
     @media (max-width: 880px) {
@@ -821,6 +840,7 @@
             <h2 class="sec-title">主线传导（M1–M5）</h2>
             <button type="button" class="pill tone-slate" id="clearMainlinePill" style="border:0;cursor:pointer;">全部 5 条主线</button>
           </div>
+          <div id="mainlineSessionPulse" class="ml-pulse-bar" hidden></div>
           <div class="chart-box" style="padding:10px 12px;">
             <div id="mainlineMomentum" class="mom-list"></div>
           </div>
@@ -1034,7 +1054,18 @@
         LMT: "洛克希德马丁", RTX: "雷神技术", AAPL: "苹果", MSTR: "微策略", COIN: "Coinbase", CRWV: "CoreWeave",
         IREN: "IREN", NBIS: "Nebius", LITE: "Lumentum", COHR: "相干公司",
         VST: "Vistra电力", GEV: "GE Vernova", CEG: "Constellation核电",
-        SNOW: "Snowflake", CRM: "Salesforce", PLTR: "Palantir", AI: "C3.ai", NTSK: "Netskope",
+        OKLO: "Oklo核电", SMR: "NuScale核电", CCJ: "Cameco铀业",
+        SNOW: "Snowflake", CRM: "Salesforce", PLTR: "Palantir", NOW: "ServiceNow", DDOG: "Datadog", AI: "C3.ai", NTSK: "Netskope",
+        IONQ: "IonQ量子", RGTI: "Rigetti量子", QBTS: "D-Wave量子", QUBT: "Quantum", ARQQ: "Arqit量子",
+        CRWD: "CrowdStrike", PANW: "派拓网络", NET: "Cloudflare", FTNT: "飞塔信息", ZS: "Zscaler", S: "SentinelOne",
+        WDC: "西部数据", STX: "希捷科技",
+        MSFT: "微软", AMZN: "亚马逊", GOOGL: "谷歌", META: "Meta", TSLA: "特斯拉",
+        RKLB: "Rocket Lab", ASTS: "AST太空", KTOS: "Kratos防务",
+        GDX: "金矿商ETF", NEM: "纽蒙特矿业", FCX: "自由港铜金", MP: "MP稀土",
+        LLY: "礼来制药", MRNA: "Moderna", XBI: "生科ETF", IBB: "纳指生科",
+        JPM: "摩根大通", BAC: "美国银行", MS: "摩根士丹利",
+        XOM: "埃克森美孚", CVX: "雪佛龙", OXY: "西方石油",
+        XHB: "住宅建筑", LEN: "莱纳建筑", KBE: "银行ETF", XOP: "油气ETF",
         HYG: "高收益债", LQD: "投资级债",
       };
       const RAW_CODE_REPL = [
@@ -1780,8 +1811,14 @@
             : "时间待确认";
           timeEl.textContent += ` · SPY 成交 ${asOf}`;
         }
+        const rotAct = getActiveSessionRotation();
+        const breakoutSyms = (rotAct.sig?.themes || [])
+          .filter(t => t.members?.length >= 2 && t.excess >= 2.0 && t.change >= 1.5 && t.outperformers * 3 >= t.members.length * 2)
+          .slice(0, 2)
+          .map(t => t.members[0]?.sym)
+          .filter(Boolean);
         const syms = [...new Set([
-          "NQ=F", "ES=F", "TSM", "MU", "AVGO", "NVDA", "VST", "GEV", "ASML", "NBIS", "LITE", "BTC-USD", "CL=F",
+          "NQ=F", "ES=F", ...breakoutSyms, "TSM", "MU", "AVGO", "NVDA", "VST", "GEV", "ASML", "NBIS", "LITE", "BTC-USD", "CL=F",
           ...(STORE.state?.mainlines || []).map(m => m.anchor_sym), "TLT", "XLE", "ITB", "LMT",
         ])].filter(s => qm[s] && numOrNull(qm[s].price) !== null).slice(0, 15);
         if (!syms.length) {
@@ -1801,6 +1838,87 @@
           const detail = q.tsUtc ? `报价时间 ${q.tsUtc}` : "";
           return `<div class="ticker-item" title="${esc(detail)}"><strong>${esc(lbl)}</strong>${sub}${preBadge}${tradeLabel}<span class="px">${esc(fmtPrice(sym, eff.price))}</span><span class="pct ${chgCls(eff.chg)}">${esc(fmtChg(eff.chg))}</span></div>`;
         }).join("");
+      }
+
+      function matchMainlineSessionTheme(m, sig) {
+        if (!m || !sig || !Array.isArray(sig.themes) || !sig.themes.length) return null;
+        const anchorU = String(m.anchor_sym || "").trim().toUpperCase();
+        const mSyms = new Set(parseStocks(m.stocks).map(p => p.sym.toUpperCase()));
+        if (anchorU) mSyms.add(anchorU);
+        let best = null;
+        let bestScore = -1;
+        for (const t of sig.themes) {
+          if (!Array.isArray(t.members) || t.members.length < 2 || Math.abs(t.excess) < 1.2) continue;
+          const tSyms = t.members.map(p => String(p.sym || "").toUpperCase());
+          const overlap = tSyms.filter(s => mSyms.has(s)).length;
+          if (!overlap) continue;
+          const hasAnchor = anchorU && tSyms.includes(anchorU) ? 10 : 0;
+          const sc = hasAnchor + overlap * 3 + Math.min(5, Math.abs(t.excess));
+          if (sc > bestScore) { bestScore = sc; best = t; }
+        }
+        return best;
+      }
+
+      function formatMainlineSessionPill(t, session) {
+        if (!t) return { text: "", cls: "pill m-session-pill", hidden: true };
+        const stage = session === "PRE_MARKET" ? "盘前" : "盘中";
+        const dir = t.excess >= 1.2 ? "共振" : "逆风";
+        const tone = t.change > 0 && t.excess >= 1.2 ? "tone-sage" : (t.change < 0 && t.excess <= -1.2 ? "tone-terra" : "tone-ochre");
+        return {
+          hidden: false,
+          cls: `pill m-session-pill ${tone}`,
+          text: `${stage}${dir} · ${t.name} ${fmtChg(t.change)}`,
+        };
+      }
+
+      function renderMainlineSessionPulse() {
+        const pulseEl = document.getElementById("mainlineSessionPulse");
+        if (!pulseEl) return;
+        const { active, session, sig } = getActiveSessionRotation();
+        if (!active || !sig || !Array.isArray(sig.themes) || sig.themes.length < 2) {
+          pulseEl.hidden = true;
+          pulseEl.innerHTML = "";
+          return;
+        }
+        const mls = STORE.state?.mainlines || [];
+        const findLinkedMl = t => {
+          const tSet = new Set((t.members || []).map(p => String(p.sym || "").toUpperCase()));
+          for (const m of mls) {
+            const roster = [m.anchor_sym, ...parseStocks(m.stocks).map(p => p.sym)].filter(Boolean).map(s => s.toUpperCase());
+            if (roster.some(s => tSet.has(s))) return m.id;
+          }
+          return "";
+        };
+        const leaders = sig.themes.filter(
+          t => t.members?.length >= 2 && t.excess >= 2.0 && t.change >= 1.5 && t.outperformers * 3 >= t.members.length * 2
+        ).slice(0, 3);
+        const laggards = sig.themes.filter(
+          t => t.members?.length >= 2 && t.excess <= -2.5 && t.change <= -2.0 && t.outperformers === 0
+        ).slice(-1);
+        if (!leaders.length && !laggards.length) {
+          pulseEl.hidden = true;
+          pulseEl.innerHTML = "";
+          return;
+        }
+        const stage = session === "PRE_MARKET" ? "盘前" : "盘中";
+        const chipHtml = (t, isLag) => {
+          const mlId = findLinkedMl(t);
+          const relTxt = mlId ? `联动${mlId}` : `${stage}新异动`;
+          return `<span class="ml-pulse-chip" title="${esc(t.members.map(p => `${p.sym} ${fmtChg(p.change)}`).join(" · "))}">
+            <strong>${esc(t.name)}</strong>
+            <span class="mono ${chgCls(t.change)}">${esc(fmtChg(t.change))}</span>
+            <span class="muted" style="font-size:10.5px;">${esc(relTxt)}</span>
+          </span>`;
+        };
+        pulseEl.hidden = false;
+        pulseEl.innerHTML = `
+          <div class="ml-pulse-items">
+            <span class="ml-pulse-kicker">${esc(stage)}强弱风向（已滤噪）</span>
+            ${leaders.map(t => chipHtml(t, false)).join("")}
+            ${laggards.map(t => chipHtml(t, true)).join("")}
+          </div>
+          <button type="button" class="ml-pulse-link" data-jump-candidates>全部轮动 →</button>
+        `;
       }
 
       /* Mainlines Momentum & Strict 3-Layer Cards */
@@ -1986,6 +2104,9 @@
           }
           const fullChips = renderQuantChips(m.technicals, 99, m.technicals?.ice_veto ? "ice_veto" : "");
           if (fullChips) l3Blocks.push(`<div><strong>锚点技术诊断：</strong>${fullChips}</div>`);
+          const rotAct = getActiveSessionRotation();
+          const matchedTheme = matchMainlineSessionTheme(m, rotAct.sig);
+          const sessPill = formatMainlineSessionPill(matchedTheme, rotAct.session);
 
           return `
             <article class="m-card${STORE.mainlineFilter === m.id ? " selected" : ""}" data-mainline-id="${esc(m.id)}">
@@ -1995,6 +2116,7 @@
                     <button type="button" class="m-title" data-mainline-filter="${esc(m.id)}">${esc(m.id)} · ${fmtHtml(m.title)}</button>
                     <span class="mono muted" style="font-size:11.5px;">${esc(m.score)}分</span>
                     ${vetoBadge}
+                    <span class="${esc(sessPill.cls)}" data-ml-session="${esc(m.id)}"${sessPill.hidden ? " hidden" : ""}>${esc(sessPill.text)}</span>
                   </div>
                   ${statusSub ? `<div class="m-meta">${esc(statusSub)}</div>` : ""}
                 </div>
@@ -2019,6 +2141,7 @@
             </article>
           `;
         }).join("");
+        renderMainlineSessionPulse();
         requestAnimationFrame(() => refreshClamps(el));
       }
 
@@ -2035,6 +2158,17 @@
             pct.className = "pct " + chgCls(eff.chg);
           }
         });
+        const rotAct = getActiveSessionRotation();
+        for (const m of (STORE.state?.mainlines || [])) {
+          const pillEl = document.querySelector(`[data-ml-session="${CSS.escape(m.id)}"]`);
+          if (!pillEl) continue;
+          const matched = matchMainlineSessionTheme(m, rotAct.sig);
+          const sp = formatMainlineSessionPill(matched, rotAct.session);
+          pillEl.hidden = sp.hidden;
+          pillEl.className = sp.cls;
+          pillEl.textContent = sp.text;
+        }
+        renderMainlineSessionPulse();
       }
 
       /* SVG Line Chart Helper */
@@ -2635,20 +2769,32 @@
         if (noteEl && historic?.name && historic.as_of && top.name !== historic.name) {
           noteEl.textContent = `今日${stage}实时领涨为「${top.name}」（${fmtChg(top.change)}）；多日收盘动量榜首为「${historic.name}」（5日 ${fmtChg(historic.r5)}）。`;
         }
-        const board = sig.themes.slice(0, 5).map((t, idx) => `
-          <div class="session-rank-row${idx === 0 ? " is-top" : ""}">
+        const renderThemeRow = (t, idx) => {
+          const syms = t.members.map(p => p.sym);
+          const symLabel = syms.length > 4 ? `${syms.slice(0, 4).join("/")}+${syms.length - 4}` : syms.join("/");
+          const detailTip = t.members.map(p => `${p.sym} ${fmtChg(p.change)}`).join(" · ");
+          return `
+          <div class="session-rank-row${idx === 0 ? " is-top" : ""}" title="${esc(detailTip)}">
             <span class="session-rank-name">
               <span class="session-rank-idx">#${idx + 1}</span>
               <strong>${esc(t.name)}</strong>
-              <span class="session-rank-syms">${esc(t.members.map(p => p.sym).join("/"))}</span>
+              <span class="session-rank-syms">${esc(symLabel)}</span>
             </span>
             <span class="session-rank-vals">
               <span class="${chgCls(t.change)}">${esc(fmtChg(t.change))}</span>
               <span class="muted">超SPY ${t.excess > 0 ? "+" : ""}${esc(Number(t.excess).toFixed(2))}pp</span>
             </span>
-          </div>`).join("");
+          </div>`;
+        };
+        const board = sig.themes.slice(0, 5).map((t, idx) => renderThemeRow(t, idx)).join("");
+        const rest = sig.themes.slice(5);
+        const tail = rest.length ? rest[rest.length - 1] : null;
+        const moreHtml = rest.length
+          ? `<details class="quiet session-more"><summary>展开其余 ${rest.length} 个主题（末位：${esc(tail.name)} ${esc(fmtChg(tail.change))}）</summary><div class="session-rank-list" style="margin-top:6px;">${rest.map((t, i) => renderThemeRow(t, i + 5)).join("")}</div></details>`
+          : "";
         box.innerHTML = `<div class="session-card"><h3>${esc(label)} · ${esc(top.name)}</h3>
           <div class="session-rank-list">${board}</div>
+          ${moreHtml}
           <small>${esc(coverage)}</small></div>`;
       }
 
@@ -3258,6 +3404,10 @@
           return;
         }
 
+        if (ev.target.closest("[data-jump-candidates]")) {
+          switchTab("candidates");
+          return;
+        }
         if (ev.target.closest("[data-jump-evo]")) {
           switchTab("candidates");
           const evoDet = document.getElementById("evolutionSection");

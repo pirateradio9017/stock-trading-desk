@@ -47,25 +47,28 @@ def ranked_baskets(market):
     rrg_map = compute_theme_rrg_map(market)
     rows = []
     for name, members in THEMES.items():
-        observations = [returns(sym) for sym in members]
-        if any(row is None for row in observations):
+        min_req = min(2, len(members))
+        valid_pairs = [(sym, obs) for sym in members if (obs := returns(sym)) is not None]
+        if len(valid_pairs) < min_req:
             continue
+        active_members = tuple(sym for sym, _ in valid_pairs)
+        observations = [obs for _, obs in valid_pairs]
         r1, r5, r20 = map(mean, zip(*observations))
         rs1, rs5, rs20 = r1-base[0], r5-base[1], r20-base[2]
         breadth = sum(row[1] > base[1] for row in observations)
         tier = "watch"
-        if min(rs1, rs5, r5) > 0 and breadth * 2 > len(members):
+        if min(rs1, rs5, r5) > 0 and breadth * 2 > len(active_members):
             tier = "upgrade"
         elif max(rs1, rs5, r5) < 0:
             tier = "demote"
         score = .4 * rs1 + .45 * rs5 + .15 * rs20
         rrg = rrg_map.get(name) or {}
-        rows.append(dict(name=name, members=members, r5=round(r5, 2), r20=round(r20, 2),
+        rows.append(dict(name=name, members=active_members, r5=round(r5, 2), r20=round(r20, 2),
                          tier=tier, score=score, as_of=dates[0], rs5=round(rs5, 2),
                          rrg_quadrant=rrg.get("quadrant"),
                          rrg_rs_ratio=rrg.get("rs_ratio"),
                          rrg_rs_momentum=rrg.get("rs_momentum"),
-                         plain=f"1日相对标普 {rs1:+.2f} 个百分点，5日 {rs5:+.2f} 个百分点。{len(members)} 个成员中有 {breadth} 个近5日跑赢。"))
+                         plain=f"1日相对标普 {rs1:+.2f} 个百分点，5日 {rs5:+.2f} 个百分点。{len(active_members)} 个成员中有 {breadth} 个近5日跑赢。"))
     return sorted(rows, key=lambda row: (-row["score"], row["name"]))
 
 

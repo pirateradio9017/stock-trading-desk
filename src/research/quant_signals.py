@@ -526,13 +526,14 @@ def compute_rrg_quadrant(sector_close: pd.Series, bench_close: pd.Series) -> dic
 
 
 def compute_theme_rrg_map(market: MarketSnapshot) -> dict[str, dict[str, Any]]:
-    """Compute JdK RRG quadrants for all 9 US rotation themes against SPY."""
+    """Compute JdK RRG quadrants for all US rotation themes against SPY."""
     bench = market.series_map.get("SPY") or market.series_map.get("^GSPC")
     if bench is None or len(bench.dates) < 70:
         return {}
     bench_s = pd.Series(bench.closes, index=pd.to_datetime(bench.dates), dtype="float64").sort_index()
     out: dict[str, dict[str, Any]] = {}
     for theme_name, members in ROTATION_THEMES.items():
+        min_req = min(2, len(members))
         member_series: list[pd.Series] = []
         for sym in members:
             s = market.series_map.get(sym)
@@ -540,7 +541,7 @@ def compute_theme_rrg_map(market: MarketSnapshot) -> dict[str, dict[str, Any]]:
                 ser = pd.Series(s.closes, index=pd.to_datetime(s.dates), dtype="float64").sort_index()
                 if ser.iloc[0] > 0:
                     member_series.append(ser)
-        if not member_series:
+        if len(member_series) < min_req:
             continue
         frame = pd.concat(member_series, axis=1).dropna()
         if len(frame) < 70:

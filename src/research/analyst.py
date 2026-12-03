@@ -12,7 +12,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from statistics import median
+from statistics import mean, median
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -273,10 +273,15 @@ def _collect_context_urls(bundle: IngestionBundle) -> list[tuple[str, str]]:
             items.append((label, u))
 
     signal = bundle.market.live.session_rotation
-    if signal:
-        for theme in signal.themes[:3]:
+    if signal and signal.themes:
+        picked_themes = list(signal.themes[:6])
+        for tail_t in signal.themes[-2:]:
+            if tail_t not in picked_themes:
+                picked_themes.append(tail_t)
+        for theme in picked_themes:
             for trade in theme.members:
-                kind = "etf" if "etf" in SYMBOL_SPEC_MAP[trade.sym].category else "stocks"
+                spec_obj = SYMBOL_SPEC_MAP.get(trade.sym)
+                kind = "etf" if (spec_obj and "etf" in spec_obj.category) else "stocks"
                 _add(f"Nasdaq {trade.sym} 当场报价", f"https://www.nasdaq.com/market-activity/{kind}/{trade.sym.lower()}")
     for f in bundle.primary.sec_filings[:8]:
         _add(f"SEC {f.sym} {f.form} ({f.filing_date})", f.url)
@@ -337,18 +342,34 @@ def build_research_context(
     ]
 
     signal = market.live.session_rotation
+    material_session_syms: list[str] = []
     if signal:
-        lines.append(f"纳斯达克当场成交：{signal.session}，相对上个美股收盘；有效篮子 {len(signal.themes)}/{signal.universe}。")
-        for theme in signal.themes:
-            trades = "、".join(
-                f"{p.sym} " + (f"${p.price:.2f} " if p.price is not None else "") + f"{p.change:+.2f}% @ {p.trade_utc}"
-                for p in theme.members
+        lines.append(f"纳斯达克/CNBC当场成交：{signal.session}，相对上个美股收盘；有效篮子 {len(signal.themes)}/{signal.universe}。")
+        strong_themes = [
+            t for t in signal.themes
+            if len(t.members) >= 2
+            and (
+                (t.excess >= 1.5 and t.outperformers * 3 >= len(t.members) * 2)
+                or (t.excess <= -1.8 and t.outperformers == 0)
             )
-            lines.append(f"{theme.name} 等权 {theme.change:+.2f}%，相对 SPY {theme.excess:+.2f} 个百分点；{trades}")
+        ]
+        quiet_themes = [t for t in signal.themes if t not in strong_themes]
+        if strong_themes:
+            lines.append("【高信噪比当场异动主题（已通过 ≥2只成分同步 + 超额≥1.5pp 控噪门禁，可关联 M1-M5 或 C1-C6）】：")
+            for theme in strong_themes:
+                material_session_syms.extend(p.sym for p in theme.members)
+                trades = "、".join(
+                    f"{p.sym} " + (f"${p.price:.2f} " if p.price is not None else "") + f"{p.change:+.2f}% @ {p.trade_utc}"
+                    for p in theme.members
+                )
+                lines.append(f"  ★ {theme.name} 等权 {theme.change:+.2f}%，相对 SPY {theme.excess:+.2f} 个百分点（{theme.outperformers}/{len(theme.members)} 跑赢）；{trades}")
+        if quiet_themes:
+            compact_quiet = "；".join(f"{t.name} {t.change:+.2f}%(超额{t.excess:+.2f}pp)" for t in quiet_themes[:8])
+            lines.append(f"【其余窄幅波动主题（未超控噪阈值，切勿过度解读为新主线）】：{compact_quiet}")
         if signal.benchmark:
             bp = f"${signal.benchmark.price:.2f} " if signal.benchmark.price is not None else ""
             lines.append(f"基准 SPY {bp}{signal.benchmark.change:+.2f}% @ {signal.benchmark.trade_utc}")
-        lines.append("这些逐笔来源的最新成交优先于日线栏中的昨收。把当场领先主题和上一交易日动量榜首交叉核对，区分短线修复与持续轮动；盘前成交不能写成正式开盘确认。无覆盖的主题不得推断涨跌。")
+        lines.append("这些逐笔来源的最新成交优先于日线栏中的昨收。把高信噪比当场领先主题和上一交易日动量榜首交叉核对，区分短线事件脉冲与持续轮动；盘前成交不能写成正式开盘确认，窄幅噪音主题严禁强行拔高为主线。无覆盖的主题不得推断涨跌。")
     ranks = ranked_baskets(market)
     if ranks:
         if signal and signal.themes and signal.themes[0].name != ranks[0]["name"]:
@@ -428,15 +449,27 @@ def build_research_context(
         for _, line_txt in ah_movers[:16]:
             lines.append(line_txt)
 
-    lines.append("\n=== 4. 全生态行业板块与核心个股实测池（含上下游对手方与动态催化股；所有 SYM 均可直接引用） ===")
+    lines.append("\n=== 4. 全生态行业板块与核心个股实测池（含高信噪比轮动主题成分与动态催化股；所有 SYM 均可直接引用） ===")
     base_sector_syms = [
-        "TSM", "AVGO", "MU", "NVDA", "AMD", "MRVL", "ANET", "ASML", "LITE", "COHR", "SOXX", "SMH",
-        "VST", "GEV", "CEG", "XLU", "NBIS", "CRWV", "IREN",
-        "SNOW", "CRM", "PLTR", "AAPL", "QQQ", "SPY",
-        "ITB", "XHB", "DHI", "TLT", "XLP", "XLF", "KBE", "XLE", "XOP", "LMT", "RTX", "COIN", "MSTR",
+        "TSM", "AVGO", "MU", "WDC", "NVDA", "AMD", "MRVL", "ANET", "ASML", "LITE", "COHR", "SOXX", "SMH",
+        "CRWD", "PANW", "NET", "FTNT", "VST", "GEV", "CEG", "XLU", "NBIS", "CRWV", "IREN",
+        "SNOW", "CRM", "PLTR", "NOW", "AAPL", "MSFT", "QQQ", "SPY",
+        "ITB", "XHB", "DHI", "TLT", "XLP", "XLF", "JPM", "XLE", "XOM", "GLD", "GDX", "LMT", "RTX", "COIN", "MSTR",
     ]
-    extra_dyn_syms = [cq.sym for cq in cat_quotes if cq.sym not in base_sector_syms]
-    all_eq_syms = list(dict.fromkeys((*base_sector_syms, *extra_dyn_syms)))
+    prev_ml_syms = [
+        sym
+        for m in (prev_state.mainlines if prev_state else [])
+        for sym in [m.anchor_sym, *_extract_syms(m.stocks)]
+    ]
+    top_rank_syms = [
+        sym
+        for row in (ranks[:6] if ranks else [])
+        for sym in row["members"]
+    ]
+    extra_dyn_syms = [cq.sym for cq in cat_quotes]
+    all_eq_syms = list(
+        dict.fromkeys((*base_sector_syms, *prev_ml_syms, *material_session_syms, *top_rank_syms, *extra_dyn_syms))
+    )
     sector_quotes = [market.get_quote(s) for s in all_eq_syms]
     sector_quotes_valid = [q for q in sector_quotes if q is not None and q.price is not None]
     sector_quotes_valid.sort(key=lambda q: q.r20 if q.r20 is not None else -999.0, reverse=True)
@@ -574,8 +607,10 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
      * 第 2 步（跨市场/同业二阶印证）：用上下游同业财报、韩台欧现货映射或期指 15m 反转幅度交叉印证该趋势；
      * 第 3 步（微观资金与对手盘机制）：拆解机构资金/企业预算从哪里撤出、流向哪里，点透监管豁免、换股摊薄或利率传导的物理机制；
      * 第 4 步（组合落点与赔率防线）：落脚到本主线核心标的（`anchor_sym` 及核心搭档）的估值/订单安全垫与关键防守/突破结构位。
-   - **法则三：赋予每个标的与 C1–C6 替补席鲜活的实战角色（拒绝死板统计表）**
-     * `mainlines`（严格 5 条 `M1..M5`）：若处于防抖锁定期且上期已有骨架，尽量保持 `anchor_sym` 连续，但必须用本轮最新盘面彻底刷新 `action`、`status`、`plain`、`chain`、`stocks` 括号注记与 `watch_points`；若处于调仓窗口（或冷启动/强制重排），围绕当前市场最核心的 5 条宏观与产业博弈链（如：① AI 算力与存储代工链、② 北美核电电网与算力云、③ 宏观利率与住宅地产规避链、④ 能源大宗抗通胀对冲链、⑤ 防务订单或独立事件链）排布，避免多条主线毫无意义地重复堆砌杂乱品种。
+   - **法则三：赋予每个标的与 C1–C6 替补席鲜活的实战角色，执行 M1–M5 全站打通与三级控噪纪律**
+     * `mainlines`（严格 5 条 `M1..M5`）：选拔视野打通全部 19 大行业主题（含半导体代工/ASIC、HBM与存储硬件、网络安全与零信任 `CRWD`/`PANW`/`NET`、量子与后量子安全 `IONQ`/`RGTI`/`QBTS`、电力核电与新云、数据云软件、能源金矿大宗、防务航天、利率地产等），但**严控噪音**：
+       - **防抖锁定期（`allow_structural_rebalance=False`）**：保持上期 `M1–M5` 的 `anchor_sym` 稳定不随盘前薄量脉冲频繁跳变；但对 Briefing 第 1 节标注 `★` 的**高信噪比当场异动主题**（`≥2`只成分同步且超额 `≥1.5pp`，如后量子密码联合声明引爆量子与网安、反向抽血加密链），必须将其串联进关联主线（如数据云/网安主线、加密流动性反证主线）的最新传导链与盯盘节点，并在 `C1–C6` 替补席给出常规盘开盘承接确认条件；对超额 `<1.5pp` 的窄幅波动一律忽略，杜绝噪音。
+       - **调仓窗口 / 冷启动 / 强制重排（`allow_structural_rebalance=True`）**：允许全市场强势新主题正式晋升 `M1–M5`，但须满足三重控噪门槛：① 同主题至少 `≥2` 只高流动性标的同向共振（严禁单股异动当主线）；② 锚点股价 `≥$5` 且未触发量价否决门；③ **严格区分「机构现金流主线」与「高波事件题材」**：商业模式成熟、机构容量大的板块（如网安 `CRWD`/`PANW`/`NET`、存储 `MU`/`WDC`、核电电网 `VST`/`CEG`/`GEV`）可担纲核心进攻主线；而高波动纯题材（如纯量子计算 `IONQ`/`RGTI`/`QBTS`，ATR 极高、缺乏稳健正自由现金流）即便阶段领涨，也必须在 `action` 与 `watch_points` 中明确标注「高波事件博弈 · 防开盘冲高回落」，未经常规盘放量收盘站稳 `BBI` 前严禁给重仓追高定调！避免多条主线重复堆砌同质品种。
      * `stocks` 格式：3–4 组 `SYM:生态位与最新盘面注记`，英文逗号分隔（**注意：括号内部严禁使用英文逗号 `,`，可用中文顿号或空格**），首位必须为 `anchor_sym`，所有 `SYM` 必须在 Briefing 实测列表中。例如：`TSM:CoWoS与2nm代工总锚(盘后回升$369.70叠加台股涨1.81%), AVGO:定制ASIC核心(免受通用GPU听证冲击), MU:HBM高弹性龙头(盘后$716.50受益韩股存储大涨)`。
      * `candidates`（严格 6 条 `C1..C6`，覆盖 `upgrade` / `watch` / `demote` 三档）：**绝不允许写成死板的板块ETF涨跌统计**！必须打造成 6 个具象的**买方战术观察与淘汰席位**：
        - `upgrade`（如 `tier_label="已晋升主攻"` 或 `"已晋升卫星仓"` 或 `"高赔率备选"`，`tone="sage"`）：点明获盘后财报或亚盘共振验证、赔率优异的核心弹性标的（如 HBM 存储 `MU`、纯血算力云 `NBIS` 等）；
@@ -796,20 +831,90 @@ def build_deterministic_draft(
             "chain_dn": "强势美元叠加需求放缓预期 | 贵金属与原油同步震荡去泡沫 | 能源股回吐前期通胀交易溢价",
             "plain_tpl": "黄金与原油直接定价通胀黏性与地缘风险，是判断美联储政策空间和防御对冲有效性的关键锚点。",
         },
+        {
+            "key": "cyber_security",
+            "title": "网络安全、零信任与后量子防护链",
+            "anchor": "CRWD",
+            "syms": ["CRWD", "PANW", "NET", "FTNT"],
+            "kws": ("网络安全", "网安", "零信任", "后量子", "pqc", "crowdstrike", "crwd", "panw", "cloudflare"),
+            "fallback_url": "https://www.sec.gov/edgar/searchedgar/companysearch",
+            "chain_up": "AI 攻防升级与后量子安全合规刚需释放 | 平台化网安龙头获企业安全预算倾斜 | CRWD/PANW/NET 同向共振走强",
+            "chain_dn": "企业 IT 预算审慎拉长签单周期 | 高估值安全软件随美债利率承压消化 | 等待ARR与净留存率再确认",
+            "plain_tpl": "网络安全是软件板块中刚需最强、现金流质量最高的细分主线，重点跟踪平台化龙头共振持续性。",
+            "challenger": True,
+            "high_vol_theme": False,
+        },
+        {
+            "key": "memory_storage",
+            "title": "HBM 存储与数据中心大容量硬件链",
+            "anchor": "MU",
+            "syms": ["MU", "WDC", "STX", "TSM"],
+            "kws": ("hbm", "dram", "nand", "存储芯片", "美光", "mu", "西部数据", "wdc", "海力士"),
+            "fallback_url": "https://www.sec.gov/edgar/searchedgar/companysearch",
+            "chain_up": "AI 训练与推理推升 HBM 及企业级存储涨价周期 | 亚太韩台存储龙头与美股 MU/WDC 跨市场共振 | 盈利弹性持续兑现",
+            "chain_dn": "存储现货涨价斜率放缓引发周期见顶担忧 | 获利盘兑现压制高弹性硬件估值 | 观察合约价与库存指引",
+            "plain_tpl": "存储周期兼具涨价弹性与亚盘韩股领先映射，是 AI 硬件链中赔率与景气度最直观的风向标。",
+            "challenger": True,
+            "high_vol_theme": False,
+        },
+        {
+            "key": "quantum_security",
+            "title": "量子计算与加密安全事件博弈链",
+            "anchor": "IONQ",
+            "syms": ["IONQ", "RGTI", "QBTS", "QUBT"],
+            "kws": ("量子计算", "后量子", "pqc", "ionq", "rgti", "qbts", "d-wave"),
+            "fallback_url": "https://www.sec.gov/edgar/searchedgar/companysearch",
+            "chain_up": "后量子密码迁移政策或技术里程碑催化 | 多只量子计算标的放量共振突围 | 高波动题材资金短线集中博弈",
+            "chain_dn": "高估值题材缺乏稳健自由现金流支撑 | 事件热度退潮或美债上行引发剧烈回吐 | 严防开盘冲高回落",
+            "plain_tpl": "量子计算属典型高波动事件驱动题材，仅在板块多股放量共振且站稳常规盘趋势线时轻仓跟踪，严禁盲目追高。",
+            "challenger": True,
+            "high_vol_theme": True,
+        },
     ]
+
+    session_sig = market.live.session_rotation
+    session_excess_by_sym: dict[str, float] = {}
+    if session_sig and session_sig.themes:
+        for st in session_sig.themes:
+            if len(st.members) >= 2 and st.outperformers * 3 >= len(st.members) * 2:
+                for m_print in st.members:
+                    session_excess_by_sym[m_print.sym] = st.excess
 
     scored_themes: list[tuple[int, dict[str, Any], float, float, float]] = []
     for spec in themes_spec:
+        available_cnt = sum(
+            1 for s in spec["syms"]
+            if (q_chk := market.get_quote(s)) is not None and q_chk.price is not None
+        )
+        if spec.get("challenger") and available_cnt < 3:
+            continue
         chg, r5, r20 = _basket_stats(market, spec["syms"])
-        # Prioritize actionable strength (strong upside leaders OR dominant macro risk drivers)
-        momentum_score = 55 + r5 * 1.8 + r20 * 0.7
+        sess_vals = [session_excess_by_sym[s] for s in spec["syms"] if s in session_excess_by_sym]
+        sess_excess = mean(sess_vals) if len(sess_vals) >= 2 else 0.0
+        # Strict anti-noise gate for challenger themes before entering M1-M5
+        if spec.get("challenger"):
+            if spec.get("high_vol_theme"):
+                # High-vol frontier themes require BOTH multi-day trend AND strong session breadth
+                if not ((r5 >= 4.0 and r20 >= 5.0) or (r5 >= 1.5 and sess_excess >= 4.0)):
+                    continue
+                sess_boost = min(6.0, max(0.0, sess_excess * 0.45))
+            else:
+                if not ((r5 >= 2.0 and r20 >= 2.0) or (r5 >= 0.0 and sess_excess >= 2.5)):
+                    continue
+                sess_boost = min(8.0, max(0.0, sess_excess * 0.8))
+        else:
+            sess_boost = min(5.0, max(-4.0, sess_excess * 0.5)) if abs(sess_excess) >= 1.8 else 0.0
+
+        momentum_score = 55 + r5 * 1.8 + r20 * 0.7 + sess_boost
         if spec["key"] == "ai_compute":
-            # AI compute always carries high structural market weight
             momentum_score = max(momentum_score, 62 + r5 * 0.8)
+        if spec.get("high_vol_theme"):
+            momentum_score = min(momentum_score, 84.0)  # Cap pure-speculative score below core cash-flow leaders
         score = int(max(28, min(95, round(momentum_score))))
         scored_themes.append((score, spec, chg, r5, r20))
 
     scored_themes.sort(key=lambda x: x[0], reverse=True)
+    scored_themes = scored_themes[:5]
 
     mainlines: list[_DraftMainline] = []
     for idx, (score, spec, chg, r5, r20) in enumerate(scored_themes, start=1):
@@ -1250,19 +1355,30 @@ def _mainline_evidence(anchor: str, url: str, bundle: IngestionBundle, stocks: s
     sig = bundle.market.live.session_rotation
     if sig and sig.themes:
         stage = "盘前" if sig.session == "PRE_MARKET" else "盘中"
-        for theme in sig.themes:
-            hit = next((m for m in theme.members if m.sym.upper() == anchor.upper()), None)
-            if hit is not None:
-                px_txt = f" ${hit.price:.2f}" if hit.price is not None else ""
-                kind = "etf" if "etf" in SYMBOL_SPEC_MAP[hit.sym].category else "stocks"
-                evidence.append(ResearchEvidence(
-                    kind="market",
-                    text=f"{hit.sym} 今日{stage}{px_txt}（{hit.change:+.2f}%），所属「{theme.name}」等权 {theme.change:+.2f}%（相对 SPY {theme.excess:+.2f}pp）。",
-                    source="Nasdaq",
-                    as_of=hit.trade_utc,
-                    source_url=f"https://www.nasdaq.com/market-activity/{kind}/{hit.sym.lower()}",
-                ))
+        roster_upper = [anchor.upper(), *(s.upper() for s in _extract_syms(stocks) if s.upper() != anchor.upper())]
+        matched_pair = None
+        for target_sym in roster_upper:
+            for theme in sig.themes:
+                if target_sym != anchor.upper() and abs(theme.excess) < 1.2:
+                    continue
+                hit = next((m for m in theme.members if m.sym.upper() == target_sym), None)
+                if hit is not None:
+                    matched_pair = (theme, hit)
+                    break
+            if matched_pair is not None:
                 break
+        if matched_pair is not None:
+            theme, hit = matched_pair
+            px_txt = f" ${hit.price:.2f}" if hit.price is not None else ""
+            spec_obj = SYMBOL_SPEC_MAP.get(hit.sym)
+            kind = "etf" if (spec_obj and "etf" in spec_obj.category) else "stocks"
+            evidence.append(ResearchEvidence(
+                kind="market",
+                text=f"{hit.sym} 今日{stage}{px_txt}（{hit.change:+.2f}%），所属「{theme.name}」等权 {theme.change:+.2f}%（相对 SPY {theme.excess:+.2f}pp）。",
+                source="Nasdaq",
+                as_of=hit.trade_utc,
+                source_url=f"https://www.nasdaq.com/market-activity/{kind}/{hit.sym.lower()}",
+            ))
     if anchor.upper() in {"NVDA", "TSM", "ASML", "AVGO", "SMH", "SOXX"}:
         for overseas_sym, label in (("2330.TW", "台积电台股"), ("000660.KS", "SK海力士"), ("ASML.AS", "阿斯麦欧股")):
             oq = bundle.market.get_quote(overseas_sym)

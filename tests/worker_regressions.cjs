@@ -917,6 +917,40 @@ process.on('beforeExit', () => {
     ctx.Date = RealDate;
   }
 
+  // 15. Cyber & Quantum premarket leadership, sliding-window alignment, UNCH=0, and stub-tick filter
+  {
+    const tNow = new Date('2026-12-03T10:22:45Z');
+    const mk = (sym, chg, ts) => ctx.parseCnbcPrint({
+      symbol: sym,
+      last: '100.00',
+      curmktstatus: 'PRE_MKT',
+      ExtendedMktQuote: { type: 'PRE_MKT', last: String((100 * (1 + chg / 100)).toFixed(2)), change_pct: chg === 0 ? 'UNCH' : `${chg}%`, last_time: ts },
+    }, tNow, 'PRE_MARKET');
+    const pMap = new Map([
+      ['SPY', mk('SPY', -0.56, '2026-12-03T05:22:40.000-0500')],
+      ['IONQ', mk('IONQ', 9.62, '2026-12-03T05:22:42.000-0500')],
+      ['RGTI', mk('RGTI', 10.42, '2026-12-03T05:22:42.000-0500')],
+      ['QBTS', mk('QBTS', 8.96, '2026-12-03T05:22:34.000-0500')],
+      ['CRWD', mk('CRWD', 6.59, '2026-12-03T05:21:57.000-0500')],
+      ['PANW', mk('PANW', 7.91, '2026-12-03T05:22:31.000-0500')],
+      ['NET', mk('NET', 9.58, '2026-12-03T05:22:12.000-0500')],
+      ['FTNT', mk('FTNT', 0, '2026-12-03T05:21:48.000-0500')], // UNCH -> 0%
+      ['ZS', mk('ZS', 7.33, '2026-12-03T05:09:17.000-0500')],   // >10m behind SPY -> trimmed cleanly
+    ]);
+    const rot = ctx.compareEdgeSessionPrints(pMap, tNow, 'PRE_MARKET');
+    assert.equal(rot.themes[0].name, '量子计算与加密安全');
+    assert.equal(rot.themes[1].name, '网络安全与零信任');
+    assert.equal(rot.themes[1].members.map((m) => m.sym).join(','), 'CRWD,PANW,NET,FTNT');
+    assert.equal(ctx.parseCnbcPrint({
+      symbol: 'WDC',
+      last: '90.00',
+      curmktstatus: 'PRE_MKT',
+      ExtendedMktQuote: { type: 'PRE_MKT', last: '9,235.00', change_pct: '+10,161.11%', last_time: '2026-12-03T05:22:40.000-0500' },
+    }, tNow, 'PRE_MARKET'), null, 'Corrupt >3.5x extended stub tick must be rejected');
+    assert.equal(ctx.classifyNewsTag('美股量子计算概念股盘前上涨，IonQ涨超9%，D-Wave涨超7%'), 'M1 算力');
+    assert.equal(ctx.classifyNewsTag('美股网络安全公司盘前普涨，Cloudflare涨近10%，派拓网络涨超7%'), 'M1 算力');
+  }
+
   testsCompleted = true;
   console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode + rollover/news fixes)');
 })().catch((e) => {

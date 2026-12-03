@@ -48,20 +48,32 @@ const WORKER_CONFIG = {
 };
 
 const ROTATION_THEMES_EDGE = [
+  ["量子计算与加密安全", ["IONQ", "RGTI", "QBTS", "QUBT", "ARQQ"]],
+  ["网络安全与零信任", ["CRWD", "PANW", "NET", "FTNT", "ZS", "S"]],
   ["晶圆制造与半导体设备", ["TSM", "ASML"]],
   ["光模块与高速互联", ["COHR", "LITE"]],
   ["芯片设计与计算", ["AMD", "NVDA", "AVGO"]],
-  ["住宅建筑与开发", ["ITB", "XHB"]],
-  ["银行与金融", ["XLF", "KBE"]],
-  ["能源与油气生产", ["XLE", "XOP"]],
+  ["存储与数据中心硬件", ["MU", "WDC", "STX"]],
   ["云算力基础设施", ["NBIS", "CRWV", "IREN"]],
+  ["企业软件与AI应用", ["PLTR", "SNOW", "CRM", "NOW", "DDOG"]],
+  ["大型科技平台", ["AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA"]],
+  ["核电与先进核能", ["CEG", "OKLO", "SMR", "CCJ"]],
+  ["公用事业与发电", ["XLU", "VST", "GEV"]],
+  ["商业航天与国防军工", ["LMT", "RTX", "RKLB", "ASTS", "KTOS"]],
+  ["黄金与贵金属矿企", ["GLD", "GDX", "NEM"]],
+  ["工业金属与战略矿产", ["FCX", "MP"]],
+  ["生物医药与创新药", ["LLY", "MRNA", "XBI", "IBB"]],
+  ["银行与资本市场", ["XLF", "JPM", "BAC", "MS"]],
+  ["能源与油气生产", ["XLE", "XOM", "CVX", "OXY"]],
+  ["住宅建筑与开发", ["ITB", "XHB", "DHI", "LEN"]],
   ["数字资产相关股票", ["COIN", "MSTR"]],
-  ["公用事业与发电", ["XLU", "VST"]],
 ];
 
-const ROTATION_ETF_SYMS = new Set(["SPY", "ITB", "XHB", "XLF", "KBE", "XLE", "XOP", "XLU"]);
+const ROTATION_ETF_SYMS = new Set([
+  "SPY", "ITB", "XHB", "XLF", "KBE", "XLE", "XOP", "XLU", "GLD", "GDX", "XBI", "IBB",
+]);
 const ROTATION_SYMBOLS_EDGE = Array.from(
-  new Set(["SPY", ...ROTATION_THEMES_EDGE.flatMap(([, syms]) => syms)])
+  new Set(["SPY", "KBE", "XOP", ...ROTATION_THEMES_EDGE.flatMap(([, syms]) => syms)])
 );
 const CNBC_SESSION_SYMBOLS = Array.from(
   new Set([
@@ -157,6 +169,49 @@ const LIVE_SYMBOLS = [
   ["PLTR", "Palantir"],
   ["DHI", "霍顿房屋"],
   ["RTX", "雷神技术"],
+  ["COHR", "相干公司"],
+  ["XHB", "住宅建筑 ETF"],
+  ["IONQ", "IonQ量子"],
+  ["RGTI", "Rigetti量子"],
+  ["QBTS", "D-Wave量子"],
+  ["QUBT", "Quantum Computing"],
+  ["ARQQ", "Arqit量子安全"],
+  ["CRWD", "CrowdStrike"],
+  ["PANW", "派拓网络"],
+  ["NET", "Cloudflare"],
+  ["FTNT", "飞塔信息"],
+  ["ZS", "Zscaler"],
+  ["S", "SentinelOne"],
+  ["WDC", "西部数据"],
+  ["STX", "希捷科技"],
+  ["NOW", "ServiceNow"],
+  ["DDOG", "Datadog"],
+  ["MSFT", "微软"],
+  ["AMZN", "亚马逊"],
+  ["GOOGL", "谷歌"],
+  ["META", "Meta"],
+  ["TSLA", "特斯拉"],
+  ["OKLO", "Oklo核电"],
+  ["SMR", "NuScale核电"],
+  ["CCJ", "Cameco铀业"],
+  ["RKLB", "Rocket Lab"],
+  ["ASTS", "AST太空移动"],
+  ["KTOS", "Kratos防务"],
+  ["GDX", "金矿商 ETF"],
+  ["NEM", "纽蒙特矿业"],
+  ["FCX", "自由港铜金"],
+  ["MP", "MP稀土材料"],
+  ["LLY", "礼来制药"],
+  ["MRNA", "Moderna"],
+  ["XBI", "生物科技 ETF"],
+  ["IBB", "纳指生科 ETF"],
+  ["JPM", "摩根大通"],
+  ["BAC", "美国银行"],
+  ["MS", "摩根士丹利"],
+  ["XOM", "埃克森美孚"],
+  ["CVX", "雪佛龙"],
+  ["OXY", "西方石油"],
+  ["LEN", "莱纳建筑"],
   ["ES=F", "标普500期货"],
   ["NQ=F", "纳指100期货"],
   ["^N225", "日经225"],
@@ -735,26 +790,48 @@ function parseIsoTimestamp(raw) {
   return Number.isFinite(ms) ? new Date(ms) : null;
 }
 
+const MAX_EXTENDED_ABS_CHG_PCT = 250;
+const MAX_ALIGNMENT_SPREAD_MS = 10 * 60_000;
+
+function parsePctChangeVal(raw) {
+  if (raw === null || raw === undefined || typeof raw === "boolean") return null;
+  const cleaned = String(raw).replace(/[%,\s]/g, "").trim();
+  if (!cleaned) return null;
+  if (cleaned.toUpperCase() === "UNCH") return 0;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parsePosPriceVal(raw) {
+  if (raw === null || raw === undefined || typeof raw === "boolean") return null;
+  const cleaned = String(raw).replace(/[$,\s]/g, "").trim();
+  if (!cleaned) return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function parseCnbcPrint(item, nowDate, session) {
   if (!item || typeof item !== "object") return null;
   const sym = String(item.symbol || "").trim().toUpperCase();
   if (!sym) return null;
-  let pxRaw = "";
-  let chgRaw = "";
+  const regPx = parsePosPriceVal(item.last);
+  let price = null;
+  let change = null;
   let stamp = null;
   if (session === "PRE_MARKET") {
     const ext = item.ExtendedMktQuote;
     if (!ext || typeof ext !== "object") return null;
     const extType = String(ext.type || item.curmktstatus || "").trim().toUpperCase();
     if (extType !== "PRE_MKT") return null;
-    pxRaw = String(ext.last || "").replace(/[$,\s]/g, "");
-    chgRaw = String(ext.change_pct || "").replace(/[%,\s]/g, "");
+    price = parsePosPriceVal(ext.last);
+    change = parsePctChangeVal(ext.change_pct);
     stamp = parseIsoTimestamp(ext.last_time);
+    if (price !== null && regPx !== null && (price / regPx > 3.5 || price / regPx < 0.15)) return null;
   } else if (session === "INTRADAY") {
     const mktStatus = String(item.curmktstatus || "").trim().toUpperCase();
     if (mktStatus !== "REG_MKT") return null;
-    pxRaw = String(item.last || "").replace(/[$,\s]/g, "");
-    chgRaw = String(item.change_pct || "").replace(/[%,\s]/g, "");
+    price = regPx;
+    change = parsePctChangeVal(item.change_pct);
     stamp = parseIsoTimestamp(item.last_time);
     if (!stamp && item.last_time_msec) {
       const ms = Number(item.last_time_msec);
@@ -763,10 +840,8 @@ function parseCnbcPrint(item, nowDate, session) {
   } else {
     return null;
   }
-  if (!pxRaw || !chgRaw || !stamp || !Number.isFinite(stamp.getTime())) return null;
-  const price = Number(pxRaw);
-  const change = Number(chgRaw);
-  if (!Number.isFinite(change) || !Number.isFinite(price) || price <= 0) return null;
+  if (price === null || change === null || !stamp || !Number.isFinite(stamp.getTime())) return null;
+  if (Math.abs(change) > MAX_EXTENDED_ABS_CHG_PCT) return null;
   const nowEt = getEtParts(nowDate);
   const stampEt = getEtParts(stamp);
   if (stampEt.year !== nowEt.year || stampEt.month !== nowEt.month || stampEt.day !== nowEt.day) return null;
@@ -790,12 +865,9 @@ function parseNasdaqPrint(sym, data, nowDate, session) {
   if (!trade || typeof trade !== "object") return null;
   const stamp = parseNasdaqEtTimestamp(trade.lastTradeTimestamp);
   if (!stamp || !Number.isFinite(stamp.getTime())) return null;
-  const chgRaw = String(trade.percentageChange || "").replace(/%/g, "").replace(/,/g, "").trim();
-  const pxRaw = String(trade.lastSalePrice || "").replace(/\$/g, "").replace(/,/g, "").trim();
-  if (!chgRaw || !pxRaw) return null;
-  const change = Number(chgRaw);
-  const price = Number(pxRaw);
-  if (!Number.isFinite(change) || !Number.isFinite(price) || price <= 0) return null;
+  const change = parsePctChangeVal(trade.percentageChange);
+  const price = parsePosPriceVal(trade.lastSalePrice);
+  if (change === null || price === null || Math.abs(change) > MAX_EXTENDED_ABS_CHG_PCT) return null;
   const nowEt = getEtParts(nowDate);
   const stampEt = getEtParts(stamp);
   if (stampEt.year !== nowEt.year || stampEt.month !== nowEt.month || stampEt.day !== nowEt.day) return null;
@@ -810,20 +882,57 @@ function parseNasdaqPrint(sym, data, nowDate, session) {
   };
 }
 
+function selectEdgeAlignedMembers(base, candidates, minRequired = 2, maxSpreadMs = MAX_ALIGNMENT_SPREAD_MS) {
+  if (!base) return [];
+  const tBase = Date.parse(base.trade_utc);
+  if (!Number.isFinite(tBase)) return [];
+  const near = [];
+  for (const p of candidates) {
+    if (!p) continue;
+    const t = Date.parse(p.trade_utc);
+    if (Number.isFinite(t) && Math.abs(t - tBase) <= maxSpreadMs) {
+      near.push([p, t]);
+    }
+  }
+  if (near.length < minRequired) return [];
+
+  const starts = new Set([tBase - maxSpreadMs]);
+  for (const [, t] of near) {
+    starts.add(Math.max(tBase - maxSpreadMs, Math.min(tBase, t)));
+  }
+  const sortedStarts = Array.from(starts).sort((a, b) => a - b);
+  let bestSubset = [];
+  let bestSpanMs = Infinity;
+  for (const left of sortedStarts) {
+    const right = left + maxSpreadMs;
+    const subset = near.filter(([, t]) => t >= left && t <= right);
+    if (subset.length < minRequired) continue;
+    const allTs = [tBase, ...subset.map(([, t]) => t)];
+    const spanMs = Math.max(...allTs) - Math.min(...allTs);
+    if (subset.length > bestSubset.length || (subset.length === bestSubset.length && spanMs < bestSpanMs)) {
+      bestSubset = subset;
+      bestSpanMs = spanMs;
+    }
+  }
+  return bestSubset.map(([p]) => p);
+}
+
 function compareEdgeSessionPrints(printsMap, nowDate, session) {
   const base = printsMap.get("SPY") || null;
   const themes = [];
   for (const [name, syms] of ROTATION_THEMES_EDGE) {
-    const members = syms.map((s) => printsMap.get(s)).filter(Boolean);
-    if (!base || members.length !== syms.length) continue;
-    const times = [base, ...members].map((p) => Date.parse(p.trade_utc));
-    if (Math.max(...times) - Math.min(...times) > 10 * 60_000) continue;
-    const change = members.reduce((acc, p) => acc + p.change, 0) / members.length;
+    const minReq = Math.min(2, syms.length);
+    const candidates = syms.map((s) => printsMap.get(s) || null);
+    const members = selectEdgeAlignedMembers(base, candidates, minReq);
+    if (members.length < minReq) continue;
+    const rawChange = members.reduce((acc, p) => acc + p.change, 0) / members.length;
+    const change = roundOrNull(rawChange, 2) || 0;
+    const excess = roundOrNull(rawChange - base.change, 2) || 0;
     const outperformers = members.filter((p) => p.change > base.change).length;
     themes.push({
       name,
-      change: roundOrNull(change, 2),
-      excess: roundOrNull(change - base.change, 2),
+      change,
+      excess,
       outperformers,
       members,
     });
@@ -836,6 +945,25 @@ function compareEdgeSessionPrints(printsMap, nowDate, session) {
     themes,
     universe: ROTATION_THEMES_EDGE.length,
   };
+}
+
+function selectEdgeFallbackSymbols(printsMap, rotation) {
+  const resolved = new Set((rotation?.themes || []).map((t) => t.name));
+  const urgent = [];
+  const secondary = [];
+  if (!printsMap.has("SPY")) urgent.push("SPY");
+  for (const [name, syms] of ROTATION_THEMES_EDGE) {
+    if (resolved.has(name)) continue;
+    const have = syms.filter((s) => printsMap.has(s));
+    const missing = syms.filter((s) => !printsMap.has(s));
+    if (have.length >= 1) urgent.push(...missing);
+    else secondary.push(...missing);
+  }
+  const dedupUrgent = Array.from(new Set(urgent));
+  const merged = !rotation || rotation.themes.length < 6
+    ? Array.from(new Set([...dedupUrgent, ...secondary]))
+    : dedupUrgent;
+  return merged.slice(0, 18);
 }
 
 function parseCnbcLiveQuote(item, canonicalSym, displayName, nowIso, isPreMarket) {
@@ -859,13 +987,14 @@ function parseCnbcLiveQuote(item, canonicalSym, displayName, nowIso, isPreMarket
     const extType = String(ext.type || "").trim().toUpperCase();
     const extAllowed = isPreMarket ? extType === "PRE_MKT" : (extType === "POST_MKT" || extType === "PRE_MKT");
     if (extAllowed) {
-      const epRaw = String(ext.last || "").replace(/[$,%\s]/g, "");
-      const ecRaw = String(ext.change_pct || "").replace(/[%,\s]/g, "");
-      const ep = epRaw ? Number(epRaw) : NaN;
-      const ec = ecRaw ? Number(ecRaw) : NaN;
-      if (Number.isFinite(ep) && ep > 0) {
-        ahPrice = ep;
-        ahChg = Number.isFinite(ec) ? ec : ((ep / price - 1) * 100);
+      const ep = parsePosPriceVal(ext.last);
+      const ec = parsePctChangeVal(ext.change_pct);
+      if (ep !== null && ep / price >= 0.15 && ep / price <= 3.5) {
+        const candChg = ec !== null ? ec : ((ep / price - 1) * 100);
+        if (Math.abs(candChg) <= MAX_EXTENDED_ABS_CHG_PCT) {
+          ahPrice = ep;
+          ahChg = candChg;
+        }
       }
     }
   }
@@ -948,17 +1077,16 @@ async function fetchEdgeSessionRotation(nowDate, marketSession, cachedRotation, 
     return { rotation: reusableCached, prints: printsFromCached };
   }
 
-  // Primary: single-request CNBC NLS/CTA batch covers all 21 rotation tickers + core US equities.
+  // Primary: single-request CNBC NLS/CTA batch covers all rotation tickers + core US equities.
   const livePrints = await fetchCnbcSessionPrints(nowDate, marketSession);
   let built = livePrints.size > 0 ? compareEdgeSessionPrints(livePrints, new Date(), marketSession) : null;
-  if (built && built.themes.length >= 2) {
+  const targetSyms = allowNasdaqFallback ? selectEdgeFallbackSymbols(livePrints, built) : [];
+  if (targetSyms.length === 0 && built && built.themes.length >= 2) {
     return { rotation: built, prints: livePrints };
   }
 
-  // Fallback: per-symbol Nasdaq quote API when CNBC is unavailable or sparse (cron / background path).
-  if (allowNasdaqFallback) {
-    const missingSyms = ROTATION_SYMBOLS_EDGE.filter((s) => !livePrints.has(s));
-    const targetSyms = missingSyms.length > 0 ? missingSyms : ROTATION_SYMBOLS_EDGE;
+  // Surgical fallback: per-symbol Nasdaq quote API for SPY or near-complete / sparse themes.
+  if (allowNasdaqFallback && targetSyms.length > 0) {
     const deadlineMs = Date.now() + WORKER_CONFIG.NASDAQ_BUDGET_MS;
     const fetched = await mapWithConcurrency(
       targetSyms,
@@ -1342,18 +1470,18 @@ function countChineseChars(s) {
   return m ? m.length : 0;
 }
 
-const US_RELEVANCE_RE = /(美股|纳指|标普|道指|华尔街|美股期货|纳指期货|标普期货|美联储|联储|鲍威尔|欧央行|日央行|植田|东京|美债|美元|日元|黄金|白银|原油|布伦特|英伟达|苹果|微软|谷歌|亚马逊|特斯拉|博通|美光|迈威尔|台积电|海力士|三星电子|日经|台股|恒生科技|欧股|洛克希德|雷神|光模块|半导体|芯片|算力|核电|电网|比特币|加密|关税|出口管制|出口禁令|商务部|参议院|听证|镓|锗|锑|301调查|通胀|非农|初请失业金|降息|加息|高盛|摩根|美银|富国|财报|并购|换股|摊薄|科技股|军工|(?<![a-z0-9])(wti|opec|fed|fomc|ecb|boj|nvidia|nvda|meta|avgo|amd|mu|micron|mrvl|marvell|anet|arista|tsm|tsmc|asml|kospi|hbm|dram|lmt|rtx|vst|vistra|gev|vernova|ceg|snow|snowflake|crm|salesforce|pltr|palantir|c3\.ai|netskope|ntsk|ai|btc|coinbase|mstr|cpi|pce|pmi|ism|adp|gdp|sec)(?![a-z0-9]))/i;
+const US_RELEVANCE_RE = /(美股|纳指|标普|道指|华尔街|美股期货|纳指期货|标普期货|美联储|联储|鲍威尔|欧央行|日央行|植田|东京|美债|美元|日元|黄金|白银|原油|布伦特|英伟达|苹果|微软|谷歌|亚马逊|特斯拉|博通|美光|西部数据|希捷|迈威尔|台积电|海力士|三星电子|日经|台股|恒生科技|欧股|洛克希德|雷神|商业航天|光模块|半导体|芯片|算力|量子计算|后量子|网络安全|网安|零信任|派拓|飞塔|核电|电网|比特币|加密|关税|出口管制|出口禁令|商务部|参议院|听证|镓|锗|锑|稀土|301调查|通胀|非农|初请失业金|降息|加息|高盛|摩根|美银|富国|礼来|财报|并购|换股|摊薄|科技股|军工|(?<![a-z0-9])(wti|opec|fed|fomc|ecb|boj|nvidia|nvda|meta|avgo|amd|mu|micron|wdc|stx|mrvl|marvell|anet|arista|tsm|tsmc|asml|kospi|hbm|dram|ionq|rgti|rigetti|qbts|qubt|arqq|arqit|laes|sealsq|pqc|crwd|crowdstrike|panw|zscaler|cloudflare|ftnt|fortinet|sentinelone|okta|lmt|rtx|rklb|asts|ktos|vst|vistra|gev|vernova|ceg|oklo|smr|ccj|snow|snowflake|crm|salesforce|pltr|palantir|now|ddog|c3\.ai|netskope|ntsk|ai|btc|coinbase|mstr|cpi|pce|pmi|ism|adp|gdp|sec)(?![a-z0-9]))/i;
 const BOILERPLATE_TITLE_RE = /(^提醒[：:]\s*日内请重点关注|^华尔街见闻早餐|^[【\[]?(?:早间|午间|晚间|盘前|盘后|隔夜)?(?:要闻|财经|市场)?(?:汇总|早报|晚报|速览)[】\]]?$|^(?:北京|上海|深圳|广州|杭州|成都|重庆|江苏|浙江|广东|四川|工信部|国家发改委|证监会)[：:]|阿里云|华为昇腾|印发.*行动计划|商业遥感|太空算力|印度\d+年期国债|网络视听.*版权|行业自律公约|沪指|深成指|创业板指|北证50|两市成交额|A股三大股指|板块午后|涨停潮|高考|作弊|相亲|婚恋|景区|赏秋|旅游客流|票房|春晚|明星|综艺|足球|篮球|奥运|世界杯|羽毛球|象鼻|夹爪|宠物|气象台|天气预报|地震台网|台风预警|客服回应)/i;
-const GLOBAL_OVERRIDE_RE = /(美股|纳指|标普|美联储|英伟达|台积电|美光|苹果|特斯拉|比特币|原油|黄金|欧央行|日央行|东京|CPI|PCE|FOMC|OPEC)/i;
+const GLOBAL_OVERRIDE_RE = /(美股|纳指|标普|美联储|英伟达|台积电|美光|苹果|特斯拉|比特币|原油|黄金|量子计算|后量子|网络安全|欧央行|日央行|东京|CPI|PCE|FOMC|OPEC)/i;
 
 function classifyNewsTag(text) {
   const t = String(text || "");
   if (/(比特币|以太坊|加密|(?<![a-z0-9])(bitcoin|btc|crypto|coinbase|mstr)(?![a-z0-9]))/i.test(t)) return "加密联动";
-  if (/(英伟达|博通|美光|迈威尔|芯片|半导体|算力|台积电|海力士|三星电子|晶圆|光刻机|光模块|存储芯片|(?<![a-z0-9])(nvidia|nvda|avgo|amd|mu|micron|mrvl|marvell|anet|arista|gpu|ai|openai|tsm|tsmc|2330|asml|lumentum|cohr|hbm|hbm3e|hbm4|dram|cowos|snowflake|snow|salesforce|crm|c3\.ai|netskope|ntsk|palantir|pltr)(?![a-z0-9]))/i.test(t)) return "M1 算力";
-  if (/(原油|布伦特|炼油|裂解价差|霍尔木兹|天然气|黄金|白银|铜矿|铜价|大宗商品|(?<![a-z0-9])(wti|opec)(?![a-z0-9]))/i.test(t)) return "能源大宗";
-  if (/(电力|核电|电网|数据中心|公用事业|燃气轮机|变压器|变电|(?<![a-z0-9])(iren|nebius|nbis|coreweave|crwv|vistra|vst|vernova|gev|constellation|ceg)(?![a-z0-9]))/i.test(t)) return "电力基建";
+  if (/(英伟达|博通|美光|西部数据|希捷|迈威尔|芯片|半导体|算力|量子计算|量子概念|后量子|网络安全|网安|零信任|派拓|飞塔|台积电|海力士|三星电子|晶圆|光刻机|光模块|存储芯片|(?<![a-z0-9])(nvidia|nvda|avgo|amd|mu|micron|wdc|stx|mrvl|marvell|anet|arista|gpu|ai|openai|tsm|tsmc|2330|asml|lumentum|cohr|hbm|hbm3e|hbm4|dram|cowos|ionq|rgti|rigetti|qbts|qubt|arqq|arqit|laes|sealsq|pqc|crwd|crowdstrike|panw|zscaler|cloudflare|ftnt|fortinet|sentinelone|snowflake|snow|salesforce|crm|c3\.ai|netskope|ntsk|palantir|pltr)(?![a-z0-9]))/i.test(t)) return "M1 算力";
+  if (/(原油|布伦特|炼油|裂解价差|霍尔木兹|天然气|黄金|金矿|白银|铜矿|铜价|稀土|大宗商品|(?<![a-z0-9])(wti|opec|gdx)(?![a-z0-9]))/i.test(t)) return "能源大宗";
+  if (/(电力|核电|小型模块化|铀矿|电网|数据中心|公用事业|燃气轮机|变压器|变电|(?<![a-z0-9])(iren|nebius|nbis|coreweave|crwv|vistra|vst|vernova|gev|constellation|ceg|oklo|nuscale|cameco|ccj)(?![a-z0-9]))/i.test(t)) return "电力基建";
   if (/(美联储|鲍威尔|欧央行|日央行|植田|降息|加息|通胀|非农|初请失业金|美债|国债收益率|收益率|日元|美元指数|按揭利率|新屋开工|成屋销售|(?<![a-z0-9])(fed|fomc|ecb|boj|cpi|pce|ism|adp|jpy)(?![a-z0-9]))/i.test(t)) return "宏观利率";
-  if (/(反垄断|关税|制裁|出口管制|出口禁令|商务部|参议院|国会|禁令|镓|锗|锑|稀土|301调查|并购|换股|股权摊薄|增发|裁决|听证|军工|国防|导弹|防务|(?<![a-z0-9])(sec|8-k|425|c-span|lmt|rtx)(?![a-z0-9]))/i.test(t)) return "并购监管";
+  if (/(反垄断|关税|制裁|出口管制|出口禁令|商务部|参议院|国会|禁令|镓|锗|锑|301调查|并购|换股|股权摊薄|增发|裁决|听证|军工|国防|商业航天|导弹|防务|(?<![a-z0-9])(sec|8-k|425|c-span|lmt|rtx|rklb|asts|ktos)(?![a-z0-9]))/i.test(t)) return "并购监管";
   if (/(日经|东证|韩股|韩国股市|韩国央行|韩元|台股|台湾加权|欧股|欧洲股市|欧元区|德国dax|法国cac|英国富时|英国央行|港股|恒生科技|恒生|恒指|亚太股市|亚太|新兴市场|标普期货|标普500指数期货|纳指期货|纳斯达克期货|纳斯达克100指数期货|道指期货|美股期货|(?<![a-z0-9])kospi(?![a-z0-9]))/i.test(t)) return "全市场宏观";
   return "美股快讯";
 }
