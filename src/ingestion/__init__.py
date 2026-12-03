@@ -6,7 +6,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from src.ingestion.market_data import MarketSnapshot, fetch_market_snapshot
+from src.ingestion.market_data import (
+    MarketSnapshot,
+    enrich_snapshot_with_catalysts,
+    fetch_market_snapshot,
+)
 from src.ingestion.news_aggregator import AggregatedNews, fetch_aggregated_news
 from src.ingestion.primary_sources import PrimarySignals, fetch_primary_signals
 from src.models.schemas import LiveResponse, NewsResponse
@@ -54,11 +58,10 @@ async def run_ingestion(
     )
     news_task = asyncio.create_task(fetch_aggregated_news(now_utc=now_utc))
 
-    market = await market_task
-    primary_task = asyncio.create_task(
-        fetch_primary_signals(market=market, now_utc=now_utc)
-    )
-    primary, news = await asyncio.gather(primary_task, news_task)
+    market, news = await asyncio.gather(market_task, news_task)
+    wire_texts = [f"{w.title} {w.summary}" for w in news.research_items[:35]]
+    market = await enrich_snapshot_with_catalysts(market, wire_texts, now_utc=now_utc)
+    primary = await fetch_primary_signals(market=market, now_utc=now_utc)
 
     return IngestionBundle(
         fetched_at_utc=market.fetched_at_utc,

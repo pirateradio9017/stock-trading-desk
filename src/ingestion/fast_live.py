@@ -15,6 +15,7 @@ from src.config import (
     AUXILIARY_BENCHMARK_SYMBOLS,
     BENCHMARK_SYMBOLS,
     CORE_SYMBOLS,
+    ECOSYSTEM_SYMBOLS,
     FEED_SOURCES,
     HTTP_USER_AGENT,
     ROTATION_THEMES,
@@ -71,7 +72,7 @@ _ROTATION_SYMBOLS: tuple[str, ...] = tuple(
     dict.fromkeys(("SPY", *(sym for syms in ROTATION_THEMES.values() for sym in syms)))
 )
 CNBC_EQUITY_SYMBOLS: tuple[str, ...] = tuple(
-    dict.fromkeys((*_ROTATION_SYMBOLS, *EXTRA_SESSION_SYMBOLS))
+    dict.fromkeys((*_ROTATION_SYMBOLS, *EXTRA_SESSION_SYMBOLS, *(s.sym for s in ECOSYSTEM_SYMBOLS)))
 )
 CNBC_MACRO_SYMBOLS: tuple[str, ...] = tuple(cnbc for _, cnbc in CNBC_MACRO_MAP)
 CNBC_TO_CANONICAL: dict[str, str] = {
@@ -84,7 +85,7 @@ CNBC_TO_CANONICAL: dict[str, str] = {
 def _ordered_live_specs() -> list[SymbolSpec]:
     seen: set[str] = set()
     out: list[SymbolSpec] = []
-    for spec in (*CORE_SYMBOLS, *BENCHMARK_SYMBOLS, *AUXILIARY_BENCHMARK_SYMBOLS):
+    for spec in (*CORE_SYMBOLS, *BENCHMARK_SYMBOLS, *AUXILIARY_BENCHMARK_SYMBOLS, *ECOSYSTEM_SYMBOLS):
         if spec.sym not in seen:
             seen.add(spec.sym)
             out.append(spec)

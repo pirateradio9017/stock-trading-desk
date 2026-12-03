@@ -612,6 +612,15 @@ class ResearchSetup(_DeskModel):
     scenario_basis: str = ""
     entry_zone: str = ""
     action_plan: str = ""
+    mainline_title: str = ""
+    position_pct: FiniteFloat = Field(default=0.0, ge=0.0, le=35.0)
+    position_label: str = ""
+    position_tone: Tone = "slate"
+    valuation_tag: str = ""
+    valuation_score: int | None = Field(default=None, ge=0, le=100)
+    ah_price: FiniteFloat | None = Field(default=None, gt=0)
+    ah_chg: FiniteFloat | None = None
+    catalyst_note: str = ""
 
     @model_validator(mode="after")
     def _check_scenario(self) -> ResearchSetup:

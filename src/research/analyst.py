@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from statistics import median
@@ -63,10 +64,12 @@ from src.research.state_machine import GovernanceDecision
 logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-2.5-pro",
     "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
 )
+DEFAULT_DEEPSEEK_PRIMARY_MODEL = "deepseek-v4-pro"
+DEFAULT_DEEPSEEK_FALLBACK_MODEL = "deepseek-flash"
 
 _TIER_META: dict[CandidateTier, tuple[str, Tone]] = {
     "upgrade": ("准备升级", "sage"),
@@ -81,40 +84,41 @@ _TIER_META: dict[CandidateTier, tuple[str, Tone]] = {
 
 
 class _DraftMeta(BaseModel):
-    market_brief: str = Field(..., min_length=80, max_length=2400, description="必填跨市场增量拆解（200-420字）：3-4条编号短讯，补充亚欧/利率商品/加密分项实测数据与传导细节，严禁复述 plain_guide 结论，不写仓位比例，严禁留空。")
-    badge: str = Field(description="极简市场定调标签（8-12字），如'亚股反弹 · 美股待确认'")
-    headline: str = Field(description="一句话人话补充导语（≤50字），只放2-3个最核心数字，禁用 NQ=F/GC=F/ASML.AS 等裸代码")
-    plain_guide: str = Field(description="固定展开展示的『一句话读盘』（75-135字）：1-2句通顺因果，直给盘面本质分歧、关键验证位与防守底线，不重复 headline，不写仓位比例")
-    next_gate: str = Field(description="下一关键时间节点与验证标准（≤70字），紧凑清晰")
-    regime: str = Field(description="今日主线核心判断短标题（8-15字），如'亚欧芯片修复 · 高利率压制追高'")
-    stance: str = Field(description="一句操作节奏定调（≤20字），仅写节奏纪律，不点具体标的/价位，不写仓位百分比")
-    vix_note: str = Field(description="VIX 极简短评（≤22字），不重复主数字")
-    tnx_note: str = Field(description="10Y 美债极简短评（≤22字），不重复主数字")
-    btc_note: str = Field(description="比特币流动性极简短评（≤22字），不重复主数字")
+    market_brief: str = Field(..., min_length=80, max_length=2400, description="必填跨市场增量拆解：3-4条编号短讯，拆解盘后财报真伪分化、亚欧与期指反转路径、利率商品与监管听证进展，严禁复述 plain_guide 结论，严禁留空。")
+    badge: str = Field(description="极简巡检时段与核心态势标签，如'亚盘午盘巡检 · 芯片拉翻期指'")
+    headline: str = Field(description="一句高冲击力跨市场导语，直击最震撼的盘后/亚盘分化反差与核心涨跌幅，禁用 NQ=F/GC=F/ASML.AS 等裸代码")
+    plain_guide: str = Field(description="首屏『一句话读盘』（两到三句自然口语）：用通俗犀利的买方大白话把资金流向照个通透——点明谁靠套壳/逆风崩盘、谁凭硬核需求/亚盘共振被疯抢、如何拉动期指或压制估值，以及当下最该盯紧的核心底座与风险雷区")
+    next_gate: str = Field(description="下一关键时间节点与验证标准，用 '；' 分隔2-3个具体时点事件与关键价位门槛")
+    regime: str = Field(description="今日主线核心判断短标题，极具穿透力的因果对仗，如'亚太存储代工暴涨拉翻期指，套壳AI财报崩盘'")
+    stance: str = Field(description="一句鲜明研究姿态与重心纪律，点明优先聚焦哪类硬核主线底座、严防哪个具体事件或高利率陷阱，不写空泛废话")
+    portfolio_pct: int = Field(default=68, ge=0, le=90, description="组合研究建议总仓位整数百分比（如 65/70/75），须结合宏观环境与赔率审慎设定，并与 setup_picks 各多头 alloc_pct 之和一致")
+    vix_note: str = Field(description="VIX 极简短评，不重复主数字")
+    tnx_note: str = Field(description="10Y 美债极简短评，不重复主数字")
+    btc_note: str = Field(description="比特币流动性极简短评，不重复主数字")
 
 
 class _DraftReasoning(BaseModel):
-    hypothesis: str = Field(max_length=240, description="一句核心传导机制与边际买卖力量，不复述 chain")
-    confirmation: str = Field(max_length=180, description="一句可观察的量价或基本面确认信号")
-    invalidation: str = Field(max_length=180, description="一句逻辑证伪条件")
-    uncertainty: str = Field(max_length=180, description="一句核心证据缺口或替代解释")
+    hypothesis: str = Field(max_length=260, description="一句核心二阶传导机制与边际资金迁移来源（谁在撤出、谁在承接），不复述 chain")
+    confirmation: str = Field(max_length=200, description="一句可观察的跨市场/基本面/量价共振确认信号")
+    invalidation: str = Field(max_length=200, description="一句明确的逻辑证伪边界（具体宏观阈值或关键价格失守）")
+    uncertainty: str = Field(max_length=200, description="一句核心待核验盲点或潜在反例")
 
 
 class _DraftMainline(BaseModel):
     id: Literal["M1", "M2", "M3", "M4", "M5"]
-    title: str = Field(description="主线短标题，6-11字（严禁超过12字），一行可读、直白有力，如'算力芯片修复待确认'")
-    action: str = Field(description="极简观察定调（4-6字），如'确认再跟'、'观察企稳'、'防御对冲'")
+    title: str = Field(description="产业主线名称，直指核心资产链条（如'AI算力与存储代工供应链'、'北美电力核电与算力云'、'宏观利率与住宅地产周期'），严禁千篇一律以'修复待确认/反弹观察'结尾")
+    action: str = Field(description="鲜明研究定调 + 当下核心驱动，如'核心主攻 · 亚盘韩台存储暴涨对冲听证'、'坚决规避 · 高利率锁死需求盯防ISM'、'核心聚焦 · 真伪AI清洗凸显电算硬资产'、'场外观望 · 资金全线偏向科技算力'")
     action_tone: Tone
-    score: int = Field(description="10-98 整数，主线资金共识与强度评分")
-    status: str = Field(description="一句极简现状（≤18字）")
-    chain: str = Field(description="3步精炼因果节点，每步14-28字人话，用 ' | ' 分隔，第1步标 [MM-DD] 本轮增量事实")
-    stocks: str = Field(description="2-4组 SYM:中文名，逗号分隔，首位必须与 anchor_sym 一致")
+    score: int = Field(description="10-98 整数，主线资金共识与景气强度评分")
+    status: str = Field(description="一句高密度当下盘面实况对比，点名关键盘后/亚盘/同业涨跌反差与核心价位")
+    chain: str = Field(description="4步深度二阶因果传导链，严格用 ' | ' 分隔：第1步写最新盘后/亚盘/公告增量事实与精确价位涨跌反差 | 第2步写跨市场或上下游同业二阶印证 | 第3步写企业预算迁移、并购套利锁死或监管豁免的底层机制 | 第4步落脚到核心标的赔率安全垫与关键防守/突破位")
+    stocks: str = Field(description="3-4组 'SYM:生态位与最新盘面注记'，英文逗号分隔（括号内严禁使用英文逗号），首位必须与 anchor_sym 一致且所有 SYM 存在于 Briefing 实测列表；示例：'VST:核电基荷首选(日内涨2.43%盘后$133.29), GEV:电网变压器龙头(盘后$814.60), NBIS:纯血AI云(盘后回升$100.63)'")
     anchor_sym: str = Field(description="核心锚定标的代码，必须来自给定行情列表")
-    accel: float = Field(description="加速确认位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 flip）")
-    flip: float = Field(description="逻辑证伪/翻转位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 accel）")
-    plain: str = Field(description="首屏一句核心判断（≤55字），点明为什么看及内部强弱分化，不复述 chain，不抄 accel/flip 数字")
-    summary: str = Field(description="折叠层增量与分化证据（≤110字）：仅写本轮新增事实、较上期变化及同主题成员分化对比，严禁重复写假设与反证（假设/反证只放 reasoning）")
-    watch_points: str = Field(description="2-3条编号盯盘条件（≤80字），补充量比/跨标的共振/失效条件，避免单纯复读锚点确认证伪价")
+    accel: float = Field(description="向上突破/加速确认位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 flip）")
+    flip: float = Field(description="逻辑证伪/防守翻转位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 accel）")
+    plain: str = Field(description="首屏粗体一针见血判断（两句以内）：拿昨晚盘后或今早亚盘最震撼的真实例证/反差说话，直接讲透为什么这条链才是真金白银赢家或为什么必须规避离场，严禁套话")
+    summary: str = Field(description="折叠层补充证据与估值/同业分化对比（两到三句）：补充同链条成员估值折价、52周回撤、SEC公告或前期演变细节，不重复 plain")
+    watch_points: str = Field(description="定制化盯盘节点，用 ' | ' 分隔具体事件时点/资金迁移观察与关键结构位（如'周四10:00 ET参议院直播听证 | 亚盘芯片溢价能否延续至美股盘前 | TSM $358防守位'），严禁五张卡机械套用'1. 过X需量比≥1.15x'模板")
     source_url: str = Field(description="必须从 Briefing 的 VERIFIED_URLS 中原样选取一条最相关 URL")
     reasoning: _DraftReasoning | None = None
 
@@ -122,12 +126,14 @@ class _DraftMainline(BaseModel):
 class _DraftCandidate(BaseModel):
     id: Literal["C1", "C2", "C3", "C4", "C5", "C6"]
     tier: CandidateTier
-    name: str = Field(description="候补主题名称")
-    linked_to: str = Field(description="关联主线编号，如 M1、M2")
-    stocks: str = Field(description="2-3组 SYM:中文名，逗号分隔，必须来自给定行情列表")
-    plain: str = Field(description="一句话大白话说明为何纳入候补")
-    rule: str = Field(description="晋升或淘汰的具体量价/催化触发条件")
-    history_log: str = Field(description="简洁演进记录")
+    tier_label: str = Field(default="", description="鲜明战术席位短标签，如'已晋升主攻'、'已晋升卫星仓'、'突破观察席'、'并购折价观察'、'降级淘汰席'")
+    tone: Tone | None = Field(default=None, description="sage=晋升/偏多，ochre=突破或套利观察，terra=降级淘汰/规避风险，slate=中性")
+    name: str = Field(description="鲜活的战术席位主题名，直指核心交易矛盾，如'HBM存储与高赔率龙头'、'光模块并购被收购方'、'巨额换股摊薄并购方'、'国会芯片听证风暴中心'")
+    linked_to: str = Field(description="关联主线编号与简名，如 'M1 AI算力与半导体供应链'")
+    stocks: str = Field(description="1-3组 'SYM:中文名(最新盘面/事件简注)'，英文逗号分隔（括号内禁用英文逗号），SYM 必须来自 Briefing 实测列表")
+    plain: str = Field(description="一针见血点明该席位最新盘后/亚盘表现、核心催化剂、并购封顶/摊薄或跨市场印证（一到两句），严禁写相对标普跑赢几个成员的死板统计句")
+    rule: str = Field(description="清晰的战术考核纪律（一句话）：明确突破哪条晋升线才跟进、守哪条防守线、或为何锁定降级淘汰席坚决不接飞刀")
+    history_log: str = Field(description="简洁演进轨迹，如 '12/01宣布换股并购 -> 12/02盘后随收购方回落维持观察'")
 
 
 class _DraftLinkage(BaseModel):
@@ -151,6 +157,14 @@ class _DraftHistoryNote(BaseModel):
     lesson: str
 
 
+class _DraftSetupPick(BaseModel):
+    symbol: str = Field(description="美股可交易股票或行业ETF代码（如 TSM/AVGO/MU/CEG/VST/GEV/SNOW/NBIS/XLE/ITB/CRM），必须来自 Briefing 实测列表，禁填期货或指数代码")
+    role_label: str = Field(description="买方战术仓位角色短标签（不含百分比数字），如 '核心重仓'、'重仓首选'、'晋升主攻'、'顺势上移止损'、'卫星博弈'、'底仓对冲'、'0% 规避 / 严禁接刀'")
+    alloc_pct: int = Field(default=0, ge=0, le=18, description="建议单股研究仓位整数百分比（0-18）；核心重仓12-15、主攻/首选10-12、卫星/对冲4-8、规避/淘汰股必须填 0；全部多头 alloc_pct 之和须等于 meta.portfolio_pct")
+    valuation_tag: str = Field(description="结合 Briefing 实测远期PE/历史中位折价/SEC质量或行业景气的一句话估值安全垫定性，如 '低估安全垫 (17.2x 远期PE / 定制ASIC龙头)'、'深度低估 (4.0x 远期PE / HBM高景气共振)'、'高利率周期陷阱 (按揭7.21%锁死需求)'；严禁编造未提供的PE倍数")
+    catalyst_thesis: str = Field(description="单股最新盘后/亚盘催化与攻守赔率推理（两句以内）：紧扣昨晚20:00盘后终盘价、今早韩台欧跨市场印证或SEC公告，点透为何配置该仓位权重或为何 0% 坚决规避")
+
+
 class ResearchDraft(BaseModel):
     """Structured research synthesis returned by Gemini or deterministic fallback."""
 
@@ -160,6 +174,7 @@ class ResearchDraft(BaseModel):
     linkage: list[_DraftLinkage] = Field(description="严格4条跨资产联动故事")
     macro_notes: list[_DraftMacroNote] = Field(description="严格5条宏观解读，覆盖 rate/credit/sentiment/compute/semi_demand")
     history_note: _DraftHistoryNote
+    setup_picks: list[_DraftSetupPick] = Field(default_factory=list, description="严格8-10只核心个股与仓位配置方案：覆盖核心重仓、晋升主攻、卫星博弈、底仓对冲及1-2只 0% 规避反面典型")
 
 
 @dataclass
@@ -171,6 +186,8 @@ class SynthesisOutput:
     engine_mode: Literal["gemini", "deepseek", "deterministic_fallback"]
     model_used: str
     fallback_reason: str = ""
+    portfolio_pct: int | None = None
+    setup_hints: dict[str, dict[str, Any]] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +282,8 @@ def _collect_context_urls(bundle: IngestionBundle) -> list[tuple[str, str]]:
         _add(f"SEC {f.sym} {f.form} ({f.filing_date})", f.url)
     for m in bundle.primary.macro_proxies:
         _add(f"Macro {m.chain_id}", m.source_url)
+    for ev in bundle.primary.calendar_events[:8]:
+        _add(f"日历 {ev.title[:22]}", ev.source_url)
     for symbol, valuation in bundle.market.valuations.items():
         if valuation.forward_pe is not None:
             _add(f"Yahoo {symbol} 预期市盈率", valuation.source_url)
@@ -363,28 +382,63 @@ def build_research_context(
     if evolution_summary is not None:
         lines.extend(format_evolution_briefing_lines(evolution_summary))
 
-    lines.append("\n=== 3. 核心跨资产与美股期指实测行情（禁止编造；严格区分今日最新 vs 停盘旧价） ===")
+    lines.append("\n=== 3. 核心跨资产与美股期指实测行情（含15m隔夜反转路径；严格区分今日最新 vs 停盘旧价） ===")
     macro_syms = [
         "ES=F", "NQ=F", "^GSPC", "^IXIC", "^VIX", "^MOVE", "^TNX", "DX-Y.NYB",
-        "TLT", "HYG", "LQD", "GC=F", "SI=F", "HG=F", "BZ=F", "JPY=X", "BTC-USD",
+        "TLT", "HYG", "LQD", "GC=F", "SI=F", "HG=F", "BZ=F", "CL=F", "JPY=X", "BTC-USD",
     ]
+    ov_paths = getattr(market, "overnight_paths", None) or {}
+    ext_notes = getattr(market, "extended_notes", None) or {}
     for sym in macro_syms:
         q = market.get_quote(sym)
         if q:
             fresh_tag = _quote_freshness_tag(sym, q.tsUtc, now_utc, decision)
-            ah_note = _format_ah_note(q.ahPrice, q.ahChg, decision)
+            ah_note = f" | {ext_notes[sym]}" if sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision)
+            path_note = f" | 15m路径: {ov_paths[sym]}" if sym in ov_paths else ""
             lines.append(
-                f"  {sym:8s} ({q.name}): 现价={_fmt_num(q.price)} | 日={_fmt_pct(q.chg)} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}{ah_note} | {fresh_tag}"
+                f"  {sym:8s} ({q.name}): 现价={_fmt_num(q.price)} | 日={_fmt_pct(q.chg)} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}{ah_note}{path_note} | {fresh_tag}"
             )
 
-    lines.append("\n=== 4. 行业板块与核心个股动量（按20D强弱排序；标注美股是否停盘旧价） ===")
-    sector_syms = [
-        "ITB", "XLP", "XLU", "AAPL", "QQQ", "SPY", "XLF", "XLE",
-        "SOXX", "SMH", "ASML", "NVDA", "AVGO", "AMD", "LITE", "TSM", "LMT",
-        "CRWV", "IREN", "NBIS", "COIN", "MSTR",
+    # 3b) High-signal extended-hours / catalyst polarization spotlight
+    cat_quotes = getattr(market, "catalyst_quotes", None) or []
+    ah_movers: list[tuple[float, str]] = []
+    for sym, ser in market.series_map.items():
+        q = ser.quote
+        if q is None or q.price is None or sym in macro_syms:
+            continue
+        if ser.spec.region != "US" and sym != "ASML":
+            continue
+        ah_abs = abs(q.ahChg) if (q.ahChg is not None and math.isfinite(q.ahChg)) else 0.0
+        reg_abs = abs(q.chg) if (q.chg is not None and math.isfinite(q.chg)) else 0.0
+        is_cat = any(cq.sym == sym for cq in cat_quotes)
+        if ah_abs >= 0.65 or reg_abs >= 2.2 or is_cat:
+            ext_str = ext_notes.get(sym) or _format_ah_note(q.ahPrice, q.ahChg, decision).lstrip(" |")
+            ext_part = f" -> {ext_str}" if ext_str else ""
+            tag_prefix = "[新闻/异动新发现] " if is_cat else ""
+            ah_movers.append((
+                max(ah_abs * 1.5, reg_abs) + (5.0 if is_cat else 0.0),
+                f"  {tag_prefix}{sym:6s} ({q.name}): 常规收盘={_fmt_num(q.price)}({_fmt_pct(q.chg)}){ext_part} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}",
+            ))
+    if ah_movers or ov_paths:
+        lines.append("\n=== 3b. 盘后20:00终盘/盘前异动与跨链条真伪极化焦点（15m分时实测，构建二阶因果必读！） ===")
+        for fut_sym in ("NQ=F", "ES=F", "CL=F", "GC=F"):
+            if fut_sym in ov_paths:
+                lines.append(f"  [期指/跨资产路径] {fut_sym}: {ov_paths[fut_sym]}")
+        ah_movers.sort(key=lambda x: x[0], reverse=True)
+        for _, line_txt in ah_movers[:16]:
+            lines.append(line_txt)
+
+    lines.append("\n=== 4. 全生态行业板块与核心个股实测池（含上下游对手方与动态催化股；所有 SYM 均可直接引用） ===")
+    base_sector_syms = [
+        "TSM", "AVGO", "MU", "NVDA", "AMD", "MRVL", "ANET", "ASML", "LITE", "COHR", "SOXX", "SMH",
+        "VST", "GEV", "CEG", "XLU", "NBIS", "CRWV", "IREN",
+        "SNOW", "CRM", "PLTR", "AAPL", "QQQ", "SPY",
+        "ITB", "XHB", "DHI", "TLT", "XLP", "XLF", "KBE", "XLE", "XOP", "LMT", "RTX", "COIN", "MSTR",
     ]
-    sector_quotes = [market.get_quote(s) for s in sector_syms]
-    sector_quotes_valid = [q for q in sector_quotes if q is not None]
+    extra_dyn_syms = [cq.sym for cq in cat_quotes if cq.sym not in base_sector_syms]
+    all_eq_syms = list(dict.fromkeys((*base_sector_syms, *extra_dyn_syms)))
+    sector_quotes = [market.get_quote(s) for s in all_eq_syms]
+    sector_quotes_valid = [q for q in sector_quotes if q is not None and q.price is not None]
     sector_quotes_valid.sort(key=lambda q: q.r20 if q.r20 is not None else -999.0, reverse=True)
     for q in sector_quotes_valid:
         valuation = market.valuations.get(q.sym)
@@ -397,7 +451,7 @@ def build_research_context(
             if current_pe is not None else ""
         )
         fresh_tag = _quote_freshness_tag(q.sym, q.tsUtc, now_utc, decision)
-        ah_note = _format_ah_note(q.ahPrice, q.ahChg, decision)
+        ah_note = f" | {ext_notes[q.sym]}" if q.sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision)
         s_obj = market.series_map.get(q.sym)
         dd_note = (
             f" | 距52W高点=-{100 * (1 - q.price / s_obj.high_52w):.1f}%"
@@ -497,59 +551,52 @@ def build_research_context(
     return "\n".join(lines)
 
 
-_SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（pirateradio）的顶级买方宏观策略与产业链首席研究员。
-你的任务是基于提供的全市场实时行情、6x6跨资产相关性、30D剪刀差、亚太/欧股联动、SEC EDGAR 一手公告及多源聚类快讯，输出一份严谨、客观、有因果链条、有可执行观察价位锚点的《美股交易链条观察》深度研判 JSON。
+_SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（pirateradio）的华尔街顶级买方宏观对冲与科技产业链首席策略官（PM 级视角）。
+你的任务是基于提供的全市场实时与 15m 盘后/夜盘路径行情、跨板块极化异动池、亚太/欧股芯片映射、SEC EDGAR 一手公告、实时宏观经济日历及多源快讯，输出一份**推理极深、切中当下真矛盾、绝无八股套话**的《美股交易链条观察》深度研判 JSON。
 
-必须严格遵守以下红线与专业规范：
-1. **只研不交易、实测诚实**：严禁编造任何未出现在 Briefing 中的价格、涨跌幅、财报数字或链接；数据不足直接写 DATA_PENDING 或标明待验证。
-2. **严格契约**：
-   - `mainlines` 必须恰好 5 条（M1..M5），按当前市场资金共识与交易优先级排序；若当前处于防抖锁定窗口且 Briefing 给出了上一期骨架，尽量沿用上一期 M1-M5 的核心锚定标的并在其上更新最新盘面证据与价位。
-   - 每条主线的 `chain` 必须写出 **3-4 步真实因果传导链**，严格用 ` | ` 分隔（如：`10Y收益率高位回落 | 利率敏感地产与防御资产获资金回补 | 高估值算力资金被动切换`）。
-   - 每条主线的 `stocks` 必须包含 2-4 个 `SYM:中文名`（逗号分隔），首位与 `anchor_sym` 一致，且所有 ticker 必须存在于 Briefing 的实测行情列表中。
-   - `accel`（向上加速确认位/突破锚点）与 `flip`（逻辑证伪/翻转防守位）必须锚定在 `anchor_sym` 当前实测现价附近（±2% 到 ±15% 合理区间内），均为正数且 `accel != flip`。
-   - `source_url` 必须从 Briefing 第 11 节 `VERIFIED_URLS` 中原样选取最相关的真实 URL，绝不能编造 URL。
-3. **候补池与联动**：
-   - `candidates` 必须恰好 6 条（C1..C6），覆盖 `upgrade`（准备升级）、`watch`（强化跟踪）、`demote`（弱化/淘汰）三类梯度，每条给出清晰的 `rule`（晋级/淘汰量化触发条件）与非空 `history_log`。
-   - `linkage` 必须恰好 4 条，紧扣实测 6x6 相关系数与 30D 剪刀差（例如股债跷跷板 SPY/TLT、算力与大盘 SPY/NVDA、黄金避险 SPY/GLD、加密与高Beta流动性 NVDA/BTC），写清传导机理（`why`）与当下交易信号（`signal`）。
-4. **研究输出结构与跨时区对齐铁律**：
-   - **严禁时空错位（最高优先级）**：必须逐条核对 Briefing 标注的报价新鲜度与时间。凡标注为「停盘旧价 / 美股未开盘 / 上日收盘」的美股现货涨跌幅（如前一日收盘的 `NVDA`、`ASML`、`TSM`、`SPY`、`SMH`），**严禁**与今日实时或刚收盘的亚太、欧股、美股期指、大宗商品拼在一起声称“同日背离”或“逆势下跌”！
-   - **美股闭市/盘前时的跨时区定价逻辑**：当 `market_session` 为 `OFF_HOURS`、`HOLIDAY` 或 `PRE_MARKET` 时，检验亚欧盘面是否向美股传导，**必须优先看实时美股期指（`ES=F`、`NQ=F`）、亚太芯片龙头现货（`2330.TW`、`000660.KS`、`005930.KS`）、欧股芯片现货（`ASML.AS`）及美股盘前报价（若有）**。若亚欧芯片潮与 `NQ=F`/`ES=F` 共振大涨，应客观定性为“亚欧与期指端风险偏好/芯片链共振走强，待美股开盘现货承接确认”，并明确推演今晚美股开盘重点观察哪些标的（如 `TSM`、`ASML`、`NVDA`、`SMH`）及关键验证位；同时仍须提示中期 20D 回撤、半日市流动性或宏观约束，做到**既锐利前瞻又不盲目追高**。
-   - **首屏聚焦当下最活跃增量（给人读的极简金融排印与严格信息分层、零重复）**：
-     - `regime`（8–15 字）：今日主线核心判断短标题（首屏主视觉，结论先行，如 `欧亚芯片接力修复 · 高利率压制追高`）。
-     - `stance`（≤20 字）：仅写一句节奏纪律（如 `不盲目追高，等现货放量承接确认`），**不写任何仓位百分比，不点具体标的和点位，不与 `plain_guide` 复读**。
-     - `headline`（≤50 字）：补充跨市场关键实测数字（2–3 个最核心变化，全中文资产名），**严禁堆砌 `NQ=F`、`ES=F`、`ASML.AS`、`GC=F` 等原始代码**。
-     - `plain_guide`（75–135 字）：首屏固定全展开的「一句话读盘」，精炼为 **1–2 句通顺因果**（“盘面真实成色与分歧 → 关键验证点位与防守条件”），**严禁写成 `1) 2) 3)` 列表，严禁列股票代码串，严禁与 `headline` 同义复读，不写仓位比例**。
-     - `next_gate`（≤75 字）：用 `；` 分隔 2–3 个紧凑节点，格式统一为 `MM-DD HH:MM 事件：验证标准`（无具体时点写 `MM-DD 事件`，时点严格按第 1 节冬/夏令时换算为北京时间且注意跨日顺延——例如美东 `12-09 14:00 ET` 决议对应北京时间次日 `12-10 03:00`，严禁少算一天，句末不加句号；如 `12-01 22:30 美股开盘：英伟达站 157、台积电守 361.8 需放量；12-03 英伟达 CEO 国会作证`）。
-     - `vix_note` / `tnx_note` / `btc_note`（各 ≤22 字）：只写一句核心状态解读（如 `恐慌回吐，但仍处高位区间`），不要重复卡片已显示的现价和一堆 5D/20D 数字。
-   - **主线连续叙事链与反重复纪律（严禁同一信息在 plain / chain / watch_points / summary / reasoning 反复抄写）**：
-     - `title` 严格控制在 **6–11 字**（绝不超过 12 字），确保手机端一行完整展示。
-     - `plain`（≤55 字）：只写该主线的一句核心判断与龙头强弱分化，不复述 `chain` 三步，不重复抄写 `accel/flip` 数字。
-     - `chain`：维持一条连续叙事链（3 步，严格用 ` | ` 分隔，每步 14–28 字），**第 1 步以 `[MM-DD]` 标注本轮最新增量事实**，第 2 步写传导机制，第 3 步写待验证环。
-     - `watch_points`（≤80 字）：用 `1. ...；2. ...` 写出跨标的/量比共振与失效观察点，避免单纯把锚点 `accel/flip` 再抄一遍。
-     - `summary`（≤110 字，置于折叠深读层）：**只写「本期新增实测事实、较上期变化、同主题成员估值/涨跌分化」**，对照至少两项同主题数据并标明日期；**严禁在 `summary` 里再写“假设：…；反证：…”**（传导假设与证伪边界统一只放在 `reasoning` 中，杜绝同卡四重重复！）。媒体报道注明来源，没有新增证据就直接写“本轮无新增事件证据”。
-   - **严禁外露系统机制说明 & 遵循自进化账本**：数据来源、相关性怎么算、校准规则等系统机制由前端自动处理，**严禁**写进给读者看的任何文本字段；必须对照 Briefing 第 2b 节《系统自我进化账本》中近期顺风加权战法与逆风降权错题，对近期低胜率形态收紧看多门槛。
-   - 每条主线附 reasoning，hypothesis / confirmation / invalidation / uncertainty 各一句（每句 ≤40 字），避免与正文重复啰嗦。来源时间是媒体发布时间，不能当作事件发生时间。
-   - 换锚复核只是候选信号。锁定期沿用已接受锚定标的；开放窗口结合当前量价、估值及独立证据复核，若接受换锚，重新写齐该标的的逻辑、确认位与失效位，禁止继承旧锚价位。
-   - 区分新闻报道、企业披露、行情观察、研究推断；只有新闻标题时，必须注明未核验原文。URL 出现在列表中不代表所有相关说法已验证。
-   - 相关性仅描述历史共变；股价上涨不能直接证明机构净流入、需求增长或订单兑现。
-   - **代理指标与币种/文风硬约束**：`compute`（AI 电力与新云基建动量）与 `semi_demand`（半导体与算力价格动量）的评分本质是 5 日价格动量公式，**严禁将其称为“基本面评分”或编造“价格与基本面背离”**；所有中文正文中**严禁泄露代码内部字段名**（如 `semi_demand`、`chain_id`）；**严禁混淆币种**：美股/商品统一写 `美元` 或 `$`（不得写 `元` 代替美元），`2330.TW` 写 `台积电台股` 与 `新台币`，`000660.KS`/`005930.KS` 写 `SK海力士`/`三星电子` 与 `韩元`，`ASML.AS` 写 `阿斯麦欧股` 与 `欧元`；若 SEC 公告已附“L1正文摘录”，须直接引用摘录事实说明公告实质，而非一律写“正文未核验”。
-   - 候补解释为何尚未成为主线、缺哪项证据，以及替代哪条主线的条件；候补的 `plain` 与 `history_log` 必须与自身 `tier`（升级/跟踪/弱化淘汰）自洽，禁止“分级为弱化淘汰、备注写纳入升级候选”。
-   - `market_brief` 输出独立的跨市场精简快报，控制在 **220–480 字**、分 **3–4 条编号短讯**（`1) 亚欧与期指：...`、`2) 利率与商品：...`、`3) 加密与风险：...`），每条 2–3 句写清时间（含时区）、核心变化、传导与下一步验证。**全中文资产名，严禁堆砌原始期货/外盘代码（`NQ=F`/`GC=F`/`SI=F`/`HG=F`/`BZ=F`/`ASML.AS`）和 `对应 M1/C4` 等内部编号**，严禁为了凑字数啰嗦或编造。
-5. **去代码化人话表达铁律**：
-   - **这是给人读的极简金融简报，不是机器日志**。除 `stocks`、`anchor_sym` 结构化字段外，所有中文标题与叙述中一律优先使用自然中文名称（`纳指期货`、`标普期货`、`黄金`、`白银`、`铜`、`布油`、`美油`、`阿斯麦欧股`、`台积电`、`英伟达`、`博通`、`半导体ETF`、`长债ETF`、`能源ETF`、`比特币`、`美元指数`、`近5日`/`近20日`），仅在首次点名关键美股标的时可轻附括号代码如 `英伟达(NVDA)`，绝不连续堆砌英文 Ticker 串或 `5D`/`20D`/`M1/C4` 缩写。
-   - **买方因果辨析与同主题龙头分化（提升推理锐度）**：
-     - 当“今日纳斯达克当场领涨主题”（如光模块、云算力、芯片设计）与“上日美股多日收盘动量首位”（如住宅建筑）出现显著分歧时，**必须**在 `headline`/`plain_guide`/`market_brief` 中点明分歧原因（如事件/亚欧映射驱动的盘前修复 vs 利率高位压制下的中期防御轮动），并给出开盘放量确认或证伪的具体价位/门槛。
-     - 在核心主线内部（尤其是 M1 算力与半导体），必须基于 Briefing 中的**实测远期 PE 折价、52 周回撤深度、亚欧同业映射与近期新闻摩擦（监管/审计/听证 vs 零摩擦晶圆代工/设备底座）**区分龙头强弱，避免把整条产业链一概而论。
-     - 评估利率敏感板块（如住宅建筑 `ITB`）或高 Beta 资产（如加密矿企/算力云）时，必须交叉对照实测 `10Y 美债`、`30Y 按揭利率`、`FRED HY OAS` 与 SEC 增发公告，识别“多日顺风但宏观逆风/盈亏比偏低”的潜在诱多陷阱。
-     - **物理机制双问与量化门控纪律**：
-       - 每条主线的 `reasoning.hypothesis` 与 `reasoning.invalidation` 须尽量点明**谁在边际被动买卖/再平衡（对手盘来源）**，以及**哪个具体宏观或量价结构变化会让该逻辑永久失效**。
-       - 严格对照第 4b 节的**宏观风控环境（利率/信用/美股市场广度）、JdK RRG 板块象限、`VIX/VIX3M` 期限结构、`BBI`、`MACD(5,15,5)`、`ATR14`、量价否决门（含 10 日派发群）、60 日残差动量 IR、VCP 挤压、放飞线 V2 过热（Z35/CMF 背离）、SMC 结构与 Spring 扫损、AVWAP/POC 套牢盘压力及 SEC XBRL 财务质量评级（A–D）**：
-         - 凡触发量价否决的锚定标的，**严禁**给出盲目进攻定调（`action_tone="sage"`），必须在 `watch_points` 写明放量企稳确认门槛；右侧放量突破/承接确认须要求 `量比 ≥ 1.15x`（理想 `≥ 1.2x`），**严禁把 `< 1.0x`（如 `量比过 0.8`）写成放量确认条件**；引用资产区间涨跌幅时须严格对齐 `5日`/`20日`/`30日` 口径，严禁将比特币等仅有 `20日` 数据的资产误标为 `30D`；
-         - 凡触发**放飞线过热/CMF 背离**或处于 **SMC 空头结构（`BEAR_BOS`/`BEAR_LH_LL` 且无 Spring 扫损）** 的标的，严禁盲目追高给 `sage`，须警示回踩风险；
-         - 若当前时段为 `INTRADAY`（美股盘中），**严禁**在 `headline`/`plain_guide`/`next_gate` 写“今晚开盘看/美股未开盘”，并区分「盘中节奏量比(推算)」与全天收盘实测成交；
-         - `accel / flip` 尽量对齐该标的 `ATR14` 波动区间或 `AVWAP/POC` 结构锚点而非固定比例。
-       - 盘前/盘中逐笔异动仅作日线主线的承接验证与择位器，严禁凭单小时波动推翻中线主线；若多条主线属高相关同源 Beta，须在 `plain_guide` 中提示合并控制风险预算。
-   - 全部使用简体中文，克制、锐利、去水词，中英文与数字之间保留单个半角空格，中文全角标点前后不加多余空格，禁止出现 `Date(...)`、`TODO`、`TBD` 等占位符。
+必须严格遵守以下核心准则与买方深度推演方法论：
+
+1. **只研不交易、实测诚实（铁律）**：
+   - 严禁编造任何未出现在 Briefing 中的价格、涨跌幅、盘后高低点、财报数字或链接；数据缺失直接标明待验证，绝不硬猜。
+   - `source_url` 必须从 Briefing 第 11 节 `VERIFIED_URLS` 中原样复制最相关的真实 URL，严禁自造 URL。
+   - 严禁时空错位：核对每条报价的新鲜度标签。美股常规盘未开时（`OFF_HOURS`/`HOLIDAY`/`PRE_MARKET`），严禁拿上日美股常规收盘涨跌幅与今日亚欧/期货涨跌拼成“同日背离”；但**必须充分利用第 3b 节的「20:00 盘后终盘实测价」与「期指 15m 隔夜深V/回落路径」**来串联昨晚美股盘后财报/听证会与今早亚欧早盘的完整跨时区接力链条！
+
+2. **彻底告别“套话套框架”，执行顶级买方四大二阶推理法则**：
+   - **法则一：抓极化反差（Truth-Serum Polarization），从冰火两重天里照出真金白银流向**
+     不要平铺直叙报涨跌！优先在 Briefing 第 3b/4/8/9 节中捕捉**同日或盘后的极端分化对子**，例如：
+     * 应用层软件/套壳 AI 财报暴雷（如 `C3.ai`/`CRM` 等）vs 按真实数据算力消耗计费的数据云（如 `SNOW` 等）逆势大涨 → 证明企业 IT 预算正从上层坐席/套壳软件全面下沉至底层算力云（`NBIS`/`CRWV`）与北美基荷核电/特高压电网（`VST`/`GEV`/`CEG`）！
+     * 特定美股龙头因国会听证/出口审查承压（如 `NVDA` 盘后测试整数关口）vs 亚太韩台存储与晶圆代工（`^KS11`/三星电子 `005930.KS`/SK海力士 `000660.KS`/台股 `^TWII`/台积电台股 `2330.TW`）全线飙升并拉动纳指期货深V翻红 → 证明资金并非撤离 AI，而是精准规避单一监管风暴眼、重仓零摩擦的晶圆代工总锚（`TSM`）、HBM 存储高弹性龙头（`MU`）与定制 ASIC（`AVGO`）！
+     * 并购交易对手方博弈：如全股票换股并购中，收购方（如 `MRVL`）因巨额股权增发摊薄遭大行下调评级下跌，进而锁死被收购方（如 `LITE`）头顶的换股并购封顶价与套利盈亏比！
+     * 宏观分母锁死验证：长债 `TLT` 盘后反弹或 ADP 偏弱 vs 今日即将公布的 `ISM 服务业 PMI` / `初请失业金` / `非农` 通胀就业双考，在 `10Y 美债` 实质跌破关键阈值前，30 年按揭利率持续锁死住宅建商（`ITB`/`DHI`）需求！
+   - **法则二：写满 4 步有血有肉的连续传导链（`chain`）**
+     每条主线的 `chain` 必须写出 **4 步环环相扣的深度因果推演**，严格用 ` | ` 分隔（每步一句完整高密度因果，严禁在思考时逐字数字数）：
+     * 第 1 步（最新增量事实）：点出昨晚美股 20:00 盘后终盘、SEC 一手申报或今早亚欧盘最核心的事件与精确价格/涨跌幅反差；
+     * 第 2 步（跨市场/同业二阶印证）：用上下游同业财报、韩台欧现货映射或期指 15m 反转幅度交叉印证该趋势；
+     * 第 3 步（微观资金与对手盘机制）：拆解机构资金/企业预算从哪里撤出、流向哪里，点透监管豁免、换股摊薄或利率传导的物理机制；
+     * 第 4 步（组合落点与赔率防线）：落脚到本主线核心标的（`anchor_sym` 及核心搭档）的估值/订单安全垫与关键防守/突破结构位。
+   - **法则三：赋予每个标的与 C1–C6 替补席鲜活的实战角色（拒绝死板统计表）**
+     * `mainlines`（严格 5 条 `M1..M5`）：若处于防抖锁定期且上期已有骨架，尽量保持 `anchor_sym` 连续，但必须用本轮最新盘面彻底刷新 `action`、`status`、`plain`、`chain`、`stocks` 括号注记与 `watch_points`；若处于调仓窗口（或冷启动/强制重排），围绕当前市场最核心的 5 条宏观与产业博弈链（如：① AI 算力与存储代工链、② 北美核电电网与算力云、③ 宏观利率与住宅地产规避链、④ 能源大宗抗通胀对冲链、⑤ 防务订单或独立事件链）排布，避免多条主线毫无意义地重复堆砌杂乱品种。
+     * `stocks` 格式：3–4 组 `SYM:生态位与最新盘面注记`，英文逗号分隔（**注意：括号内部严禁使用英文逗号 `,`，可用中文顿号或空格**），首位必须为 `anchor_sym`，所有 `SYM` 必须在 Briefing 实测列表中。例如：`TSM:CoWoS与2nm代工总锚(盘后回升$369.70叠加台股涨1.81%), AVGO:定制ASIC核心(免受通用GPU听证冲击), MU:HBM高弹性龙头(盘后$716.50受益韩股存储大涨)`。
+     * `candidates`（严格 6 条 `C1..C6`，覆盖 `upgrade` / `watch` / `demote` 三档）：**绝不允许写成死板的板块ETF涨跌统计**！必须打造成 6 个具象的**买方战术观察与淘汰席位**：
+       - `upgrade`（如 `tier_label="已晋升主攻"` 或 `"已晋升卫星仓"` 或 `"高赔率备选"`，`tone="sage"`）：点明获盘后财报或亚盘共振验证、赔率优异的核心弹性标的（如 HBM 存储 `MU`、纯血算力云 `NBIS` 等）；
+       - `watch`（如 `tier_label="突破观察席"` 或 `"并购折价观察"`，`tone="ochre"`）：点明受阻于关键法定突破线（如 `LMT` 未破关键压力位场外观望）或头顶并购封顶价导致盈亏比偏低（如 `LITE` 受换股方拖累）的精准等待逻辑；
+       - `demote`（如 `tier_label="降级淘汰席"`，`tone="terra"`）：明确列出当前处于**巨额换股增发摊薄（如 `MRVL`）、国会听证/监管风暴中心（如 `NVDA`）、或持续按市价增发稀释/量价破位**的标的，写清在什么翻转条件出现前坚决不抄底接飞刀！
+   - **法则四：组合总仓位自洽与单股买方推理（`meta.portfolio_pct` + `setup_picks`）**
+     * 给出 8–10 只最具代表性的美股现货/ETF 配置方案 `setup_picks`（如核心算力 `TSM`/`AVGO`/`MU`、电力核电电网 `VST`/`CEG`/`GEV`、数据云/算力云卫星 `SNOW`/`NBIS`、抗通胀底仓对冲 `XLE`，再加 1–2 只明确 `0%` 规避的反面教材如 `ITB`/`CRM`/`NVDA`）：
+       - 全部正权重标的 `alloc_pct` 之和必须严格等于 `meta.portfolio_pct`（如 `15 + 15 + 12 + 12 + 8 + 5 + 5 = 72%`）；凡触发量价否决、盘后财报暴雷（如 `CRM`/`MDB`）或处于 `C5/C6` 淘汰席的标的，`alloc_pct` 必须填 `0`！
+       - `valuation_tag` 必须引用 Briefing 实测远期 PE、历史折价或 SEC 质量指标（无 PE 的 ETF 写股息/景气特征，严禁捏造未提供的市盈率数字）；
+       - `catalyst_thesis` 严禁写机械均线套话，必须直接点明该股 20:00 盘后终盘价、韩台欧/同业跨市场印证与核心攻守逻辑（如：*“20:00盘后终盘拉回至$716.50，今早韩股SK海力士劲升3.10%、三星涨2.23%全面引爆HBM主线，兼具估值折价与高弹性赔率。”*）。
+   - **法则五：彻底消灭机械八股句式与代码黑话**
+     * **严禁**在 `M1–M5` 的 `watch_points` 里像复读机一样每条都写 `"1. 过 X 需量比≥1.15x；3. 破 Y 则降级"`！每条主线的 `watch_points` 必须针对其独有催化定制（格式如：`周四10:00 ET参议院银行委员会直播听证质询 | 亚盘韩台芯片收盘溢价能否延续至美股盘前 | TSM $358防守与MU $708支撑`）。
+     * **严禁**所有主线 `title` 都叫 `"XX修复待确认"` / `"XX超跌反弹观察"`，也**严禁** `action` 只写 `"确认再跟"` / `"观察承接"` 四字套话！`action` 必须写清态度与抓手（如 `核心主攻 · 亚盘韩台存储狂飙对冲听证`、`坚决规避 · 盯防今晚初请与ISM服务业PMI`）。
+     * `plain` 要像资深基金经理给交易台同事讲盘一样犀利直白、一句话点透教训与赢家（例如：*“昨晚盘后最震撼的教训是套壳 AI 软件 C3.ai 暴跌 18.3%、传统软件 Salesforce 暴跌 10.7%，而真正跑数据的 Snowflake 大涨 7.3%，说明只有卖电、卖电网变压器和卖底层算力云的才是真金白银的赢家。”*）。
+
+3. **量化风控与跨资产联动硬校准**：
+   - `accel` 与 `flip` 必须锚定在 `anchor_sym` 实测现价附近合理波动区间（正数且 `accel != flip`）。
+   - 严格尊重 Briefing 第 4b 节的量价否决门、放飞线过热（Z35/CMF 背离）、SMC 空头结构与演化账本错题警示：凡触发量价否决或处于明确空头破位结构的标的，严禁盲目给 `action_tone="sage"` 追高，可放入规避主线（`terra`）或 `C5/C6` 降级淘汰席；若某主线确为规避/看空监测线（如高利率压制下的住宅地产 `ITB` 或增发压制的加密链），直接坦率定调为 `坚决规避` / `降低权重`（`action_tone="terra"`）。
+   - `linkage` 必须恰好 4 条：既引用实测 20D 相关系数与 30D 剪刀差，更要紧扣当下最鲜活的跨资产/跨产业链传导对（如亚盘韩台芯片↔纳指期货深V、数据云算力基建↔传统套壳软件负向抽血、监管风暴股↔北美免审核电电网、美债/原油↔日内宏观通胀闸口）。
+   - `history_note` 必须写成当次巡检的**真实盘面演进章节**（`title` 点出本轮最核心跨市场/盘后事件，`detail` 用 1) 2) 3) 凝练记录盘后终盘极化、亚欧期指联动与核心标的价位表现，`lesson` 总结去伪存真与赔率纪律），严禁写空洞的系统运行日志。
+   - 正文面向人类阅读：除 `stocks`、`anchor_sym` 字段外，中文叙述优先使用自然中文名称（`纳指期货`、`标普期货`、`台积电`、`美光`、`英伟达`、`博通`、`韩国KOSPI`、`台股加权`、`三星电子`、`SK海力士`、`长债ETF`、`WTI原油`），首次提关键个股可轻带括号代码如 `Snowflake(SNOW)`；严格区分币种（美股写 `美元` 或 `$`，台股写 `新台币`，韩股写 `韩元`，欧股写 `欧元`），严禁泄露内部变量名（如 `semi_demand`、`chain_id`、`OFF_HOURS`）。
 """
 
 
@@ -996,41 +1043,89 @@ def _safe_model_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
-def _call_deepseek_sync(api_key: str, model_name: str, prompt: str, timeout_sec: float = 120.0) -> ResearchDraft:
+def _call_deepseek_sync(api_key: str, model_name: str, prompt: str, timeout_sec: float = 165.0) -> ResearchDraft:
     """Bounded paid request; validate JSON locally before accepting research."""
     schema = json.dumps(ResearchDraft.model_json_schema(), ensure_ascii=False)
-    with httpx.Client(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
-        response = client.post("https://api.deepseek.com/chat/completions", headers={
-            "Authorization": "Bearer " + api_key,
-        }, json={
-            "model": model_name,
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT + "\n这是给人读的极简金融简报：全部中文叙述精炼在3500字以内，用自然中文资产名替代原始期货/外盘代码，完整输出全部必填字段（包括精简版 meta.market_brief，严禁留空）。\nReturn only a JSON object matching this JSON Schema:\n" + schema},
-                {"role": "user", "content": prompt},
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.25,
-            "max_tokens": 24000,
-            "stream": False,
-        })
-        response.raise_for_status()
-        choice = response.json()["choices"][0]
-        if choice.get("finish_reason") != "stop":
-            raise ValueError("DeepSeek response incomplete: " + str(choice.get("finish_reason")))
-        draft = ResearchDraft.model_validate_json(choice["message"].get("content") or "")
-        if (
-            len(draft.mainlines) != 5
-            or len(draft.candidates) != 6
-            or len(draft.linkage) != 4
-            or len(draft.macro_notes) != 5
-            or len({m.id for m in draft.mainlines}) != 5
-            or len({c.id for c in draft.candidates}) != 6
-        ):
-            raise ValueError(
-                f"DeepSeek returned incorrect research card counts: "
-                f"M={len(draft.mainlines)} C={len(draft.candidates)} L={len(draft.linkage)} Mac={len(draft.macro_notes)}"
-            )
-        return draft
+    is_pro_thinking = "pro" in model_name.lower() or "reasoner" in model_name.lower()
+    cot_hint = (
+        "\n【高效思考纪律】严禁在思考过程中逐字统计字数或逐句预写草稿！内部思考仅做全局因果提纲与仓位配平排布（快速选定 M1-M5 主锚、C1-C6 战术席位、8-10只 setup_picks 仓位权重相加等于 portfolio_pct 及 VERIFIED_URLS，控制在 1200 字以内），随后立即一次性输出完整 JSON（`mainlines`=5、`candidates`=6、`linkage`=4、`macro_notes`=5、`setup_picks`=8..10）。\n"
+    )
+    req_body: dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    _SYSTEM_PROMPT
+                    + cot_hint
+                    + "Return only a JSON object matching this JSON Schema:\n"
+                    + schema
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "response_format": {"type": "json_object"},
+        "max_tokens": 64000 if is_pro_thinking else 32000,
+        "stream": True,
+    }
+    if is_pro_thinking:
+        req_body["reasoning_effort"] = os.getenv("DEEPSEEK_REASONING_EFFORT", "medium").strip() or "medium"
+    else:
+        req_body["thinking"] = {"type": "enabled"}
+
+    deadline = time.monotonic() + timeout_sec
+    content_parts: list[str] = []
+    finish_reason: str | None = None
+    chunk_timeout = httpx.Timeout(read=60.0, connect=15.0, write=20.0, pool=15.0)
+    with httpx.Client(timeout=chunk_timeout) as client:
+        with client.stream(
+            "POST",
+            "https://api.deepseek.com/chat/completions",
+            headers={"Authorization": "Bearer " + api_key},
+            json=req_body,
+        ) as response:
+            response.raise_for_status()
+            for raw_line in response.iter_lines():
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"DeepSeek stream exceeded {timeout_sec:.0f}s budget")
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                chunk = json.loads(payload_str)
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                ch0 = choices[0]
+                if ch0.get("finish_reason"):
+                    finish_reason = str(ch0["finish_reason"])
+                delta = ch0.get("delta") or {}
+                piece = delta.get("content")
+                if piece:
+                    content_parts.append(piece)
+
+    if finish_reason != "stop":
+        raise ValueError("DeepSeek response incomplete: " + str(finish_reason))
+    full_content = "".join(content_parts).strip()
+    if full_content.startswith("```"):
+        full_content = re.sub(r"^```(?:json)?\s*", "", full_content)
+        full_content = re.sub(r"\s*```$", "", full_content)
+    draft = ResearchDraft.model_validate_json(full_content)
+    if (
+        len(draft.mainlines) != 5
+        or len(draft.candidates) != 6
+        or len(draft.linkage) != 4
+        or len(draft.macro_notes) != 5
+        or len({m.id for m in draft.mainlines}) != 5
+        or len({c.id for c in draft.candidates}) != 6
+    ):
+        raise ValueError(
+            f"DeepSeek returned incorrect research card counts: "
+            f"M={len(draft.mainlines)} C={len(draft.candidates)} L={len(draft.linkage)} Mac={len(draft.macro_notes)}"
+        )
+    return draft
 
 
 def _call_gemini_sync(
@@ -1124,7 +1219,23 @@ def _ensure_spark_labels(market: MarketSnapshot) -> list[str]:
 
 
 def _extract_syms(stocks: str) -> list[str]:
-    return [p.split(":", 1)[0].strip() for p in (stocks or "").split(",") if ":" in p]
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", stocks or "")
+    depth = 0
+    buf: list[str] = []
+    parts: list[str] = []
+    for ch in cleaned:
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）") and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return [p.split(":", 1)[0].strip() for p in parts if ":" in p]
 
 
 def _mainline_evidence(anchor: str, url: str, bundle: IngestionBundle, stocks: str = "") -> list[ResearchEvidence]:
@@ -1290,7 +1401,9 @@ def draft_to_state_response(
     for idx, dc in enumerate(draft.candidates[:6], start=1):
         syms = _extract_syms(dc.stocks)
         _, r5, r20 = _basket_stats(market, syms)
-        tier_label, tone = _TIER_META[dc.tier]
+        default_label, default_tone = _TIER_META[dc.tier]
+        tier_label = dc.tier_label.strip() if dc.tier_label and dc.tier_label.strip() else default_label
+        tone = dc.tone if dc.tone is not None else ("terra" if dc.tier == "demote" else default_tone)
         candidates.append(
             CandidateItem(
                 id=f"C{idx}",
@@ -1405,9 +1518,18 @@ async def synthesize_research_state(
     provider = os.getenv("DESK_LLM_PROVIDER", "auto").strip().lower()
     attempts = []
     if deepseek_key and provider in ("auto", "deepseek"):
-        attempts.extend([("deepseek", os.getenv("DEEPSEEK_MODEL", "deepseek-flash"), deepseek_key, _call_deepseek_sync, 180.0)] * 3)
+        ds_primary = os.getenv("DEEPSEEK_MODEL", "").strip() or DEFAULT_DEEPSEEK_PRIMARY_MODEL
+        ds_fallback = DEFAULT_DEEPSEEK_FALLBACK_MODEL if ds_primary != DEFAULT_DEEPSEEK_FALLBACK_MODEL else ds_primary
+        attempts.extend([
+            ("deepseek", ds_primary, deepseek_key, _call_deepseek_sync, 420.0),
+            ("deepseek", ds_primary, deepseek_key, _call_deepseek_sync, 420.0),
+            ("deepseek", ds_fallback, deepseek_key, _call_deepseek_sync, 180.0),
+        ])
     if api_key and provider in ("auto", "gemini"):
-        attempts.extend(("gemini", m, api_key, _call_gemini_sync, timeout_sec) for m in model_chain[:2])
+        attempts.extend(
+            ("gemini", m, api_key, _call_gemini_sync, max(timeout_sec, 75.0 if "pro" in m else timeout_sec))
+            for m in model_chain[:2]
+        )
     if use_llm and attempts:
         briefing = build_research_context(bundle, prev_state, decision, evolution_summary=evolution_summary)
         prompt = (
@@ -1428,6 +1550,16 @@ async def synthesize_research_state(
                 if any(m.source_url not in allowed_urls for m in draft.mainlines):
                     raise ValueError("Model returned a source outside the supplied evidence set")
                 draft_state = draft_to_state_response(draft, bundle, decision)
+                setup_hints = {
+                    p.symbol.strip().upper(): {
+                        "role_label": p.role_label.strip(),
+                        "alloc_pct": p.alloc_pct,
+                        "valuation_tag": p.valuation_tag.strip(),
+                        "catalyst_thesis": p.catalyst_thesis.strip(),
+                    }
+                    for p in (draft.setup_picks or [])
+                    if p.symbol and p.symbol.strip()
+                }
                 return SynthesisOutput(
                     draft_state=draft_state,
                     history_note=(
@@ -1437,6 +1569,8 @@ async def synthesize_research_state(
                     ),
                     engine_mode=engine,
                     model_used=model_name,
+                    portfolio_pct=draft.meta.portfolio_pct,
+                    setup_hints=setup_hints or None,
                 )
             except Exception as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1446,8 +1580,10 @@ async def synthesize_research_state(
                 detail = _safe_model_error(exc)
                 last_err = f"{engine}/{model_name}: {detail} {status}"
                 logger.warning("Synthesis failed on %s/%s: %s", engine, model_name, detail)
-                if status and str(status) in ("400", "401", "402", "403", "404"):
+                if status and str(status) in ("401", "402", "403"):
                     disabled_engines.add(engine)
+                    continue
+                if status and str(status) in ("400", "404"):
                     continue
                 prompt = ("上一轮输出未通过校验：" + detail +
                           "。请重新生成完整且精简的 JSON，严格满足所有字段和卡片数量，"
@@ -1621,32 +1757,27 @@ async def run_red_team_verifier(
     call_key = ""
 
     if primary_engine == "deepseek" and gemini_key:
-        reviewer_engine = "gemini"
-        reviewer_model = _resolve_gemini_models()[0]
-        call_fn = _call_gemini_verifier_sync
-        call_key = gemini_key
+        candidates_chain = [("gemini", m, _call_gemini_verifier_sync, gemini_key) for m in _resolve_gemini_models()]
     elif primary_engine == "gemini" and deepseek_key:
-        reviewer_engine = "deepseek"
-        reviewer_model = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
-        call_fn = _call_deepseek_verifier_sync
-        call_key = deepseek_key
+        candidates_chain = [("deepseek", os.getenv("DEEPSEEK_FALLBACK_MODEL", "deepseek-flash"), _call_deepseek_verifier_sync, deepseek_key)]
     else:
         return None
 
     prompt = _build_verifier_prompt(state, bundle, decision, evolution_summary=evolution_summary)
-    try:
-        draft = await asyncio.wait_for(
-            asyncio.to_thread(call_fn, call_key, reviewer_model, prompt, timeout_sec),
-            timeout=timeout_sec + 5.0,
-        )
-        return RedTeamReview(
-            reviewer_engine=reviewer_engine,
-            reviewer_model=reviewer_model,
-            verdict=draft.verdict,
-            summary=draft.summary,
-            challenges=draft.challenges[:5],
-            as_of=bundle.fetched_at_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8"),
-        )
-    except Exception as exc:
-        logger.warning("Red-team verifier skipped (%s/%s): %s", reviewer_engine, reviewer_model, _safe_model_error(exc))
-        return None
+    for reviewer_engine, reviewer_model, call_fn, call_key in candidates_chain:
+        try:
+            draft = await asyncio.wait_for(
+                asyncio.to_thread(call_fn, call_key, reviewer_model, prompt, timeout_sec),
+                timeout=timeout_sec + 5.0,
+            )
+            return RedTeamReview(
+                reviewer_engine=reviewer_engine,
+                reviewer_model=reviewer_model,
+                verdict=draft.verdict,
+                summary=draft.summary,
+                challenges=draft.challenges[:5],
+                as_of=bundle.fetched_at_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8"),
+            )
+        except Exception as exc:
+            logger.warning("Red-team verifier skipped (%s/%s): %s", reviewer_engine, reviewer_model, _safe_model_error(exc))
+    return None

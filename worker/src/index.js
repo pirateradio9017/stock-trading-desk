@@ -67,6 +67,7 @@ const CNBC_SESSION_SYMBOLS = Array.from(
   new Set([
     ...ROTATION_SYMBOLS_EDGE,
     "QQQ", "TLT", "XLP", "SOXX", "SMH", "AAPL", "LMT", "HYG", "LQD", "GLD",
+    "MU", "MRVL", "ANET", "GEV", "CEG", "SNOW", "CRM", "PLTR", "DHI", "RTX",
   ])
 );
 const CNBC_MACRO_MAP = [
@@ -145,6 +146,17 @@ const LIVE_SYMBOLS = [
   ["GLD", "黄金 ETF"],
   ["TSM", "台积电"],
   ["LMT", "洛克希德·马丁"],
+  ["VST", "Vistra Energy"],
+  ["MU", "美光科技"],
+  ["MRVL", "迈威尔科技"],
+  ["ANET", "Arista Networks"],
+  ["GEV", "GE Vernova"],
+  ["CEG", "Constellation Energy"],
+  ["SNOW", "Snowflake"],
+  ["CRM", "Salesforce"],
+  ["PLTR", "Palantir"],
+  ["DHI", "霍顿房屋"],
+  ["RTX", "雷神技术"],
   ["ES=F", "标普500期货"],
   ["NQ=F", "纳指100期货"],
   ["^N225", "日经225"],
@@ -1330,18 +1342,18 @@ function countChineseChars(s) {
   return m ? m.length : 0;
 }
 
-const US_RELEVANCE_RE = /(美股|纳指|标普|道指|华尔街|美股期货|纳指期货|标普期货|美联储|联储|鲍威尔|欧央行|日央行|植田|东京|美债|美元|日元|黄金|白银|原油|布伦特|英伟达|苹果|微软|谷歌|亚马逊|特斯拉|博通|台积电|海力士|三星电子|日经|台股|恒生科技|欧股|洛克希德|光模块|半导体|芯片|算力|比特币|加密|关税|出口管制|出口禁令|商务部|镓|锗|锑|301调查|通胀|非农|降息|加息|高盛|摩根|财报|并购|科技股|军工|(?<![a-z0-9])(wti|opec|fed|fomc|ecb|boj|nvidia|nvda|meta|avgo|amd|tsm|tsmc|asml|kospi|hbm|dram|lmt|ai|btc|coinbase|mstr|cpi|pce|pmi|gdp|sec)(?![a-z0-9]))/i;
+const US_RELEVANCE_RE = /(美股|纳指|标普|道指|华尔街|美股期货|纳指期货|标普期货|美联储|联储|鲍威尔|欧央行|日央行|植田|东京|美债|美元|日元|黄金|白银|原油|布伦特|英伟达|苹果|微软|谷歌|亚马逊|特斯拉|博通|美光|迈威尔|台积电|海力士|三星电子|日经|台股|恒生科技|欧股|洛克希德|雷神|光模块|半导体|芯片|算力|核电|电网|比特币|加密|关税|出口管制|出口禁令|商务部|参议院|听证|镓|锗|锑|301调查|通胀|非农|初请失业金|降息|加息|高盛|摩根|美银|富国|财报|并购|换股|摊薄|科技股|军工|(?<![a-z0-9])(wti|opec|fed|fomc|ecb|boj|nvidia|nvda|meta|avgo|amd|mu|micron|mrvl|marvell|anet|arista|tsm|tsmc|asml|kospi|hbm|dram|lmt|rtx|vst|vistra|gev|vernova|ceg|snow|snowflake|crm|salesforce|pltr|palantir|c3\.ai|netskope|ntsk|ai|btc|coinbase|mstr|cpi|pce|pmi|ism|adp|gdp|sec)(?![a-z0-9]))/i;
 const BOILERPLATE_TITLE_RE = /(^提醒[：:]\s*日内请重点关注|^华尔街见闻早餐|^[【\[]?(?:早间|午间|晚间|盘前|盘后|隔夜)?(?:要闻|财经|市场)?(?:汇总|早报|晚报|速览)[】\]]?$|^(?:北京|上海|深圳|广州|杭州|成都|重庆|江苏|浙江|广东|四川|工信部|国家发改委|证监会)[：:]|阿里云|华为昇腾|印发.*行动计划|商业遥感|太空算力|印度\d+年期国债|网络视听.*版权|行业自律公约|沪指|深成指|创业板指|北证50|两市成交额|A股三大股指|板块午后|涨停潮|高考|作弊|相亲|婚恋|景区|赏秋|旅游客流|票房|春晚|明星|综艺|足球|篮球|奥运|世界杯|羽毛球|象鼻|夹爪|宠物|气象台|天气预报|地震台网|台风预警|客服回应)/i;
-const GLOBAL_OVERRIDE_RE = /(美股|纳指|标普|美联储|英伟达|台积电|苹果|特斯拉|比特币|原油|黄金|欧央行|日央行|东京|CPI|PCE|FOMC|OPEC)/i;
+const GLOBAL_OVERRIDE_RE = /(美股|纳指|标普|美联储|英伟达|台积电|美光|苹果|特斯拉|比特币|原油|黄金|欧央行|日央行|东京|CPI|PCE|FOMC|OPEC)/i;
 
 function classifyNewsTag(text) {
   const t = String(text || "");
   if (/(比特币|以太坊|加密|(?<![a-z0-9])(bitcoin|btc|crypto|coinbase|mstr)(?![a-z0-9]))/i.test(t)) return "加密联动";
-  if (/(英伟达|博通|芯片|半导体|算力|台积电|海力士|三星电子|晶圆|光刻机|光模块|存储芯片|(?<![a-z0-9])(nvidia|nvda|avgo|amd|gpu|ai|openai|tsm|tsmc|2330|asml|lumentum|hbm|dram|cowos)(?![a-z0-9]))/i.test(t)) return "M1 算力";
+  if (/(英伟达|博通|美光|迈威尔|芯片|半导体|算力|台积电|海力士|三星电子|晶圆|光刻机|光模块|存储芯片|(?<![a-z0-9])(nvidia|nvda|avgo|amd|mu|micron|mrvl|marvell|anet|arista|gpu|ai|openai|tsm|tsmc|2330|asml|lumentum|cohr|hbm|hbm3e|hbm4|dram|cowos|snowflake|snow|salesforce|crm|c3\.ai|netskope|ntsk|palantir|pltr)(?![a-z0-9]))/i.test(t)) return "M1 算力";
   if (/(原油|布伦特|炼油|裂解价差|霍尔木兹|天然气|黄金|白银|铜矿|铜价|大宗商品|(?<![a-z0-9])(wti|opec)(?![a-z0-9]))/i.test(t)) return "能源大宗";
-  if (/(电力|核电|电网|数据中心|公用事业|燃气轮机|变电|(?<![a-z0-9])(iren|nebius|coreweave)(?![a-z0-9]))/i.test(t)) return "电力基建";
-  if (/(美联储|鲍威尔|欧央行|日央行|植田|降息|加息|通胀|非农|美债|国债收益率|收益率|日元|美元指数|按揭利率|(?<![a-z0-9])(fed|fomc|ecb|boj|cpi|pce)(?![a-z0-9]))/i.test(t)) return "宏观利率";
-  if (/(反垄断|关税|制裁|出口管制|出口禁令|商务部|禁令|镓|锗|锑|稀土|301调查|并购|裁决|听证会|军工|国防|(?<![a-z0-9])(sec|8-k|425)(?![a-z0-9]))/i.test(t)) return "并购监管";
+  if (/(电力|核电|电网|数据中心|公用事业|燃气轮机|变压器|变电|(?<![a-z0-9])(iren|nebius|nbis|coreweave|crwv|vistra|vst|vernova|gev|constellation|ceg)(?![a-z0-9]))/i.test(t)) return "电力基建";
+  if (/(美联储|鲍威尔|欧央行|日央行|植田|降息|加息|通胀|非农|初请失业金|美债|国债收益率|收益率|日元|美元指数|按揭利率|新屋开工|成屋销售|(?<![a-z0-9])(fed|fomc|ecb|boj|cpi|pce|ism|adp|jpy)(?![a-z0-9]))/i.test(t)) return "宏观利率";
+  if (/(反垄断|关税|制裁|出口管制|出口禁令|商务部|参议院|国会|禁令|镓|锗|锑|稀土|301调查|并购|换股|股权摊薄|增发|裁决|听证|军工|国防|导弹|防务|(?<![a-z0-9])(sec|8-k|425|c-span|lmt|rtx)(?![a-z0-9]))/i.test(t)) return "并购监管";
   if (/(日经|东证|韩股|韩国股市|韩国央行|韩元|台股|台湾加权|欧股|欧洲股市|欧元区|德国dax|法国cac|英国富时|英国央行|港股|恒生科技|恒生|恒指|亚太股市|亚太|新兴市场|标普期货|标普500指数期货|纳指期货|纳斯达克期货|纳斯达克100指数期货|道指期货|美股期货|(?<![a-z0-9])kospi(?![a-z0-9]))/i.test(t)) return "全市场宏观";
   return "美股快讯";
 }

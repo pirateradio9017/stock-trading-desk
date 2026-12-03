@@ -152,7 +152,7 @@
     .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
     .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
     .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-    .grid-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .grid-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 
     /* Clamp & Progressive Disclosure Helpers (11-30 Narrative Streamlining) */
     .clamp-2, .clamp-3, .clamp-4 {
@@ -357,7 +357,8 @@
       transition: border-color .15s, box-shadow .15s;
     }
     .m-card.selected { border-color: var(--sage); background: #F8FCFA; box-shadow: 0 0 0 2px rgba(46,111,94,.18); }
-    .m-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .m-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px 10px; flex-wrap: wrap; }
+    .m-head > .pill { max-width: 100%; white-space: normal; line-height: 1.38; }
     .m-title {
       appearance: none; border: 0; background: transparent; padding: 0; text-align: left;
       font: 700 15.5px/1.38 var(--sans); letter-spacing: -0.012em; color: var(--ink); cursor: pointer;
@@ -405,8 +406,9 @@
     }
     .stock-tags { display: flex; flex-wrap: wrap; gap: 6px; }
     .stock-tag {
-      display: inline-flex; align-items: center; gap: 5px;
-      background: #F4F2EC; border-radius: 7px; padding: 3.5px 8px; font-size: 11.5px;
+      display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 5px;
+      background: #F4F2EC; border-radius: 7px; padding: 4px 8.5px; font-size: 11.5px;
+      line-height: 1.42; max-width: 100%;
     }
     .stock-tag strong { font-family: var(--mono); font-size: 11.5px; color: var(--ink); }
     .stock-tag .pct { font-family: var(--mono); font-size: 11px; font-weight: 700; }
@@ -423,15 +425,37 @@
 
     /* Real-Money Conviction Setup Cards */
     .setup-card {
-      background: var(--card); border: 1px solid rgba(30,35,32,.09); border-radius: 16px;
-      padding: 14px 15px; display: flex; flex-direction: column; gap: 9px; min-width: 0;
-      box-shadow: 0 1px 4px rgba(30,35,32,.025); scroll-margin-top: 72px;
+      background: var(--card); border: 1px solid rgba(30,35,32,.09); border-radius: 18px;
+      padding: 17px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0;
+      box-shadow: 0 1px 5px rgba(30,35,32,.028); scroll-margin-top: 72px;
       transition: border-color .15s, box-shadow .15s;
     }
-    .setup-card.tier-a { border-color: rgba(46,111,94,.42); box-shadow: 0 2px 10px rgba(46,111,94,.08); }
-    .setup-card.tier-d { background: #FCFBFA; opacity: .94; }
+    .setup-card.tier-a { border-color: rgba(46,111,94,.36); box-shadow: 0 2px 10px rgba(46,111,94,.06); }
+    .setup-card.tier-d { background: #FCFBFA; border-color: rgba(196,62,50,.20); }
     .setup-card:focus { outline: 2px solid var(--sage); outline-offset: 2px; }
-    .setup-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .setup-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px 10px; flex-wrap: wrap; }
+    .setup-title-wrap { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 8px; min-width: 0; flex: 1 1 auto; }
+    .setup-name { font-size: 13.5px; color: var(--muted); font-weight: 500; }
+    .setup-ml-tag {
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px;
+      background: #F4F2EC; color: #4A524D; font-size: 11px; font-weight: 600; line-height: 1.4;
+    }
+    .setup-pos-pill { font-size: 12px; font-weight: 700; padding: 3.5px 11px; border-radius: 999px; flex-shrink: 0; }
+    .setup-val-line { font-size: 12.2px; color: #5C6560; line-height: 1.45; margin-top: -2px; }
+    .setup-kpi-grid {
+      background: #F9F8F4; border: 1px solid rgba(30,35,32,.065); border-radius: 13px;
+      padding: 12px 10px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px; text-align: center; align-items: start;
+    }
+    .sk-col { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
+    .sk-lbl { font-size: 11.5px; color: var(--muted); font-weight: 500; }
+    .sk-val { font-family: var(--mono); font-size: 17px; font-weight: 700; color: var(--ink); line-height: 1.25; white-space: nowrap; }
+    .sk-sub { font-family: var(--mono); font-size: 10.5px; color: var(--muted); line-height: 1.2; white-space: nowrap; }
+    .setup-ah-line { font-family: var(--mono); font-size: 11.8px; color: #565F5A; font-weight: 600; margin-top: -2px; }
+    .setup-catalyst {
+      padding-top: 9px; border-top: 1px solid rgba(30,35,32,.06);
+      font-size: 13px; line-height: 1.62; color: #1E2421;
+    }
     .rank-badge {
       display: inline-flex; align-items: center; justify-content: center;
       min-width: 24px; height: 20px; padding: 0 6px; border-radius: 6px;
@@ -448,9 +472,8 @@
     .conv-C { background: var(--slate-bg); color: var(--slate); }
     .conv-D { background: var(--terra-bg); color: var(--terra); }
 
-    .setup-sym { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--ink); }
+    .setup-sym { font-family: var(--mono); font-size: 17.5px; font-weight: 700; color: var(--ink); letter-spacing: -0.01em; }
     .mini-tag { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px; background: var(--sub); border: 1px solid var(--border); color: var(--muted); }
-    .setup-val-line { font-size: 11px; color: var(--muted); margin-top: 2px; }
 
     /* 5-Pillar Conviction Breakdown Grid (Bounded Inside Setup Card) */
     .setup-detail-body {
@@ -498,14 +521,14 @@
     .archive-fold > summary::before { content: "▸ "; color: var(--muted); margin-right: 4px; }
     .archive-fold[open] > summary::before { content: "▾ "; color: var(--sage); }
     .archive-sub { font-size: 11.5px; font-weight: 500; color: var(--muted); margin-left: auto; }
-    .ladder-labels { display: flex; justify-content: space-between; font-size: 10.5px; font-family: var(--mono); color: var(--muted); margin-bottom: 4px; gap: 4px; }
+    .ladder-labels { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; font-family: var(--mono); color: var(--muted); margin-bottom: 6px; gap: 6px; }
     .ladder-track {
-      position: relative; height: 6px; border-radius: 999px;
-      background: linear-gradient(90deg, #F3D5D0 0%, #EAE5DA 50%, #CDE5DD 100%);
+      position: relative; height: 8px; border-radius: 999px;
+      background: linear-gradient(90deg, #EED2CC 0%, #EED2CC var(--pin, 35%), #CFE4DC var(--pin, 35%), #CFE4DC 100%);
     }
     .ladder-pin {
-      position: absolute; top: 50%; width: 10px; height: 10px; border-radius: 50%;
-      background: var(--ink); border: 2px solid #FFF; box-shadow: 0 1px 3px rgba(0,0,0,.25);
+      position: absolute; top: 50%; width: 14px; height: 14px; border-radius: 50%;
+      background: #1B201D; border: 2.5px solid #FFF; box-shadow: 0 1px 4px rgba(0,0,0,.30);
       transform: translate(-50%, -50%);
     }
     .action-plan-box {
@@ -739,6 +762,8 @@
       .plot-key { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .m-watch { flex-direction: column; gap: 6px; }
       .hero-grid { gap: 8px; }
+      .sk-val { font-size: 15px; }
+      .setup-card { padding: 15px 14px; }
     }
   </style>
 </head>
@@ -806,8 +831,8 @@
         <section class="card" id="setupRadar" aria-labelledby="setupHeading">
           <div class="sec-head">
             <div>
-              <h2 class="sec-title" id="setupHeading" tabindex="-1">真金白银信任度清单</h2>
-              <p class="sec-sub" id="setupCoverage" role="status">正在读取多维信任度与击球信号</p>
+              <h2 class="sec-title" id="setupHeading" tabindex="-1">个股优选与组合仓位配置</h2>
+              <p class="sec-sub" id="setupCoverage" role="status">正在读取组合仓位配比与个股攻守推演</p>
             </div>
             <div class="f-row" id="setupCategories" aria-label="按战术类型筛选">
               <button type="button" class="f-btn active" data-setup-category="all">全部</button>
@@ -997,10 +1022,13 @@
         "HG=F": "铜", "BZ=F": "布油", "CL=F": "美油", "^VIX": "恐慌指数", "^TNX": "10Y美债",
         "^MOVE": "债市波动率", "^GSPC": "标普500", "^IXIC": "纳指", "DX-Y.NYB": "美元指数",
         "ASML.AS": "阿斯麦欧股", "2330.TW": "台积电台股", "000660.KS": "SK海力士", "005930.KS": "三星电子",
-        TSM: "台积电", AVGO: "博通", ASML: "阿斯麦", SMH: "半导体ETF", SOXX: "半导体ETF",
-        XLE: "能源ETF", XLP: "必选消费", XLU: "公用事业", XLF: "金融ETF", ITB: "房屋建筑",
-        LMT: "洛克希德马丁", AAPL: "苹果", MSTR: "微策略", COIN: "Coinbase", CRWV: "CoreWeave",
-        IREN: "IREN", NBIS: "Nebius", LITE: "Lumentum", COHR: "相干公司", VST: "Vistra电力",
+        TSM: "台积电", AVGO: "博通", MU: "美光科技", MRVL: "迈威尔科技", ANET: "Arista网络",
+        ASML: "阿斯麦", SMH: "半导体ETF", SOXX: "半导体ETF",
+        XLE: "能源ETF", XLP: "必选消费", XLU: "公用事业", XLF: "金融ETF", ITB: "房屋建筑", DHI: "霍顿房屋",
+        LMT: "洛克希德马丁", RTX: "雷神技术", AAPL: "苹果", MSTR: "微策略", COIN: "Coinbase", CRWV: "CoreWeave",
+        IREN: "IREN", NBIS: "Nebius", LITE: "Lumentum", COHR: "相干公司",
+        VST: "Vistra电力", GEV: "GE Vernova", CEG: "Constellation核电",
+        SNOW: "Snowflake", CRM: "Salesforce", PLTR: "Palantir", AI: "C3.ai", NTSK: "Netskope",
         HYG: "高收益债", LQD: "投资级债",
       };
       const RAW_CODE_REPL = [
@@ -1104,7 +1132,7 @@
         if (sym === "^VIX" || sym === "^MOVE") return n.toFixed(2);
         if (sym === "BTC-USD") return "$" + n.toLocaleString("en-US", { maximumFractionDigits: 0 });
         if (n >= 1000) return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        return "$" + n.toFixed(n < 10 ? 3 : 2).replace(/0$/, "");
+        return n < 10 ? "$" + n.toFixed(3).replace(/0$/, "") : "$" + n.toFixed(2);
       }
       function fmtLvl(v) {
         const n = numOrNull(v);
@@ -1138,8 +1166,24 @@
         for (const q of (STORE.live?.quotes || [])) if (q?.sym) m[q.sym] = q;
         return m;
       }
+      function splitStockEntries(str) {
+        const out = [];
+        let buf = "", depth = 0;
+        for (const ch of String(str || "")) {
+          if (ch === "(" || ch === "（") depth++;
+          else if ((ch === ")" || ch === "）") && depth > 0) depth--;
+          if (ch === "," && depth === 0) {
+            if (buf.trim()) out.push(buf.trim());
+            buf = "";
+          } else {
+            buf += ch;
+          }
+        }
+        if (buf.trim()) out.push(buf.trim());
+        return out;
+      }
       function parseStocks(str) {
-        return String(str || "").split(",").map(s => s.trim()).filter(Boolean).map(p => {
+        return splitStockEntries(str).map(p => {
           const i = p.indexOf(":");
           return i < 0 ? { sym: p, name: ASSET_CN[p] || p } : { sym: p.slice(0, i).trim(), name: p.slice(i + 1).trim() };
         });
@@ -1731,9 +1775,9 @@
           timeEl.textContent += ` · SPY 成交 ${asOf}`;
         }
         const syms = [...new Set([
-          "NQ=F", "ES=F", "NVDA", "TSM", "AVGO", "ASML", "AAPL", "LITE", "BTC-USD", "GC=F", "BZ=F",
+          "NQ=F", "ES=F", "TSM", "MU", "AVGO", "NVDA", "VST", "GEV", "ASML", "NBIS", "LITE", "BTC-USD", "CL=F",
           ...(STORE.state?.mainlines || []).map(m => m.anchor_sym), "TLT", "XLE", "ITB", "LMT",
-        ])].filter(s => qm[s] && numOrNull(qm[s].price) !== null).slice(0, 14);
+        ])].filter(s => qm[s] && numOrNull(qm[s].price) !== null).slice(0, 15);
         if (!syms.length) {
           el.innerHTML = `<div class="empty-box" style="width:100%;">${STORE.liveBusy ? "正在同步实时行情..." : "暂无实时行情"}</div>`;
           return;
@@ -1864,12 +1908,20 @@
 
         el.innerHTML = rows.map(m => {
           const steps = String(m.chain || "").split(/\s*(?:\||->|→)\s*/).map(s => s.trim()).filter(Boolean);
-          const fullTimelineHtml = steps.length ? `<div class="chain-timeline" style="margin:4px 0 8px;">${steps.map((st, idx) => {
-            const dm = st.match(/^\[([^\]]+)\]\s*(.*)$/);
-            const tTxt = dm ? dm[1] : `0${idx + 1}`;
-            const bRaw = dm ? dm[2] : st;
-            return `<div class="chain-node${idx === 0 ? " is-first" : ""}"><span class="chain-step-tag">${esc(tTxt)}</span><div class="chain-body"><div class="chain-text">${fmtHtml(bRaw)}</div></div></div>`;
-          }).join("")}</div>` : "";
+          const visibleChainHtml = steps.length ? `
+            <div class="chain-kicker">传导链</div>
+            <div class="chain-timeline">${steps.map((st, idx) => {
+              const dm = st.match(/^\[([^\]]+)\]\s*(.*)$/);
+              const bRaw = dm ? (dm[1] && !/^\d{2}-\d{2}$/.test(dm[1]) ? `[${dm[1]}] ${dm[2]}` : dm[2]) : st;
+              const clampCls = idx === 0 ? "clamp-4" : "clamp-3";
+              return `<div class="chain-node${idx === 0 ? " is-first" : ""}">
+                <div class="chain-body">
+                  ${idx === 0 ? '<div class="chain-latest">最新增量</div>' : ""}
+                  <div class="chain-text ${clampCls}" data-clamp="${clampCls}">${fmtHtml(bRaw)}</div>
+                  <button type="button" class="expand-btn" data-expand hidden>展开</button>
+                </div>
+              </div>`;
+            }).join("")}</div>` : "";
 
           const anchor = (m.anchor_sym || "").trim();
           const pairs = parseStocks(m.stocks);
@@ -1889,17 +1941,17 @@
           const src = safeUrl(m.source_url);
           const r = m.reasoning;
           const verdict = humanizeCopy(m.plain || "");
+          const statusSub = humanizeCopy(m.status || "").replace(/^防抖锁定保持骨架.*$/g, "").trim();
           const watchTxt = cleanWatchPoints(m.watch_points);
           const vetoBadge = m.technicals?.ice_veto
             ? `<span class="q-chip warn" title="${esc((m.technicals.ice_veto_reasons || []).join("；"))}">量价否决</span>`
             : "";
 
-          /* L3 Deep Evidence & Reasoning Drawer (Deduplicated vs L1/L2) */
+          /* L3 Deep Evidence & Reasoning Drawer (Deduplicated vs visible chain) */
           const l3Blocks = [];
-          if (fullTimelineHtml) l3Blocks.push(`<div><strong>因果传导链：</strong>${fullTimelineHtml}</div>`);
           const cleanedSum = cleanMainlineSummary(m.summary, Boolean(r && (r.hypothesis || r.invalidation)));
           if (cleanedSum && cleanedSum !== verdict) {
-            l3Blocks.push(`<p><strong>本期变化与分化：</strong>${esc(cleanedSum)}</p>`);
+            l3Blocks.push(`<p><strong>补充对比与演变：</strong>${esc(cleanedSum)}</p>`);
           }
           if (r) {
             const accelStr = String(fmtLvl(m.accel));
@@ -1932,10 +1984,13 @@
           return `
             <article class="m-card${STORE.mainlineFilter === m.id ? " selected" : ""}" data-mainline-id="${esc(m.id)}">
               <div class="m-head">
-                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
-                  <button type="button" class="m-title" data-mainline-filter="${esc(m.id)}">${esc(m.id)} · ${fmtHtml(m.title)}</button>
-                  <span class="mono muted" style="font-size:11.5px;">${esc(m.score)}分</span>
-                  ${vetoBadge}
+                <div style="min-width:0;flex:1 1 auto;">
+                  <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="m-title" data-mainline-filter="${esc(m.id)}">${esc(m.id)} · ${fmtHtml(m.title)}</button>
+                    <span class="mono muted" style="font-size:11.5px;">${esc(m.score)}分</span>
+                    ${vetoBadge}
+                  </div>
+                  ${statusSub ? `<div class="m-meta">${esc(statusSub)}</div>` : ""}
                 </div>
                 <span class="pill ${toneCls(m.action_tone)}">${fmtHtml(m.action)}</span>
               </div>
@@ -1943,15 +1998,16 @@
               <div class="stock-row">
                 <div class="stock-tags">${tagsHtml}</div>
                 <div class="m-anchor">
-                  <span>突破确认 <strong>${esc(fmtLvl(m.accel))}</strong> / 证伪 <strong>${esc(fmtLvl(m.flip))}</strong></span>
+                  <span>确认 <strong>${esc(fmtLvl(m.accel))}</strong> · 证伪 <strong>${esc(fmtLvl(m.flip))}</strong></span>
                 </div>
               </div>
+              ${visibleChainHtml}
               <div class="m-watch">
-                <div><strong>盯盘：</strong>${esc(watchTxt)}</div>
+                <div><strong>盯盘节点：</strong>${esc(watchTxt)}</div>
                 ${src ? `<a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">一手源 ↗</a>` : ""}
               </div>
               ${l3Blocks.length ? `<details class="quiet" style="margin-top:7px;">
-                <summary>展开因果链、一手证据与技术诊断</summary>
+                <summary>展开补充对比、红队推演与技术诊断</summary>
                 <div class="drawer-body">${l3Blocks.join("")}</div>
               </details>` : ""}
             </article>
@@ -2099,9 +2155,11 @@
           b.classList.toggle("active", cat === STORE.setupCategory);
         });
 
+        const totalPortfolioPct = Math.round(allRows.reduce((acc, r) => acc + (numOrNull(r.position_pct) || 0), 0));
+        const activeAllocCnt = allRows.filter(r => (numOrNull(r.position_pct) || 0) > 0).length;
         document.getElementById("setupCoverage").textContent = allRows.length
-          ? `${ml ? ml.id + " " + ml.title : "全池按信任度排序"} · 可击球(A/B) ${catCounts.actionable} 只 · 右侧主升 ${catCounts.leader} · 错杀 ${catCounts.dip} · 防御 ${catCounts.hedge}`
-          : "等待信任度与战术数据同步";
+          ? `${ml ? ml.id + " " + ml.title : `组合研究总仓位 ${totalPortfolioPct}%（现金机动 ${Math.max(0, 100 - totalPortfolioPct)}%）`} · 配置 ${activeAllocCnt} 只 · 右侧主升 ${catCounts.leader} · 错杀安全垫 ${catCounts.dip} · 对冲 ${catCounts.hedge} · 0%规避 ${catCounts.avoid}`
+          : "等待组合仓位与战术数据同步";
 
         const plotEl = document.getElementById("setupPlot");
         const mode = STORE.setupPlotMode;
@@ -2357,36 +2415,77 @@
           if (detailSummary && /^盘前\s*[+-][\d.]+%$/.test(detailSummary) && isPre) detailSummary = "";
           if (detailSummary) detailSummary += "。";
 
+          const mlMapObj = Object.fromEntries((STORE.state?.mainlines || []).map(m => [m.id, `${m.id} ${m.title}`]));
+          const mlTagTxt = row.mainline_title || mlMapObj[row.mainline] || row.mainline || "";
+          const posPct = numOrNull(row.position_pct) ?? 0;
+          const posTone = row.position_tone || (posPct >= 10 ? "sage" : posPct > 0 ? "ochre" : (fb.tier === "D" || row.category === "avoid" ? "terra" : "slate"));
+          const posLabel = row.position_label || (posPct > 0 ? `${row.category_label || "配置"} (${posPct}%)` : (fb.tier === "D" ? "0% 规避 / 严禁接刀" : "场外观望 (0%)"));
+          const valScore = numOrNull(row.valuation_score);
+          const valTag = humanizeCopy(row.valuation_tag || (pe !== null ? `远期 PE ${pe.toFixed(1)}x${disc !== null ? ` · 较历史中位${disc >= 0 ? "折价 " + disc.toFixed(0) : "溢价 " + Math.abs(disc).toFixed(0)}%` : ""}` : (row.category_label || "")));
+          const valSubtitle = valTag ? `${valTag}${valScore !== null ? ` · 估值分 ${Math.round(valScore)}` : ""}` : "";
+
+          let asOfEtTxt = "实盘快照";
+          if (row.as_of) {
+            const dObj = new Date(row.as_of);
+            if (!Number.isNaN(dObj.getTime())) {
+              const pMap = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(dObj).map(p => [p.type, p.value]));
+              asOfEtTxt = `${pMap.month}/${pMap.day} ${pMap.hour === "24" ? "00" : pMap.hour}:${pMap.minute} 美东`;
+            }
+          }
+          const qLive = qm[row.symbol];
+          const ahPx = numOrNull(qLive?.ahPrice) ?? numOrNull(row.ah_price);
+          const ahChgVal = numOrNull(qLive?.ahChg) ?? numOrNull(row.ah_chg);
+          const showAhSub = ahPx !== null && lp !== null && Math.abs(ahPx - lp) >= 0.01 && !isPre;
+          const ahSubHtml = showAhSub
+            ? `<div class="setup-ah-line">${esc(fmtPrice(row.symbol, ahPx))}${ahChgVal !== null ? ` <span style="color:${ahChgVal >= 0 ? "var(--up)" : "var(--down)"};">(${ahChgVal > 0 ? "+" : ""}${ahChgVal.toFixed(2)}%)</span>` : ""} · 盘后终盘实测</div>`
+            : "";
+
+          const rrRatioDisp = numOrNull(row.reward_risk) ?? dispRr;
+          const isAvoidCard = fb.tier === "D" || row.category === "avoid" || posPct === 0 && posTone === "terra";
+          const rrColor = isAvoidCard ? "var(--terra)" : (rrRatioDisp !== null && rrRatioDisp >= 1.5 ? "var(--sage)" : "var(--ink)");
+          const catalystTxt = humanizeCopy(row.catalyst_note || detailSummary || planText);
+
           return `
             <article class="setup-card tier-${fb.tier.toLowerCase()}" tabindex="-1" data-setup-idx="${idx}" data-setup-sym="${esc(row.symbol)}" data-inv="${inv !== null ? inv : ""}" data-tgt="${tgt !== null ? tgt : ""}">
               <div class="setup-top">
-                <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1 1 auto;overflow:hidden;">
-                  <span class="rank-badge ${rankCls}" style="flex-shrink:0;">#${rankNum}</span>
-                  <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><span class="setup-sym">${esc(row.symbol)}</span>${row.name ? `<span class="muted" style="font-size:11.5px;margin-left:4px;">${esc(row.name)}</span>` : ""}</span>
-                  <span class="pill tone-${tone}" style="padding:1px 6px;font-size:10px;flex-shrink:0;">${esc(row.category_label || "观察")}</span>
+                <div class="setup-title-wrap">
+                  <span class="setup-sym">${esc(row.symbol)}</span>
+                  ${row.name ? `<span class="setup-name">${esc(row.name)}</span>` : ""}
+                  ${mlTagTxt ? `<span class="setup-ml-tag">${esc(mlTagTxt)}</span>` : ""}
                 </div>
-                <div class="setup-head-right">
-                  <span class="setup-inline-px setup-cur-px">${pxHtml}</span>
-                  <span class="conv-pill conv-${fb.tier}" title="${esc(row.conviction_label || "")}">${fb.tier} · ${fb.score}</span>
+                <span class="pill ${toneCls(posTone)} setup-pos-pill">${esc(posLabel)}</span>
+              </div>
+              ${valSubtitle ? `<div class="setup-val-line">${esc(valSubtitle)}</div>` : ""}
+              <div class="setup-kpi-grid">
+                <div class="sk-col">
+                  <span class="sk-lbl">现价</span>
+                  <strong class="sk-val setup-cur-px">${pxHtml}</strong>
+                  <span class="sk-sub">${esc(asOfEtTxt)}</span>
+                </div>
+                <div class="sk-col">
+                  <span class="sk-lbl">距52周高</span>
+                  <strong class="sk-val" style="color:var(--terra);">${dd !== null ? "-" + Math.abs(dd).toFixed(1) + "%" : "--"}</strong>
+                </div>
+                <div class="sk-col">
+                  <span class="sk-lbl">盈亏比</span>
+                  <strong class="sk-val" style="color:${rrColor};">${rrRatioDisp !== null ? "1 : " + rrRatioDisp.toFixed(2) : "--"}</strong>
                 </div>
               </div>
+              ${ahSubHtml}
               ${hasBracket ? `<div>
                 <div class="ladder-labels">
-                  <span style="color:var(--terra);">止损 ${esc(fmtPrice(row.symbol, inv))}</span>
-                  <span style="color:var(--sage);">目标 ${esc(fmtPrice(row.symbol, tgt))}</span>
+                  <span>止损 <strong style="color:var(--terra);">${esc(fmtPrice(row.symbol, inv))}</strong></span>
+                  <strong style="color:var(--ink);">现价 <span class="setup-ladder-px">${esc(pxValStr)}</span></strong>
+                  <span>目标 <strong style="color:var(--sage);">${esc(fmtPrice(row.symbol, tgt))}</strong></span>
                 </div>
-                <div class="ladder-track"><div class="ladder-pin" style="left:${pinPct.toFixed(1)}%;"></div></div>
+                <div class="ladder-track" style="--pin:${pinPct.toFixed(1)}%;"><div class="ladder-pin" style="left:${pinPct.toFixed(1)}%;"></div></div>
               </div>` : ""}
-              <div class="setup-meta-row">
-                <span>${metaBits.join(" · ") || "观察等待"}</span>
-                ${topSig}
-              </div>
-              ${planText ? `<div class="action-plan-box ${planCls}">${esc(planText)}</div>` : ""}
+              ${catalystTxt ? `<div class="setup-catalyst">${esc(catalystTxt)}</div>` : ""}
               <details class="quiet" style="padding-top:4px;border-top:1px solid rgba(30,35,32,.06);">
-                <summary>五维评分与基本面细项</summary>
+                <summary>五维信任分 (${fb.tier}级 ${fb.score}分) · SEC财报与风控纪律</summary>
                 <div class="setup-detail-body">
                   ${pillarHtml}
-                  ${detailSummary ? `<div>${esc(detailSummary)}</div>` : ""}
+                  ${planText && planText !== catalystTxt ? `<div class="action-plan-box ${planCls}">${esc(planText)}</div>` : ""}
                   ${fullChips}
                 </div>
               </details>
@@ -2410,9 +2509,11 @@
           const inv = Number(card.getAttribute("data-inv"));
           const tgt = Number(card.getAttribute("data-tgt"));
           const pin = card.querySelector(".ladder-pin");
+          const track = card.querySelector(".ladder-track");
           if (pin && Number.isFinite(inv) && Number.isFinite(tgt) && tgt > inv) {
             const pct = Math.max(5, Math.min(95, (eff.price - inv) / (tgt - inv) * 100));
             pin.style.left = pct.toFixed(1) + "%";
+            if (track) track.style.setProperty("--pin", pct.toFixed(1) + "%");
           }
         });
       }
@@ -2599,7 +2700,7 @@
           watch: all.filter(c => c.tier === "watch").length,
           demote: all.filter(c => c.tier === "demote").length,
         };
-        const lbls = { all: `全部 (${cnt.all})`, upgrade: `晋升观察 (${cnt.upgrade})`, watch: `继续观察 (${cnt.watch})`, demote: `转弱观察 (${cnt.demote})` };
+        const lbls = { all: `全部 (${cnt.all})`, upgrade: `↑ 晋升主攻 (${cnt.upgrade})`, watch: `● 跟踪观察 (${cnt.watch})`, demote: `↓ 降级淘汰 (${cnt.demote})` };
         document.querySelectorAll("[data-cfilter]").forEach(b => {
           const k = b.dataset.cfilter;
           b.textContent = lbls[k] || "";
@@ -2607,9 +2708,15 @@
         });
 
         const rows = visibleCandidates();
+        const qm = quoteMap();
         const el = document.getElementById("candidatesContainer");
         el.innerHTML = rows.length ? rows.map(c => {
-          const stocksLabel = parseStocks(c.stocks).map(p => `${p.name}(${p.sym})`).join("、");
+          const stocksLabel = parseStocks(c.stocks).map(({ sym, name }) => {
+            const eff = effectiveQuoteDisplay(qm[sym]);
+            const hasInlinePx = /\$\d/.test(name);
+            const pxTxt = (!hasInlinePx && eff && numOrNull(eff.price) !== null) ? ` ${fmtPrice(sym, eff.price)}` : "";
+            return `${sym}:${name}${pxTxt}`;
+          }).join(" · ");
           const tRrg = rrgByTheme.get(c.name);
           const rrgPill = tRrg && RRG_BADGE[tRrg.rrg_quadrant]
             ? `<span class="q-chip ${RRG_BADGE[tRrg.rrg_quadrant][0]}">RRG ${esc(RRG_BADGE[tRrg.rrg_quadrant][1])}</span>`

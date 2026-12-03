@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from urllib.parse import quote as url_quote
 
@@ -22,6 +23,7 @@ from src.config import (
     CORE_SYMBOLS,
     CORR_LABELS,
     CORR_SYMBOLS,
+    ECOSYSTEM_SYMBOLS,
     FEED_SOURCES,
     HTTP_USER_AGENT,
     SCISSOR_SERIES,
@@ -31,6 +33,7 @@ from src.config import (
     format_cn_timestamp,
     format_et_short,
     format_utc_iso,
+    get_market_close,
     get_market_session,
 )
 from src.ingestion.session_rotation import fetch_session_snapshot
@@ -59,19 +62,30 @@ _ROTATION_GROUPS: dict[str, str] = {
     "TSM": "AI算力",
     "AVGO": "AI算力",
     "AMD": "AI算力",
+    "MU": "HBM存储",
+    "MRVL": "定制芯片",
+    "ANET": "高速网络",
     "LITE": "光通信",
     "SOXX": "半导体",
     "SMH": "半导体",
     "ASML": "半导体",
     "IREN": "电力算力",
+    "VST": "公用电力",
+    "GEV": "电网设备",
+    "CEG": "核电基荷",
     "NBIS": "新云基建",
     "CRWV": "新云基建",
+    "SNOW": "数据云",
+    "CRM": "企业软件",
+    "PLTR": "AI应用",
     "AAPL": "大型科技",
     "QQQ": "宽基指数",
     "SPY": "宽基指数",
     "ITB": "地产链",
+    "DHI": "地产链",
     "XLE": "能源",
     "LMT": "国防军工",
+    "RTX": "国防军工",
     "XLU": "公用电力",
     "XLP": "防御消费",
     "XLF": "金融",
@@ -134,6 +148,9 @@ class MarketSnapshot:
     movers: list[ScreenerMover] = field(default_factory=list)
     valuations: dict[str, EquityValuation] = field(default_factory=dict)
     corr_samples: list[list[int]] = field(default_factory=list)
+    extended_notes: dict[str, str] = field(default_factory=dict)
+    overnight_paths: dict[str, str] = field(default_factory=dict)
+    catalyst_quotes: list[QuoteItem] = field(default_factory=list)
 
     def get_quote(self, sym: str) -> QuoteItem | None:
         s = self.series_map.get(sym)
@@ -783,8 +800,16 @@ async def fetch_market_snapshot(
                     volumes=s.volumes,
                 )
 
-    # Keep core symbols first, followed by benchmark + auxiliary benchmark symbols (SPY, GLD) deduplicated.
-    ordered_specs = list(dict.fromkeys((*CORE_SYMBOLS, *BENCHMARK_SYMBOLS, *AUXILIARY_BENCHMARK_SYMBOLS)))
+    extended_notes, overnight_paths = await _enrich_intraday_15m_paths(
+        series_map,
+        market_session=market_session,
+        now_utc=ts_now,
+    )
+
+    # Keep core symbols first, followed by benchmark + auxiliary + ecosystem symbols deduplicated.
+    ordered_specs = list(
+        dict.fromkeys((*CORE_SYMBOLS, *BENCHMARK_SYMBOLS, *AUXILIARY_BENCHMARK_SYMBOLS, *ECOSYSTEM_SYMBOLS))
+    )
     quotes: list[QuoteItem] = []
     for spec in ordered_specs:
         s = series_map.get(spec.sym)
@@ -833,4 +858,376 @@ async def fetch_market_snapshot(
         movers=movers,
         valuations=valuations,
         corr_samples=corr_samples,
+        extended_notes=extended_notes,
+        overnight_paths=overnight_paths,
     )
+
+
+_OVERNIGHT_PATH_SYMS: tuple[str, ...] = ("NQ=F", "ES=F", "CL=F", "BZ=F", "GC=F", "BTC-USD")
+_EXTENDED_PRIORITY_SYMS: tuple[str, ...] = (
+    "NVDA", "TSM", "AVGO", "AMD", "MU", "MRVL", "ANET", "LITE", "COHR", "ASML",
+    "VST", "GEV", "CEG", "NBIS", "CRWV", "IREN", "SNOW", "CRM", "PLTR",
+    "AAPL", "LMT", "RTX", "ITB", "DHI", "TLT", "XLE", "QQQ", "SMH", "SOXX",
+)
+
+# High-signal US catalyst aliases for open-universe breaking earnings / M&A / guidance discovery.
+_CATALYST_TICKER_CATALOG: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "AI": ("C3.ai", "equity_software", ("c3.ai", "c3 ai")),
+    "NTSK": ("Netskope", "equity_software", ("netskope", "ntsk")),
+    "ORCL": ("甲骨文", "equity_software", ("甲骨文", "oracle", "orcl")),
+    "DELL": ("戴尔科技", "equity_ai", ("戴尔", "dell")),
+    "SMCI": ("超微电脑", "equity_ai", ("超微电脑", "super micro", "supermicro", "smci")),
+    "VRT": ("Vertiv维谛", "equity_power", ("vertiv", "维谛")),
+    "ALAB": ("Astera Labs", "equity_ai", ("astera labs", "alab")),
+    "ARM": ("Arm控股", "equity_ai", ("arm holdings", "arm芯片")),
+    "INTC": ("英特尔", "equity_ai", ("英特尔", "intel", "intc")),
+    "QCOM": ("高通", "equity_ai", ("高通", "qualcomm", "qcom")),
+    "AMAT": ("应用材料", "equity_semi", ("应用材料", "applied materials", "amat")),
+    "LRCX": ("泛林集团", "equity_semi", ("泛林", "lam research", "lrcx")),
+    "KLAC": ("科磊", "equity_semi", ("科磊", "kla ", "klac")),
+    "MSFT": ("微软", "equity_tech", ("微软", "microsoft", "msft")),
+    "GOOGL": ("谷歌", "equity_tech", ("谷歌", "alphabet", "googl")),
+    "AMZN": ("亚马逊", "equity_tech", ("亚马逊", "amazon", "amzn")),
+    "META": ("Meta", "equity_tech", ("meta platforms", "扎克伯格")),
+    "TSLA": ("特斯拉", "equity_tech", ("特斯拉", "tesla", "tsla")),
+    "CRWD": ("CrowdStrike", "equity_software", ("crowdstrike", "crwd")),
+    "PANW": ("Palo Alto", "equity_software", ("palo alto", "panw")),
+    "ZS": ("Zscaler", "equity_software", ("zscaler",)),
+    "NET": ("Cloudflare", "equity_software", ("cloudflare",)),
+    "MDB": ("MongoDB", "equity_software", ("mongodb", "mdb")),
+    "DDOG": ("Datadog", "equity_software", ("datadog", "ddog")),
+    "NOW": ("ServiceNow", "equity_software", ("servicenow",)),
+    "WDAY": ("Workday", "equity_software", ("workday", "wday")),
+    "ADBE": ("Adobe", "equity_software", ("adobe", "adbe")),
+    "APP": ("AppLovin", "equity_software", ("applovin",)),
+    "LEN": ("莱纳建筑", "equity_housing", ("莱纳建筑", "lennar")),
+    "NOC": ("诺斯罗普", "equity_defense", ("诺斯罗普", "northrop")),
+    "GD": ("通用动力", "equity_defense", ("通用动力", "general dynamics")),
+    "XOM": ("埃克森美孚", "equity_energy", ("埃克森美孚", "exxon")),
+    "CVX": ("雪佛龙", "equity_energy", ("雪佛龙", "chevron")),
+    "OKLO": ("Oklo核电", "equity_power", ("oklo",)),
+    "SMR": ("NuScale核电", "equity_power", ("nuscale",)),
+}
+_EXPLICIT_TICKER_RE = re.compile(
+    r"(?:(?:NASDAQ|NYSE)\s*[:：]\s*([A-Z]{2,5})\b|[（(]([A-Z]{2,5})(?:\.US|\.O|\.N)?[)）])"
+)
+_NON_EQUITY_STOPWORDS = frozenset({
+    "AI", "CEO", "CFO", "COO", "CTO", "SEC", "FED", "FOMC", "ECB", "BOJ", "OPEC",
+    "CPI", "PCE", "PPI", "GDP", "PMI", "ISM", "ADP", "NFP", "JOLTS", "ETF", "ADR",
+    "USD", "EUR", "JPY", "CNY", "HKD", "TWD", "KRW", "GBP", "BTC", "ETH",
+    "HBM", "GPU", "CPU", "NPU", "TPU", "ASIC", "SAAS", "PAAS", "IAAS", "ARR",
+    "YOY", "QOQ", "MOM", "EPS", "ROE", "FCF", "PE", "PEG", "IPO", "ATH", "API",
+    "NDAA", "NATO", "DOJ", "FTC", "FDA", "EIA", "IEA", "IMF", "WTO", "VIX", "DXY",
+    "NIST", "CISA", "FCC", "FAA", "EPA", "HHS", "DOD", "DOE", "DOC", "BIS", "PQC",
+})
+
+
+def _extract_15m_extended_and_path(
+    sym: str,
+    payload: dict[str, Any],
+    series: SymbolSeries,
+    *,
+    market_session: str,
+    now_utc: datetime,
+) -> tuple[float | None, float | None, str | None, str | None]:
+    """Parse Yahoo 5d/15m chart (includePrePost=true) for post/pre-market close & overnight reversal path."""
+    result_list = (payload.get("chart") or {}).get("result") or []
+    if not result_list or series.quote is None or not series.quote.price:
+        return None, None, None, None
+
+    res = result_list[0]
+    timestamps = res.get("timestamp") or []
+    q_block = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+    raw_hi = q_block.get("high") or []
+    raw_lo = q_block.get("low") or []
+    raw_cl = q_block.get("close") or []
+
+    bars: list[tuple[datetime, float, float, float]] = []
+    for idx, (ts, c_val) in enumerate(zip(timestamps, raw_cl)):
+        c = _finite_or_none(c_val)
+        if c is None or c <= 0:
+            continue
+        hi = _finite_or_none(raw_hi[idx]) if idx < len(raw_hi) else None
+        lo = _finite_or_none(raw_lo[idx]) if idx < len(raw_lo) else None
+        h_eff = max(hi if (hi is not None and hi > 0) else c, c)
+        l_eff = min(lo if (lo is not None and lo > 0) else c, c)
+        dt_et = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(TZ_ET)
+        bars.append((dt_et, l_eff, h_eff, c))
+
+    if not bars:
+        return None, None, None, None
+
+    reg_px = float(series.quote.price)
+    prec = 4 if reg_px < 10 else 2
+
+    # 1) Futures / 24h assets: compute overnight/session trough -> peak -> current reversal path
+    if sym in _OVERNIGHT_PATH_SYMS:
+        recent = bars[-64:]
+        cur_chg = series.quote.chg
+        if cur_chg is None or (1.0 + cur_chg / 100.0) <= 0 or len(recent) < 4:
+            return None, None, None, None
+        prev_ref = reg_px / (1.0 + cur_chg / 100.0)
+        lo_bar = min(recent, key=lambda b: b[1])
+        hi_bar = max(recent, key=lambda b: b[2])
+        lo_px, hi_px = lo_bar[1], hi_bar[2]
+        lo_chg = ((lo_px / prev_ref) - 1.0) * 100.0
+        hi_chg = ((hi_px / prev_ref) - 1.0) * 100.0
+        if lo_bar[0] < hi_bar[0] and lo_chg <= -0.35 and (cur_chg - lo_chg) >= 0.65:
+            flip_txt = "深V翻红" if cur_chg >= 0 else "探底显著回升"
+            path_note = (
+                f"盘后/夜盘一度跌至 {lo_px:.{prec}f}({lo_chg:+.2f}%)，随后{flip_txt}至 {reg_px:.{prec}f}({cur_chg:+.2f}%)，"
+                f"自低点拉升 +{cur_chg - lo_chg:.2f} 个百分点"
+            )
+        elif hi_bar[0] < lo_bar[0] and hi_chg >= 0.35 and (hi_chg - cur_chg) >= 0.65:
+            path_note = (
+                f"夜盘/日内一度冲高至 {hi_px:.{prec}f}({hi_chg:+.2f}%) 后回吐至 {reg_px:.{prec}f}({cur_chg:+.2f}%)"
+            )
+        else:
+            path_note = (
+                f"近段波动区间 {lo_px:.{prec}f}({lo_chg:+.2f}%)–{hi_px:.{prec}f}({hi_chg:+.2f}%)，现报 {reg_px:.{prec}f}({cur_chg:+.2f}%)"
+            )
+        return None, None, None, path_note
+
+    # 2) US cash equities/ETFs: recover exact 16:00-20:00 ET post-market terminal close & pre-market print
+    now_et = now_utc.astimezone(TZ_ET)
+    if market_session == "PRE_MARKET":
+        today_str = now_et.date().isoformat()
+        pre_bars = [b for b in bars if b[0].strftime("%Y-%m-%d") == today_str and time(4, 0) <= b[0].time() < time(9, 30)]
+        if not pre_bars:
+            return None, None, None, None
+        last_px = pre_bars[-1][3]
+        lo_px = min(b[1] for b in pre_bars)
+        hi_px = max(b[2] for b in pre_bars)
+        chg_pct = ((last_px / reg_px) - 1.0) * 100.0
+        note = f"盘前最新 ${last_px:.{prec}f} ({chg_pct:+.2f}%，盘前区间 ${lo_px:.{prec}f}–${hi_px:.{prec}f})"
+        return _round_or_none(last_px, prec), _round_or_none(chg_pct, 2), note, None
+
+    if market_session in ("AFTER_HOURS", "OFF_HOURS") and series.dates:
+        last_session_str = series.dates[-1]
+        close_t = get_market_close(date.fromisoformat(last_session_str))
+        ah_bars = [
+            b for b in bars
+            if b[0].strftime("%Y-%m-%d") == last_session_str and close_t <= b[0].time() <= time(20, 0)
+        ]
+        if not ah_bars:
+            return None, None, None, None
+        last_dt, _, _, last_px = ah_bars[-1]
+        lo_px = min(b[1] for b in ah_bars)
+        hi_px = max(b[2] for b in ah_bars)
+        chg_pct = ((last_px / reg_px) - 1.0) * 100.0
+        end_lbl = "20:00盘后终盘" if (last_dt.hour == 19 and last_dt.minute >= 45) or last_dt.hour == 20 else f"{last_dt.strftime('%H:%M')}盘后"
+        note = f"{end_lbl} ${last_px:.{prec}f} ({chg_pct:+.2f}%，盘后低/高 ${lo_px:.{prec}f}/${hi_px:.{prec}f})"
+        return _round_or_none(last_px, prec), _round_or_none(chg_pct, 2), note, None
+
+    return None, None, None, None
+
+
+async def _enrich_intraday_15m_paths(
+    series_map: dict[str, SymbolSeries],
+    *,
+    market_session: str,
+    now_utc: datetime,
+    target_syms: list[str] | None = None,
+    timeout_sec: float = 6.5,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Fetch 5d/15m (includePrePost=true) bars to preserve 20:00 ET post-market closes & futures paths."""
+    if target_syms is None:
+        eq_syms = [s for s in _EXTENDED_PRIORITY_SYMS if s in series_map] if market_session in ("AFTER_HOURS", "OFF_HOURS", "PRE_MARKET") else []
+        fut_syms = [s for s in _OVERNIGHT_PATH_SYMS if s in series_map]
+        targets = list(dict.fromkeys((*fut_syms, *eq_syms)))
+    else:
+        targets = [s for s in target_syms if s in series_map]
+
+    if not targets:
+        return {}, {}
+
+    sem = asyncio.Semaphore(12)
+    url_tpl = FEED_SOURCES["yahoo_v8"].url
+    ext_notes: dict[str, str] = {}
+    ov_paths: dict[str, str] = {}
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=3.0, read=5.0, write=4.0, pool=4.0),
+        limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
+        follow_redirects=True,
+    ) as client:
+        async def _one(sym: str) -> None:
+            s = series_map.get(sym)
+            if s is None or s.quote is None or s.quote.price is None:
+                return
+            url = url_tpl.format(symbol=url_quote(sym, safe=""))
+            async with sem:
+                try:
+                    resp = await asyncio.wait_for(
+                        client.get(
+                            url,
+                            params={"range": "5d", "interval": "15m", "includePrePost": "true"},
+                            headers={"User-Agent": HTTP_USER_AGENT, "Accept": "application/json"},
+                        ),
+                        timeout=min(5.0, timeout_sec),
+                    )
+                    if resp.status_code != 200:
+                        return
+                    ah_px, ah_chg, ext_note, path_note = _extract_15m_extended_and_path(
+                        sym,
+                        resp.json(),
+                        s,
+                        market_session=market_session,
+                        now_utc=now_utc,
+                    )
+                    if ext_note:
+                        ext_notes[sym] = ext_note
+                    if path_note:
+                        ov_paths[sym] = path_note
+                    if ah_px is not None and s.quote.ahPrice is None:
+                        series_map[sym] = SymbolSeries(
+                            spec=s.spec,
+                            dates=s.dates,
+                            closes=s.closes,
+                            quote=s.quote.model_copy(update={"ahPrice": ah_px, "ahChg": ah_chg}),
+                            high_52w=s.high_52w,
+                            opens=s.opens,
+                            highs=s.highs,
+                            lows=s.lows,
+                            volumes=s.volumes,
+                        )
+                except Exception as exc:
+                    logger.debug("15m extended path fetch skipped for %s: %s", sym, exc)
+
+        try:
+            await asyncio.wait_for(asyncio.gather(*(_one(sym) for sym in targets)), timeout=timeout_sec + 1.5)
+        except asyncio.TimeoutError:
+            logger.debug("15m extended path batch timed out; keeping partial results")
+
+    return ext_notes, ov_paths
+
+
+def discover_catalyst_symbols(
+    existing_syms: set[str],
+    wire_texts: list[str],
+    movers: list[ScreenerMover],
+    *,
+    max_count: int = 10,
+) -> list[SymbolSpec]:
+    """Identify breaking open-universe US catalyst tickers from news wires and top screeners."""
+    found: list[SymbolSpec] = []
+    seen: set[str] = set(s.upper() for s in existing_syms)
+    blob_lower = "\n".join(wire_texts).lower()
+
+    # 1) Curated high-signal company/ticker mentions in breaking news wires (e.g. C3.ai -> AI, Netskope -> NTSK)
+    for sym, (cn_name, cat, aliases) in _CATALYST_TICKER_CATALOG.items():
+        if sym in seen:
+            continue
+        if any(alias in blob_lower for alias in aliases):
+            seen.add(sym)
+            found.append(SymbolSpec(sym, cn_name, cat, region="US"))
+            if len(found) >= max_count:
+                return found
+
+    # 2) Explicit parenthesized or exchange-prefixed tickers in news wires: (TICKER) / NASDAQ:TICKER
+    for text in wire_texts:
+        for m in _EXPLICIT_TICKER_RE.finditer(text or ""):
+            cand = (m.group(1) or m.group(2) or "").strip().upper()
+            if not cand or cand in seen or cand in _NON_EQUITY_STOPWORDS:
+                continue
+            seen.add(cand)
+            found.append(SymbolSpec(cand, cand, "equity_catalyst", region="US"))
+            if len(found) >= max_count:
+                return found
+
+    # 3) High-magnitude non-penny Yahoo Screener movers
+    ranked_movers = sorted(
+        [mv for mv in movers if mv.price and mv.price >= 8.0 and mv.chg is not None and abs(mv.chg) >= 6.0],
+        key=lambda mv: abs(mv.chg or 0.0),
+        reverse=True,
+    )
+    for mv in ranked_movers:
+        sym = mv.sym.strip().upper()
+        if not sym or not re.fullmatch(r"[A-Z]{1,5}", sym) or sym in seen or sym in _NON_EQUITY_STOPWORDS:
+            continue
+        seen.add(sym)
+        found.append(SymbolSpec(sym, mv.name[:24] or sym, "equity_catalyst", region="US"))
+        if len(found) >= max_count:
+            return found
+
+    return found
+
+
+async def enrich_snapshot_with_catalysts(
+    market: MarketSnapshot,
+    wire_texts: list[str],
+    *,
+    now_utc: datetime | None = None,
+    max_count: int = 10,
+    timeout_sec: float = 7.0,
+) -> MarketSnapshot:
+    """Dynamically fetch breaking news-catalyst US equities and attach regular + post-market quotes."""
+    ts_now = now_utc or market.fetched_at_utc
+    specs = discover_catalyst_symbols(set(market.series_map.keys()), wire_texts, market.movers, max_count=max_count)
+    if not specs:
+        return market
+
+    market_session = market.live.marketSession
+    sem = asyncio.Semaphore(8)
+    yf_sem = asyncio.Semaphore(2)
+    async with httpx.AsyncClient(
+        timeout=_http_timeout(timeout_sec),
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        follow_redirects=True,
+    ) as client:
+        fetched = await asyncio.gather(
+            *(
+                _fetch_single_symbol(
+                    client,
+                    sem,
+                    sp,
+                    market_session=market_session,
+                    now_utc=ts_now,
+                    yf_sem=yf_sem,
+                    req_timeout_sec=min(5.0, timeout_sec),
+                    yf_timeout_sec=4.0,
+                )
+                for sp in specs
+            )
+        )
+
+    added_syms: list[str] = []
+    for res in fetched:
+        if res.quote is not None and res.quote.price is not None and res.quote.price > 0:
+            market.series_map[res.spec.sym] = res
+            market.symbol_sparks[res.spec.sym] = _normalize_spark(res.closes, length=11)
+            added_syms.append(res.spec.sym)
+
+    if not added_syms:
+        return market
+
+    extra_notes, _ = await _enrich_intraday_15m_paths(
+        market.series_map,
+        market_session=market_session,
+        now_utc=ts_now,
+        target_syms=added_syms,
+        timeout_sec=5.0,
+    )
+    market.extended_notes.update(extra_notes)
+
+    existing_quote_syms = {q.sym for q in market.live.quotes}
+    new_quotes = list(market.live.quotes)
+    cat_quotes: list[QuoteItem] = list(market.catalyst_quotes)
+    for sym in added_syms:
+        q = market.series_map[sym].quote
+        if q is not None:
+            cat_quotes.append(q)
+            if sym not in existing_quote_syms:
+                new_quotes.append(q)
+                existing_quote_syms.add(sym)
+
+    market.catalyst_quotes = cat_quotes
+    market.live = LiveResponse(
+        session_rotation=market.live.session_rotation,
+        updatedAt=market.live.updatedAt,
+        updatedAtEt=market.live.updatedAtEt,
+        marketSession=market.live.marketSession,
+        count=len(new_quotes),
+        quotes=new_quotes,
+    )
+    return market

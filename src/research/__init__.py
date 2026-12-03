@@ -144,13 +144,21 @@ async def run_research_cycle(
         evolution_summary=pre_evolution,
     )
     ranks = ranked_baskets(bundle.market)
+    use_llm_candidates = (
+        synthesis.engine_mode in ("deepseek", "gemini")
+        and len(evolved.candidates) == 6
+    )
     if len(ranks) >= 6:
-        candidates = rotation_candidates(
-            ranks,
-            evolved.mainlines,
-            prev_state.candidates if prev_state else [],
-            now_utc.astimezone(TZ_ET).date().isoformat(),
-            market=bundle.market,
+        candidates = (
+            evolved.candidates
+            if use_llm_candidates
+            else rotation_candidates(
+                ranks,
+                evolved.mainlines,
+                prev_state.candidates if prev_state else [],
+                now_utc.astimezone(TZ_ET).date().isoformat(),
+                market=bundle.market,
+            )
         )
         sig = bundle.market.live.session_rotation
         note = f"美股收盘动量截至 {ranks[0]['as_of']} · {len(ranks)}/{len(THEMES)} 个主题数据齐全（1日40%/5日45%/20日15%相对标普加权，展示前六）。"
@@ -158,11 +166,11 @@ async def run_research_cycle(
             stage = "盘前" if sig.session == "PRE_MARKET" else "盘中"
             note = (
                 f"口径对照：今日{stage}实时领涨为「{sig.themes[0].name}」（{sig.themes[0].change:+.2f}%）；"
-                f"下方多日收盘动量截至 {ranks[0]['as_of']}，榜首为「{ranks[0]['name']}」（5日 {ranks[0]['r5']:+.2f}%），两者分歧代表短线修复与中期防御切换。"
+                f"多日收盘动量截至 {ranks[0]['as_of']} 榜首为「{ranks[0]['name']}」（5日 {ranks[0]['r5']:+.2f}%），可在上方展开查看全部主题 RRG 象限。"
             )
     else:
-        candidates = prev_state.candidates if prev_state else evolved.candidates
-        note = f"本轮仅 {len(ranks)}/{len(THEMES)} 个主题数据齐全，暂停横向排名。" + ("展示上期候补。" if prev_state else "展示初始研究候补。")
+        candidates = evolved.candidates if use_llm_candidates else (prev_state.candidates if prev_state else evolved.candidates)
+        note = f"本轮仅 {len(ranks)}/{len(THEMES)} 个主题数据齐全，暂停横向排名。" + ("展示研究候补席位。" if use_llm_candidates else ("展示上期候补。" if prev_state else "展示初始研究候补。"))
     macro_env = evaluate_macro_environment(bundle.market, fred_metrics=bundle.primary.fred_metrics)
     sec_funds = bundle.primary.sec_fundamentals
     evolved = evolved.model_copy(
@@ -191,6 +199,9 @@ async def run_research_cycle(
                 macro_budget_pct=macro_env.risk_budget_pct,
                 sec_fundamentals=sec_funds,
                 calibration_map=cal_map,
+                candidates=candidates,
+                llm_setup_hints=synthesis.setup_hints,
+                target_portfolio_pct=synthesis.portfolio_pct,
             ),
             "anchor_reviews": build_anchor_reviews(evolved.mainlines, bundle.market, governance),
         }
@@ -250,7 +261,15 @@ async def run_research_cycle(
         macro_budget_pct=macro_env.risk_budget_pct,
         sec_fundamentals=sec_funds,
         calibration_map=cal_map,
+        candidates=audited_state.candidates,
+        llm_setup_hints=synthesis.setup_hints,
+        target_portfolio_pct=synthesis.portfolio_pct,
     )
+    if synthesis.engine_mode in ("deepseek", "gemini"):
+        total_alloc = int(round(sum(s.position_pct for s in final_setups if s.position_pct > 0)))
+        if total_alloc > 0:
+            clean_stance = re.sub(r"^\d+%\s*(?:研究)?仓位\s*[·|｜:：-]\s*", "", meta_final.stance.strip()).strip()
+            meta_final = meta_final.model_copy(update={"stance": f"{total_alloc}% 仓位 · {clean_stance}"})
     pre_evo_state = audited_state.model_copy(
         update={
             "meta": meta_final,

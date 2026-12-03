@@ -217,7 +217,23 @@ def save_state(state: StateResponse, state_path: Path | None = None) -> Path:
 
 def _extract_syms(stocks_str: str) -> list[str]:
     syms: list[str] = []
-    for part in (stocks_str or "").split(","):
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", stocks_str or "")
+    depth = 0
+    buf: list[str] = []
+    parts: list[str] = []
+    for ch in cleaned:
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）") and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    for part in parts:
         part = part.strip()
         if ":" in part:
             sym = part.split(":", 1)[0].strip()
@@ -420,6 +436,9 @@ def evolve_state(
             elif tier == "upgrade" and r5 < 0.0 and r20 < 0.0:
                 tier = "watch"
             tier_label, default_tone = _TIER_LABELS[tier]
+            keep_custom = (tier == c.tier and bool(c.tier_label.strip()))
+            final_label = c.tier_label.strip() if keep_custom else tier_label
+            final_tone = c.tone if keep_custom else ("terra" if tier == "demote" else default_tone)
             log_text = c.history_log.strip() or f"{et_today_iso} 初始纳入候补观察（5D {r5:+.2f}% / 20D {r20:+.2f}%）"
             if tier != c.tier:
                 log_text = re.sub(r"纳入升级候选", "转入降级/防守观察", log_text)
@@ -429,8 +448,8 @@ def evolve_state(
                     update={
                         "id": f"C{idx}",
                         "tier": tier,
-                        "tier_label": tier_label,
-                        "tone": default_tone,
+                        "tier_label": final_label,
+                        "tone": final_tone,
                         "r5": r5,
                         "r20": r20,
                         "first_seen": et_today_iso,
@@ -486,6 +505,18 @@ def evolve_state(
                 new_reasoning = (matched.reasoning or prev_m.reasoning) if same_anchor else prev_m.reasoning
                 cand_accel = matched.accel if same_anchor else prev_m.accel
                 cand_flip = matched.flip if same_anchor else prev_m.flip
+                matched_syms = _extract_syms(matched.stocks)
+                new_stocks = (
+                    matched.stocks
+                    if (
+                        same_anchor
+                        and len(matched_syms) >= 2
+                        and any(s.upper() == prev_m.anchor_sym.upper() for s in matched_syms)
+                    )
+                    else prev_m.stocks
+                )
+                matched_status = _strip_status_prefix(matched.status) if same_anchor else ""
+                status_body = matched_status if matched_status else f"防抖锁定保持骨架（{decision.window}）"
             else:
                 new_score = prev_m.score
                 new_action = prev_m.action
@@ -498,9 +529,10 @@ def evolve_state(
                 new_reasoning = prev_m.reasoning
                 cand_accel = prev_m.accel
                 cand_flip = prev_m.flip
+                new_stocks = prev_m.stocks
+                status_body = _strip_status_prefix(prev_m.status) or f"防抖锁定保持骨架（{decision.window}）"
 
             accel, flip = _ensure_ruler_levels(prev_m.anchor_sym, cand_accel, cand_flip, market)
-            status_body = f"防抖锁定保持骨架（{decision.window}）"
             locked_mainlines.append(
                 prev_m.model_copy(
                     update={
@@ -510,6 +542,7 @@ def evolve_state(
                         "score": new_score,
                         "status": _format_status(prev_m.first_seen, new_score, status_body),
                         "chain": new_chain,
+                        "stocks": new_stocks,
                         "accel": accel,
                         "flip": flip,
                         "spark": _refresh_spark(prev_m.anchor_sym, prev_m.spark, market),
@@ -525,13 +558,6 @@ def evolve_state(
 
         locked_candidates: list[CandidateItem] = []
         for idx, prev_c in enumerate(prev_state.candidates[:6], start=1):
-            r5, r20 = _compute_basket_returns(prev_c.stocks, market, prev_c.r5, prev_c.r20)
-            stale = prev_c.stale_days
-            if day_advanced:
-                stale = stale + 1 if abs(r5) < 1.5 else 0
-            tier = prev_c.tier
-            # Structural demotion is deferred until the rebalance window, while commentary refreshes when matched.
-            tier_label, default_tone = _TIER_LABELS[tier]
             matched_c = _match_candidate(prev_c, draft_state.candidates)
             if matched_c is None:
                 prev_syms = set(_extract_syms(prev_c.stocks))
@@ -542,9 +568,35 @@ def evolve_state(
                     ),
                     None,
                 )
+            eff_stocks = (
+                matched_c.stocks
+                if (matched_c and _extract_syms(matched_c.stocks))
+                else prev_c.stocks
+            )
+            r5, r20 = _compute_basket_returns(eff_stocks, market, prev_c.r5, prev_c.r20)
+            stale = prev_c.stale_days
+            if day_advanced:
+                stale = stale + 1 if abs(r5) < 1.5 else 0
+            tier = prev_c.tier
+            # Structural demotion is deferred until the rebalance window, while commentary refreshes when matched.
+            tier_label, default_tone = _TIER_LABELS[tier]
+            final_c_label = (
+                matched_c.tier_label.strip()
+                if (matched_c and matched_c.tier == tier and matched_c.tier_label.strip())
+                else (prev_c.tier_label or tier_label)
+            )
+            final_c_tone = (
+                matched_c.tone
+                if (matched_c and matched_c.tier == tier)
+                else (default_tone if tier != prev_c.tier else prev_c.tone)
+            )
             new_plain = matched_c.plain if matched_c and matched_c.plain.strip() else prev_c.plain
             new_rule = matched_c.rule if matched_c and matched_c.rule.strip() else prev_c.rule
-            log_text = prev_c.history_log.strip() or f"{prev_c.first_seen} 持续跟踪"
+            log_text = (
+                matched_c.history_log.strip()
+                if (matched_c and matched_c.history_log.strip() and prev_c.tier == matched_c.tier)
+                else (prev_c.history_log.strip() or f"{prev_c.first_seen} 持续跟踪")
+            )
             if tier == "demote" and "纳入升级候选" in log_text:
                 log_text = log_text.replace("纳入升级候选", "触发弱化/淘汰观察")
             locked_candidates.append(
@@ -552,8 +604,9 @@ def evolve_state(
                     update={
                         "id": f"C{idx}",
                         "tier": tier,
-                        "tier_label": tier_label,
-                        "tone": default_tone if tier != prev_c.tier else prev_c.tone,
+                        "tier_label": final_c_label,
+                        "tone": final_c_tone,
+                        "stocks": eff_stocks,
                         "r5": r5,
                         "r20": r20,
                         "plain": new_plain,
@@ -564,21 +617,44 @@ def evolve_state(
                 )
             )
 
-        lock_entry = HistoryEntry(
-            time=cn_ts,
-            type="防抖锁定",
-            tone="slate",
-            title=f"{decision.badge_suffix} · 维持 M1-M5 主线骨架",
-            detail=f"{decision.reason}。最新行情与跨市场动态已同步，主线排名与归属等待收盘后研究窗口统一复核。",
-            lesson="遵守时段纪律：盘中噪音与休市无量期不随意切换主线，避免追涨杀跌导致观察框架漂移。",
+        has_live_note = bool(
+            history_note
+            and history_note[0].strip()
+            and not history_note[0].strip().startswith("定量研判同步")
         )
+        if has_live_note and history_note is not None:
+            session_type_map = {
+                "OFF_HOURS": "亚盘/夜盘巡检",
+                "PRE_MARKET": "盘前巡检",
+                "INTRADAY": "盘中巡检",
+                "AFTER_HOURS": "盘后巡检",
+                "HOLIDAY": "休市巡检",
+            }
+            insp_type = session_type_map.get(decision.market_session, "防抖锁定")
+            lock_entry = HistoryEntry(
+                time=cn_ts,
+                type=insp_type,
+                tone="sage",
+                title=history_note[0].strip(),
+                detail=history_note[1].strip(),
+                lesson=history_note[2].strip() or "按跨时区实盘催化剂动态校准关键观察位与风险边界。",
+            )
+        else:
+            lock_entry = HistoryEntry(
+                time=cn_ts,
+                type="防抖锁定",
+                tone="slate",
+                title=f"{decision.badge_suffix} · 维持 M1-M5 主线骨架",
+                detail=f"{decision.reason}。最新行情与跨市场动态已同步，主线排名与归属等待收盘后研究窗口统一复核。",
+                lesson="遵守时段纪律：盘中噪音与休市无量期不随意切换主线，避免追涨杀跌导致观察框架漂移。",
+            )
         history = list(prev_state.history)
         same_et_day = prev_date == et_today
         if (
             history
-            and history[0].type == "防抖锁定"
+            and history[0].type == lock_entry.type
             and same_et_day
-            and decision.badge_suffix in history[0].title
+            and (lock_entry.type != "防抖锁定" or decision.badge_suffix in history[0].title)
         ):
             history[0] = lock_entry
         else:
@@ -672,8 +748,11 @@ def evolve_state(
             tier = "upgrade"
 
         tier_label, default_tone = _TIER_LABELS[tier]
+        keep_rebal_custom = (tier == c.tier and bool(c.tier_label.strip()))
+        final_rebal_label = c.tier_label.strip() if keep_rebal_custom else tier_label
+        final_rebal_tone = c.tone if keep_rebal_custom else ("terra" if tier == "demote" else default_tone)
         prev_log = (matched_prev_c.history_log if matched_prev_c else "").strip()
-        step_note = f"{et_today_iso}:{tier_label}(5D {r5:+.1f}%)"
+        step_note = f"{et_today_iso}:{final_rebal_label}(5D {r5:+.1f}%)"
         combined_log = f"{prev_log} -> {step_note}" if prev_log and step_note not in prev_log else (c.history_log.strip() or step_note)
         while len(combined_log) > 200 and " -> " in combined_log:
             combined_log = combined_log.split(" -> ", 1)[1]
@@ -685,8 +764,8 @@ def evolve_state(
                 update={
                     "id": f"C{idx}",
                     "tier": tier,
-                    "tier_label": tier_label,
-                    "tone": default_tone,
+                    "tier_label": final_rebal_label,
+                    "tone": final_rebal_tone,
                     "r5": r5,
                     "r20": r20,
                     "first_seen": first_seen,

@@ -144,6 +144,19 @@ AUXILIARY_BENCHMARK_SYMBOLS: tuple[SymbolSpec, ...] = (
     SymbolSpec("GLD", "黄金 ETF", "commodity_etf", region="US"),
 )
 
+ECOSYSTEM_SYMBOLS: tuple[SymbolSpec, ...] = (
+    SymbolSpec("MU", "美光科技", "equity_ai", region="US"),
+    SymbolSpec("MRVL", "迈威尔科技", "equity_ai", region="US"),
+    SymbolSpec("ANET", "Arista网络", "equity_ai", region="US"),
+    SymbolSpec("GEV", "GE Vernova", "equity_power", region="US"),
+    SymbolSpec("CEG", "Constellation核电", "equity_power", region="US"),
+    SymbolSpec("SNOW", "Snowflake", "equity_software", region="US"),
+    SymbolSpec("CRM", "Salesforce", "equity_software", region="US"),
+    SymbolSpec("PLTR", "Palantir", "equity_software", region="US"),
+    SymbolSpec("DHI", "霍顿房屋", "equity_housing", region="US"),
+    SymbolSpec("RTX", "雷神技术", "equity_defense", region="US"),
+)
+
 QUANT_MACRO_SYMBOLS: tuple[SymbolSpec, ...] = (
     SymbolSpec("^VIX3M", "3个月波动率 VIX3M", "volatility", region="US"),
     SymbolSpec("^IRX", "13周短端美债收益率", "rates", region="US"),
@@ -166,7 +179,12 @@ BENCHMARK_SYMBOLS: tuple[SymbolSpec, ...] = (
     US_FUTURES_SYMBOLS + APAC_SYMBOLS + EU_SYMBOLS + CREDIT_MACRO_SYMBOLS
 )
 ALL_SYMBOLS: tuple[SymbolSpec, ...] = (
-    CORE_SYMBOLS + BENCHMARK_SYMBOLS + AUXILIARY_BENCHMARK_SYMBOLS + QUANT_MACRO_SYMBOLS + (
+    CORE_SYMBOLS
+    + BENCHMARK_SYMBOLS
+    + AUXILIARY_BENCHMARK_SYMBOLS
+    + ECOSYSTEM_SYMBOLS
+    + QUANT_MACRO_SYMBOLS
+    + (
         SymbolSpec("COHR", "相干公司", "equity_optical"),
         SymbolSpec("XHB", "住宅建筑 ETF", "sector_etf"),
         SymbolSpec("KBE", "银行 ETF", "sector_etf"),

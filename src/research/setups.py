@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 from statistics import median
 from typing import Any, Literal
@@ -11,10 +12,12 @@ from src.config import ROTATION_THEMES, TZ_ET
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
 from src.models.schemas import (
     AnchorReview,
+    CandidateItem,
     ConvictionPillars,
     MainlineItem,
     ResearchSetup,
     SetupValuation,
+    Tone,
 )
 from src.research.quant_signals import (
     SymbolQuantProfile,
@@ -45,8 +48,29 @@ _CONVICTION_TIER_LABELS: dict[Literal["A", "B", "C", "D"], str] = {
 }
 
 
+def _split_stock_entries(stocks_str: str) -> list[str]:
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", stocks_str or "")
+    out: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in cleaned:
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）") and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            if "".join(buf).strip():
+                out.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if "".join(buf).strip():
+        out.append("".join(buf).strip())
+    return out
+
+
 def _roster(mainline: MainlineItem) -> list[str]:
-    pairs = (pair.partition(":")[0].strip().upper() for pair in mainline.stocks.split(",") if ":" in pair)
+    pairs = (pair.partition(":")[0].strip().upper() for pair in _split_stock_entries(mainline.stocks) if ":" in pair)
     return list(dict.fromkeys((mainline.anchor_sym.upper(), *pairs)))
 
 
@@ -54,11 +78,17 @@ _US_TRADED_EQUITY_OVERRIDES = {"ASML"}
 _CORE_MUST_CONSIDER: tuple[tuple[str, str], ...] = (
     ("TSM", "M1"),
     ("AVGO", "M1"),
+    ("MU", "M1"),
     ("NVDA", "M1"),
+    ("MRVL", "M1"),
     ("ASML", "M1"),
     ("AAPL", "M1"),
     ("LITE", "M1"),
     ("VST", "M4"),
+    ("GEV", "M4"),
+    ("CEG", "M4"),
+    ("SNOW", "M4"),
+    ("NBIS", "M4"),
     ("LMT", "M5"),
     ("XLE", "M5"),
     ("XLP", "M1"),
@@ -102,6 +132,7 @@ def _recent_market_date(day: str, market_date: date) -> bool:
 _OVERSEAS_PEER_MAP: dict[str, tuple[str, str]] = {
     "TSM": ("2330.TW", "台积电台股"),
     "ASML": ("ASML.AS", "阿斯麦欧股"),
+    "MU": ("000660.KS", "SK海力士"),
     "NVDA": ("000660.KS", "SK海力士"),
 }
 
@@ -152,9 +183,10 @@ def _infer_mainline_for_symbol(
 
     kw_map: list[tuple[tuple[str, ...], bool]] = [
         (("算力", "半导体", "芯片", "光"), spec_category in {"equity_ai", "equity_semi", "equity_optical", "equity_tech"} or sym_u in {"SOXX", "SMH", "QQQ"}),
-        (("电力", "新云", "基建", "公用", "电网", "核电"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST"}),
+        (("电力", "新云", "基建", "公用", "电网", "核电", "能源"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST"}),
         (("利率", "防御", "消费", "债", "美债", "地产", "住房", "建筑", "银行", "金融"), sym_u in {"TLT", "ITB", "XHB", "XLP", "XLF", "KBE"}),
-        (("能源", "油", "原油", "油气", "大宗", "黄金", "贵金属", "通胀", "地缘", "军工", "国防"), spec_category == "equity_defense" or sym_u in {"XLE", "XOP", "GLD", "LMT"}),
+        (("能源", "油", "原油", "油气", "大宗", "黄金", "贵金属", "通胀", "地缘", "军工", "国防"), spec_category == "equity_defense" or sym_u in {"XLE", "XOP", "GLD", "LMT", "RTX"}),
+        (("电力", "公用", "基建"), sym_u in {"XLE", "XOP"}),
         (("加密", "流动性", "Beta", "比特币"), spec_category == "equity_crypto"),
     ]
     for kws, matched in kw_map:
@@ -280,8 +312,67 @@ def _compute_scenario_levels(
 
     # Case 1: Price sits strictly inside prior 20-session close range
     if len(recent_closes) == 20 and lower_bound < price < upper_bound:
-        raw_ratio = (upper_bound - price) / (price - lower_bound)
-        if (price - lower_bound) < price * 0.015 or raw_ratio > 12.0:
+        atr = (
+            quant_profile.atr14
+            if (quant_profile and quant_profile.atr14 and quant_profile.atr14 > 0)
+            else price * 0.028
+        )
+        is_vetoed_or_avoid = (
+            prelim_category == "avoid"
+            or is_crypto_observation_only(series.spec.sym, series.spec.category)
+            or bool(quant_profile and quant_profile.ice_veto)
+        )
+        raw_box_ratio = (upper_bound - price) / (price - lower_bound)
+
+        # For actionable non-vetoed setups where 20d ceiling compresses R:R (<1.6) or 20d low is overly wide,
+        # anchor stop to nearest causal institutional support (BBI/AVWAP/10d swing/ATR) and target to 60d/90d/52w recovery structure.
+        if not is_vetoed_or_avoid and (raw_box_ratio < 1.65 or (price - lower_bound) > price * 0.10):
+            stop_cands: list[float] = []
+            lo_10 = min(recent_closes[-10:])
+            if price * 0.90 <= lo_10 <= price * 0.975:
+                stop_cands.append(lo_10)
+            if quant_profile is not None:
+                for sup in (quant_profile.bbi, quant_profile.avwap_low60, quant_profile.chandelier_22):
+                    if sup is not None and price * 0.895 <= sup <= price * 0.975:
+                        stop_cands.append(sup)
+            atr_stop = price - max(price * 0.032, min(price * 0.095, 1.45 * atr))
+            stop_cands.append(atr_stop)
+            chosen_stop = round(max(stop_cands), precision)
+            if chosen_stop >= price * 0.985:
+                chosen_stop = round(price * 0.955, precision)
+
+            risk_span = max(price - chosen_stop, price * 0.015)
+            hi_60 = max(series.closes[-60:]) if len(series.closes) >= 30 else upper_bound
+            hi_90 = max(series.closes[-90:]) if len(series.closes) >= 60 else hi_60
+            fib50 = (
+                price + 0.50 * (series.high_52w - price)
+                if (series.high_52w and series.high_52w > price * 1.15 and prelim_category in ("leader", "dip"))
+                else 0.0
+            )
+            poc_up = (
+                quant_profile.poc_90d
+                if (quant_profile and quant_profile.poc_90d and quant_profile.poc_90d > price * 1.07)
+                else 0.0
+            )
+            atr_tgt = price + max(2.6 * atr, risk_span * 2.4)
+            struct_cands = [v for v in (upper_bound, hi_60, hi_90, fib50, poc_up, atr_tgt) if v > price * 1.055]
+            raw_tgt = max(struct_cands) if struct_cands else (price + risk_span * 2.5)
+            chosen_target = round(min(raw_tgt, price + risk_span * 4.85, price * 1.28), precision)
+            if chosen_target <= price * 1.03:
+                chosen_target = round(price + min(max(2.2 * atr, risk_span * 2.2), risk_span * 4.5), precision)
+
+            if 0 < chosen_stop < price < chosen_target:
+                struct_rr = round((chosen_target - price) / (price - chosen_stop), 2)
+                if 0.8 <= struct_rr <= 10.0:
+                    return (
+                        chosen_stop,
+                        chosen_target,
+                        struct_rr,
+                        "机构均线支撑×中期结构目标",
+                        "止损锚定 BBI/AVWAP/ATR 最近结构支撑位，目标结合 60/90 日前高与 52 周回撤中枢测算。",
+                    )
+
+        if (price - lower_bound) < price * 0.015 or raw_box_ratio > 12.0:
             return (
                 None,
                 None,
@@ -292,7 +383,7 @@ def _compute_scenario_levels(
         return (
             lower_bound,
             upper_bound,
-            round(raw_ratio, 2),
+            round(raw_box_ratio, 2),
             "20日收盘高低区间",
             "区间上下沿为本期之前 20 个交易日收盘价最高与最低值。比值以当前价计算，未计费用和滑点。",
         )
@@ -650,16 +741,123 @@ def _build_setup_action_plan(
     return entry_zone, plan
 
 
+def _build_valuation_tag_and_score(
+    series: SymbolSeries,
+    valuation: SetupValuation,
+    drawdown: float | None,
+    category: str,
+    quant_profile: SymbolQuantProfile | None,
+    ah_chg: float | None,
+    tnx_yield: float | None,
+    llm_val_tag: str = "",
+) -> tuple[str, int]:
+    """Build grounded institutional valuation tag + 0-96 valuation/quality cushion score."""
+    sym = series.spec.sym
+    is_equity = series.spec.category.startswith("equity_")
+    pe = valuation.forward_pe
+    disc = valuation.forward_pe_discount_pct
+    q_grade = valuation.quality_grade
+    roe = valuation.roe_pct
+    rev = valuation.rev_yoy_pct
+    ice_veto = bool(quant_profile and quant_profile.ice_veto)
+
+    if ah_chg is not None and ah_chg <= -5.5:
+        pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
+        return llm_val_tag or f"财报/盘后破位警示 ({pe_bit}盘后跌{abs(ah_chg):.1f}%)", 28
+
+    if is_crypto_observation_only(sym, series.spec.category):
+        return llm_val_tag or "加密高波观察锚 (美元流动性映射 · 不配股票仓位)", 26
+
+    if category == "avoid" or ice_veto:
+        if sym in {"ITB", "XHB", "DHI"} and tnx_yield is not None and tnx_yield >= 4.5:
+            return llm_val_tag or f"高利率周期陷阱 (10Y美债{tnx_yield:.2f}%锁死需求)", 31
+        reason = quant_profile.ice_veto_reasons[0] if (quant_profile and quant_profile.ice_veto_reasons) else "量价结构走弱"
+        return llm_val_tag or f"风险回避警示 ({reason})", 32
+
+    if not is_equity:
+        score = 78 if category == "hedge" else 72
+        if sym == "XLE":
+            return llm_val_tag or "抗通胀现金流对冲 (能源大宗配置锚 · 低估值高分红)", 79
+        if sym == "XLU":
+            return llm_val_tag or "北美电力公用底仓 (数据中心用电防御锚)", 77
+        if sym == "TLT":
+            return llm_val_tag or "长久期利率对冲锚 (20Y+美债波动工具)", 70
+        return llm_val_tag or f"行业趋势配置工具 ({series.spec.name})", score
+
+    score = 68
+    if pe is not None:
+        if 3.0 <= pe <= 16.0:
+            score = 86
+        elif pe <= 24.0:
+            score = 82
+        elif pe <= 35.0:
+            score = 76
+        elif pe <= 55.0:
+            score = 68
+        else:
+            score = 60
+    if disc is not None:
+        if disc >= 30.0:
+            score += 6
+        elif disc >= 15.0:
+            score += 4
+        elif disc < -15.0:
+            score -= 6
+    if q_grade == "A":
+        score += 5
+    elif q_grade == "B":
+        score += 2
+    elif q_grade == "C":
+        score -= 3
+    elif q_grade == "D":
+        score -= 9
+    if rev is not None and rev >= 25.0:
+        score += 3
+    score = max(35, min(95, score))
+
+    if llm_val_tag:
+        return llm_val_tag, score
+
+    bits: list[str] = []
+    if pe is not None:
+        bits.append(f"{pe:.1f}x 远期PE")
+    if disc is not None and abs(disc) >= 8.0:
+        bits.append(f"较中位{'折价' if disc > 0 else '溢价'}{abs(disc):.0f}%")
+    if q_grade in ("A", "B"):
+        bits.append(f"SEC质量{q_grade}级")
+    elif rev is not None and rev >= 20.0:
+        bits.append(f"营收同比+{rev:.0f}%")
+    elif roe is not None and roe >= 15.0:
+        bits.append(f"ROE {roe:.0f}%")
+    elif drawdown is not None and drawdown >= 25.0:
+        bits.append(f"距高点-{drawdown:.0f}%")
+
+    head = (
+        "深度低估安全垫"
+        if (pe is not None and pe <= 18.0 and (disc or 0) >= 15.0)
+        else "低估安全垫"
+        if (pe is not None and pe <= 26.0)
+        else "高景气成长溢价"
+        if (rev is not None and rev >= 25.0)
+        else "合理估值区间"
+    )
+    detail = " / ".join(bits[:2]) if bits else series.spec.name
+    return f"{head} ({detail})", score
+
+
 def _setup(
     series: SymbolSeries,
     mainline_id: str,
     market: MarketSnapshot,
     *,
+    mainline_title: str = "",
     macro_budget_pct: int = 100,
     mainline_score: int = 60,
     rrg_quadrant: str | None = None,
     sec_fundamentals: dict[str, dict[str, Any]] | None = None,
     calibration_map: dict[str, int] | None = None,
+    force_avoid_reason: str = "",
+    llm_hint: dict[str, Any] | None = None,
 ) -> ResearchSetup:
     sym = series.spec.sym
     market_date = market.fetched_at_utc.astimezone(TZ_ET).date()
@@ -668,6 +866,8 @@ def _setup(
     latest = max(closes, default="")
     has_price = bool(q and q.price and _recent_market_date(latest, market_date))
     price = q.price if q and has_price else None
+    ah_price = q.ahPrice if (q and has_price and q.ahPrice and q.ahPrice > 0) else None
+    ah_chg = q.ahChg if (q and has_price and q.ahChg is not None) else None
     high = series.high_52w if has_price else None
     drawdown = round(100 * (1 - price / high), 2) if price and high and price <= high else None
 
@@ -745,7 +945,6 @@ def _setup(
     )
 
     recent_closes = [closes[day] for day in sorted(closes)[:-1][-20:]]
-    # Preliminary range ratio check so rate-trap logic (e.g. ITB near 20d high with TNX>=4.5) runs first
     prelim_ratio: float | None = None
     if price and len(recent_closes) == 20:
         precision = 4 if price < 10 else 2
@@ -770,8 +969,18 @@ def _setup(
         quant_profile=quant_profile,
     )
 
+    # Hard post-market crash & mainline/candidate demotion gate (prevents recommending stocks like CRM -10.7% AH)
+    if ah_chg is not None and ah_chg <= -5.5:
+        category = "avoid"
+        ah_px_str = f"${ah_price:.2f}" if ah_price else ""
+        summary = f"盘后重挫 {ah_chg:+.2f}%{' 至 ' + ah_px_str if ah_px_str else ''}，基本面催化向下破位，严禁左侧抄底接飞刀。"
+    elif force_avoid_reason:
+        category = "avoid"
+        summary = force_avoid_reason
+
     has_quality_val_cushion = (
-        series.spec.category not in _HIGH_RISK_CATEGORIES
+        category != "avoid"
+        and series.spec.category not in _HIGH_RISK_CATEGORIES
         and drawdown is not None
         and drawdown >= 25
         and forward_pe is not None
@@ -823,6 +1032,9 @@ def _setup(
         if anchor_bits:
             scenario_note = f"{scenario_note.rstrip('。')}；机构结构锚点：{' · '.join(anchor_bits)}。"
 
+    ext_notes_map = getattr(market, "extended_notes", None) or {}
+    ext_note_str = ext_notes_map.get(sym, "")
+
     if has_price:
         cues: list[str] = []
         if quant_profile is not None and not quant_profile.ice_veto:
@@ -833,8 +1045,11 @@ def _setup(
             sp_chg, sp_sess = session_prints[sym]
             stage = "盘前" if sp_sess == "PRE_MARKET" else "盘中"
             cues.append(f"{stage} {sp_chg:+.2f}%")
-        elif q and q.ahChg is not None and market.live.marketSession == "PRE_MARKET":
-            cues.append(f"盘前 {q.ahChg:+.2f}%")
+        elif ext_note_str:
+            cues.append(ext_note_str)
+        elif q and q.ahChg is not None and market.live.marketSession in ("PRE_MARKET", "AFTER_HOURS", "OFF_HOURS"):
+            lbl = "盘前" if market.live.marketSession == "PRE_MARKET" else "盘后"
+            cues.append(f"{lbl} {q.ahChg:+.2f}%")
         peer = _OVERSEAS_PEER_MAP.get(sym)
         if peer and market.live.marketSession in ("PRE_MARKET", "OFF_HOURS", "HOLIDAY"):
             pq = market.get_quote(peer[0])
@@ -855,6 +1070,38 @@ def _setup(
         rrg_quadrant=rrg_quadrant,
         calibration_map=calibration_map,
     )
+
+    # Blend bounded LLM tactical priority boost (+0..+12) ONLY when hard quant safety gates pass
+    hint = llm_hint or {}
+    hint_alloc = float(hint.get("alloc_pct") or 0.0)
+    hint_role = str(hint.get("role_label") or "").strip()
+    hint_val_tag = str(hint.get("valuation_tag") or "").strip()
+    hint_thesis = str(hint.get("catalyst_thesis") or "").strip()
+
+    if (
+        has_price
+        and conv_tier != "D"
+        and bool(risk_guide and risk_guide.eligible)
+        and category != "avoid"
+        and not (quant_profile and (quant_profile.ice_veto or quant_profile.fly_overheat or quant_profile.fly_cmf_div))
+        and hint_alloc >= 4.0
+    ):
+        boost = min(12, max(4, int(round(hint_alloc * 0.8))))
+        conv_score = min(96, conv_score + boost)
+        if conv_score >= 75 and (net_rr is None or net_rr >= 1.35):
+            conv_tier = "A"
+            conv_label = _CONVICTION_TIER_LABELS["A"]
+        elif conv_score >= 62:
+            conv_tier = "B"
+            conv_label = _CONVICTION_TIER_LABELS["B"]
+    elif has_price and hint_alloc == 0.0 and ("规避" in hint_role or "淘汰" in hint_role or "禁" in hint_role):
+        category = "avoid"
+        conv_tier = "D"
+        conv_score = min(conv_score, 35)
+        conv_label = _CONVICTION_TIER_LABELS["D"]
+        if risk_guide is not None and risk_guide.eligible:
+            risk_guide = risk_guide.model_copy(update={"eligible": False, "suggested_notional_pct": 0.0})
+
     entry_zone, action_plan = _build_setup_action_plan(
         sym=sym,
         spec_category=series.spec.category,
@@ -868,10 +1115,24 @@ def _setup(
         net_rr=net_rr,
     )
 
+    val_tag, val_score = _build_valuation_tag_and_score(
+        series=series,
+        valuation=valuation,
+        drawdown=drawdown,
+        category=category,
+        quant_profile=quant_profile,
+        ah_chg=ah_chg,
+        tnx_yield=tnx_yield,
+        llm_val_tag=hint_val_tag,
+    )
+
+    catalyst_note = hint_thesis or summary
+
     return ResearchSetup(
         symbol=sym,
         name=series.spec.name,
         mainline=mainline_id,
+        mainline_title=mainline_title,
         category=category,
         category_label=_CATEGORY_LABELS[category],
         summary=summary if has_price else "缺少可用于本轮的近期报价，等待更新。",
@@ -903,7 +1164,137 @@ def _setup(
         scenario_basis=scenario_basis,
         entry_zone=entry_zone,
         action_plan=action_plan,
+        valuation_tag=val_tag if has_price else "",
+        valuation_score=val_score if has_price else None,
+        ah_price=ah_price,
+        ah_chg=ah_chg,
+        catalyst_note=catalyst_note if has_price else "",
     )
+
+
+def _allocate_portfolio_positions(
+    items: list[ResearchSetup],
+    *,
+    macro_budget_pct: int,
+    target_portfolio_pct: int | None = None,
+    llm_setup_hints: dict[str, dict[str, Any]] | None = None,
+) -> list[ResearchSetup]:
+    """Allocate coherent top-down integer portfolio weights that sum strictly to target_portfolio_pct."""
+    hints = llm_setup_hints or {}
+    default_budget = max(30, min(80, int(round(macro_budget_pct * 0.85))))
+    if target_portfolio_pct is not None and target_portfolio_pct > 0:
+        lo_cap = max(25, macro_budget_pct - 20)
+        hi_cap = min(85, macro_budget_pct + 20)
+        total_budget = max(lo_cap, min(hi_cap, int(target_portfolio_pct)))
+    else:
+        total_budget = default_budget
+
+    # Eligible active positions: Tier A/B, non-avoid, non-veto, non-crypto, up to top 7 names
+    eligible_indices: list[int] = []
+    raw_weights: dict[int, float] = {}
+    for idx, it in enumerate(items):
+        vetoed = bool(it.technicals and it.technicals.ice_veto)
+        is_cryp = is_crypto_observation_only(it.symbol)
+        if (
+            it.conviction_tier in ("A", "B")
+            and it.category != "avoid"
+            and not vetoed
+            and not is_cryp
+            and (it.reward_risk is None or it.reward_risk >= 1.0)
+            and len(eligible_indices) < 7
+        ):
+            h = hints.get(it.symbol.upper()) or {}
+            h_pct = float(h.get("alloc_pct") or 0.0)
+            base_w = h_pct if h_pct >= 3.0 else (14.0 if it.conviction_tier == "A" else (6.0 if it.category == "hedge" else 9.0))
+            if it.technicals and (it.technicals.fly_overheat or it.technicals.fly_cmf_div):
+                base_w *= 0.6
+            eligible_indices.append(idx)
+            raw_weights[idx] = max(3.0, base_w)
+
+    alloc_map: dict[int, int] = {i: 0 for i in range(len(items))}
+    if eligible_indices:
+        # Cap total_budget if very few eligible positions exist (max 18% per single stock)
+        eff_budget = min(total_budget, len(eligible_indices) * 16)
+        w_sum = sum(raw_weights.values())
+        exact = {idx: (raw_weights[idx] / w_sum) * eff_budget for idx in eligible_indices}
+        floored = {idx: max(3, min(18, int(exact[idx]))) for idx in eligible_indices}
+        diff = eff_budget - sum(floored.values())
+        order = sorted(eligible_indices, key=lambda idx: (exact[idx] - floored[idx], raw_weights[idx]), reverse=(diff > 0))
+        step = 1 if diff > 0 else -1
+        cursor = 0
+        guard = 0
+        while diff != 0 and order and guard < 100:
+            target_i = order[cursor % len(order)]
+            nxt = floored[target_i] + step
+            if 3 <= nxt <= 18:
+                floored[target_i] = nxt
+                diff -= step
+            cursor += 1
+            guard += 1
+        for idx, pct_val in floored.items():
+            alloc_map[idx] = pct_val
+
+    out: list[ResearchSetup] = []
+    for idx, it in enumerate(items):
+        pct = alloc_map.get(idx, 0)
+        h = hints.get(it.symbol.upper()) or {}
+        raw_role = re.sub(r"\s*[（(]\s*\d+%?\s*[)）]\s*$", "", str(h.get("role_label") or "").strip()).strip()
+        overheat = bool(it.technicals and (it.technicals.fly_overheat or it.technicals.fly_cmf_div))
+
+        if pct > 0:
+            if overheat:
+                role = raw_role if ("止损" in raw_role or "回踩" in raw_role or "减" in raw_role) else "顺势上移止损"
+                tone: Tone = "ochre"
+            elif it.category == "hedge":
+                role = raw_role or "底仓对冲"
+                tone = "ochre"
+            elif pct >= 13:
+                role = raw_role or "核心重仓"
+                tone = "sage"
+            elif pct >= 10:
+                role = raw_role or ("重仓首选" if it.category == "dip" else "晋升主攻")
+                tone = "sage"
+            elif pct >= 7:
+                role = raw_role or "顺势持有"
+                tone = "sage"
+            else:
+                role = raw_role or "卫星博弈"
+                tone = "ochre"
+            pos_label = f"{role} ({pct}%)"
+            upd_rg = (
+                it.risk_guide.model_copy(update={"suggested_notional_pct": float(pct)})
+                if (it.risk_guide is not None and it.risk_guide.eligible)
+                else it.risk_guide
+            )
+        else:
+            upd_rg = it.risk_guide
+            if is_crypto_observation_only(it.symbol):
+                pos_label = "0% 观察风向标"
+                tone = "slate"
+            elif it.category == "avoid" or it.conviction_tier == "D":
+                clean_avoid = raw_role if (raw_role and ("0%" in raw_role or "规避" in raw_role)) else "0% 规避 / 严禁接刀"
+                pos_label = clean_avoid if clean_avoid.startswith("0%") else f"0% {clean_avoid}"
+                tone = "terra"
+            else:
+                watch_role = (
+                    raw_role
+                    if (raw_role and any(w in raw_role for w in ("观察", "观望", "等待", "套利")))
+                    else "突破观察"
+                )
+                pos_label = f"{watch_role} (0%)" if "0%" not in watch_role else watch_role
+                tone = "slate"
+
+        out.append(
+            it.model_copy(
+                update={
+                    "position_pct": float(pct),
+                    "position_label": pos_label,
+                    "position_tone": tone,
+                    "risk_guide": upd_rg,
+                }
+            )
+        )
+    return out
 
 
 def build_setups(
@@ -913,18 +1304,41 @@ def build_setups(
     macro_budget_pct: int = 100,
     sec_fundamentals: dict[str, dict[str, Any]] | None = None,
     calibration_map: dict[str, int] | None = None,
+    candidates: list[CandidateItem] | None = None,
+    llm_setup_hints: dict[str, dict[str, Any]] | None = None,
+    target_portfolio_pct: int | None = None,
     max_items: int = 12,
 ) -> list[ResearchSetup]:
     """Evaluate universe, ensure mainline + multi-archetype diversity, and sort by Real-Money Conviction."""
     smap = getattr(market, "series_map", None) or {}
     rrg_map = compute_theme_rrg_map(market) if smap else {}
     ml_scores = {line.id: line.score for line in mainlines}
+    ml_titles = {line.id: f"{line.id} {line.title}" for line in mainlines}
     ownership = {line.anchor_sym.upper(): line.id for line in reversed(mainlines)}
     valid_mainline_ids = {line.id for line in mainlines}
+    hints = {k.upper(): v for k, v in (llm_setup_hints or {}).items()}
 
-    # Collect full US-traded security universe across mainlines, core watch, and tracked series
+    # Build demoted / explicitly avoided symbol map from C1-C6 and terra mainlines
+    force_avoid_map: dict[str, str] = {}
+    for line in mainlines:
+        if line.action_tone == "terra" and line.score <= 38:
+            force_avoid_map[line.anchor_sym.upper()] = f"主线定性为「{line.action}」，受宏观/基本面逆风压制，维持 0% 规避。"
+    for cand in candidates or []:
+        if cand.tier == "demote":
+            for entry in _split_stock_entries(cand.stocks):
+                sym_c = entry.partition(":")[0].strip().upper()
+                if sym_c and sym_c not in force_avoid_map:
+                    force_avoid_map[sym_c] = f"列入 {cand.id}「{cand.tier_label or '降级淘汰席'}」：{cand.plain}"
+
+    # Collect curated US-traded security universe (exclude unvetted random screener noise unless in mainlines/candidates/hints)
     candidate_symbols: list[tuple[str, str]] = []
     seen_cand: set[str] = set()
+
+    for sym_h in hints:
+        if sym_h not in seen_cand and _security_series(market, sym_h) is not None:
+            ml_id = _infer_mainline_for_symbol(sym_h, smap[sym_h].spec.category, mainlines, ownership)
+            candidate_symbols.append((sym_h, ml_id))
+            seen_cand.add(sym_h)
 
     for line in mainlines:
         for sym in _roster(line):
@@ -932,6 +1346,14 @@ def build_setups(
                 ml_id = ownership.get(sym, line.id)
                 candidate_symbols.append((sym, ml_id))
                 seen_cand.add(sym)
+
+    for cand in candidates or []:
+        for entry in _split_stock_entries(cand.stocks):
+            sym_c = entry.partition(":")[0].strip().upper()
+            if sym_c and sym_c not in seen_cand and _security_series(market, sym_c) is not None:
+                ml_id = _infer_mainline_for_symbol(sym_c, smap[sym_c].spec.category, mainlines, ownership)
+                candidate_symbols.append((sym_c, ml_id))
+                seen_cand.add(sym_c)
 
     for sym, default_ml in _CORE_MUST_CONSIDER:
         if sym not in seen_cand and _security_series(market, sym) is not None:
@@ -942,6 +1364,8 @@ def build_setups(
 
     for sym, series in smap.items():
         sym_u = sym.upper()
+        if series.spec.category == "equity_catalyst":
+            continue
         if sym_u not in seen_cand and _security_series(market, sym_u) is not None:
             ml_id = _infer_mainline_for_symbol(sym_u, series.spec.category, mainlines, ownership)
             candidate_symbols.append((sym_u, ml_id))
@@ -952,16 +1376,24 @@ def build_setups(
         series = _security_series(market, sym)
         if series is None:
             continue
+        ml_label = (
+            "抗通胀与能源大宗对冲"
+            if (sym in {"XLE", "XOP", "GLD"} and not any(k in ml_titles.get(ml_id, "") for k in ("能源", "油", "大宗", "通胀")))
+            else ml_titles.get(ml_id, ml_id)
+        )
         all_evaluated.append(
             _setup(
                 series,
                 ml_id,
                 market,
+                mainline_title=ml_label,
                 macro_budget_pct=macro_budget_pct,
                 mainline_score=ml_scores.get(ml_id, 60),
                 rrg_quadrant=_symbol_rrg_quadrant(sym, rrg_map),
                 sec_fundamentals=sec_fundamentals,
                 calibration_map=calibration_map,
+                force_avoid_reason=force_avoid_map.get(sym, ""),
+                llm_hint=hints.get(sym),
             )
         )
 
@@ -983,6 +1415,11 @@ def build_setups(
 
     by_sym = {s.symbol: s for s in all_evaluated}
 
+    # 0. Prioritize LLM-curated high-conviction setup picks first
+    for sym_h, h_val in hints.items():
+        if float(h_val.get("alloc_pct") or 0.0) > 0 and sym_h in by_sym:
+            _pick(by_sym[sym_h])
+
     # 1. Guarantee every mainline has at least 1 representative (highest-conviction member or anchor)
     for line in mainlines:
         anchor_item = by_sym.get(line.anchor_sym.upper())
@@ -1003,7 +1440,10 @@ def build_setups(
                 _pick(s)
                 cnt += 1
 
-    # 3. Include at least 1 explicit risk-warning/veto trap if one exists in core watchlist (risk contrast)
+    # 3. Include explicit risk-warning/veto contrast cards (1-2 negative examples like ITB / CRM)
+    for sym_h, h_val in hints.items():
+        if float(h_val.get("alloc_pct") or 0.0) == 0 and sym_h in by_sym and len(selected) < max_items:
+            _pick(by_sym[sym_h])
     if not any(s.category == "avoid" for s in selected):
         avoid_item = next((s for s in all_evaluated if s.category == "avoid"), None)
         if avoid_item is not None and len(selected) < max_items:
@@ -1017,10 +1457,16 @@ def build_setups(
 
     # Final meritocratic ranking (#1 = highest conviction setup in the entire desk)
     selected.sort(key=_sort_key)
-    return [
+    ranked = [
         item.model_copy(update={"rank": idx})
         for idx, item in enumerate(selected[:max_items], start=1)
     ]
+    return _allocate_portfolio_positions(
+        ranked,
+        macro_budget_pct=macro_budget_pct,
+        target_portfolio_pct=target_portfolio_pct,
+        llm_setup_hints=hints,
+    )
 
 
 def build_anchor_reviews(

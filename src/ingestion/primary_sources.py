@@ -220,6 +220,28 @@ _SEC_FUNDAMENTAL_EXTRA_CIKS: dict[str, str] = {
     "ASML": "0000937966",
     "COHR": "0000820318",
     "VST": "0001692819",
+    "MU": "0000723125",
+    "MRVL": "0001835632",
+    "ANET": "0001596532",
+    "GEV": "0001996810",
+    "CEG": "0001868275",
+    "SNOW": "0001640147",
+    "CRM": "0001108524",
+    "PLTR": "0001321655",
+    "NBIS": "0001513845",
+    "CRWV": "0001769628",
+    "IREN": "0001878848",
+}
+_SEC_EXTRA_FILING_CIKS: dict[str, str] = {
+    "MU": "0000723125",
+    "MRVL": "0001835632",
+    "VST": "0001692819",
+    "GEV": "0001996810",
+    "CEG": "0001868275",
+    "SNOW": "0001640147",
+    "CRM": "0001108524",
+    "NBIS": "0001513845",
+    "CRWV": "0001769628",
 }
 _SEC_XBRL_VALID_FORMS = frozenset({"10-K", "10-Q", "20-F", "10-K/A", "10-Q/A"})
 _SEC_FLOW_TAGS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -1208,9 +1230,118 @@ def _next_valid_trading_day(start_day: date) -> date:
     return d
 
 
+_FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+_USD_MACRO_NAME_MAP: tuple[tuple[str, str, str, str], ...] = (
+    ("non-farm employment change", "美国非农就业人口变动 (NFP)", "宏观就业", "https://www.bls.gov/schedule/news_release/empsit.htm"),
+    ("unemployment rate", "美国失业率", "宏观就业", "https://www.bls.gov/schedule/news_release/empsit.htm"),
+    ("average hourly earnings", "美国平均时薪环比", "薪资通胀", "https://www.bls.gov/schedule/news_release/empsit.htm"),
+    ("unemployment claims", "美国初请失业金人数", "高频就业", "https://www.bls.gov/schedule/news_release/"),
+    ("adp non-farm", "美国 ADP 小非农就业变动", "高频就业", "https://www.bls.gov/schedule/news_release/"),
+    ("jolts job openings", "美国 JOLTS 职位空缺", "宏观就业", "https://www.bls.gov/schedule/news_release/jolts.htm"),
+    ("ism services pmi", "美国 ISM 服务业 PMI", "服务业景气/通胀", "https://www.ismworld.org/"),
+    ("ism manufacturing pmi", "美国 ISM 制造业 PMI", "制造业景气", "https://www.ismworld.org/"),
+    ("core pce price index", "美国核心 PCE 物价指数", "美联储通胀锚", "https://www.bea.gov/news/schedule"),
+    ("core cpi", "美国核心 CPI 通胀", "核心通胀", "https://www.bls.gov/schedule/news_release/cpi.htm"),
+    ("cpi m/m", "美国 CPI 环比", "核心通胀", "https://www.bls.gov/schedule/news_release/cpi.htm"),
+    ("cpi y/y", "美国 CPI 同比", "核心通胀", "https://www.bls.gov/schedule/news_release/cpi.htm"),
+    ("ppi m/m", "美国 PPI 生产者物价环比", "上游通胀", "https://www.bls.gov/schedule/news_release/ppi.htm"),
+    ("core retail sales", "美国核心零售销售", "消费韧性", "https://www.bea.gov/news/schedule"),
+    ("retail sales m/m", "美国零售销售环比", "消费韧性", "https://www.bea.gov/news/schedule"),
+    ("prelim gdp", "美国 GDP 修正值", "经济增长", "https://www.bea.gov/news/schedule"),
+    ("advance gdp", "美国 GDP 初值", "经济增长", "https://www.bea.gov/news/schedule"),
+    ("final gdp", "美国 GDP 终值", "经济增长", "https://www.bea.gov/news/schedule"),
+    ("uom consumer sentiment", "密歇根大学消费者信心指数", "消费与通胀预期", "https://www.bea.gov/news/schedule"),
+    ("uom inflation expectations", "密歇根大学通胀预期", "通胀预期", "https://www.bea.gov/news/schedule"),
+    ("fomc", "美联储 FOMC 货币政策事件", "L1 央行议息", "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"),
+    ("fed chair powell", "美联储主席鲍威尔讲话", "L1 央行表态", "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"),
+)
+
+
+def _translate_usd_macro_event(raw_title: str) -> tuple[str, str, str]:
+    low = (raw_title or "").strip().lower()
+    for needle, cn_title, tag, official_url in _USD_MACRO_NAME_MAP:
+        if needle in low:
+            return cn_title, tag, official_url
+    return f"美国宏观数据：{raw_title.strip()}", "宏观数据", "https://www.bls.gov/schedule/news_release/"
+
+
+async def _fetch_live_usd_macro_calendar(
+    client: httpx.AsyncClient,
+    today_et: date,
+) -> list[CalendarEvent]:
+    """Fetch verified current-week US High/Medium economic calendar releases with consensus forecasts."""
+    try:
+        resp = await client.get(
+            _FF_CALENDAR_URL,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json"},
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return []
+        items = resp.json()
+        if not isinstance(items, list):
+            return []
+    except Exception as exc:
+        logger.debug("Live USD macro calendar unavailable: %s", exc)
+        return []
+
+    horizon = today_et + timedelta(days=7)
+    out: list[CalendarEvent] = []
+    for raw in items:
+        if not isinstance(raw, dict) or str(raw.get("country") or "").upper() != "USD":
+            continue
+        impact = str(raw.get("impact") or "").strip()
+        raw_title = str(raw.get("title") or "").strip()
+        if not raw_title:
+            continue
+        low_title = raw_title.lower()
+        is_key_release = any(k in low_title for k in ("unemployment claims", "adp", "ism", "cpi", "pce", "non-farm", "fomc", "jolts", "ppi", "retail sales"))
+        if impact not in ("High", "Medium") and not is_key_release:
+            continue
+        raw_date = str(raw.get("date") or "").strip()
+        try:
+            dt_et = datetime.fromisoformat(raw_date).astimezone(TZ_ET)
+        except ValueError:
+            continue
+        ev_day = dt_et.date()
+        if not (today_et <= ev_day <= horizon) or not is_us_trading_day(ev_day):
+            continue
+
+        cn_title, tag, official_url = _translate_usd_macro_event(raw_title)
+        dt_cn = dt_et.astimezone(TZ_CN)
+        time_str = f"{dt_et.strftime('%H:%M')} ET (北京时间 {dt_cn.strftime('%m-%d %H:%M')})"
+        forecast = str(raw.get("forecast") or "").strip()
+        previous = str(raw.get("previous") or "").strip()
+        est_bits = []
+        if forecast:
+            est_bits.append(f"预期 {forecast}")
+        if previous:
+            est_bits.append(f"前值 {previous}")
+        est_clause = f"（{'，'.join(est_bits)}）" if est_bits else ""
+        if forecast:
+            cn_title_with_est = f"{cn_title}（预期 {forecast}）"
+        else:
+            cn_title_with_est = cn_title
+        tone = "terra" if impact == "High" or "ism" in low_title or "cpi" in low_title or "pce" in low_title else "ochre"
+        desc = f"{raw_title}{est_clause}，直接影响 10Y 美债长端利率定价与成长/周期板块盘中波动。"
+        out.append(
+            CalendarEvent(
+                day=ev_day.isoformat(),
+                time=time_str,
+                title=cn_title_with_est,
+                tag=tag,
+                tone=tone,  # type: ignore[arg-type]
+                desc=desc,
+                source_url=official_url,
+            )
+        )
+    return out
+
+
 def build_holiday_safe_calendar(
     now_utc: datetime,
     sec_filings: list[SecFilingSignal],
+    live_macro_events: list[CalendarEvent] | None = None,
 ) -> list[CalendarEvent]:
     """Build a trading-day-validated calendar with early closes and verified official events."""
     today_et = now_utc.astimezone(TZ_ET).date()
@@ -1274,6 +1405,10 @@ def build_holiday_safe_calendar(
                 )
             )
 
+    # Verified current-week US macro releases with consensus estimates (when live feed succeeded).
+    for live_ev in (live_macro_events or []):
+        _push(live_ev)
+
     # Explicitly verified official fixed-calendar macro/policy events (never month-guessed).
     horizon = today_et + timedelta(days=21)
     for ev_day, ev_time, title, tag, tone, desc, url in _VERIFIED_OFFICIAL_EVENTS:
@@ -1290,19 +1425,20 @@ def build_holiday_safe_calendar(
                 )
             )
 
-    # Never infer monthly CPI/PCE/NFP releases from calendar heuristics; keep explicit research task.
+    # Never infer monthly CPI/PCE/NFP releases from calendar heuristics; keep explicit research task when live feed absent.
     check_day = _next_valid_trading_day(today_et + timedelta(days=1))
-    _push(
-        CalendarEvent(
-            day=check_day.isoformat(),
-            time="待官方日历确认",
-            title="宏观发布日程核验（研究待办，非数据公布）",
-            tag="日程待核验",
-            tone="slate",
-            desc="核对 BEA/BLS 官方日历后再设置月度通胀与就业数据提醒；不按月份规律推算发布日。",
-            source_url="https://www.bea.gov/news/schedule",
+    if not live_macro_events:
+        _push(
+            CalendarEvent(
+                day=check_day.isoformat(),
+                time="待官方日历确认",
+                title="宏观发布日程核验（研究待办，非数据公布）",
+                tag="日程待核验",
+                tone="slate",
+                desc="核对 BEA/BLS 官方日历后再设置月度通胀与就业数据提醒；不按月份规律推算发布日。",
+                source_url="https://www.bea.gov/news/schedule",
+            )
         )
-    )
 
     # Include any near-term SEC filing review checkpoint on the next trading day if fresh.
     if sec_filings:
@@ -1324,7 +1460,7 @@ def build_holiday_safe_calendar(
             )
         )
 
-    events.sort(key=lambda e: e.day)
+    events.sort(key=lambda e: (e.day, e.time))
     return events
 
 
@@ -1341,9 +1477,10 @@ async def fetch_primary_signals(
 
     today_et = ts_now.astimezone(TZ_ET).date()
     cutoff_date = today_et - timedelta(days=45)
-    sem = asyncio.Semaphore(3)
-    limits = httpx.Limits(max_connections=20, max_keepalive_connections=10)
+    sem = asyncio.Semaphore(4)
+    limits = httpx.Limits(max_connections=24, max_keepalive_connections=12)
     req_budget = min(timeout_sec, 8.5)
+    tracked_filing_ciks = {**SEC_TRACKED_CIKS, **_SEC_EXTRA_FILING_CIKS}
 
     async with httpx.AsyncClient(
         timeout=_http_timeout(timeout_sec),
@@ -1352,10 +1489,11 @@ async def fetch_primary_signals(
     ) as client:
         sec_tasks = [
             _fetch_cik_submissions(client, sem, sym, cik, cutoff_date, req_timeout_sec=req_budget)
-            for sym, cik in SEC_TRACKED_CIKS.items()
+            for sym, cik in tracked_filing_ciks.items()
         ]
         atom_task = asyncio.create_task(_fetch_edgar_current_atom(client))
         fred_task = asyncio.create_task(_fetch_fred_metrics(client, as_of_date=today_et))
+        cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
         xbrl_task = asyncio.create_task(
             fetch_sec_quality_fundamentals(
                 client,
@@ -1376,6 +1514,11 @@ async def fetch_primary_signals(
             logger.debug("FRED metrics timed out; falling back to market proxies")
             fred_metrics = {}
         try:
+            live_macro_events = await asyncio.wait_for(cal_task, timeout=7.0)
+        except asyncio.TimeoutError:
+            logger.debug("Live macro calendar timed out; falling back to static verified schedule")
+            live_macro_events = []
+        try:
             sec_fundamentals = await asyncio.wait_for(xbrl_task, timeout=12.0)
         except asyncio.TimeoutError:
             logger.debug("SEC XBRL fundamentals timed out; continuing without L1 quality metrics")
@@ -1388,7 +1531,7 @@ async def fetch_primary_signals(
     )
 
     macro_proxies = build_macro_proxies(market, ts_now, fred_metrics=fred_metrics)
-    calendar_events = build_holiday_safe_calendar(ts_now, sec_filings)
+    calendar_events = build_holiday_safe_calendar(ts_now, sec_filings, live_macro_events=live_macro_events)
 
     apac_eu_summary: dict[str, dict[str, Any]] = {}
     for sym in (
