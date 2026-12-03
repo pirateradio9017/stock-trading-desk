@@ -17,6 +17,11 @@ git -C "${APP_DIR}" reset --hard "origin/${BRANCH}"
 echo "==> 同步 Python 依赖..."
 "${APP_DIR}/.venv/bin/pip" install --quiet -r "${APP_DIR}/requirements.txt"
 
+if [[ -f "${APP_DIR}/.env" ]] && grep -qE '^DEEPSEEK_MODEL=deepseek-flash[[:space:]]*$' "${APP_DIR}/.env"; then
+  echo "==> 自动升级 .env 中 DEEPSEEK_MODEL -> deepseek-v4-pro..."
+  sed -i 's/^DEEPSEEK_MODEL=deepseek-flash[[:space:]]*$/DEEPSEEK_MODEL=deepseek-v4-pro/' "${APP_DIR}/.env"
+fi
+
 echo "==> 更新 systemd 服务并重启..."
 cp "${APP_DIR}/deploy/stock-trading-desk.service" /etc/systemd/system/stock-trading-desk.service
 systemctl daemon-reload
