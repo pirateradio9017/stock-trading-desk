@@ -433,23 +433,24 @@
     .setup-card.tier-a { border-color: rgba(46,111,94,.36); box-shadow: 0 2px 10px rgba(46,111,94,.06); }
     .setup-card.tier-d { background: #FCFBFA; border-color: rgba(196,62,50,.20); }
     .setup-card:focus { outline: 2px solid var(--sage); outline-offset: 2px; }
-    .setup-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px 10px; flex-wrap: wrap; }
-    .setup-title-wrap { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 8px; min-width: 0; flex: 1 1 auto; }
-    .setup-name { font-size: 13.5px; color: var(--muted); font-weight: 500; }
+    .setup-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: nowrap; min-width: 0; }
+    .setup-title-wrap { display: flex; align-items: center; flex-wrap: nowrap; gap: 7px; min-width: 0; flex: 1 1 auto; }
     .setup-ml-tag {
-      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px;
+      display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      padding: 2px 7px; border-radius: 6px;
       background: #F4F2EC; color: #4A524D; font-size: 11px; font-weight: 600; line-height: 1.4;
     }
-    .setup-pos-pill { font-size: 12px; font-weight: 700; padding: 3.5px 11px; border-radius: 999px; flex-shrink: 0; }
+    .setup-pos-pill { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; flex-shrink: 0; margin-left: auto; }
     .setup-val-line { font-size: 12.2px; color: #5C6560; line-height: 1.45; margin-top: -2px; }
     .setup-kpi-grid {
       background: #F9F8F4; border: 1px solid rgba(30,35,32,.065); border-radius: 13px;
-      padding: 12px 10px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      padding: 12px 10px; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 0.85fr);
       gap: 6px; text-align: center; align-items: start;
     }
     .sk-col { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
     .sk-lbl { font-size: 11.5px; color: var(--muted); font-weight: 500; }
     .sk-val { font-family: var(--mono); font-size: 17px; font-weight: 700; color: var(--ink); line-height: 1.25; white-space: nowrap; }
+    .sk-val-rr { font-size: 15.5px; letter-spacing: -0.03em; line-height: 21.25px; }
     .sk-sub { font-family: var(--mono); font-size: 10.5px; color: var(--muted); line-height: 1.2; white-space: nowrap; }
     .setup-ah-line { font-family: var(--mono); font-size: 11.8px; color: #565F5A; font-weight: 600; margin-top: -2px; }
     .setup-catalyst {
@@ -472,7 +473,7 @@
     .conv-C { background: var(--slate-bg); color: var(--slate); }
     .conv-D { background: var(--terra-bg); color: var(--terra); }
 
-    .setup-sym { font-family: var(--mono); font-size: 17.5px; font-weight: 700; color: var(--ink); letter-spacing: -0.01em; }
+    .setup-sym { font-family: var(--mono); font-size: 17.5px; font-weight: 700; line-height: 1.2; color: var(--ink); letter-spacing: -0.01em; flex-shrink: 0; }
     .mini-tag { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px; background: var(--sub); border: 1px solid var(--border); color: var(--muted); }
 
     /* 5-Pillar Conviction Breakdown Grid (Bounded Inside Setup Card) */
@@ -763,6 +764,11 @@
       .m-watch { flex-direction: column; gap: 6px; }
       .hero-grid { gap: 8px; }
       .sk-val { font-size: 15px; }
+      .sk-val-rr { font-size: 14px; line-height: 18.75px; }
+      .setup-top { gap: 6px; }
+      .setup-title-wrap { gap: 6px; }
+      .setup-ml-tag { font-size: 10.5px; padding: 2px 6px; }
+      .setup-pos-pill { font-size: 11px; padding: 2.5px 8.5px; }
       .setup-card { padding: 15px 14px; }
     }
   </style>
@@ -2450,8 +2456,7 @@
               <div class="setup-top">
                 <div class="setup-title-wrap">
                   <span class="setup-sym">${esc(row.symbol)}</span>
-                  ${row.name ? `<span class="setup-name">${esc(row.name)}</span>` : ""}
-                  ${mlTagTxt ? `<span class="setup-ml-tag">${esc(mlTagTxt)}</span>` : ""}
+                  ${mlTagTxt ? `<span class="setup-ml-tag" title="${esc(mlTagTxt)}">${esc(mlTagTxt)}</span>` : ""}
                 </div>
                 <span class="pill ${toneCls(posTone)} setup-pos-pill">${esc(posLabel)}</span>
               </div>
@@ -2468,7 +2473,7 @@
                 </div>
                 <div class="sk-col">
                   <span class="sk-lbl">盈亏比</span>
-                  <strong class="sk-val" style="color:${rrColor};">${rrRatioDisp !== null ? "1 : " + rrRatioDisp.toFixed(2) : "--"}</strong>
+                  <strong class="sk-val sk-val-rr" style="color:${rrColor};">${rrRatioDisp !== null ? "1:" + rrRatioDisp.toFixed(2) : "--"}</strong>
                 </div>
               </div>
               ${ahSubHtml}
