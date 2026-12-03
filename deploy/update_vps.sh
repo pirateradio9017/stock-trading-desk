@@ -32,7 +32,18 @@ PORT="$(grep -E '^DESK_PORT=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d
 PORT="${PORT:-8787}"
 
 echo "==> 健康检查:"
-curl -fsS "http://127.0.0.1:${PORT}/api/health" | "${APP_DIR}/.venv/bin/python" -m json.tool
+HEALTH_JSON=""
+for _i in {1..15}; do
+  if HEALTH_JSON="$(curl -fsS "http://127.0.0.1:${PORT}/api/health" 2>/dev/null)"; then
+    break
+  fi
+  sleep 1
+done
+if [[ -z "${HEALTH_JSON}" ]]; then
+  echo "[ERROR] 服务端口 ${PORT} 在 15 秒内未就绪" >&2
+  exit 1
+fi
+printf '%s\n' "${HEALTH_JSON}" | "${APP_DIR}/.venv/bin/python" -m json.tool
 
 if [[ "${SKIP_REFRESH:-0}" != "1" ]]; then
   ADMIN_TOKEN="$(grep -E '^DESK_ADMIN_TOKEN=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ' || true)"
