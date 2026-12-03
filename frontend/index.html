@@ -353,7 +353,7 @@
     .ml-stack { display: grid; gap: 14px; margin-top: 14px; }
     .m-card {
       background: var(--card); border: 1px solid rgba(30,35,32,.08); border-radius: 16px;
-      padding: 16px 18px; box-shadow: 0 1px 4px rgba(30,35,32,.025);
+      padding: 16px 18px; box-shadow: 0 1px 4px rgba(30,35,32,.025); scroll-margin-top: 72px;
       transition: border-color .15s, box-shadow .15s;
     }
     .m-card.selected { border-color: var(--sage); background: #F8FCFA; box-shadow: 0 0 0 2px rgba(46,111,94,.18); }
@@ -701,32 +701,107 @@
     .session-card small { color: var(--muted); }
     .session-rank-list { display: grid; gap: 6px; margin: .55rem 0 .45rem; }
     .session-rank-row {
-      display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 10px;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 10px;
       padding: 6px 10px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); font-size: 12.5px;
+      scroll-margin-top: 76px; transition: border-color .15s, box-shadow .15s, background .15s;
     }
     .session-rank-row.is-top { border-color: #C7D8D0; background: #F4F8F6; }
+    .session-rank-row.is-focus { border-color: var(--sage); background: #F4FAF7; box-shadow: 0 0 0 2px rgba(46,111,94,.18); }
     .session-rank-name { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 3px 6px; min-width: 0; }
     .session-rank-idx { font: 700 11px var(--mono); color: var(--muted); }
     .session-rank-syms { font: 500 11px var(--mono); color: var(--muted); }
-    .session-rank-vals { display: inline-flex; align-items: baseline; gap: 8px; font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+    .session-rank-vals { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+    .session-rank-vals .chg-up, .session-rank-vals .chg-down, .session-rank-vals .chg-flat {
+      padding: 1.5px 6px; border-radius: 5px; font-size: 11.5px; font-weight: 700;
+    }
     .session-more { margin: 4px 0 4px; font-size: 12px; }
     .session-more > summary { cursor: pointer; color: var(--muted); user-select: none; padding: 2px 0; }
     .ml-pulse-bar {
-      display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;
-      margin: 0 0 10px; padding: 7px 10px; border-radius: 8px;
-      background: var(--sub); border: 1px solid var(--border); border-left: 3px solid var(--sage); font-size: 12px;
+      display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
+      margin: 0 0 11px; padding: 10px 12px 11px; border-radius: 14px;
+      background: var(--sub); border: 1px solid var(--border); font-size: 12px;
     }
-    .ml-pulse-items { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: 1 1 260px; min-width: 0; }
-    .ml-pulse-kicker { font-weight: 700; color: var(--ink); white-space: nowrap; margin-right: 2px; }
-    .ml-pulse-chip {
-      display: inline-flex; align-items: baseline; gap: 5px; padding: 2px 8px;
-      border-radius: 999px; background: var(--card); border: 1px solid var(--border); font-size: 11.5px;
+    .ml-pulse-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+    }
+    .ml-pulse-title-wrap {
+      display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto;
+    }
+    .ml-pulse-dot {
+      width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--sage);
+      box-shadow: 0 0 0 2.5px rgba(46,111,94,.16); flex-shrink: 0;
+    }
+    .ml-pulse-kicker { font-size: 12.5px; font-weight: 700; color: var(--ink); white-space: nowrap; flex-shrink: 0; }
+    .ml-pulse-meta {
+      font-size: 11px; font-weight: 500; color: var(--muted); font-family: var(--mono);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
     }
     .ml-pulse-link {
-      border: 0; background: none; color: var(--sage); font: 600 11.5px var(--sans);
-      cursor: pointer; padding: 2px 4px; white-space: nowrap;
+      appearance: none; border: 0; background: none; color: var(--sage); font: 600 11.5px/1.2 var(--sans);
+      cursor: pointer; padding: 2px 2px; white-space: nowrap; flex-shrink: 0; transition: opacity .15s;
     }
     .ml-pulse-link:hover { text-decoration: underline; }
+    .ml-pulse-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; min-width: 0;
+    }
+    .ml-pulse-grid[data-count="1"] { grid-template-columns: minmax(0, 1fr); }
+    @media (min-width: 920px) {
+      .ml-pulse-grid[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (min-width: 721px) and (max-width: 919px) {
+      .ml-pulse-grid[data-count="3"] .ml-pulse-item:last-child { grid-column: 1 / -1; }
+    }
+    .ml-pulse-item {
+      position: relative; appearance: none; width: 100%; text-align: left; font: inherit; color: inherit; cursor: pointer;
+      display: flex; flex-direction: column; gap: 3.5px; min-width: 0;
+      padding: 8px 10px 8px 15px; border-radius: 10px;
+      background: var(--card); border: 1px solid rgba(30,35,32,.085);
+      box-shadow: 0 1px 2px rgba(30,35,32,.02);
+      transition: border-color .15s, background .15s, box-shadow .15s;
+    }
+    .ml-pulse-item::before {
+      content: ""; position: absolute; left: 5px; top: 8px; bottom: 8px; width: 3px;
+      border-radius: 999px; background: var(--border);
+    }
+    .ml-pulse-item.is-lead::before { background: var(--up); }
+    .ml-pulse-item.is-lag::before { background: var(--down); }
+    .ml-pulse-item:hover, .ml-pulse-item:focus-visible {
+      border-color: rgba(46,111,94,.34); background: #FCFDFB; outline: none;
+    }
+    .ml-pulse-item.is-active {
+      border-color: var(--sage); background: #F7FBF9;
+    }
+    .ml-pulse-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+    }
+    .ml-pulse-name-wrap {
+      display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto;
+    }
+    .ml-pulse-name {
+      font-size: 12.8px; font-weight: 700; color: var(--ink); line-height: 1.3; letter-spacing: -0.01em;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+    }
+    .ml-pulse-rel {
+      flex: 0 0 auto; font-size: 10.5px; font-weight: 600; line-height: 1.25;
+      padding: 1.5px 6px; border-radius: 5px; white-space: nowrap;
+    }
+    .ml-pulse-rel.is-linked { background: var(--slate-bg); color: var(--slate); }
+    .ml-pulse-rel.is-fresh { background: var(--ochre-bg); color: var(--ochre); }
+    .ml-pulse-pct {
+      flex: 0 0 auto; font-family: var(--mono); font-size: 12px; font-weight: 700; line-height: 1.3;
+      padding: 1.5px 7px; border-radius: 6px; white-space: nowrap;
+    }
+    .ml-pulse-sub {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11px; line-height: 1.32; color: var(--muted); min-width: 0;
+    }
+    .ml-pulse-drivers {
+      font-family: var(--mono); min-width: 0; flex: 1 1 auto;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .ml-pulse-excess {
+      font-family: var(--mono); flex: 0 0 auto; white-space: nowrap; color: var(--faint); font-weight: 600; font-size: 10.8px;
+    }
     .m-session-pill { font-size: 11px; padding: 1px 7px; font-family: var(--mono); }
     .pre-tag { font-size: 10px; font-weight: 700; color: var(--ochre); background: var(--ochre-bg); padding: 1px 5px; border-radius: 4px; }
 
@@ -758,7 +833,7 @@
       }
     }
     @media (max-width: 720px) {
-      .hero-grid, .cal-grid { grid-template-columns: 1fr; }
+      .hero-grid, .cal-grid, .ml-pulse-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 640px) {
       .wrap { padding: 14px 12px 44px; }
@@ -1883,11 +1958,15 @@
         const mls = STORE.state?.mainlines || [];
         const findLinkedMl = t => {
           const tSet = new Set((t.members || []).map(p => String(p.sym || "").toUpperCase()));
+          let bestId = "";
+          let bestHits = 0;
           for (const m of mls) {
-            const roster = [m.anchor_sym, ...parseStocks(m.stocks).map(p => p.sym)].filter(Boolean).map(s => s.toUpperCase());
-            if (roster.some(s => tSet.has(s))) return m.id;
+            const anchorU = String(m.anchor_sym || "").trim().toUpperCase();
+            const roster = [anchorU, ...parseStocks(m.stocks).map(p => String(p.sym || "").toUpperCase())].filter(Boolean);
+            const hits = roster.filter(s => tSet.has(s)).length + (anchorU && tSet.has(anchorU) ? 2 : 0);
+            if (hits > bestHits) { bestHits = hits; bestId = m.id; }
           }
-          return "";
+          return bestId;
         };
         const leaders = sig.themes.filter(
           t => t.members?.length >= 2 && t.excess >= 2.0 && t.change >= 1.5 && t.outperformers * 3 >= t.members.length * 2
@@ -1895,29 +1974,63 @@
         const laggards = sig.themes.filter(
           t => t.members?.length >= 2 && t.excess <= -2.5 && t.change <= -2.0 && t.outperformers === 0
         ).slice(-1);
-        if (!leaders.length && !laggards.length) {
+        const allItems = [
+          ...leaders.map(t => ({ t, isLag: false })),
+          ...laggards.map(t => ({ t, isLag: true })),
+        ];
+        if (!allItems.length) {
           pulseEl.hidden = true;
           pulseEl.innerHTML = "";
           return;
         }
         const stage = session === "PRE_MARKET" ? "盘前" : "盘中";
-        const chipHtml = (t, isLag) => {
+        const spyChg = numOrNull(sig.benchmark?.change);
+        const metaParts = ["已滤噪"];
+        if (spyChg !== null) metaParts.push(`SPY ${fmtChg(spyChg)}`);
+        const fmtShortPct = v => {
+          const n = numOrNull(v);
+          return n === null ? "--" : (n > 0 ? "+" : "") + n.toFixed(1) + "%";
+        };
+        const itemHtml = ({ t, isLag }) => {
           const mlId = findLinkedMl(t);
-          const relTxt = mlId ? `联动${mlId}` : `${stage}新异动`;
-          return `<span class="ml-pulse-chip" title="${esc(t.members.map(p => `${p.sym} ${fmtChg(p.change)}`).join(" · "))}">
-            <strong>${esc(t.name)}</strong>
-            <span class="mono ${chgCls(t.change)}">${esc(fmtChg(t.change))}</span>
-            <span class="muted" style="font-size:10.5px;">${esc(relTxt)}</span>
-          </span>`;
+          const relTxt = mlId ? `联动 ${mlId}` : `${stage}新异动`;
+          const isSelectedMl = Boolean(mlId && STORE.mainlineFilter === mlId);
+          const sortedMembers = [...(t.members || [])].sort((a, b) =>
+            isLag ? (a.change - b.change) : (b.change - a.change)
+          );
+          const driverStr = sortedMembers.slice(0, 2).map(p => `${p.sym} ${fmtShortPct(p.change)}`).join(" · ");
+          const breadthStr = t.members.length > 2 ? ` · ${t.outperformers}/${t.members.length}跑赢` : "";
+          const exVal = numOrNull(t.excess);
+          const excessTxt = exVal !== null ? `超额 ${exVal > 0 ? "+" : ""}${exVal.toFixed(1)}pp` : "";
+          const fullTip = sortedMembers.map(p => `${p.sym} ${fmtChg(p.change)}`).join(" · ")
+            + (mlId ? `（点击定位 ${mlId}）` : "（点击查看全部轮动排名）");
+          return `<button type="button" class="ml-pulse-item ${isLag ? "is-lag" : "is-lead"}${isSelectedMl ? " is-active" : ""}" data-pulse-ml="${esc(mlId)}" data-pulse-theme="${esc(t.name)}" title="${esc(fullTip)}">
+            <span class="ml-pulse-top">
+              <span class="ml-pulse-name-wrap">
+                <strong class="ml-pulse-name">${esc(t.name)}</strong>
+                <span class="ml-pulse-rel ${mlId ? "is-linked" : "is-fresh"}">${esc(relTxt)}</span>
+              </span>
+              <span class="ml-pulse-pct ${chgCls(t.change)}">${esc(fmtChg(t.change))}</span>
+            </span>
+            <span class="ml-pulse-sub">
+              <span class="ml-pulse-drivers">${esc(driverStr + breadthStr)}</span>
+              <span class="ml-pulse-excess">${esc(excessTxt)}</span>
+            </span>
+          </button>`;
         };
         pulseEl.hidden = false;
         pulseEl.innerHTML = `
-          <div class="ml-pulse-items">
-            <span class="ml-pulse-kicker">${esc(stage)}强弱风向（已滤噪）</span>
-            ${leaders.map(t => chipHtml(t, false)).join("")}
-            ${laggards.map(t => chipHtml(t, true)).join("")}
+          <div class="ml-pulse-head">
+            <div class="ml-pulse-title-wrap">
+              <span class="ml-pulse-dot" aria-hidden="true"></span>
+              <span class="ml-pulse-kicker">${esc(stage)}强弱风向</span>
+              <span class="ml-pulse-meta">${esc(metaParts.join(" · "))}</span>
+            </div>
+            <button type="button" class="ml-pulse-link" data-jump-candidates>全部轮动 →</button>
           </div>
-          <button type="button" class="ml-pulse-link" data-jump-candidates>全部轮动 →</button>
+          <div class="ml-pulse-grid" data-count="${allItems.length}">
+            ${allItems.map(itemHtml).join("")}
+          </div>
         `;
       }
 
@@ -2770,11 +2883,12 @@
           noteEl.textContent = `今日${stage}实时领涨为「${top.name}」（${fmtChg(top.change)}）；多日收盘动量榜首为「${historic.name}」（5日 ${fmtChg(historic.r5)}）。`;
         }
         const renderThemeRow = (t, idx) => {
-          const syms = t.members.map(p => p.sym);
+          const ordered = [...t.members].sort((a, b) => t.change >= 0 ? (b.change - a.change) : (a.change - b.change));
+          const syms = ordered.map(p => p.sym);
           const symLabel = syms.length > 4 ? `${syms.slice(0, 4).join("/")}+${syms.length - 4}` : syms.join("/");
-          const detailTip = t.members.map(p => `${p.sym} ${fmtChg(p.change)}`).join(" · ");
+          const detailTip = ordered.map(p => `${p.sym} ${fmtChg(p.change)}`).join(" · ");
           return `
-          <div class="session-rank-row${idx === 0 ? " is-top" : ""}" title="${esc(detailTip)}">
+          <div class="session-rank-row${idx === 0 ? " is-top" : ""}" data-theme-name="${esc(t.name)}" title="${esc(detailTip)}">
             <span class="session-rank-name">
               <span class="session-rank-idx">#${idx + 1}</span>
               <strong>${esc(t.name)}</strong>
@@ -3404,6 +3518,29 @@
           return;
         }
 
+        const pulseBtn = ev.target.closest("[data-pulse-theme]");
+        if (pulseBtn) {
+          const mlId = pulseBtn.dataset.pulseMl || "";
+          const themeName = pulseBtn.dataset.pulseTheme || "";
+          if (mlId) {
+            STORE.mainlineFilter = STORE.mainlineFilter === mlId ? "" : mlId;
+            STORE.setupCategory = "all";
+            renderMomentum(); renderMainlines(); renderSetupRadar();
+            const mCard = document.querySelector(`.m-card[data-mainline-id="${CSS.escape(mlId)}"]`);
+            if (mCard) mCard.scrollIntoView({ behavior: "smooth", block: "start" });
+          } else {
+            switchTab("candidates");
+            const row = themeName ? document.querySelector(`.session-rank-row[data-theme-name="${CSS.escape(themeName)}"]`) : null;
+            if (row) {
+              const parentDet = row.closest("details");
+              if (parentDet) parentDet.open = true;
+              document.querySelectorAll(".session-rank-row.is-focus").forEach(n => n.classList.remove("is-focus"));
+              row.classList.add("is-focus");
+              row.scrollIntoView({ behavior: "smooth", block: "center" });
+            }
+          }
+          return;
+        }
         if (ev.target.closest("[data-jump-candidates]")) {
           switchTab("candidates");
           return;
