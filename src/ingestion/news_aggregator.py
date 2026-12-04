@@ -63,7 +63,14 @@ _TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("能源大宗", ("原油", "布伦特", "wti", "opec", "eia", "炼油", "裂解价差", "霍尔木兹", "天然气", "黄金", "金矿", "gdx", "白银", "铜矿", "铜价", "稀土", "大宗商品")),
     ("电力基建", ("电力", "核电", "小型模块化", "铀矿", "电网", "变压器", "数据中心", "vistra", "vst", "vernova", "gev", "constellation", "ceg", "oklo", "nuscale", "cameco", "iren", "nebius", "coreweave", "vertiv", "公用事业", "燃气轮机", "变电")),
-    ("宏观利率", ("美联储", "fed", "fomc", "鲍威尔", "欧央行", "ecb", "日央行", "boj", "植田", "降息", "加息", "通胀", "cpi", "pce", "ppi", "非农", "adp", "初请失业金", "失业率", "jolts", "ism", "美债", "国债收益率", "收益率", "日元", "美元指数", "按揭利率", "房贷利率")),
+    ("宏观利率", (
+        "美联储", "fed", "fomc", "鲍威尔", "欧央行", "ecb", "日央行", "boj", "植田", "降息", "加息", "点阵图", "美联储纪要",
+        "通胀", "通胀预期", "cpi", "核心cpi", "pce", "核心pce", "ppi", "核心ppi",
+        "非农", "非农就业", "adp", "初请失业金", "失业率", "jolts", "私营部门就业", "制造业就业", "劳动力参与率", "劳动参与率",
+        "平均每小时工资", "平均时薪", "时薪", "薪资", "ism", "pmi", "gdp", "零售销售", "耐用品订单",
+        "密歇根", "消费者信心", "消费者预期", "消费者现况", "成屋销售", "新屋销售", "新屋开工",
+        "美债", "国债收益率", "收益率", "日元", "美元指数", "按揭利率", "房贷利率",
+    )),
     ("并购监管", ("sec", "8-k", "425", "反垄断", "关税", "制裁", "出口管制", "出口禁令", "商务部", "参议院", "众议院", "国会", "质询", "禁令", "镓", "锗", "锑", "301调查", "并购", "收购", "换股", "摊薄", "裁决", "听证会", "军工", "国防", "商业航天", "rocket lab", "rklb", "asts")),
     ("全市场宏观", (
         "日经", "东证", "kospi", "韩股", "韩国股市", "韩国央行", "韩元", "台股", "台湾加权",
@@ -103,6 +110,7 @@ class RawWireItem:
     pub_date_cn: str
     link: str
     score: int = 0
+    importance: int = 1
 
 
 @dataclass
@@ -236,6 +244,11 @@ def _parse_wscn_payload(spec: FeedSpec, payload: dict[str, Any], now_utc: dateti
             continue
         dt_utc = _parse_dt_utc(entry.get("display_time"), now_utc)
         tag = _classify_wire_tag(title, summary)
+        raw_imp = entry.get("score")
+        try:
+            importance = max(1, min(3, int(raw_imp))) if raw_imp is not None else 1
+        except (TypeError, ValueError):
+            importance = 1
         out.append(
             RawWireItem(
                 event_id="",
@@ -248,7 +261,8 @@ def _parse_wscn_payload(spec: FeedSpec, payload: dict[str, Any], now_utc: dateti
                 pub_dt_utc=dt_utc,
                 pub_date_cn=_format_pubdate_cn(dt_utc),
                 link=link,
-                score=100,
+                score=100 + (importance - 1) * 15,
+                importance=importance,
             )
         )
     return out
@@ -327,16 +341,32 @@ def _parse_finviz_html(spec: FeedSpec, html_text: str) -> list[RawWireItem]:
     return out
 
 
+_STAT_RELEASE_RE = re.compile(r"(?:预期|前值)\s*[-+]?\d|(?:\d年通胀预期|平均每小时工资|消费者(?:信心|预期|现况)|非农就业|失业率|私营部门就业|制造业就业)")
+_STAT_DISTINCT_TOKENS = (
+    "1年", "5年", "一年", "五年", "同比", "环比", "初值", "终值", "修正值",
+    "信心", "预期指数", "现况", "私营", "制造业", "非农", "失业率", "参与率", "工时",
+)
+
+
+def _is_macro_stat_release(title: str) -> bool:
+    return bool(_STAT_RELEASE_RE.search(title or ""))
+
+
+def _stat_sub_signature(title: str) -> tuple[str, ...]:
+    t = title or ""
+    return tuple(tok for tok in _STAT_DISTINCT_TOKENS if tok in t)
+
+
 def deduplicate_wire_items(items: list[RawWireItem]) -> list[RawWireItem]:
     """Cluster near-duplicate stories across wires and assign deterministic `event_id`."""
-    # Prefer dated Chinese wires, then the stronger source and later publication.
+    # Prefer dated Chinese wires, then higher importance/stronger source and later publication.
     ranked = sorted(
         items,
         key=lambda x: (x.lang == "zh", x.pub_dt_utc is not None, x.score, x.pub_dt_utc or _EARLIEST_UTC),
         reverse=True,
     )
 
-    clusters: list[tuple[str, set[str], RawWireItem]] = []
+    clusters: list[tuple[str, set[str], RawWireItem, bool, tuple[str, ...]]] = []
     seen_ids: set[str] = set()
 
     for item in ranked:
@@ -344,10 +374,18 @@ def deduplicate_wire_items(items: list[RawWireItem]) -> list[RawWireItem]:
         if not norm:
             continue
         sh = _shingles(norm)
+        is_stat = _is_macro_stat_release(item.title)
+        stat_sig = _stat_sub_signature(item.title) if is_stat else ()
 
         matched = False
-        for _, rep_sh, _ in clusters:
-            if _jaccard(sh, rep_sh) >= 0.55:
+        for _, rep_sh, _, rep_is_stat, rep_sig in clusters:
+            if is_stat and rep_is_stat:
+                if stat_sig != rep_sig:
+                    continue
+                if _jaccard(sh, rep_sh) >= 0.85:
+                    matched = True
+                    break
+            elif _jaccard(sh, rep_sh) >= 0.55:
                 matched = True
                 break
         if matched:
@@ -361,7 +399,7 @@ def deduplicate_wire_items(items: list[RawWireItem]) -> list[RawWireItem]:
             suffix += 1
         seen_ids.add(event_id)
 
-        clusters.append((norm, sh, replace(item, event_id=event_id)))
+        clusters.append((norm, sh, replace(item, event_id=event_id), is_stat, stat_sig))
 
     deduped = [entry[2] for entry in clusters]
     deduped.sort(key=lambda x: x.pub_dt_utc or _EARLIEST_UTC, reverse=True)
@@ -408,7 +446,7 @@ _US_RELEVANCE_RE = _compile_kw_regex(
         "kospi", "日经", "台股", "恒生科技", "欧股", "洛克希德", "lmt", "雷神", "光模块",
         "半导体", "芯片", "算力", "hbm", "dram", "ai", "比特币", "btc", "加密",
         "coinbase", "mstr", "关税", "出口管制", "出口禁令", "参议院", "国会", "听证", "商务部", "镓", "锗", "锑", "301调查",
-        "通胀", "cpi", "pce", "ppi", "非农", "adp", "初请失业金", "失业率", "ism", "pmi", "gdp", "降息", "加息", "高盛", "摩根", "美银", "富国",
+        "通胀", "通胀预期", "cpi", "核心cpi", "pce", "核心pce", "ppi", "非农", "adp", "初请失业金", "失业率", "平均每小时工资", "时薪", "薪资", "私营部门就业", "劳动力参与率", "密歇根", "消费者信心", "零售销售", "耐用品", "ism", "pmi", "gdp", "降息", "加息", "高盛", "摩根", "美银", "富国",
         "sec", "财报", "并购", "科技股", "军工", "核电", "电网",
     )
 )
@@ -558,6 +596,7 @@ def build_chinese_news_response(
                 source=raw.source,
                 pubDate=raw.pub_date_cn,
                 link=raw.link,
+                importance=raw.importance,
             )
         except Exception:
             continue

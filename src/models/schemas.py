@@ -803,6 +803,7 @@ class NewsItem(_DeskModel):
     source: str = Field(min_length=1)
     pubDate: CleanTimestampStr | Literal["发布时间未提供"]
     link: RequiredHttpUrl
+    importance: int = Field(default=1, ge=1, le=3)
 
 
 class NewsResponse(_DeskModel):

@@ -96,6 +96,8 @@ async def run_research_cycle(
     models: tuple[str, ...] | None = None,
     timeout_sec: float = 35.0,
     enable_verifier: bool | None = None,
+    fast_event_mode: bool = False,
+    event_context: str = "",
 ) -> ResearchResult:
     """Execute full M3 pipeline: load prev -> govern -> synthesize -> evolve -> audit -> save."""
     target_path = state_path or default_state_path()
@@ -129,6 +131,8 @@ async def run_research_cycle(
         models=models,
         timeout_sec=timeout_sec,
         evolution_summary=pre_evolution,
+        fast_event_mode=fast_event_mode,
+        event_context=event_context,
     )
 
     if use_llm and prev_state is not None and synthesis.engine_mode == "deterministic_fallback":

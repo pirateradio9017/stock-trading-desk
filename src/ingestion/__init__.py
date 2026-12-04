@@ -149,19 +149,34 @@ async def run_ingestion(
     *,
     now_utc: datetime | None = None,
     include_screener: bool = True,
+    fast_event_mode: bool = False,
 ) -> IngestionBundle:
     """Run market data, primary L1/L2 signals, and news aggregation concurrently."""
     import asyncio
 
+    eff_screener = False if fast_event_mode else include_screener
+    news_timeout = 6.5 if fast_event_mode else 10.0
+
     market_task = asyncio.create_task(
-        fetch_market_snapshot(now_utc=now_utc, include_screener=include_screener)
+        fetch_market_snapshot(now_utc=now_utc, include_screener=eff_screener)
     )
-    news_task = asyncio.create_task(fetch_aggregated_news(now_utc=now_utc))
+    news_task = asyncio.create_task(fetch_aggregated_news(now_utc=now_utc, timeout_sec=news_timeout))
 
     market, news = await asyncio.gather(market_task, news_task)
     wire_texts = [f"{w.title} {w.summary}" for w in news.research_items[:35]]
-    market = await enrich_snapshot_with_catalysts(market, wire_texts, now_utc=now_utc)
-    primary = await fetch_primary_signals(market=market, now_utc=now_utc)
+    market = await enrich_snapshot_with_catalysts(
+        market,
+        wire_texts,
+        now_utc=now_utc,
+        max_count=4 if fast_event_mode else 10,
+        timeout_sec=4.0 if fast_event_mode else 7.0,
+    )
+    primary = await fetch_primary_signals(
+        market=market,
+        now_utc=now_utc,
+        timeout_sec=6.0 if fast_event_mode else 12.0,
+        fast_event_mode=fast_event_mode,
+    )
 
     return IngestionBundle(
         fetched_at_utc=market.fetched_at_utc,

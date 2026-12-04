@@ -25,6 +25,10 @@ if [[ -f "${APP_DIR}/.env" ]]; then
   grep -qE '^DEEPSEEK_PRO_MODEL=' "${APP_DIR}/.env" || echo 'DEEPSEEK_PRO_MODEL=deepseek-v4-pro' >> "${APP_DIR}/.env"
   grep -qE '^DEEPSEEK_USE_PRO_FOR_REBALANCE=' "${APP_DIR}/.env" || echo 'DEEPSEEK_USE_PRO_FOR_REBALANCE=1' >> "${APP_DIR}/.env"
   grep -qE '^DEEPSEEK_REASONING_EFFORT=' "${APP_DIR}/.env" || echo 'DEEPSEEK_REASONING_EFFORT=low' >> "${APP_DIR}/.env"
+  grep -qE '^DEEPSEEK_EVENT_THINKING=' "${APP_DIR}/.env" || echo 'DEEPSEEK_EVENT_THINKING=disabled' >> "${APP_DIR}/.env"
+  grep -qE '^DESK_NEWS_EVENT_SEC=' "${APP_DIR}/.env" || echo 'DESK_NEWS_EVENT_SEC=12' >> "${APP_DIR}/.env"
+  grep -qE '^DESK_LIVE_EVENT_SEC=' "${APP_DIR}/.env" || echo 'DESK_LIVE_EVENT_SEC=6' >> "${APP_DIR}/.env"
+  grep -qE '^DESK_RESEARCH_CHECK_SEC=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_CHECK_SEC=15' >> "${APP_DIR}/.env"
   # 仅迁移旧默认高频研判间隔，保留用户自定义的特殊值
   sed -i 's/^DESK_RESEARCH_ACTIVE_MIN=20[[:space:]]*$/DESK_RESEARCH_ACTIVE_MIN=45/' "${APP_DIR}/.env"
   sed -i 's/^DESK_RESEARCH_NIGHT_MIN=30[[:space:]]*$/DESK_RESEARCH_NIGHT_MIN=90/' "${APP_DIR}/.env"

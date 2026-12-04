@@ -504,6 +504,8 @@ async def run_pipeline(
     publish_kv: bool = False,
     include_screener: bool = True,
     now_utc: datetime | None = None,
+    fast_event_mode: bool = False,
+    event_context: str = "",
 ) -> dict[str, Any]:
     """Execute the full M2 + M3 pipeline, persist artifacts, and optionally publish KV."""
     settings = load_settings()
@@ -564,7 +566,11 @@ async def run_pipeline(
         else:
             effective_force_rebalance = True
 
-    bundle = await run_ingestion(now_utc=ts_now, include_screener=include_screener)
+    bundle = await run_ingestion(
+        now_utc=ts_now,
+        include_screener=include_screener,
+        fast_event_mode=fast_event_mode,
+    )
     live_path = atomic_write_json(target_dir / "live.json", bundle.live_response)
     news_path = atomic_write_json(target_dir / "news.json", bundle.news_response)
 
@@ -575,6 +581,8 @@ async def run_pipeline(
             persist=True,
             force_rebalance=effective_force_rebalance,
             use_llm=use_llm,
+            fast_event_mode=fast_event_mode,
+            event_context=event_context,
         )
     except Exception:
         if publish_kv:

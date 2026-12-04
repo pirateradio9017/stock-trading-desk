@@ -1464,11 +1464,16 @@ def build_holiday_safe_calendar(
     return events
 
 
+_PRIMARY_SIGNAL_CACHE: dict[str, Any] = {}
+_PRIMARY_CACHE_MAX_AGE_SEC = 6 * 3600
+
+
 async def fetch_primary_signals(
     *,
     market: MarketSnapshot,
     now_utc: datetime | None = None,
     timeout_sec: float = 12.0,
+    fast_event_mode: bool = False,
 ) -> PrimarySignals:
     """Fetch L1 SEC EDGAR filings + FRED CSV metrics, compute 5-dim macro cards, and build calendar."""
     ts_now = now_utc or datetime.now(timezone.utc)
@@ -1482,53 +1487,108 @@ async def fetch_primary_signals(
     req_budget = min(timeout_sec, 8.5)
     tracked_filing_ciks = {**SEC_TRACKED_CIKS, **_SEC_EXTRA_FILING_CIKS}
 
-    async with httpx.AsyncClient(
-        timeout=_http_timeout(timeout_sec),
-        limits=limits,
-        follow_redirects=True,
-    ) as client:
-        sec_tasks = [
-            _fetch_cik_submissions(client, sem, sym, cik, cutoff_date, req_timeout_sec=req_budget)
-            for sym, cik in tracked_filing_ciks.items()
-        ]
-        atom_task = asyncio.create_task(_fetch_edgar_current_atom(client))
-        fred_task = asyncio.create_task(_fetch_fred_metrics(client, as_of_date=today_et))
-        cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
-        xbrl_task = asyncio.create_task(
-            fetch_sec_quality_fundamentals(
-                client,
-                sem,
-                as_of_date=today_et,
-                req_timeout_sec=req_budget,
-            )
-        )
-        sec_batches = await asyncio.gather(*sec_tasks)
-        try:
-            edgar_stream = await asyncio.wait_for(atom_task, timeout=10.0)
-        except asyncio.TimeoutError:
-            logger.debug("SEC current Atom stream timed out; continuing with CIK filings")
-            edgar_stream = []
-        try:
-            fred_metrics = await asyncio.wait_for(fred_task, timeout=10.0)
-        except asyncio.TimeoutError:
-            logger.debug("FRED metrics timed out; falling back to market proxies")
-            fred_metrics = {}
-        try:
-            live_macro_events = await asyncio.wait_for(cal_task, timeout=7.0)
-        except asyncio.TimeoutError:
-            logger.debug("Live macro calendar timed out; falling back to static verified schedule")
-            live_macro_events = []
-        try:
-            sec_fundamentals = await asyncio.wait_for(xbrl_task, timeout=12.0)
-        except asyncio.TimeoutError:
-            logger.debug("SEC XBRL fundamentals timed out; continuing without L1 quality metrics")
-            sec_fundamentals = {}
-
-    sec_filings = sorted(
-        [f for batch in sec_batches for f in batch],
-        key=lambda f: f.filing_date,
-        reverse=True,
+    cache_ts = _PRIMARY_SIGNAL_CACHE.get("fetched_at_utc")
+    cache_warm = (
+        isinstance(cache_ts, datetime)
+        and 0 <= (ts_now - cache_ts).total_seconds() <= _PRIMARY_CACHE_MAX_AGE_SEC
+        and _PRIMARY_SIGNAL_CACHE.get("today_et") == today_et
     )
+
+    if fast_event_mode and cache_warm:
+        sec_filings = list(_PRIMARY_SIGNAL_CACHE.get("sec_filings") or [])
+        edgar_stream = list(_PRIMARY_SIGNAL_CACHE.get("edgar_stream") or [])
+        fred_metrics = dict(_PRIMARY_SIGNAL_CACHE.get("fred_metrics") or {})
+        live_macro_events = list(_PRIMARY_SIGNAL_CACHE.get("live_macro_events") or [])
+        sec_fundamentals = dict(_PRIMARY_SIGNAL_CACHE.get("sec_fundamentals") or {})
+    elif fast_event_mode:
+        # Cold fast-event path: skip slow 17-CIK SEC & FRED round trips; fetch only live calendar + disk-cached XBRL.
+        sec_filings = []
+        edgar_stream = []
+        fred_metrics = {}
+        sec_fundamentals = {}
+        cpath = load_settings().data_dir / "sec_fundamentals_cache.json"
+        if cpath.exists():
+            try:
+                raw_cache = json.loads(cpath.read_text(encoding="utf-8"))
+                items = raw_cache.get("items") if isinstance(raw_cache, dict) else None
+                if isinstance(items, dict):
+                    for sym, entry in items.items():
+                        if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
+                            sec_fundamentals[sym] = entry["data"]
+            except Exception:
+                pass
+        async with httpx.AsyncClient(
+            timeout=_http_timeout(min(timeout_sec, 6.0)),
+            limits=limits,
+            follow_redirects=True,
+        ) as client:
+            try:
+                live_macro_events = await asyncio.wait_for(
+                    _fetch_live_usd_macro_calendar(client, today_et),
+                    timeout=5.0,
+                )
+            except Exception:
+                live_macro_events = []
+    else:
+        async with httpx.AsyncClient(
+            timeout=_http_timeout(timeout_sec),
+            limits=limits,
+            follow_redirects=True,
+        ) as client:
+            sec_tasks = [
+                _fetch_cik_submissions(client, sem, sym, cik, cutoff_date, req_timeout_sec=req_budget)
+                for sym, cik in tracked_filing_ciks.items()
+            ]
+            atom_task = asyncio.create_task(_fetch_edgar_current_atom(client))
+            fred_task = asyncio.create_task(_fetch_fred_metrics(client, as_of_date=today_et))
+            cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
+            xbrl_task = asyncio.create_task(
+                fetch_sec_quality_fundamentals(
+                    client,
+                    sem,
+                    as_of_date=today_et,
+                    req_timeout_sec=req_budget,
+                )
+            )
+            sec_batches = await asyncio.gather(*sec_tasks)
+            try:
+                edgar_stream = await asyncio.wait_for(atom_task, timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.debug("SEC current Atom stream timed out; continuing with CIK filings")
+                edgar_stream = []
+            try:
+                fred_metrics = await asyncio.wait_for(fred_task, timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.debug("FRED metrics timed out; falling back to market proxies")
+                fred_metrics = {}
+            try:
+                live_macro_events = await asyncio.wait_for(cal_task, timeout=7.0)
+            except asyncio.TimeoutError:
+                logger.debug("Live macro calendar timed out; falling back to static verified schedule")
+                live_macro_events = []
+            try:
+                sec_fundamentals = await asyncio.wait_for(xbrl_task, timeout=12.0)
+            except asyncio.TimeoutError:
+                logger.debug("SEC XBRL fundamentals timed out; continuing without L1 quality metrics")
+                sec_fundamentals = {}
+
+        sec_filings = sorted(
+            [f for batch in sec_batches for f in batch],
+            key=lambda f: f.filing_date,
+            reverse=True,
+        )
+        _PRIMARY_SIGNAL_CACHE.clear()
+        _PRIMARY_SIGNAL_CACHE.update(
+            {
+                "fetched_at_utc": ts_now,
+                "today_et": today_et,
+                "sec_filings": list(sec_filings),
+                "edgar_stream": list(edgar_stream),
+                "fred_metrics": dict(fred_metrics),
+                "live_macro_events": list(live_macro_events),
+                "sec_fundamentals": dict(sec_fundamentals),
+            }
+        )
 
     macro_proxies = build_macro_proxies(market, ts_now, fred_metrics=fred_metrics)
     calendar_events = build_holiday_safe_calendar(ts_now, sec_filings, live_macro_events=live_macro_events)

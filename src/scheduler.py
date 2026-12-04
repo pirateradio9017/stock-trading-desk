@@ -6,9 +6,9 @@ import asyncio
 import logging
 import os
 import re
-from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
-from typing import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Awaitable, Callable
 
 from src.config import (
     TZ_CN,
@@ -18,12 +18,54 @@ from src.config import (
     get_market_session,
     is_us_trading_day,
 )
-from src.models.schemas import LiveResponse, StateResponse
+from src.models.schemas import CalendarEvent, LiveResponse, NewsResponse, StateResponse
 from src.pipeline import _already_rebalanced_after_close
 
 logger = logging.getLogger(__name__)
 
 _CN_TS_RE = re.compile(r"^(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?")
+_ET_HM_RE = re.compile(r"(\d{1,2}):(\d{2})\s*(?:ET|EST|EDT)\b", re.IGNORECASE)
+_CN_MDHM_RE = re.compile(r"(?:北京时间\s*)?(?:(\d{1,2})-(\d{1,2})\s+)?(\d{1,2}):(\d{2})(?:\s*UTC\+8)?")
+
+_HIGH_IMPACT_CAL_RE = re.compile(
+    r"(非农|NFP|失业率|平均时薪|平均每小时工资|核心\s*CPI|CPI|核心\s*PCE|PCE|PPI|"
+    r"FOMC|利率决议|点阵图|鲍威尔|ISM|GDP|零售销售|初请失业金|ADP|JOLTS|密歇根)",
+    re.IGNORECASE,
+)
+_CAL_PLACEHOLDER_RE = re.compile(r"(待官方日历确认|研究待办|SEC\s*披露跟踪|半日市|提前收市|恢复开盘|休市)")
+
+_BREAKING_EXCLUDE_RE = re.compile(
+    r"(^提醒[：:]|将公布|你需要了解|早报|晚报|要闻汇总|市场速览|盘前必读|早间要闻|午间要闻|晚间要闻|"
+    r"旧闻重刊|旧闻重发|回顾|复盘|预告|A股|沪指|深成指|创业板|北证50|港股|招商银行|腾讯向员工)",
+    re.IGNORECASE,
+)
+_US_MACRO_ACTUAL_RE = re.compile(
+    r"(?:美国|美联储).{0,24}(?:非农|失业率|平均每小时工资|时薪|CPI|PCE|PPI|ISM|PMI|GDP|零售销售|初请失业金|ADP|JOLTS|密歇根|消费者信心|通胀预期|利率决议)"
+    r".{0,40}(?:预期|前值|基点|bp|降息|加息|维持利率)",
+    re.IGNORECASE,
+)
+_US_SHOCK_VERB_RE = re.compile(
+    r"(推迟提交|10-Q|SEC指控|调查|紧急降息|紧急加息|关税|出口管制|出口禁令|制裁|停摆|熔断|违约|破产|"
+    r"收购|并购|换股|暴雷|下调指引|上调指引|跌幅扩大至(?:[5-9]|1\d)%|涨幅扩大至(?:[5-9]|1\d)%|"
+    r"跌超[2-9](?:\.\d+)?%|涨超[2-9](?:\.\d+)?%|暴跌|跳水|飙升|闪崩)",
+    re.IGNORECASE,
+)
+_US_SHOCK_SUBJECT_RE = re.compile(
+    r"(美股|纳指|纳斯达克|标普|道指|美债|美联储|联储|鲍威尔|白宫|财政部|英伟达|NVDA|台积电|TSM|博通|AVGO|"
+    r"美光|MU|AMD|ASML|苹果|AAPL|微软|MSFT|谷歌|GOOGL|亚马逊|AMZN|META|特斯拉|TSLA|OpenAI|甲骨文|ORCL|"
+    r"黄金|原油|比特币|BTC)",
+    re.IGNORECASE,
+)
+_BENCHMARK_DELTA_RULES: tuple[tuple[str, str, float, float], ...] = (
+    # (symbol, mode: 'pct'|'abs'|'vix', threshold, min_abs)
+    ("NQ=F", "pct", 1.10, 0.0),
+    ("ES=F", "pct", 0.80, 0.0),
+    ("^TNX", "abs", 0.06, 0.06),
+    ("TLT", "pct", 1.00, 0.0),
+    ("GC=F", "pct", 1.50, 0.0),
+    ("DX-Y.NYB", "pct", 0.70, 0.0),
+    ("^VIX", "vix", 8.0, 1.20),
+)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -77,25 +119,30 @@ def parse_cn_timestamp_utc(raw: str | None) -> datetime | None:
 
 @dataclass(frozen=True)
 class SchedulerConfig:
-    """Tuning knobs for the always-on VPS daemon loops (23/5 trading aware)."""
+    """Tuning knobs for the always-on VPS daemon loops (23/5 trading + event-pulse aware)."""
 
     enabled: bool = False
     live_active_sec: float = 10.0
     live_night_sec: float = 20.0
     live_idle_sec: float = 90.0
+    live_event_sec: float = 6.0
     live_persist_sec: float = 60.0
     news_active_sec: float = 60.0
     news_night_sec: float = 60.0
     news_idle_sec: float = 180.0
+    news_event_sec: float = 12.0
     research_active_min: int = 45
     research_night_min: int = 90
     research_weekday_idle_min: int = 120
     research_idle_min: int = 360
     research_shock_min: int = 20
     research_cooldown_min: int = 15
+    research_event_cooldown_min: int = 4
+    research_breaking_cooldown_min: int = 8
+    research_shock_delta_min: int = 6
     research_retry_base_sec: int = 180
     research_retry_max_sec: int = 900
-    research_check_sec: float = 30.0
+    research_check_sec: float = 15.0
     publish_kv: bool = False
     use_llm: bool = True
 
@@ -106,19 +153,24 @@ class SchedulerConfig:
             live_active_sec=_env_float("DESK_LIVE_ACTIVE_SEC", 10.0, minimum=5.0),
             live_night_sec=_env_float("DESK_LIVE_NIGHT_SEC", 20.0, minimum=8.0),
             live_idle_sec=_env_float("DESK_LIVE_IDLE_SEC", 90.0, minimum=15.0),
+            live_event_sec=_env_float("DESK_LIVE_EVENT_SEC", 6.0, minimum=5.0),
             live_persist_sec=_env_float("DESK_LIVE_PERSIST_SEC", 60.0, minimum=10.0),
             news_active_sec=_env_float("DESK_NEWS_ACTIVE_SEC", 60.0, minimum=20.0),
             news_night_sec=_env_float("DESK_NEWS_NIGHT_SEC", 60.0, minimum=20.0),
             news_idle_sec=_env_float("DESK_NEWS_IDLE_SEC", 180.0, minimum=30.0),
+            news_event_sec=_env_float("DESK_NEWS_EVENT_SEC", 12.0, minimum=8.0),
             research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 45, minimum=5),
             research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 90, minimum=10),
             research_weekday_idle_min=_env_int("DESK_RESEARCH_WEEKDAY_IDLE_MIN", 120, minimum=15),
             research_idle_min=_env_int("DESK_RESEARCH_IDLE_MIN", 360, minimum=30),
             research_shock_min=_env_int("DESK_RESEARCH_SHOCK_MIN", 20, minimum=10),
             research_cooldown_min=_env_int("DESK_RESEARCH_COOLDOWN_MIN", 15, minimum=1),
+            research_event_cooldown_min=_env_int("DESK_RESEARCH_EVENT_COOLDOWN_MIN", 4, minimum=2),
+            research_breaking_cooldown_min=_env_int("DESK_RESEARCH_BREAKING_COOLDOWN_MIN", 8, minimum=3),
+            research_shock_delta_min=_env_int("DESK_RESEARCH_SHOCK_DELTA_MIN", 6, minimum=3),
             research_retry_base_sec=_env_int("DESK_RESEARCH_RETRY_BASE_SEC", 180, minimum=30),
             research_retry_max_sec=_env_int("DESK_RESEARCH_RETRY_MAX_SEC", 900, minimum=60),
-            research_check_sec=_env_float("DESK_RESEARCH_CHECK_SEC", 30.0, minimum=5.0),
+            research_check_sec=_env_float("DESK_RESEARCH_CHECK_SEC", 15.0, minimum=5.0),
             publish_kv=_env_bool("DESK_SCHEDULER_PUBLISH_KV", False),
             use_llm=_env_bool("DESK_SCHEDULER_USE_LLM", True),
         )
@@ -137,6 +189,9 @@ class ResearchRuntimeStatus:
     last_error: str | None = None
     consecutive_failures: int = 0
     next_retry_after: datetime | None = None
+    fast_event_active: bool = False
+    last_benchmarks: dict[str, float] = field(default_factory=dict)
+    handled_breaking_ids: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -148,6 +203,18 @@ class ResearchScheduleDecision:
     force_rebalance: bool = False
     catchup_rebalance: bool = False
     state_age_min: int | None = None
+    fast_event_mode: bool = False
+    event_context: str = ""
+
+
+@dataclass(frozen=True)
+class MacroEventWindow:
+    """Active high-impact scheduled macro release window state."""
+
+    in_pulse_window: bool
+    active_label: str = ""
+    released_at_utc: datetime | None = None
+    released_titles: tuple[str, ...] = ()
 
 
 def _is_post_close_rebalance_due(
@@ -213,6 +280,213 @@ def _is_session_transition_window_due(
     return False, ""
 
 
+def parse_calendar_event_utc(ev: CalendarEvent | Any) -> datetime | None:
+    """Parse CalendarEvent (`day='YYYY-MM-DD'`, `time='08:30 ET (北京时间 12-04 21:30)'`) into UTC."""
+    raw_day = str(getattr(ev, "day", "") or "").strip()
+    raw_time = str(getattr(ev, "time", "") or "").strip()
+    if not raw_day or not raw_time:
+        return None
+    try:
+        ev_date = date.fromisoformat(raw_day[:10])
+    except ValueError:
+        return None
+
+    m_et = _ET_HM_RE.search(raw_time)
+    if m_et:
+        hh, mm = int(m_et.group(1)), int(m_et.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return datetime(ev_date.year, ev_date.month, ev_date.day, hh, mm, tzinfo=TZ_ET).astimezone(timezone.utc)
+
+    if "UTC+8" in raw_time or "北京时间" in raw_time:
+        m_cn = _CN_MDHM_RE.search(raw_time)
+        if m_cn:
+            hh, mm = int(m_cn.group(3)), int(m_cn.group(4))
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                month = int(m_cn.group(1)) if m_cn.group(1) else ev_date.month
+                day = int(m_cn.group(2)) if m_cn.group(2) else ev_date.day
+                year = ev_date.year + (1 if month == 1 and ev_date.month == 12 else 0)
+                try:
+                    return datetime(year, month, day, hh, mm, tzinfo=TZ_CN).astimezone(timezone.utc)
+                except ValueError:
+                    return None
+    return None
+
+
+def _is_high_impact_calendar_event(ev: CalendarEvent | Any) -> bool:
+    title = str(getattr(ev, "title", "") or "")
+    time_str = str(getattr(ev, "time", "") or "")
+    tag = str(getattr(ev, "tag", "") or "")
+    tone = str(getattr(ev, "tone", "") or "")
+    combined = f"{title} {time_str} {tag}"
+    if _CAL_PLACEHOLDER_RE.search(combined):
+        return False
+    return tone == "terra" or bool(_HIGH_IMPACT_CAL_RE.search(title))
+
+
+def get_active_macro_event_window(
+    state: StateResponse | None,
+    now_utc: datetime,
+    *,
+    synced_utc: datetime | None = None,
+) -> MacroEventWindow:
+    """Detect whether `now_utc` falls inside a high-impact macro release pulse window (T-90s..T+10m)."""
+    if state is None:
+        return MacroEventWindow(in_pulse_window=False)
+    cal = getattr(state, "calendar", None) or []
+    if not cal:
+        return MacroEventWindow(in_pulse_window=False)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+    in_pulse = False
+    pulse_labels: list[str] = []
+    released_groups: dict[datetime, list[str]] = {}
+
+    for ev in cal:
+        if not _is_high_impact_calendar_event(ev):
+            continue
+        ev_utc = parse_calendar_event_utc(ev)
+        if ev_utc is None:
+            continue
+        delta_sec = (now_utc - ev_utc).total_seconds()
+        title = str(getattr(ev, "title", "") or "").strip()
+        if -90.0 <= delta_sec <= 600.0:
+            in_pulse = True
+            if title and title not in pulse_labels:
+                pulse_labels.append(title)
+        if 30.0 <= delta_sec <= 900.0:
+            if synced_utc is None or synced_utc < ev_utc + timedelta(seconds=15):
+                released_groups.setdefault(ev_utc, []).append(title)
+
+    if released_groups:
+        earliest_ts = min(released_groups.keys())
+        titles = tuple(dict.fromkeys(t for t in released_groups[earliest_ts] if t))
+        return MacroEventWindow(
+            in_pulse_window=True,
+            active_label=" / ".join(pulse_labels[:2] or titles[:2]),
+            released_at_utc=earliest_ts,
+            released_titles=titles,
+        )
+
+    return MacroEventWindow(
+        in_pulse_window=in_pulse,
+        active_label=" / ".join(pulse_labels[:2]),
+    )
+
+
+def _has_post_release_news(news: NewsResponse | None, release_utc: datetime) -> bool:
+    if news is None or not news.items:
+        return False
+    floor_utc = release_utc - timedelta(seconds=59)
+    for it in news.items[:15]:
+        if _BREAKING_EXCLUDE_RE.search(it.title or ""):
+            continue
+        pub_utc = parse_cn_timestamp_utc(it.pubDate)
+        if pub_utc is None or pub_utc < floor_utc:
+            continue
+        if getattr(it, "importance", 1) >= 2 or it.tag == "宏观利率" or _US_MACRO_ACTUAL_RE.search(it.title):
+            return True
+    return False
+
+
+def _is_breaking_wire_item(item: Any) -> bool:
+    title = str(getattr(item, "title", "") or "").strip()
+    summary = str(getattr(item, "summary", "") or "").strip()
+    tag = str(getattr(item, "tag", "") or "").strip()
+    imp = int(getattr(item, "importance", 1) or 1)
+    if not title or _BREAKING_EXCLUDE_RE.search(title):
+        return False
+    combined = f"{title} {summary}"
+    if imp >= 3:
+        return tag in {"宏观利率", "M1 算力", "电力基建", "能源大宗", "并购监管", "加密联动", "全市场宏观"} or bool(
+            _US_SHOCK_SUBJECT_RE.search(combined)
+        )
+    if imp >= 2:
+        if _US_MACRO_ACTUAL_RE.search(title):
+            return True
+        if _US_SHOCK_VERB_RE.search(combined) and _US_SHOCK_SUBJECT_RE.search(combined):
+            return True
+    return False
+
+
+def _detect_breaking_wire_trigger(
+    news: NewsResponse | None,
+    synced_utc: datetime | None,
+    status: ResearchRuntimeStatus,
+    now_utc: datetime,
+) -> tuple[bool, str]:
+    """Detect unhandled high-impact breaking US/macro news published in the last 12 minutes."""
+    if news is None or not news.items:
+        return False, ""
+    handled = set(status.handled_breaking_ids)
+    hits: list[str] = []
+    for item in news.items[:15]:
+        if item.event_id in handled:
+            continue
+        if not _is_breaking_wire_item(item):
+            continue
+        pub_utc = parse_cn_timestamp_utc(item.pubDate)
+        if pub_utc is None:
+            continue
+        age_sec = (now_utc - pub_utc).total_seconds()
+        if not (-60.0 <= age_sec <= 720.0):
+            continue
+        if synced_utc is not None and pub_utc < synced_utc - timedelta(seconds=59):
+            continue
+        hits.append(item.title)
+        if len(hits) >= 3:
+            break
+    if not hits:
+        return False, ""
+    return True, "；".join(hits)
+
+
+def extract_benchmark_prices(live: LiveResponse | None) -> dict[str, float]:
+    """Snapshot key cross-asset benchmark prices for incremental shock delta detection."""
+    if live is None or not live.quotes:
+        return {}
+    tracked = {sym for sym, _, _, _ in _BENCHMARK_DELTA_RULES}
+    out: dict[str, float] = {}
+    for q in live.quotes:
+        if q.sym in tracked and q.price is not None and q.price > 0:
+            out[q.sym] = float(q.price)
+    return out
+
+
+def _detect_cross_asset_delta_shock(
+    live: LiveResponse | None,
+    prev_benchmarks: dict[str, float] | None,
+    session: str,
+) -> tuple[bool, str]:
+    """Detect acute incremental moves across futures, 10Y yield, TLT, gold, DXY, and VIX since last cycle."""
+    if live is None or not live.quotes or not prev_benchmarks:
+        return False, ""
+    if session not in {"NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+        return False, ""
+    cur = extract_benchmark_prices(live)
+    alerts: list[str] = []
+    for sym, mode, thresh, min_abs in _BENCHMARK_DELTA_RULES:
+        prev_px = prev_benchmarks.get(sym)
+        cur_px = cur.get(sym)
+        if prev_px is None or cur_px is None or prev_px <= 0:
+            continue
+        diff = cur_px - prev_px
+        pct = (diff / prev_px) * 100.0
+        if mode == "abs":
+            if abs(diff) >= thresh:
+                bps = int(round(diff * 100))
+                alerts.append(f"{sym} {bps:+d}bp ({prev_px:.2f}→{cur_px:.2f})")
+        elif mode == "vix":
+            if abs(pct) >= thresh and abs(diff) >= min_abs:
+                alerts.append(f"{sym} {pct:+.1f}% ({prev_px:.2f}→{cur_px:.2f})")
+        else:
+            if abs(pct) >= thresh:
+                alerts.append(f"{sym} {pct:+.2f}%")
+    if not alerts:
+        return False, ""
+    return True, "跨资产瞬时异动: " + ", ".join(alerts[:3])
+
+
 def _has_material_live_shock(live: LiveResponse | None, session: str) -> bool:
     """Detect acute cross-market or overnight benchmark dislocations worthy of early research acceleration."""
     if live is None or not live.quotes:
@@ -239,6 +513,8 @@ def evaluate_research_due(
     config: SchedulerConfig | None = None,
     *,
     live: LiveResponse | None = None,
+    news: NewsResponse | None = None,
+    prev_benchmarks: dict[str, float] | None = None,
 ) -> ResearchScheduleDecision:
     """Decide whether the background research pipeline should execute at `now_utc`."""
     cfg = config or SchedulerConfig()
@@ -255,14 +531,74 @@ def evaluate_research_due(
     if status.next_retry_after is not None and now_utc < status.next_retry_after:
         return ResearchScheduleDecision(False, "failure_backoff", state_age_min=state_age_min)
 
-    # Guard against runaway loops if state timestamp parsing ever lags behind a recent successful finish.
-    if status.last_started_at is not None and status.consecutive_failures == 0:
-        since_start = (now_utc - status.last_started_at).total_seconds()
-        if 0 <= since_start < cfg.research_cooldown_min * 60:
-            return ResearchScheduleDecision(False, "cooldown", state_age_min=state_age_min)
+    since_start = (
+        (now_utc - status.last_started_at).total_seconds()
+        if (status.last_started_at is not None and status.consecutive_failures == 0)
+        else None
+    )
 
     if state is None:
+        if since_start is not None and 0 <= since_start < cfg.research_cooldown_min * 60:
+            return ResearchScheduleDecision(False, "cooldown", state_age_min=state_age_min)
         return ResearchScheduleDecision(True, "cold_start", state_age_min=None)
+
+    session = get_market_session(now_utc)
+
+    # Priority 1 (Event Pulse): Scheduled high-impact macro release landed (e.g. NFP/CPI/PCE/FOMC).
+    ev_win = get_active_macro_event_window(state, now_utc, synced_utc=synced_utc)
+    if ev_win.released_at_utc is not None:
+        elapsed_since_ev = (now_utc - ev_win.released_at_utc).total_seconds()
+        already_started_post_ev = (
+            status.last_started_at is not None
+            and status.consecutive_failures == 0
+            and status.last_started_at >= ev_win.released_at_utc
+            and since_start is not None
+            and since_start < cfg.research_event_cooldown_min * 60
+        )
+        if not already_started_post_ev:
+            if elapsed_since_ev >= 70.0 or (elapsed_since_ev >= 30.0 and _has_post_release_news(news, ev_win.released_at_utc)):
+                ev_desc = "重大宏观数据公布: " + " / ".join(ev_win.released_titles[:3])
+                return ResearchScheduleDecision(
+                    True,
+                    "macro_event_release",
+                    state_age_min=state_age_min,
+                    fast_event_mode=True,
+                    event_context=ev_desc,
+                )
+
+    # Priority 2 (Event Pulse): High-impact unplanned breaking news wire (WSCN score=3 or US macro/black-swan score=2).
+    breaking_ok, breaking_ctx = _detect_breaking_wire_trigger(news, synced_utc, status, now_utc)
+    if breaking_ok:
+        brk_cool_sec = cfg.research_breaking_cooldown_min * 60
+        if since_start is None or since_start < 0 or since_start >= brk_cool_sec:
+            if age_sec is None or age_sec < 0 or age_sec >= cfg.research_event_cooldown_min * 60:
+                return ResearchScheduleDecision(
+                    True,
+                    "breaking_wire_trigger",
+                    state_age_min=state_age_min,
+                    fast_event_mode=True,
+                    event_context="重磅突发快讯: " + breaking_ctx,
+                )
+
+    # Priority 3 (Event Pulse): Incremental cross-asset delta shock (10Y yield >=6bp, NQ >=1.1%, VIX >=8%, etc.).
+    eff_benchmarks = prev_benchmarks if prev_benchmarks is not None else status.last_benchmarks
+    delta_shock_ok, delta_shock_ctx = _detect_cross_asset_delta_shock(live, eff_benchmarks, session)
+    if delta_shock_ok:
+        delta_cool_sec = cfg.research_shock_delta_min * 60
+        if (since_start is None or since_start < 0 or since_start >= delta_cool_sec) and (
+            age_sec is None or age_sec < 0 or age_sec >= delta_cool_sec
+        ):
+            return ResearchScheduleDecision(
+                True,
+                "macro_shock_delta",
+                state_age_min=state_age_min,
+                fast_event_mode=True,
+                event_context=delta_shock_ctx,
+            )
+
+    # Routine guard against runaway loops if state timestamp parsing ever lags behind a recent successful finish.
+    if since_start is not None and 0 <= since_start < cfg.research_cooldown_min * 60:
+        return ResearchScheduleDecision(False, "cooldown", state_age_min=state_age_min)
 
     rebal_due, is_catchup = _is_post_close_rebalance_due(state, now_utc)
     if rebal_due:
@@ -278,7 +614,6 @@ def evaluate_research_due(
     if cross_due:
         return ResearchScheduleDecision(True, cross_reason, state_age_min=state_age_min)
 
-    session = get_market_session(now_utc)
     trans_due, trans_reason = _is_session_transition_window_due(synced_utc, now_utc, session)
     if trans_due:
         return ResearchScheduleDecision(True, trans_reason, state_age_min=state_age_min)
@@ -325,18 +660,21 @@ class DeskScheduler:
         refresh_live_cb: Callable[[bool], Awaitable[None]],
         refresh_news_cb: Callable[[], Awaitable[None]],
         load_state_cb: Callable[[], StateResponse | None],
-        run_research_cb: Callable[[str, bool, bool], Awaitable[dict[str, object]]],
+        run_research_cb: Callable[..., Awaitable[dict[str, object]]],
         load_live_cb: Callable[[], LiveResponse | None] | None = None,
+        load_news_cb: Callable[[], NewsResponse | None] | None = None,
     ) -> None:
         self.config = config
         self._refresh_live_cb = refresh_live_cb
         self._refresh_news_cb = refresh_news_cb
         self._load_state_cb = load_state_cb
         self._load_live_cb = load_live_cb
+        self._load_news_cb = load_news_cb
         self._run_research_cb = run_research_cb
         self.status = ResearchRuntimeStatus()
         self._tasks: list[asyncio.Task[None]] = []
         self._stop_event = asyncio.Event()
+        self._research_wake_event = asyncio.Event()
         self._research_lock = asyncio.Lock()
         self._last_live_persist_mono: float = 0.0
 
@@ -344,23 +682,74 @@ class DeskScheduler:
     def is_running(self) -> bool:
         return any(not t.done() for t in self._tasks)
 
+    def _seed_benchmarks_if_empty(self) -> None:
+        if not self.status.last_benchmarks and self._load_live_cb is not None:
+            live = self._load_live_cb()
+            snap = extract_benchmark_prices(live)
+            if snap:
+                self.status.last_benchmarks = snap
+
+    def _record_handled_breaking(self) -> None:
+        if self._load_news_cb is None:
+            return
+        news = self._load_news_cb()
+        if news is None or not news.items:
+            return
+        seen = list(self.status.handled_breaking_ids)
+        seen_set = set(seen)
+        for it in news.items[:25]:
+            if _is_breaking_wire_item(it) and it.event_id not in seen_set:
+                seen.append(it.event_id)
+                seen_set.add(it.event_id)
+        if len(seen) > 200:
+            seen = seen[-200:]
+        self.status.handled_breaking_ids = seen
+
+    def _is_event_pulse_active(self, now_utc: datetime | None = None) -> MacroEventWindow:
+        ts = now_utc or datetime.now(timezone.utc)
+        state = self._load_state_cb()
+        synced = parse_cn_timestamp_utc(state.serverSyncedAt) if state is not None else None
+        return get_active_macro_event_window(state, ts, synced_utc=synced)
+
+    def _wake_research_if_event_due(self) -> None:
+        if self.status.running or self._research_lock.locked():
+            return
+        now_utc = datetime.now(timezone.utc)
+        state = self._load_state_cb()
+        live = self._load_live_cb() if self._load_live_cb is not None else None
+        news = self._load_news_cb() if self._load_news_cb is not None else None
+        decision = evaluate_research_due(
+            state,
+            self.status,
+            now_utc,
+            self.config,
+            live=live,
+            news=news,
+        )
+        if decision.should_run and decision.fast_event_mode:
+            self._research_wake_event.set()
+
     def start(self) -> None:
         if not self.config.enabled or self.is_running:
             return
         self._stop_event.clear()
+        self._research_wake_event.clear()
+        self._seed_benchmarks_if_empty()
         self._tasks = [
             asyncio.create_task(self._live_loop(), name="desk-live-loop"),
             asyncio.create_task(self._news_loop(), name="desk-news-loop"),
             asyncio.create_task(self._research_loop(), name="desk-research-loop"),
         ]
         logger.info(
-            "VPS DeskScheduler started (live=%ss/%ss/%ss, news=%ss/%ss/%ss, research=%sm/%sm/%sm/%sm)",
+            "VPS DeskScheduler started (live=%ss/%ss/%ss event=%ss, news=%ss/%ss/%ss event=%ss, research=%sm/%sm/%sm/%sm)",
             int(self.config.live_active_sec),
             int(self.config.live_night_sec),
             int(self.config.live_idle_sec),
+            int(self.config.live_event_sec),
             int(self.config.news_active_sec),
             int(self.config.news_night_sec),
             int(self.config.news_idle_sec),
+            int(self.config.news_event_sec),
             self.config.research_active_min,
             self.config.research_night_min,
             self.config.research_weekday_idle_min,
@@ -369,6 +758,7 @@ class DeskScheduler:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        self._research_wake_event.set()
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -382,11 +772,35 @@ class DeskScheduler:
         except asyncio.TimeoutError:
             return False
 
+    async def _wait_research_tick(self, seconds: float) -> bool:
+        """Wait up to `seconds`, returning early if woken by an event pulse or stop signal."""
+        if self._stop_event.is_set():
+            return True
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        wake_task = asyncio.create_task(self._research_wake_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=max(0.5, seconds),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if wake_task in done:
+                self._research_wake_event.clear()
+            return self._stop_event.is_set()
+        except asyncio.CancelledError:
+            stop_task.cancel()
+            wake_task.cancel()
+            raise
+
     async def _live_loop(self) -> None:
         loop = asyncio.get_running_loop()
         while not self._stop_event.is_set():
+            now_mono = loop.time()
             try:
-                now_mono = loop.time()
                 should_persist = (
                     self._last_live_persist_mono == 0.0
                     or (now_mono - self._last_live_persist_mono) >= self.config.live_persist_sec
@@ -394,19 +808,24 @@ class DeskScheduler:
                 await self._refresh_live_cb(should_persist)
                 if should_persist:
                     self._last_live_persist_mono = now_mono
+                self._seed_benchmarks_if_empty()
+                self._wake_research_if_event_due()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("Background live refresh error: %s", exc)
 
+            ev_win = self._is_event_pulse_active()
             session = get_market_session()
-            if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+            if ev_win.in_pulse_window:
+                delay = self.config.live_event_sec
+            elif session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
                 delay = self.config.live_active_sec
             elif session == "NIGHT_SESSION":
                 delay = self.config.live_night_sec
             else:
                 delay = self.config.live_idle_sec
-            if await self._sleep_or_stop(max(1, delay - (loop.time() - now_mono))):
+            if await self._sleep_or_stop(max(1.0, delay - (loop.time() - now_mono))):
                 break
 
     async def _news_loop(self) -> None:
@@ -416,13 +835,17 @@ class DeskScheduler:
         while not self._stop_event.is_set():
             try:
                 await self._refresh_news_cb()
+                self._wake_research_if_event_due()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("Background news refresh error: %s", exc)
 
+            ev_win = self._is_event_pulse_active()
             session = get_market_session()
-            if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+            if ev_win.in_pulse_window:
+                delay = self.config.news_event_sec
+            elif session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
                 delay = self.config.news_active_sec
             elif session == "NIGHT_SESSION":
                 delay = self.config.news_night_sec
@@ -437,6 +860,8 @@ class DeskScheduler:
         reason: str,
         force_rebalance: bool = False,
         catchup_rebalance: bool = False,
+        fast_event_mode: bool = False,
+        event_context: str = "",
     ) -> bool:
         """Run one serialized research cycle and update runtime telemetry."""
         if self._research_lock.locked():
@@ -444,16 +869,27 @@ class DeskScheduler:
         async with self._research_lock:
             now_start = datetime.now(timezone.utc)
             self.status.running = True
+            self.status.fast_event_active = bool(fast_event_mode)
             self.status.last_started_at = now_start
             self.status.last_reason = reason
             logger.info(
-                "Starting background research pipeline (reason=%s, force_rebalance=%s, catchup=%s)",
+                "Starting background research pipeline (reason=%s, fast_event=%s, force_rebalance=%s, catchup=%s)",
                 reason,
+                fast_event_mode,
                 force_rebalance,
                 catchup_rebalance,
             )
             try:
-                summary = await self._run_research_cb(reason, force_rebalance, catchup_rebalance)
+                try:
+                    summary = await self._run_research_cb(
+                        reason,
+                        force_rebalance,
+                        catchup_rebalance,
+                        fast_event_mode=fast_event_mode,
+                        event_context=event_context,
+                    )
+                except TypeError:
+                    summary = await self._run_research_cb(reason, force_rebalance, catchup_rebalance)
                 now_done = datetime.now(timezone.utc)
                 self.status.last_finished_at = now_done
                 self.status.last_success_at = now_done
@@ -461,9 +897,15 @@ class DeskScheduler:
                 self.status.last_error = None
                 self.status.consecutive_failures = 0
                 self.status.next_retry_after = None
+                if self._load_live_cb is not None:
+                    snap = extract_benchmark_prices(self._load_live_cb())
+                    if snap:
+                        self.status.last_benchmarks = snap
+                self._record_handled_breaking()
                 logger.info(
-                    "Background research succeeded (reason=%s, mode=%s, model=%s, audit=%s/%s)",
+                    "Background research succeeded (reason=%s, fast_event=%s, mode=%s, model=%s, audit=%s/%s)",
                     reason,
+                    fast_event_mode,
                     summary.get("engine_mode"),
                     summary.get("model_used"),
                     summary.get("audit_passed"),
@@ -492,12 +934,14 @@ class DeskScheduler:
                 return False
             finally:
                 self.status.running = False
+                self.status.fast_event_active = False
 
     def trigger_research_background(
         self,
         *,
         reason: str = "manual_api",
         force_rebalance: bool = False,
+        fast_event_mode: bool = False,
     ) -> bool:
         """Schedule an immediate background research cycle if none is currently running."""
         if self._research_lock.locked() or self.status.running:
@@ -507,6 +951,7 @@ class DeskScheduler:
                 reason=reason,
                 force_rebalance=force_rebalance,
                 catchup_rebalance=False,
+                fast_event_mode=fast_event_mode,
             ),
             name=f"desk-research-{reason}",
         )
@@ -521,26 +966,41 @@ class DeskScheduler:
                 now_utc = datetime.now(timezone.utc)
                 state = self._load_state_cb()
                 live = self._load_live_cb() if self._load_live_cb is not None else None
-                decision = evaluate_research_due(state, self.status, now_utc, self.config, live=live)
+                news = self._load_news_cb() if self._load_news_cb is not None else None
+                self._seed_benchmarks_if_empty()
+                decision = evaluate_research_due(
+                    state,
+                    self.status,
+                    now_utc,
+                    self.config,
+                    live=live,
+                    news=news,
+                )
                 if decision.should_run:
                     await self.execute_research_once(
                         reason=decision.reason,
                         force_rebalance=decision.force_rebalance,
                         catchup_rebalance=decision.catchup_rebalance,
+                        fast_event_mode=decision.fast_event_mode,
+                        event_context=decision.event_context,
                     )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception("Research scheduler tick error: %s", exc)
 
-            if await self._sleep_or_stop(self.config.research_check_sec):
+            if await self._wait_research_tick(self.config.research_check_sec):
                 break
 
     def snapshot_telemetry(self) -> dict[str, object]:
         st = self.status
+        ev_win = self._is_event_pulse_active()
         return {
             "schedulerEnabled": bool(self.config.enabled),
             "pipelineRunning": bool(st.running),
+            "fastEventMode": bool(st.fast_event_active),
+            "eventPulseActive": bool(ev_win.in_pulse_window),
+            "eventPulseLabel": ev_win.active_label or None,
             "lastPipelineAt": format_utc_iso(st.last_finished_at) if st.last_finished_at else None,
             "lastPipelineStatus": st.last_status,
             "lastPipelineReason": st.last_reason,

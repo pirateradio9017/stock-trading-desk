@@ -183,6 +183,67 @@
     }
     .warm-box strong { color: var(--ochre); font-weight: 700; }
 
+    /* Breaking News & Macro Release Pulse Banner */
+    .pulse-banner {
+      background: linear-gradient(135deg, #FFFBF8 0%, #FDF2EE 100%);
+      border: 1px solid rgba(184,74,57,.26);
+      border-left: 3.5px solid var(--terra);
+      border-radius: 16px;
+      padding: 12px 15px;
+      display: flex; flex-direction: column; gap: 8px;
+      box-shadow: 0 2px 10px rgba(184,74,57,.06);
+    }
+    .pulse-banner.is-standby {
+      background: linear-gradient(135deg, #FFFDF8 0%, #FCF6E7 100%);
+      border-color: rgba(184,125,43,.28);
+      border-left-color: var(--ochre);
+      box-shadow: 0 2px 10px rgba(184,125,43,.06);
+    }
+    .pulse-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; flex-wrap: wrap;
+    }
+    .pulse-head-left {
+      display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+      font-size: 12px; font-weight: 700; color: var(--terra);
+    }
+    .pulse-banner.is-standby .pulse-head-left { color: var(--ochre); }
+    .pulse-live-dot {
+      width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+      flex-shrink: 0; animation: pulse 1.2s ease-in-out infinite;
+    }
+    .pulse-list { display: flex; flex-direction: column; gap: 6px; }
+    .pulse-row {
+      display: flex; align-items: baseline; gap: 7px; min-width: 0;
+      font-size: 12.5px; line-height: 1.5; color: var(--ink);
+    }
+    .pulse-time {
+      font-family: var(--mono); font-size: 11px; font-weight: 700;
+      color: var(--muted); white-space: nowrap; flex-shrink: 0;
+    }
+    .pulse-imp {
+      display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+      font-size: 10px; font-weight: 700; white-space: nowrap; flex-shrink: 0;
+    }
+    .pulse-imp.imp-3 { background: var(--terra); color: #FFF; }
+    .pulse-imp.imp-2 { background: var(--ochre-bg); color: var(--ochre); border: 1px solid rgba(184,125,43,.28); }
+    .pulse-txt { flex: 1 1 auto; min-width: 0; font-weight: 600; word-break: break-word; }
+    .pulse-link-btn {
+      appearance: none; border: 0; background: none; padding: 0; cursor: pointer;
+      font: 600 11.5px/1.2 var(--sans); color: var(--slate); white-space: nowrap;
+    }
+    .pulse-link-btn:hover { color: var(--terra); text-decoration: underline; }
+    .cal-actual-box {
+      margin-top: 6px; padding: 6px 10px; border-radius: 9px;
+      background: var(--terra-bg); border: 1px solid rgba(184,74,57,.22);
+      font-size: 12px; line-height: 1.5; color: #5A241B; font-weight: 600;
+      display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap;
+    }
+    .cal-actual-tag {
+      display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+      background: var(--terra); color: #FFF; font-size: 10px; font-weight: 700; flex-shrink: 0;
+    }
+
     .hero-grid {
       display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
       gap: 10px; margin-top: 11px;
@@ -901,6 +962,7 @@
     <main>
       <!-- ==================== TAB 1: 主线与传导 ==================== -->
       <section id="panel-chains" class="tab-panel active">
+        <div id="breakingPulseBanner" class="pulse-banner" role="status" aria-live="polite" hidden></div>
         <div id="heroContainer" class="card">
           <div class="empty-box">正在加载全市场主线研判...</div>
         </div>
@@ -1101,6 +1163,7 @@
         state: null,
         live: null,
         news: null,
+        health: null,
         stateSource: "none",
         liveSource: "none",
         stateBusy: false,
@@ -1690,6 +1753,163 @@
         return { head, excerpt };
       }
 
+      function parseCnDateMs(raw) {
+        const m = String(raw || "").trim().match(/^(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/);
+        if (!m) return NaN;
+        return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]) - 8, Number(m[5]), Number(m[6] || 0));
+      }
+
+      function parseCalendarEventUtcMs(ev) {
+        if (!ev || !ev.day || !ev.time) return NaN;
+        const dm = String(ev.day).match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (!dm) return NaN;
+        const y = Number(dm[1]), mo = Number(dm[2]), d = Number(dm[3]);
+        const t = String(ev.time);
+        const etm = t.match(/(\d{1,2}):(\d{2})\s*(?:ET|EST|EDT)\b/i);
+        if (etm) return etToUtcMs(y, mo, d, Number(etm[1]), Number(etm[2]));
+        if (/UTC\+8|北京时间/.test(t)) {
+          const cnm = t.match(/(?:(\d{1,2})-(\d{1,2})\s+)?(\d{1,2}):(\d{2})/);
+          if (cnm) {
+            const cMo = cnm[1] ? Number(cnm[1]) : mo;
+            const cDay = cnm[2] ? Number(cnm[2]) : d;
+            const cYr = y + (cMo === 1 && mo === 12 ? 1 : 0);
+            return Date.UTC(cYr, cMo - 1, cDay, Number(cnm[3]) - 8, Number(cnm[4]));
+          }
+        }
+        return NaN;
+      }
+
+      const CLIENT_HIGH_IMPACT_CAL_RE = /(非农|NFP|失业率|平均时薪|平均每小时工资|CPI|PCE|PPI|FOMC|利率决议|鲍威尔|ISM|GDP|零售销售|初请失业金|ADP|JOLTS|密歇根)/i;
+      const CLIENT_BREAKING_EXCLUDE_RE = /(^提醒[：:]|将公布|你需要了解|早报|晚报|要闻汇总|市场速览|盘前必读|旧闻重刊|回顾|复盘|预告|A股|沪指|深成指|创业板|港股|招商银行|腾讯向员工)/i;
+
+      function getClientEventPulseState(nowMs = Date.now()) {
+        const cal = STORE.state?.calendar || [];
+        for (const ev of cal) {
+          if (ev.tone !== "terra" && !CLIENT_HIGH_IMPACT_CAL_RE.test(ev.title || "")) continue;
+          if (/待官方日历确认|研究待办|SEC\s*披露|半日市|提前收市|休市/.test(`${ev.title || ""} ${ev.time || ""}`)) continue;
+          const evMs = parseCalendarEventUtcMs(ev);
+          if (!Number.isFinite(evMs)) continue;
+          const deltaSec = (nowMs - evMs) / 1000;
+          if (deltaSec >= -90 && deltaSec <= 600) {
+            return { active: true, label: ev.title || "重大宏观数据", deltaSec };
+          }
+        }
+        return { active: false, label: "", deltaSec: NaN };
+      }
+
+      function pickRecentBreakingItems(nowMs = Date.now()) {
+        const items = STORE.news?.items || [];
+        const out = [];
+        for (const it of items) {
+          if (!it || !it.title || CLIENT_BREAKING_EXCLUDE_RE.test(it.title)) continue;
+          const imp = Number(it.importance || 1);
+          const isMacroActual = /美国.{0,20}(?:非农|失业率|平均每小时工资|时薪|CPI|PCE|PPI|ISM|GDP|零售销售|初请失业金|密歇根|消费者信心|通胀预期).{0,35}(?:预期|前值)/i.test(it.title);
+          if (imp < 2 && !isMacroActual) continue;
+          const pubMs = parseCnDateMs(it.pubDate);
+          if (!Number.isFinite(pubMs)) continue;
+          const ageMin = (nowMs - pubMs) / 60000;
+          if (ageMin < -2 || ageMin > 30) continue;
+          out.push({ item: it, imp: Math.max(imp, isMacroActual ? 2 : 1), pubMs });
+          if (out.length >= 3) break;
+        }
+        return out;
+      }
+
+      function renderBreakingPulseBanner() {
+        const el = document.getElementById("breakingPulseBanner");
+        if (!el) return;
+        const nowMs = Date.now();
+        const breaking = pickRecentBreakingItems(nowMs);
+        const clientPulse = getClientEventPulseState(nowMs);
+        const h = STORE.health;
+        const pipelineRunning = Boolean(h?.pipelineRunning);
+        const pulseActive = Boolean(h?.eventPulseActive || clientPulse.active);
+        const pulseLabel = h?.eventPulseLabel || clientPulse.label || "";
+        const syncedMs = parseCnDateMs(STORE.state?.serverSyncedAt);
+        const hasNewerThanState = breaking.length > 0 && (!Number.isFinite(syncedMs) || breaking[0].pubMs >= syncedMs - 59000);
+
+        if (!breaking.length && !pulseActive && !(pipelineRunning && h?.fastEventMode)) {
+          el.hidden = true;
+          el.innerHTML = "";
+          return;
+        }
+
+        el.hidden = false;
+        const standby = breaking.length === 0;
+        el.className = "pulse-banner" + (standby ? " is-standby" : "");
+
+        let statusHtml = `<button type="button" class="pulse-link-btn" data-jump-news>查看全部快讯 →</button>`;
+        if (pipelineRunning) {
+          statusHtml = `<span class="pill tone-ochre"><span class="sync-dot busy"></span>AI 正在实时推理解读…</span>`;
+        } else if (hasNewerThanState) {
+          statusHtml = `<span class="pill tone-terra"><span class="sync-dot busy"></span>已捕获新数据 · 自动触发深研</span>`;
+        }
+
+        const headTitle = standby
+          ? `重大数据发布窗（高频抓数中）${pulseLabel ? " · " + pulseLabel : ""}`
+          : "重磅突发与宏观实值速报";
+
+        const bodyHtml = breaking.length
+          ? `<div class="pulse-list">${breaking.map(({ item, imp }) => {
+              const hm = (String(item.pubDate || "").match(/(\d{2}:\d{2})/) || [])[1] || "";
+              const impCls = imp >= 3 ? "imp-3" : "imp-2";
+              const impLbl = imp >= 3 ? "重磅" : "速报";
+              return `<div class="pulse-row">
+                <span class="pulse-time">${esc(hm)}</span>
+                <span class="pulse-imp ${impCls}">${impLbl}</span>
+                <span class="pulse-txt">${fmtHtml(item.title)}</span>
+              </div>`;
+            }).join("")}</div>`
+          : `<div class="pulse-row"><span class="pulse-txt" style="font-weight:500;color:var(--muted);">已自动切入 10 秒高频快讯与 6 秒实时行情抓取，数据出炉后将自动置顶实值并触发深度研判。</span></div>`;
+
+        el.innerHTML = `
+          <div class="pulse-head">
+            <span class="pulse-head-left"><span class="pulse-live-dot"></span>${esc(headTitle)}</span>
+            ${statusHtml}
+          </div>
+          ${bodyHtml}
+        `;
+      }
+
+      const CAL_ACTUAL_MATCHERS = [
+        [/非农|NFP/i, /美国.{0,12}非农就业人口变动.*(?:预期|前值)/],
+        [/失业率/i, /美国.{0,12}失业率.*(?:预期|前值)/],
+        [/平均时薪|平均每小时工资/i, /美国.{0,12}平均每小时工资(?:环比|同比).*(?:预期|前值)/],
+        [/核心\s*CPI/i, /美国.{0,12}核心\s*CPI.*(?:预期|前值)/i],
+        [/CPI/i, /美国.{0,12}CPI.*(?:预期|前值)/i],
+        [/核心\s*PCE/i, /美国.{0,12}核心\s*PCE.*(?:预期|前值)/i],
+        [/PCE/i, /美国.{0,12}PCE.*(?:预期|前值)/i],
+        [/PPI/i, /美国.{0,12}PPI.*(?:预期|前值)/i],
+        [/密歇根.*消费者信心/i, /美国.{0,12}密歇根大学消费者信心.*(?:预期|前值)/],
+        [/密歇根.*通胀预期/i, /美国.{0,12}密歇根大学.*通胀预期.*(?:预期|前值)/],
+        [/初请失业金/i, /美国.{0,12}初请失业金.*(?:预期|前值)/],
+        [/ADP/i, /美国.{0,12}ADP.*(?:预期|前值)/i],
+        [/ISM.*服务/i, /美国.{0,12}ISM.*服务.*(?:预期|前值)/i],
+        [/ISM.*制造/i, /美国.{0,12}ISM.*制造.*(?:预期|前值)/i],
+        [/零售销售/i, /美国.{0,12}零售销售.*(?:预期|前值)/],
+        [/GDP/i, /美国.{0,12}GDP.*(?:预期|前值)/i],
+        [/FOMC|利率决议/i, /美联储.*(?:维持利率|降息|加息|利率决议)/],
+      ];
+
+      function matchCalendarActualWire(ev) {
+        const items = STORE.news?.items || [];
+        if (!items.length || !ev?.title) return null;
+        const evMs = parseCalendarEventUtcMs(ev);
+        if (!Number.isFinite(evMs) || Date.now() < evMs - 60000) return null;
+        for (const [evRe, wireRe] of CAL_ACTUAL_MATCHERS) {
+          if (!evRe.test(ev.title)) continue;
+          for (const it of items) {
+            if (!it?.title || CLIENT_BREAKING_EXCLUDE_RE.test(it.title)) continue;
+            if (!wireRe.test(it.title)) continue;
+            const pubMs = parseCnDateMs(it.pubDate);
+            if (Number.isFinite(pubMs) && Math.abs(pubMs - evMs) <= 12 * 3600000) {
+              return it;
+            }
+          }
+        }
+        return null;
+      }
+
       /* Dual Honest Sync Pills */
       function updateSyncPill() {
         const calPill = document.getElementById("researchCalPill");
@@ -1697,7 +1917,11 @@
         const dot = document.getElementById("liveSyncDot");
         const txt = document.getElementById("liveTimeText");
 
-        if (STORE.state) {
+        if (STORE.health?.pipelineRunning) {
+          calPill.className = "sync-pill stale";
+          calPill.innerHTML = `<span class="sync-dot busy"></span><span>${STORE.health?.fastEventMode ? "事件快研推演中…" : "深度研判更新中…"}</span>`;
+          calPill.title = "后台正在自动拉取最新数据并生成推理解读，完成后将自动刷新页面";
+        } else if (STORE.state) {
           const calShort = STORE.state.meta?.updated_at_short || "已读取";
           const calInfo = assessCalibrationStaleness(STORE.state);
           calPill.className = "sync-pill " + (calInfo.stale ? "stale" : "slate");
@@ -3562,6 +3786,12 @@
         const cal = STORE.state?.calendar || [];
         document.getElementById("calendarContainer").innerHTML = cal.length ? cal.map(ev => {
           const src = safeUrl(ev.source_url);
+          const actualWire = matchCalendarActualWire(ev);
+          const actualHm = actualWire ? ((String(actualWire.pubDate || "").match(/(\d{2}:\d{2})/) || [])[1] || "") : "";
+          const actualHtml = actualWire ? `<div class="cal-actual-box">
+            <span class="cal-actual-tag">实值已出${actualHm ? " " + esc(actualHm) : ""}</span>
+            <span>${fmtHtml(actualWire.title)}</span>
+          </div>` : "";
           return `<div class="feed-item">
             <div class="feed-meta">
               <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
@@ -3572,6 +3802,7 @@
               ${src ? `<a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">来源 ↗</a>` : ""}
             </div>
             <div class="feed-title">${fmtHtml(ev.title)}</div>
+            ${actualHtml}
             <div class="feed-body">${fmtHtml(ev.desc)}</div>
           </div>`;
         }).join("") : '<div class="empty-box">近期暂无关键日程</div>';
@@ -3579,15 +3810,20 @@
 
       /* Tab 5: Chinese News Feed */
       function renderNews() {
+        renderBreakingPulseBanner();
         const el = document.getElementById("newsContainer");
         const items = STORE.news?.items || [];
         if (STORE.newsBusy && !items.length) { el.innerHTML = '<div class="empty-box">正在同步最新中文快讯...</div>'; return; }
         if (!items.length) { el.innerHTML = `<div class="empty-box">${esc(STORE.newsErr || "暂无快讯，请点击右上角「刷新快讯」")}</div>`; return; }
         el.innerHTML = items.map(it => {
           const u = safeUrl(it.link);
+          const imp = Number(it.importance || 1);
+          const impBadge = imp >= 3
+            ? `<span class="pulse-imp imp-3" style="margin-right:6px;">重磅</span>`
+            : (imp === 2 ? `<span class="pulse-imp imp-2" style="margin-right:6px;">重点</span>` : "");
           return `<article class="feed-item">
             <div class="feed-meta">
-              <span>${esc(it.source || "财经快讯")}${it.tag ? " · " + esc(it.tag) : ""}</span>
+              <span>${impBadge}${esc(it.source || "财经快讯")}${it.tag ? " · " + esc(it.tag) : ""}</span>
               <span class="mono">${esc(it.pubDate || "")}</span>
             </div>
             <div class="feed-title">${fmtHtml(it.title)}</div>
@@ -3606,6 +3842,7 @@
       }
 
       function applyState() {
+        renderBreakingPulseBanner();
         renderHero();
         renderQuoteRibbon();
         renderMomentum();
@@ -3619,11 +3856,11 @@
 
       /* Networking & Boot Cache */
       const CACHE_KEY = "desk-boot-cache-v3";
-      const inFlight = { state: null, live: null, news: null };
-      const inFlightStarted = { state: 0, live: 0, news: 0 };
-      const lastOkAt = { state: 0, live: 0, news: 0 };
+      const inFlight = { state: null, live: null, news: null, health: null };
+      const inFlightStarted = { state: 0, live: 0, news: 0, health: 0 };
+      const lastOkAt = { state: 0, live: 0, news: 0, health: 0 };
       const staleRetryTimer = { state: null, live: null };
-      const reqVer = { state: 0, live: 0, news: 0 };
+      const reqVer = { state: 0, live: 0, news: 0, health: 0 };
 
       function loadCache() {
         try {
@@ -3713,18 +3950,38 @@
         try {
           const r = await fetchJson("news", "/api/news?limit=25", force);
           if (r.skip) return;
-          if (Array.isArray(r.data?.items)) { STORE.news = r.data; STORE.newsErr = ""; lastOkAt.news = Date.now(); saveCache(); }
+          if (Array.isArray(r.data?.items)) {
+            STORE.news = r.data; STORE.newsErr = ""; lastOkAt.news = Date.now(); saveCache();
+            if (STORE.state) renderMacro();
+          }
         } catch (e) {
           STORE.newsErr = "快讯同步失败";
         } finally { STORE.newsBusy = false; renderNews(); }
+      }
+
+      async function fetchHealth() {
+        try {
+          const prevRunning = Boolean(STORE.health?.pipelineRunning);
+          const prevStateAt = STORE.health?.stateUpdatedAt || "";
+          const r = await fetchJson("health", "/api/health", false, 5000);
+          if (r.skip || !r.data) return;
+          STORE.health = r.data;
+          lastOkAt.health = Date.now();
+          updateSyncPill();
+          renderBreakingPulseBanner();
+          const nowRunning = Boolean(r.data.pipelineRunning);
+          const newStateAt = r.data.stateUpdatedAt || "";
+          if ((prevRunning && !nowRunning) || (prevStateAt && newStateAt && newStateAt !== prevStateAt)) {
+            fetchState(false);
+          }
+        } catch (_) {}
       }
 
       async function refreshAll(force = false) {
         const btn = document.getElementById("btnRefreshAll");
         if (force) { btn.disabled = true; btn.textContent = "刷新中..."; }
         try {
-          const jobs = [fetchState(force), fetchLive(force)];
-          if (STORE.activeTab === "news" || force) jobs.push(fetchNews(force));
+          const jobs = [fetchState(force), fetchLive(force), fetchNews(force), fetchHealth()];
           await Promise.allSettled(jobs);
         } finally {
           if (force) { btn.disabled = false; btn.textContent = "刷新"; }
@@ -3803,6 +4060,10 @@
           switchTab("macro");
           const calCard = document.getElementById("calendarContainer")?.closest(".card");
           if (calCard) calCard.scrollIntoView({ behavior: "smooth", block: "start" });
+          return;
+        }
+        if (ev.target.closest("[data-jump-news]")) {
+          switchTab("news");
           return;
         }
         if (ev.target.closest("#rotationJump")) { switchTab("candidates"); return; }
@@ -3899,12 +4160,24 @@
         if (document.hidden) return;
         const now = Date.now();
         const sess = STORE.live?.marketSession || "";
-        const liveInterval = ["INTRADAY", "PRE_MARKET"].includes(sess)
-          ? 8000
-          : (["NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 15000 : 25000);
+        const clientPulse = getClientEventPulseState(now);
+        const pulseMode = Boolean(
+          STORE.health?.eventPulseActive
+          || STORE.health?.pipelineRunning
+          || clientPulse.active
+        );
+        const liveInterval = pulseMode
+          ? 6000
+          : (["INTRADAY", "PRE_MARKET"].includes(sess)
+            ? 8000
+            : (["NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 15000 : 25000));
+        const stateInterval = pulseMode ? 12000 : 45000;
+        const newsInterval = pulseMode ? 12000 : (STORE.activeTab === "news" ? 45000 : 60000);
+        const healthInterval = pulseMode ? 10000 : 30000;
         if (now - lastOkAt.live >= liveInterval) fetchLive(false);
-        if (now - lastOkAt.state >= 45000) fetchState(false);
-        if (STORE.activeTab === "news" && now - lastOkAt.news >= 60000) fetchNews(false);
+        if (now - lastOkAt.state >= stateInterval) fetchState(false);
+        if (now - lastOkAt.news >= newsInterval) fetchNews(false);
+        if (now - lastOkAt.health >= healthInterval) fetchHealth();
       }
       setInterval(watchdogTick, 2500);
 
@@ -3916,7 +4189,8 @@
         lastResumeAt = now;
         if (now - lastOkAt.live >= 15000) fetchLive(false);
         if (now - lastOkAt.state >= 30000) fetchState(false);
-        if (STORE.activeTab === "news" && now - lastOkAt.news >= 45000) fetchNews(false);
+        if (now - lastOkAt.news >= 30000) fetchNews(false);
+        if (now - lastOkAt.health >= 20000) fetchHealth();
       }
       document.addEventListener("visibilitychange", onResume);
       window.addEventListener("pageshow", onResume);

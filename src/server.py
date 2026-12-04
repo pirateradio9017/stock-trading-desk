@@ -31,7 +31,12 @@ from src.ingestion.market_data import fetch_market_snapshot
 from src.ingestion.news_aggregator import fetch_aggregated_news
 from src.models.schemas import HealthResponse, LiveResponse, NewsResponse, StateResponse
 from src.pipeline import atomic_write_json, run_pipeline
-from src.scheduler import DeskScheduler, SchedulerConfig, parse_cn_timestamp_utc
+from src.scheduler import (
+    DeskScheduler,
+    SchedulerConfig,
+    get_active_macro_event_window,
+    parse_cn_timestamp_utc,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +52,9 @@ class ServerHealthResponse(HealthResponse):
     runtimeMode: str = "local"
     schedulerEnabled: bool = False
     pipelineRunning: bool = False
+    fastEventMode: bool = False
+    eventPulseActive: bool = False
+    eventPulseLabel: str | None = None
     lastPipelineAt: str | None = None
     lastPipelineStatus: str | None = None
     lastPipelineReason: str | None = None
@@ -57,7 +65,9 @@ CACHE_TTL_SEC = 25.0
 LIVE_CACHE_TTL_ACTIVE_SEC = 8.0
 LIVE_CACHE_TTL_NIGHT_SEC = 15.0
 LIVE_CACHE_TTL_IDLE_SEC = 90.0
+LIVE_CACHE_TTL_EVENT_SEC = 5.0
 NEWS_CACHE_TTL_SEC = 60.0
+NEWS_CACHE_TTL_EVENT_SEC = 10.0
 
 TModel = TypeVar("TModel")
 
@@ -260,13 +270,28 @@ def _json_response(
     )
 
 
+def _is_macro_pulse_window_now() -> bool:
+    state = _scheduler_load_state()
+    if state is None:
+        return False
+    now_utc = datetime.now(timezone.utc)
+    synced = parse_cn_timestamp_utc(state.serverSyncedAt)
+    return get_active_macro_event_window(state, now_utc, synced_utc=synced).in_pulse_window
+
+
 def _live_cache_ttl_sec() -> float:
+    if _is_macro_pulse_window_now():
+        return LIVE_CACHE_TTL_EVENT_SEC
     session = get_market_session()
     if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
         return LIVE_CACHE_TTL_ACTIVE_SEC
     if session == "NIGHT_SESSION":
         return LIVE_CACHE_TTL_NIGHT_SEC
     return LIVE_CACHE_TTL_IDLE_SEC
+
+
+def _news_cache_ttl_sec() -> float:
+    return NEWS_CACHE_TTL_EVENT_SEC if _is_macro_pulse_window_now() else NEWS_CACHE_TTL_SEC
 
 
 def _live_entry_fresh(entry: _HotEntry, ttl_sec: float) -> bool:
@@ -346,14 +371,15 @@ async def _get_or_refresh_live(
 async def _get_or_refresh_news(*, force: bool = False) -> tuple[_HotEntry, str]:
     data_dir = _data_dir()
     news_path = data_dir / "news.json"
+    ttl_sec = _news_cache_ttl_sec()
 
     entry, hit_layer = _get_hot_or_disk("news", news_path, NewsResponse)
-    if not force and entry is not None and _news_entry_fresh(entry, news_path, NEWS_CACHE_TTL_SEC):
+    if not force and entry is not None and _news_entry_fresh(entry, news_path, ttl_sec):
         return entry, hit_layer
 
     async with _news_lock:
         entry, hit_layer = _get_hot_or_disk("news", news_path, NewsResponse)
-        if not force and entry is not None and _news_entry_fresh(entry, news_path, NEWS_CACHE_TTL_SEC):
+        if not force and entry is not None and _news_entry_fresh(entry, news_path, ttl_sec):
             return entry, hit_layer
         try:
             agg = await fetch_aggregated_news()
@@ -393,10 +419,19 @@ def _scheduler_load_live() -> LiveResponse | None:
     return entry.model if entry is not None else None
 
 
+def _scheduler_load_news() -> NewsResponse | None:
+    news_path = _data_dir() / "news.json"
+    entry, _ = _get_hot_or_disk("news", news_path, NewsResponse)
+    return entry.model if entry is not None else None
+
+
 async def _scheduler_run_research(
     reason: str,
     force_rebalance: bool,
     catchup_rebalance: bool,
+    *,
+    fast_event_mode: bool = False,
+    event_context: str = "",
 ) -> dict[str, object]:
     cfg = SchedulerConfig.from_env()
     data_dir = _data_dir()
@@ -406,7 +441,9 @@ async def _scheduler_run_research(
         force_rebalance=force_rebalance,
         catchup_rebalance=catchup_rebalance,
         publish_kv=cfg.publish_kv,
-        include_screener=True,
+        include_screener=not fast_event_mode,
+        fast_event_mode=fast_event_mode,
+        event_context=event_context,
     )
     # Immediately hydrate hot RAM caches from freshly persisted files.
     _get_hot_or_disk("state", data_dir / "state.json", StateResponse)
@@ -424,6 +461,7 @@ def _ensure_scheduler() -> DeskScheduler:
             refresh_news_cb=_scheduler_refresh_news,
             load_state_cb=_scheduler_load_state,
             load_live_cb=_scheduler_load_live,
+            load_news_cb=_scheduler_load_news,
             run_research_cb=_scheduler_run_research,
         )
     return _scheduler
@@ -445,6 +483,7 @@ async def _lifespan(_app: FastAPI):
         refresh_news_cb=_scheduler_refresh_news,
         load_state_cb=_scheduler_load_state,
         load_live_cb=_scheduler_load_live,
+        load_news_cb=_scheduler_load_news,
         run_research_cb=_scheduler_run_research,
     )
     if cfg.enabled:
@@ -596,9 +635,17 @@ async def api_health(
     rot = live_obj.session_rotation if live_obj is not None else None
     sched = _scheduler
     cfg_enabled = load_settings().enable_scheduler
+    ev_win_now = get_active_macro_event_window(
+        state_obj,
+        now_utc,
+        synced_utc=parse_cn_timestamp_utc(state_obj.serverSyncedAt) if state_obj is not None else None,
+    )
     tele = sched.snapshot_telemetry() if sched is not None else {
         "schedulerEnabled": cfg_enabled,
         "pipelineRunning": False,
+        "fastEventMode": False,
+        "eventPulseActive": ev_win_now.in_pulse_window,
+        "eventPulseLabel": ev_win_now.active_label or None,
         "lastPipelineAt": None,
         "lastPipelineStatus": None,
         "lastPipelineReason": None,
@@ -620,6 +667,9 @@ async def api_health(
         runtimeMode="vps-daemon" if cfg_enabled else "local",
         schedulerEnabled=bool(tele["schedulerEnabled"]),
         pipelineRunning=bool(tele["pipelineRunning"]),
+        fastEventMode=bool(tele.get("fastEventMode", False)),
+        eventPulseActive=bool(tele.get("eventPulseActive", ev_win_now.in_pulse_window)),
+        eventPulseLabel=tele.get("eventPulseLabel"),  # type: ignore[arg-type]
         lastPipelineAt=tele["lastPipelineAt"],  # type: ignore[arg-type]
         lastPipelineStatus=tele["lastPipelineStatus"],  # type: ignore[arg-type]
         lastPipelineReason=tele["lastPipelineReason"],  # type: ignore[arg-type]

@@ -353,6 +353,8 @@ def build_research_context(
     decision: GovernanceDecision,
     *,
     evolution_summary: EvolutionSummary | None = None,
+    fast_event_mode: bool = False,
+    event_context: str = "",
 ) -> str:
     """Compress IngestionBundle into a dense, grounded briefing for Gemini synthesis."""
     market = bundle.market
@@ -392,14 +394,32 @@ def build_research_context(
     us_close_cn = "04:00" if et_offset_hours == -4 else "05:00"
     dst_label = "夏令时 EDT" if et_offset_hours == -4 else "冬令时 EST"
 
-    lines: list[str] = [
+    lines: list[str] = []
+    if fast_event_mode or event_context:
+        trigger_txt = event_context.strip() or "重大宏观数据发布或突发重磅异动"
+        lines.append("=== 0. ⚡ 重大数据/突发事件脉冲研判（最高优先级） ===")
+        lines.append(f"触发原因: {trigger_txt}")
+        lines.append("核心指令: 请在 headline、plain_guide、market_brief 第一条及受影响主线首步传导链中，第一时间精准报出最新实测数据/预期差/突发事件及美债/期指/核心标的瞬时反应，严禁滞后复述事件前旧状态！")
+        recent_breaking = [
+            n for n in bundle.news.research_items
+            if n.pub_dt_utc is not None
+            and 0 <= (now_utc - n.pub_dt_utc).total_seconds() <= 1800
+            and getattr(n, "importance", 1) >= 2
+        ]
+        if recent_breaking:
+            lines.append("近 30 分钟高重要度实时快讯（务必逐条核对实值与预期）:")
+            for br in recent_breaking[:10]:
+                stars = "★★★" if getattr(br, "importance", 1) >= 3 else "★★"
+                lines.append(f"  [{stars}|{br.tag}|{br.pub_date_cn}] {br.title} | {br.summary[:220]}")
+        lines.append("")
+    lines.extend([
         "=== 1. 时段与治理状态（23/5 全天候时段坐标系） ===",
         f"美东时间: {et_str} | 北京时间: {cn_str} | 所属美股交易日: {get_us_trade_date(now_utc).isoformat()} | {dst_label}",
         f"美股 23/5 交易时刻({dst_label}): 夜盘 21:00–04:00 ET(北京 {us_night_cn}) | 盘前 04:00–09:30 ET(北京 {us_pre_cn}) | 常规盘 09:30–16:00 ET(北京 {us_open_cn}–次日{us_close_cn}) | 盘后 16:00–20:00 ET | 日度清算暂停 20:00–21:00 ET",
         f"当前时段: {decision.market_session} | 治理窗口: {decision.window} | 允许调仓换线: {decision.allow_structural_rebalance}",
         f"治理说明: {decision.reason}",
         f"跨时区实时第一视角铁律: {cross_tz_note}",
-    ]
+    ])
 
     signal = market.live.session_rotation
     material_session_syms: list[str] = []
@@ -666,10 +686,21 @@ def build_research_context(
             excerpt_note = f" | L1正文摘录: {f.excerpt}" if f.excerpt else " | 仅索引（未抓取正文）"
             lines.append(f"  {f.filing_date} | {f.sym} {f.form} (Items: {f.items or '-'}) | {f.url}{excerpt_note}")
 
-    lines.append("\n=== 9. 近 48 小时发布时间可识别的媒体快讯（已按距今时效分层，优先提炼【本时段突发/今日实时增量】） ===")
-    for n in bundle.news.research_items[:30]:
+    lines.append("\n=== 9. 近 48 小时发布时间可识别的媒体快讯（已按距今时效与重要度分层，优先提炼【本时段突发/重磅实值】） ===")
+    prioritized_wires = sorted(
+        bundle.news.research_items,
+        key=lambda n: (
+            bool(n.pub_dt_utc is not None and 0 <= (now_utc - n.pub_dt_utc).total_seconds() <= 2700 and getattr(n, "importance", 1) >= 2),
+            getattr(n, "importance", 1) if (n.pub_dt_utc is not None and (now_utc - n.pub_dt_utc).total_seconds() <= 7200) else 0,
+            n.pub_dt_utc or datetime.min.replace(tzinfo=timezone.utc),
+        ),
+        reverse=True,
+    )
+    for n in prioritized_wires[:30]:
         recency = _format_news_recency(n.pub_date_cn, now_utc)
-        lines.append(f"  {recency} [{n.lang.upper()}|{n.source}|{n.tag}] {n.title}（发布 {n.pub_date_cn}） | 摘要（未核验原文）: {n.summary[:600]} | {n.link}")
+        imp = getattr(n, "importance", 1)
+        imp_tag = "★★★重磅|" if imp >= 3 else ("★★重点|" if imp == 2 else "")
+        lines.append(f"  {recency} [{imp_tag}{n.lang.upper()}|{n.source}|{n.tag}] {n.title}（发布 {n.pub_date_cn}） | 摘要（未核验原文）: {n.summary[:600]} | {n.link}")
 
     lines.append("\n=== 10. 未来日程（含 NYSE 提前收市与已核验官方日程） ===")
     for ev in bundle.primary.calendar_events[:8]:
@@ -1282,12 +1313,20 @@ def _env_int_clamped(name: str, default: int, *, minimum: int, maximum: int) -> 
         return default
 
 
-def _call_deepseek_sync(api_key: str, model_name: str, prompt: str, timeout_sec: float = 165.0) -> ResearchDraft:
+def _call_deepseek_sync(
+    api_key: str,
+    model_name: str,
+    prompt: str,
+    timeout_sec: float = 165.0,
+    *,
+    fast_event_mode: bool = False,
+) -> ResearchDraft:
     """Bounded paid request; validate JSON locally before accepting research."""
     schema = json.dumps(ResearchDraft.model_json_schema(), ensure_ascii=False)
     is_pro_thinking = "pro" in model_name.lower() or "reasoner" in model_name.lower()
     pro_max_tokens = _env_int_clamped("DEEPSEEK_PRO_MAX_TOKENS", 24000, minimum=8000, maximum=64000)
     flash_max_tokens = _env_int_clamped("DEEPSEEK_FLASH_MAX_TOKENS", 16000, minimum=6000, maximum=32000)
+    event_max_tokens = _env_int_clamped("DEEPSEEK_EVENT_MAX_TOKENS", 10000, minimum=6000, maximum=24000)
     cot_hint = (
         "\n【高效思考纪律】严禁在思考过程中逐字统计字数或逐句预写草稿！内部思考仅做全局因果提纲与仓位配平排布（快速选定 M1-M5 主锚、C1-C6 战术席位、8-10只 setup_picks 仓位权重相加等于 portfolio_pct 及 VERIFIED_URLS，控制在 800 字以内），随后立即一次性输出完整 JSON（`mainlines`=5、`candidates`=6、`linkage`=4、`macro_notes`=5、`setup_picks`=8..10）。\n"
     )
@@ -1306,14 +1345,18 @@ def _call_deepseek_sync(api_key: str, model_name: str, prompt: str, timeout_sec:
             {"role": "user", "content": prompt},
         ],
         "response_format": {"type": "json_object"},
-        "max_tokens": pro_max_tokens if is_pro_thinking else flash_max_tokens,
+        "max_tokens": pro_max_tokens if is_pro_thinking else (min(flash_max_tokens, event_max_tokens) if fast_event_mode else flash_max_tokens),
         "stream": True,
     }
     if is_pro_thinking:
         req_body["reasoning_effort"] = os.getenv("DEEPSEEK_REASONING_EFFORT", "low").strip() or "low"
     else:
-        flash_thinking = os.getenv("DEEPSEEK_FLASH_THINKING", "enabled").strip().lower()
-        req_body["thinking"] = {"type": "disabled" if flash_thinking in {"0", "false", "off", "disabled"} else "enabled"}
+        if fast_event_mode:
+            event_thinking = os.getenv("DEEPSEEK_EVENT_THINKING", "disabled").strip().lower()
+            req_body["thinking"] = {"type": "enabled" if event_thinking in {"1", "true", "on", "enabled"} else "disabled"}
+        else:
+            flash_thinking = os.getenv("DEEPSEEK_FLASH_THINKING", "enabled").strip().lower()
+            req_body["thinking"] = {"type": "disabled" if flash_thinking in {"0", "false", "off", "disabled"} else "enabled"}
 
     deadline = time.monotonic() + timeout_sec
     content_parts: list[str] = []
@@ -2012,6 +2055,8 @@ async def synthesize_research_state(
     models: tuple[str, ...] | None = None,
     timeout_sec: float = 35.0,
     evolution_summary: EvolutionSummary | None = None,
+    fast_event_mode: bool = False,
+    event_context: str = "",
 ) -> SynthesisOutput:
     """Synthesize grounded research state via Gemini SDK, with deterministic quantitative fallback."""
     settings = load_settings()
@@ -2023,14 +2068,22 @@ async def synthesize_research_state(
     attempts = []
     if deepseek_key and provider in ("auto", "deepseek"):
         for model_name, call_timeout in _resolve_deepseek_attempt_plan(decision):
-            attempts.append(("deepseek", model_name, deepseek_key, _call_deepseek_sync, call_timeout))
+            eff_timeout = min(call_timeout, 120.0) if (fast_event_mode and "pro" not in model_name.lower()) else call_timeout
+            attempts.append(("deepseek", model_name, deepseek_key, _call_deepseek_sync, eff_timeout))
     if api_key and provider in ("auto", "gemini"):
         attempts.extend(
             ("gemini", m, api_key, _call_gemini_sync, max(timeout_sec, 75.0 if "pro" in m else timeout_sec))
             for m in model_chain[:2]
         )
     if use_llm and attempts:
-        briefing = build_research_context(bundle, prev_state, decision, evolution_summary=evolution_summary)
+        briefing = build_research_context(
+            bundle,
+            prev_state,
+            decision,
+            evolution_summary=evolution_summary,
+            fast_event_mode=fast_event_mode,
+            event_context=event_context,
+        )
         prompt = (
             "以下是最新实测全市场投研 Briefing，请严格遵循系统规范与 JSON Schema 输出深度因果研判：\n\n"
             + briefing
@@ -2041,8 +2094,12 @@ async def synthesize_research_state(
             if engine in disabled_engines:
                 continue
             try:
+                if engine == "deepseek" and fast_event_mode:
+                    call_coro = asyncio.to_thread(call, key, model_name, prompt, call_timeout, fast_event_mode=True)
+                else:
+                    call_coro = asyncio.to_thread(call, key, model_name, prompt, call_timeout)
                 draft = await asyncio.wait_for(
-                    asyncio.to_thread(call, key, model_name, prompt, call_timeout),
+                    call_coro,
                     timeout=call_timeout + 5.0,
                 )
                 allowed_urls = {url for _, url in _collect_context_urls(bundle)}
