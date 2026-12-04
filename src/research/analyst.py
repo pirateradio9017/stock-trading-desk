@@ -70,7 +70,8 @@ DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash",
     "gemini-3.5-flash",
 )
-DEFAULT_DEEPSEEK_PRIMARY_MODEL = "deepseek-v4-pro"
+DEFAULT_DEEPSEEK_PRIMARY_MODEL = "deepseek-flash"
+DEFAULT_DEEPSEEK_PRO_MODEL = "deepseek-v4-pro"
 DEFAULT_DEEPSEEK_FALLBACK_MODEL = "deepseek-flash"
 
 _TIER_META: dict[CandidateTier, tuple[str, Tone]] = {
@@ -1271,12 +1272,24 @@ def _safe_model_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def _env_int_clamped(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, min(maximum, int(raw)))
+    except ValueError:
+        return default
+
+
 def _call_deepseek_sync(api_key: str, model_name: str, prompt: str, timeout_sec: float = 165.0) -> ResearchDraft:
     """Bounded paid request; validate JSON locally before accepting research."""
     schema = json.dumps(ResearchDraft.model_json_schema(), ensure_ascii=False)
     is_pro_thinking = "pro" in model_name.lower() or "reasoner" in model_name.lower()
+    pro_max_tokens = _env_int_clamped("DEEPSEEK_PRO_MAX_TOKENS", 24000, minimum=8000, maximum=64000)
+    flash_max_tokens = _env_int_clamped("DEEPSEEK_FLASH_MAX_TOKENS", 16000, minimum=6000, maximum=32000)
     cot_hint = (
-        "\n【高效思考纪律】严禁在思考过程中逐字统计字数或逐句预写草稿！内部思考仅做全局因果提纲与仓位配平排布（快速选定 M1-M5 主锚、C1-C6 战术席位、8-10只 setup_picks 仓位权重相加等于 portfolio_pct 及 VERIFIED_URLS，控制在 1200 字以内），随后立即一次性输出完整 JSON（`mainlines`=5、`candidates`=6、`linkage`=4、`macro_notes`=5、`setup_picks`=8..10）。\n"
+        "\n【高效思考纪律】严禁在思考过程中逐字统计字数或逐句预写草稿！内部思考仅做全局因果提纲与仓位配平排布（快速选定 M1-M5 主锚、C1-C6 战术席位、8-10只 setup_picks 仓位权重相加等于 portfolio_pct 及 VERIFIED_URLS，控制在 800 字以内），随后立即一次性输出完整 JSON（`mainlines`=5、`candidates`=6、`linkage`=4、`macro_notes`=5、`setup_picks`=8..10）。\n"
     )
     req_body: dict[str, Any] = {
         "model": model_name,
@@ -1293,13 +1306,14 @@ def _call_deepseek_sync(api_key: str, model_name: str, prompt: str, timeout_sec:
             {"role": "user", "content": prompt},
         ],
         "response_format": {"type": "json_object"},
-        "max_tokens": 64000 if is_pro_thinking else 32000,
+        "max_tokens": pro_max_tokens if is_pro_thinking else flash_max_tokens,
         "stream": True,
     }
     if is_pro_thinking:
-        req_body["reasoning_effort"] = os.getenv("DEEPSEEK_REASONING_EFFORT", "medium").strip() or "medium"
+        req_body["reasoning_effort"] = os.getenv("DEEPSEEK_REASONING_EFFORT", "low").strip() or "low"
     else:
-        req_body["thinking"] = {"type": "enabled"}
+        flash_thinking = os.getenv("DEEPSEEK_FLASH_THINKING", "enabled").strip().lower()
+        req_body["thinking"] = {"type": "disabled" if flash_thinking in {"0", "false", "off", "disabled"} else "enabled"}
 
     deadline = time.monotonic() + timeout_sec
     content_parts: list[str] = []
@@ -1963,6 +1977,32 @@ def draft_to_state_response(
     )
 
 
+def _resolve_deepseek_attempt_plan(
+    decision: GovernanceDecision,
+) -> list[tuple[str, float]]:
+    """Tiered DeepSeek routing: flash for routine rolling refreshes, single-shot pro for structural rebalance."""
+    ds_routine = os.getenv("DEEPSEEK_MODEL", "").strip() or DEFAULT_DEEPSEEK_PRIMARY_MODEL
+    ds_pro = os.getenv("DEEPSEEK_PRO_MODEL", "").strip() or DEFAULT_DEEPSEEK_PRO_MODEL
+    ds_fallback = os.getenv("DEEPSEEK_FALLBACK_MODEL", "").strip() or DEFAULT_DEEPSEEK_FALLBACK_MODEL
+    use_pro_on_rebalance = (
+        os.getenv("DEEPSEEK_USE_PRO_FOR_REBALANCE", "1").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+    ds_primary = ds_pro if (use_pro_on_rebalance and decision.allow_structural_rebalance) else ds_routine
+    is_primary_pro = "pro" in ds_primary.lower() or "reasoner" in ds_primary.lower()
+    if is_primary_pro:
+        # Never retry the expensive Pro tier twice in the same cycle; fall back directly to flash.
+        return [
+            (ds_primary, 300.0),
+            (ds_fallback, 180.0),
+            (ds_fallback, 180.0),
+        ]
+    return [
+        (ds_primary, 180.0),
+        (ds_primary, 180.0),
+    ]
+
+
 async def synthesize_research_state(
     bundle: IngestionBundle,
     prev_state: StateResponse | None,
@@ -1982,13 +2022,8 @@ async def synthesize_research_state(
     provider = os.getenv("DESK_LLM_PROVIDER", "auto").strip().lower()
     attempts = []
     if deepseek_key and provider in ("auto", "deepseek"):
-        ds_primary = os.getenv("DEEPSEEK_MODEL", "").strip() or DEFAULT_DEEPSEEK_PRIMARY_MODEL
-        ds_fallback = DEFAULT_DEEPSEEK_FALLBACK_MODEL if ds_primary != DEFAULT_DEEPSEEK_FALLBACK_MODEL else ds_primary
-        attempts.extend([
-            ("deepseek", ds_primary, deepseek_key, _call_deepseek_sync, 420.0),
-            ("deepseek", ds_primary, deepseek_key, _call_deepseek_sync, 420.0),
-            ("deepseek", ds_fallback, deepseek_key, _call_deepseek_sync, 180.0),
-        ])
+        for model_name, call_timeout in _resolve_deepseek_attempt_plan(decision):
+            attempts.append(("deepseek", model_name, deepseek_key, _call_deepseek_sync, call_timeout))
     if api_key and provider in ("auto", "gemini"):
         attempts.extend(
             ("gemini", m, api_key, _call_gemini_sync, max(timeout_sec, 75.0 if "pro" in m else timeout_sec))

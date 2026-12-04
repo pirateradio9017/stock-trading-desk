@@ -231,11 +231,11 @@ def test_scheduler_decision_windows_and_failure_backoff() -> None:
     assert d_cold.should_run is True
     assert d_cold.reason == "cold_start"
 
-    # Active intraday: 10m fresh -> skip; 25m stale -> run
-    assert evaluate_research_due(_make_state(now_active - timedelta(minutes=10)), status, now_active, cfg).should_run is False
-    d_active = evaluate_research_due(_make_state(now_active - timedelta(minutes=25)), status, now_active, cfg)
+    # Active intraday: 20m fresh -> skip; 50m stale -> run
+    assert evaluate_research_due(_make_state(now_active - timedelta(minutes=20)), status, now_active, cfg).should_run is False
+    d_active = evaluate_research_due(_make_state(now_active - timedelta(minutes=50)), status, now_active, cfg)
     assert d_active.should_run is True
-    assert d_active.reason == "active_20m_due"
+    assert d_active.reason == "active_45m_due"
 
     # Post-close rebalance on early-close Black Friday 2026-11-27 13:35 ET (18:35 UTC)
     early_rebal_now = datetime(2026, 11, 27, 18, 35, 0, tzinfo=timezone.utc)

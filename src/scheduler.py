@@ -87,12 +87,12 @@ class SchedulerConfig:
     news_active_sec: float = 60.0
     news_night_sec: float = 60.0
     news_idle_sec: float = 180.0
-    research_active_min: int = 20
-    research_night_min: int = 30
-    research_weekday_idle_min: int = 60
-    research_idle_min: int = 120
-    research_shock_min: int = 12
-    research_cooldown_min: int = 10
+    research_active_min: int = 45
+    research_night_min: int = 90
+    research_weekday_idle_min: int = 120
+    research_idle_min: int = 360
+    research_shock_min: int = 20
+    research_cooldown_min: int = 15
     research_retry_base_sec: int = 180
     research_retry_max_sec: int = 900
     research_check_sec: float = 30.0
@@ -110,12 +110,12 @@ class SchedulerConfig:
             news_active_sec=_env_float("DESK_NEWS_ACTIVE_SEC", 60.0, minimum=20.0),
             news_night_sec=_env_float("DESK_NEWS_NIGHT_SEC", 60.0, minimum=20.0),
             news_idle_sec=_env_float("DESK_NEWS_IDLE_SEC", 180.0, minimum=30.0),
-            research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 20, minimum=5),
-            research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 30, minimum=10),
-            research_weekday_idle_min=_env_int("DESK_RESEARCH_WEEKDAY_IDLE_MIN", 60, minimum=15),
-            research_idle_min=_env_int("DESK_RESEARCH_IDLE_MIN", 120, minimum=30),
-            research_shock_min=_env_int("DESK_RESEARCH_SHOCK_MIN", 12, minimum=10),
-            research_cooldown_min=_env_int("DESK_RESEARCH_COOLDOWN_MIN", 10, minimum=1),
+            research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 45, minimum=5),
+            research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 90, minimum=10),
+            research_weekday_idle_min=_env_int("DESK_RESEARCH_WEEKDAY_IDLE_MIN", 120, minimum=15),
+            research_idle_min=_env_int("DESK_RESEARCH_IDLE_MIN", 360, minimum=30),
+            research_shock_min=_env_int("DESK_RESEARCH_SHOCK_MIN", 20, minimum=10),
+            research_cooldown_min=_env_int("DESK_RESEARCH_COOLDOWN_MIN", 15, minimum=1),
             research_retry_base_sec=_env_int("DESK_RESEARCH_RETRY_BASE_SEC", 180, minimum=30),
             research_retry_max_sec=_env_int("DESK_RESEARCH_RETRY_MAX_SEC", 900, minimum=60),
             research_check_sec=_env_float("DESK_RESEARCH_CHECK_SEC", 30.0, minimum=5.0),
@@ -307,7 +307,7 @@ def evaluate_research_due(
             else (
                 f"night_{cfg.research_night_min}m_due"
                 if is_night
-                else ("weekday_hourly_due" if is_workday else "idle_2h_due")
+                else (f"weekday_{cfg.research_weekday_idle_min}m_due" if is_workday else f"idle_{cfg.research_idle_min}m_due")
             )
         )
         return ResearchScheduleDecision(True, reason, state_age_min=state_age_min)

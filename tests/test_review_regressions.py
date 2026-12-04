@@ -217,8 +217,41 @@ def test_deepseek_failure_is_bounded_and_keeps_old_research(monkeypatch, tmp_pat
     monkeypatch.setattr(analyst, '_call_deepseek_sync', fail)
     with pytest.raises(RuntimeError, match='preserving previous accepted research'):
         asyncio.run(run_research_cycle(b, state_path=path))
-    assert len(calls) == 3
+    assert 2 <= len(calls) <= 3
     assert path.read_bytes() == before
+
+
+def test_deepseek_tiered_routing_uses_flash_for_routine_and_single_pro_for_rebalance(monkeypatch):
+    from src.research import analyst
+    from src.research.state_machine import GovernanceDecision
+
+    monkeypatch.delenv("DEEPSEEK_MODEL", raising=False)
+    monkeypatch.delenv("DEEPSEEK_PRO_MODEL", raising=False)
+    monkeypatch.delenv("DEEPSEEK_USE_PRO_FOR_REBALANCE", raising=False)
+
+    routine_dec = GovernanceDecision(
+        window="INTRADAY_LOCK",
+        market_session="INTRADAY",
+        allow_structural_rebalance=False,
+        is_holiday=False,
+        holiday_name=None,
+        reason="intraday",
+        badge_suffix="盘中",
+    )
+    rebal_dec = GovernanceDecision(
+        window="REBALANCE_WINDOW",
+        market_session="AFTER_HOURS",
+        allow_structural_rebalance=True,
+        is_holiday=False,
+        holiday_name=None,
+        reason="rebalance",
+        badge_suffix="收盘复盘",
+    )
+
+    routine_plan = [m for m, _ in analyst._resolve_deepseek_attempt_plan(routine_dec)]
+    rebal_plan = [m for m, _ in analyst._resolve_deepseek_attempt_plan(rebal_dec)]
+    assert routine_plan == ["deepseek-flash", "deepseek-flash"]
+    assert rebal_plan == ["deepseek-v4-pro", "deepseek-flash", "deepseek-flash"]
 
 
 def test_pairwise_corr_not_collapsed_by_single_shifted_symbol():

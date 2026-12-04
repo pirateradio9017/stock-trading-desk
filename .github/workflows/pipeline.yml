@@ -91,7 +91,10 @@ jobs:
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DESK_LLM_PROVIDER: auto
-          DEEPSEEK_MODEL: deepseek-v4-pro
+          DEEPSEEK_MODEL: deepseek-flash
+          DEEPSEEK_PRO_MODEL: deepseek-v4-pro
+          DEEPSEEK_USE_PRO_FOR_REBALANCE: "1"
+          DEEPSEEK_REASONING_EFFORT: low
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}

@@ -17,9 +17,20 @@ git -C "${APP_DIR}" reset --hard "origin/${BRANCH}"
 echo "==> 同步 Python 依赖..."
 "${APP_DIR}/.venv/bin/pip" install --quiet -r "${APP_DIR}/requirements.txt"
 
-if [[ -f "${APP_DIR}/.env" ]] && grep -qE '^DEEPSEEK_MODEL=deepseek-flash[[:space:]]*$' "${APP_DIR}/.env"; then
-  echo "==> 自动升级 .env 中 DEEPSEEK_MODEL -> deepseek-v4-pro..."
-  sed -i 's/^DEEPSEEK_MODEL=deepseek-flash[[:space:]]*$/DEEPSEEK_MODEL=deepseek-v4-pro/' "${APP_DIR}/.env"
+if [[ -f "${APP_DIR}/.env" ]]; then
+  if grep -qE '^DEEPSEEK_MODEL=deepseek-v4-pro[[:space:]]*$' "${APP_DIR}/.env"; then
+    echo "==> 自动切换 .env 为分级路由: DEEPSEEK_MODEL=deepseek-flash + DEEPSEEK_PRO_MODEL=deepseek-v4-pro..."
+    sed -i 's/^DEEPSEEK_MODEL=deepseek-v4-pro[[:space:]]*$/DEEPSEEK_MODEL=deepseek-flash/' "${APP_DIR}/.env"
+  fi
+  grep -qE '^DEEPSEEK_PRO_MODEL=' "${APP_DIR}/.env" || echo 'DEEPSEEK_PRO_MODEL=deepseek-v4-pro' >> "${APP_DIR}/.env"
+  grep -qE '^DEEPSEEK_USE_PRO_FOR_REBALANCE=' "${APP_DIR}/.env" || echo 'DEEPSEEK_USE_PRO_FOR_REBALANCE=1' >> "${APP_DIR}/.env"
+  grep -qE '^DEEPSEEK_REASONING_EFFORT=' "${APP_DIR}/.env" || echo 'DEEPSEEK_REASONING_EFFORT=low' >> "${APP_DIR}/.env"
+  # 仅迁移旧默认高频研判间隔，保留用户自定义的特殊值
+  sed -i 's/^DESK_RESEARCH_ACTIVE_MIN=20[[:space:]]*$/DESK_RESEARCH_ACTIVE_MIN=45/' "${APP_DIR}/.env"
+  sed -i 's/^DESK_RESEARCH_NIGHT_MIN=30[[:space:]]*$/DESK_RESEARCH_NIGHT_MIN=90/' "${APP_DIR}/.env"
+  sed -i 's/^DESK_RESEARCH_WEEKDAY_IDLE_MIN=60[[:space:]]*$/DESK_RESEARCH_WEEKDAY_IDLE_MIN=120/' "${APP_DIR}/.env"
+  sed -i 's/^DESK_RESEARCH_IDLE_MIN=120[[:space:]]*$/DESK_RESEARCH_IDLE_MIN=360/' "${APP_DIR}/.env"
+  sed -i 's/^DESK_RESEARCH_SHOCK_MIN=12[[:space:]]*$/DESK_RESEARCH_SHOCK_MIN=20/' "${APP_DIR}/.env"
 fi
 
 echo "==> 更新 systemd 服务并重启..."
