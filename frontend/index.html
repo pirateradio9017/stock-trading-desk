@@ -452,7 +452,10 @@
     .sk-val { font-family: var(--mono); font-size: 17px; font-weight: 700; color: var(--ink); line-height: 1.25; white-space: nowrap; }
     .sk-val-rr { font-size: 15.5px; letter-spacing: -0.03em; line-height: 21.25px; }
     .sk-sub { font-family: var(--mono); font-size: 10.5px; color: var(--muted); line-height: 1.2; white-space: nowrap; }
-    .setup-ah-line { font-family: var(--mono); font-size: 11.8px; color: #565F5A; font-weight: 600; margin-top: -2px; }
+    .setup-ah-line { font-family: var(--mono); font-size: 11.8px; color: #565F5A; font-weight: 600; margin-top: -2px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .setup-ah-line[hidden] { display: none; }
+    .setup-ah-breach { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; background: var(--terra-bg); color: var(--terra); font-size: 10.5px; font-weight: 700; font-family: var(--sans); }
+    .pre-tag.is-night { background: #E9EFF4; color: #36526A; border-color: rgba(54,82,106,.24); }
     .setup-catalyst {
       padding-top: 9px; border-top: 1px solid rgba(30,35,32,.06);
       font-size: 13px; line-height: 1.62; color: #1E2421;
@@ -1219,7 +1222,7 @@
         if (val === null || val === undefined) return "";
         let s = stripSystemBoilerplate(val)
           .replace(/^\[First_seen:[^\]]*\]\s*/g, "")
-          .replace(/[（(](?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|OFF_HOURS)[）)]/g, "")
+          .replace(/[（(](?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|NIGHT_SESSION|OFF_HOURS)[）)]/g, "")
           .replace(/对应\s*[MC]\d(?:\/[MC]\d)*(?:\s*[，,、。])?/g, "")
           .replace(/\b(\d+)D(?=\s*[+-]?\d|\s*[均涨跌回收跑走强弱])/g, "近$1日");
         for (const [re, cn] of RAW_CODE_REPL) {
@@ -1320,7 +1323,12 @@
         });
       }
       function sessionCn(s) {
-        return { PRE_MARKET: "盘前", INTRADAY: "盘中", AFTER_HOURS: "盘后", HOLIDAY: "休市", OFF_HOURS: "闭市" }[s] || "已同步";
+        return { NIGHT_SESSION: "23H夜盘", PRE_MARKET: "盘前", INTRADAY: "盘中", AFTER_HOURS: "盘后", HOLIDAY: "休市", OFF_HOURS: "闭市" }[s] || "已同步";
+      }
+      function sessionStageLabel(s) {
+        if (s === "NIGHT_SESSION") return "夜盘";
+        if (s === "PRE_MARKET") return "盘前";
+        return "盘中";
       }
 
       /* Honest US Session Calibration Staleness Check (11-28 Data Honesty + 11-30 Quiet Pill) */
@@ -1723,11 +1731,12 @@
         const calDay = (STORE.state?.meta?.updated_at_short || "").slice(0, 5);
         const batchShortEt = (calDay && batchEt.startsWith(calDay + " ")) ? batchEt.slice(6) : batchEt;
         const cnHm = batchCn ? ((batchCn.match(/(\d{2}:\d{2})/) || [])[1] || "") : "";
+        const sessLbl = STORE.live?.marketSession ? sessionCn(STORE.live.marketSession) : "";
         const rotDiff = Boolean(rotEt && rotEt !== batchEt);
         const rotShortEt = (calDay && rotEt.startsWith(calDay + " ")) ? rotEt.slice(6) : rotEt;
         txt.textContent = rotDiff
-          ? `整批 ${batchShortEt} · 轮动 ${rotShortEt}`
-          : `整批行情 · ${batchShortEt}${cnHm ? " (" + cnHm + " 北京)" : ""}`;
+          ? `${sessLbl ? sessLbl + " · " : ""}整批 ${batchShortEt} · 轮动 ${rotShortEt}`
+          : `${sessLbl ? sessLbl + " · " : ""}${batchShortEt}${cnHm ? " (" + cnHm + " 北京)" : ""}`;
         const tipParts = [`整批报价采集：${batchEt}${batchCn ? " (" + batchCn + ")" : ""}`];
         if (rotEt || rotCn) {
           tipParts.push(`局部轮动刷新：${rotEt || ""}${rotCn ? " (" + rotCn + ")" : ""}`);
@@ -1892,13 +1901,16 @@
 
       function effectiveQuoteDisplay(q) {
         if (!q) return null;
-        const isPre = STORE.live?.marketSession === "PRE_MARKET";
+        const sess = STORE.live?.marketSession || "";
         const ahP = numOrNull(q.ahPrice);
         const ahC = numOrNull(q.ahChg);
-        if (isPre && ahP !== null && ahC !== null) {
-          return { price: ahP, chg: ahC, isPre: true };
+        if (sess === "NIGHT_SESSION" && q.ahSession === "NIGHT_SESSION" && ahP !== null && ahC !== null) {
+          return { price: ahP, chg: ahC, isPre: false, isNight: true, extTag: "夜盘", regPrice: numOrNull(q.price) };
         }
-        return { price: q.price, chg: q.chg, isPre: false };
+        if (sess === "PRE_MARKET" && q.ahSession !== "AFTER_HOURS" && q.ahSession !== "NIGHT_SESSION" && ahP !== null && ahC !== null) {
+          return { price: ahP, chg: ahC, isPre: true, isNight: false, extTag: "盘前", regPrice: numOrNull(q.price) };
+        }
+        return { price: q.price, chg: q.chg, isPre: false, isNight: false, extTag: "", regPrice: numOrNull(q.price) };
       }
 
       function isNonUsEquitySymbol(sym) {
@@ -1952,7 +1964,7 @@
           parts.push(`常规报价 ${stamp}`);
         }
         const ahTs = String(q.ahTsUtc || "").trim();
-        const ahSess = q.ahSession === "PRE_MARKET" ? "盘前" : (q.ahSession === "AFTER_HOURS" ? "盘后" : "扩展时段");
+        const ahSess = q.ahSession === "NIGHT_SESSION" ? "23H夜盘" : (q.ahSession === "PRE_MARKET" ? "盘前" : (q.ahSession === "AFTER_HOURS" ? "盘后" : "扩展时段"));
         if (ahTs) {
           parts.push(`${ahSess} ${ahTs}`);
         } else if (q.ahTradeDate) {
@@ -2000,9 +2012,9 @@
           const isNonEq = isNonUsEquitySymbol(sym);
           const lbl = isNonEq ? (ASSET_CN[sym] || q.name || sym) : sym;
           const sub = !isNonEq && ASSET_CN[sym] ? `<span class="muted" style="font-size:11px;">${esc(ASSET_CN[sym])}</span>` : "";
-          const preBadge = eff.isPre ? `<span class="pre-tag">盘前</span>` : "";
+          const preBadge = eff.extTag ? `<span class="pre-tag${eff.isNight ? " is-night" : ""}">${esc(eff.extTag)}</span>` : "";
           const freshInfo = classifyQuoteFreshness(q, STORE.live?.marketSession || "OFF_HOURS");
-          const tradeLabel = (!eff.isPre && freshInfo.label)
+          const tradeLabel = (!eff.extTag && freshInfo.label)
             ? `<span class="pre-tag" title="${esc(freshInfo.title)}">${esc(freshInfo.label)}</span>`
             : "";
           const detail = freshInfo.title || formatQuoteTimeLabel(q);
@@ -2031,7 +2043,7 @@
 
       function formatMainlineSessionPill(t, session) {
         if (!t) return { text: "", cls: "pill m-session-pill", hidden: true };
-        const stage = session === "PRE_MARKET" ? "盘前" : "盘中";
+        const stage = sessionStageLabel(session);
         const dir = t.excess >= 1.2 ? "共振" : "逆风";
         const tone = t.change > 0 && t.excess >= 1.2 ? "tone-sage" : (t.change < 0 && t.excess <= -1.2 ? "tone-terra" : "tone-ochre");
         return {
@@ -2078,7 +2090,7 @@
           pulseEl.innerHTML = "";
           return;
         }
-        const stage = session === "PRE_MARKET" ? "盘前" : "盘中";
+        const stage = sessionStageLabel(session);
         const spyChg = numOrNull(sig.benchmark?.change);
         const metaParts = ["已滤噪"];
         if (spyChg !== null) metaParts.push(`SPY ${fmtChg(spyChg)}`);
@@ -2262,7 +2274,7 @@
             const eff = effectiveQuoteDisplay(qObj);
             const chg = eff ? fmtChg(eff.chg) : "";
             const cls = eff ? chgCls(eff.chg) : "chg-flat";
-            const preLbl = eff?.isPre ? "盘前 " : "";
+            const preLbl = eff?.extTag ? eff.extTag + " " : "";
             const isRaw = /[=^.-]/.test(sym);
             const showSym = isRaw ? (name || ASSET_CN[sym] || sym) : sym;
             const showName = isRaw || showSym === name ? "" : `<span class="muted">${esc(name)}</span>`;
@@ -2404,7 +2416,7 @@
           const pct = tag.querySelector(".pct");
           if (eff && pct) {
             pct.style.display = "";
-            pct.textContent = (eff.isPre ? "盘前 " : "") + fmtChg(eff.chg);
+            pct.textContent = (eff.extTag ? eff.extTag + " " : "") + fmtChg(eff.chg);
             pct.className = "pct " + chgCls(eff.chg);
           }
         });
@@ -2708,7 +2720,10 @@
           const dispRr = netRr ?? rawRr;
           const eff = effectiveQuoteDisplay(qm[row.symbol]);
           const lp = (eff && numOrNull(eff.price) !== null) ? eff.price : numOrNull(row.last_price);
+          const extTag = (eff && numOrNull(eff.price) !== null) ? (eff.extTag || "") : "";
+          const isNightDisp = Boolean(eff && eff.isNight && numOrNull(eff.price) !== null);
           const isPre = Boolean(eff && eff.isPre && numOrNull(eff.price) !== null);
+          const regCloseRef = (eff && numOrNull(eff.regPrice) !== null) ? eff.regPrice : numOrNull(row.last_price);
           const inv = numOrNull(row.invalidation_price);
           const tgt = numOrNull(row.target_price);
           const tone = (SETUP_TONE[row.category] || SETUP_TONE.watch)[0];
@@ -2760,7 +2775,7 @@
           const hasBracket = lp !== null && inv !== null && tgt !== null && tgt > inv;
           if (hasBracket) pinPct = Math.max(5, Math.min(95, (lp - inv) / (tgt - inv) * 100));
           const pxValStr = lp !== null ? fmtPrice(row.symbol, lp) : "--";
-          const pxHtml = (isPre ? '<span class="pre-tag" style="margin-right:3px;vertical-align:1px;">盘前</span>' : "") + esc(pxValStr);
+          const pxHtml = (extTag ? `<span class="pre-tag${isNightDisp ? " is-night" : ""}" style="margin-right:3px;vertical-align:1px;">${esc(extTag)}</span>` : "") + esc(pxValStr);
 
           const planCls = fb.tier === "D" ? "veto" : (fb.tier === "A" || fb.tier === "B") ? "" : "wait";
           let planText = humanizeCopy(row.action_plan || row.risk_guide?.note || "")
@@ -2802,7 +2817,7 @@
             .replace(/^最新映射[：:]\s*/, "实时映射：")
             .replace(/[；;。]+$/g, "")
             .trim();
-          if (detailSummary && /^盘前\s*[+-][\d.]+%$/.test(detailSummary) && isPre) detailSummary = "";
+          if (detailSummary && /^(?:盘前|夜盘)\s*[+-][\d.]+%$/.test(detailSummary) && (isPre || isNightDisp)) detailSummary = "";
           if (detailSummary) detailSummary += "。";
 
           const mlMapObj = Object.fromEntries((STORE.state?.mainlines || []).map(m => [m.id, `${m.id} ${m.title}`]));
@@ -2814,14 +2829,6 @@
           const valTag = humanizeCopy(row.valuation_tag || (pe !== null ? `远期 PE ${pe.toFixed(1)}x${disc !== null ? ` · 较历史中位${disc >= 0 ? "折价 " + disc.toFixed(0) : "溢价 " + Math.abs(disc).toFixed(0)}%` : ""}` : (row.category_label || "")));
           const valSubtitle = valTag ? `${valTag}${valScore !== null ? ` · 估值分 ${Math.round(valScore)}` : ""}` : "";
 
-          let asOfEtTxt = "实盘快照";
-          if (row.as_of) {
-            const dObj = new Date(row.as_of);
-            if (!Number.isNaN(dObj.getTime())) {
-              const pMap = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(dObj).map(p => [p.type, p.value]));
-              asOfEtTxt = `${pMap.month}/${pMap.day} ${pMap.hour === "24" ? "00" : pMap.hour}:${pMap.minute} 美东`;
-            }
-          }
           const qLive = qm[row.symbol];
           const liveSess = STORE.live?.marketSession || "OFF_HOURS";
           const useLiveAh = qLive && numOrNull(qLive.ahPrice) !== null;
@@ -2831,13 +2838,32 @@
           const ahTsDisp = (useLiveAh ? qLive.ahTsUtc : row.ah_ts_utc) || "";
           const ahDateDisp = (useLiveAh ? qLive.ahTradeDate : row.ah_trade_date) || "";
           const ahSrcDisp = (useLiveAh ? qLive.ahSource : row.ah_source) || "";
+          const formatEtSub = (isoStr, fallback) => {
+            if (!isoStr) return fallback;
+            const dObj = new Date(isoStr);
+            if (Number.isNaN(dObj.getTime())) return fallback;
+            const pMap = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(dObj).map(p => [p.type, p.value]));
+            return `${pMap.month}/${pMap.day} ${pMap.hour === "24" ? "00" : pMap.hour}:${pMap.minute} 美东`;
+          };
+          const primaryTs = (isNightDisp || isPre)
+            ? (ahTsDisp || qLive?.tsUtc || row.as_of)
+            : (qLive?.tsUtc || row.as_of);
+          const asOfEtTxt = formatEtSub(primaryTs, isNightDisp ? "23H夜盘实时" : (isPre ? "盘前实时" : "实盘快照"));
           const ahSessionMismatch =
-            (ahSess === "PRE_MARKET" && (liveSess === "AFTER_HOURS" || liveSess === "OFF_HOURS" || liveSess === "HOLIDAY")) ||
-            (ahSess === "AFTER_HOURS" && liveSess === "PRE_MARKET") ||
-            liveSess === "INTRADAY";
-          const showAhSub = ahPx !== null && lp !== null && Math.abs(ahPx - lp) >= 0.01 && !isPre && !ahSessionMismatch;
+            liveSess === "INTRADAY" ||
+            (ahSess === "PRE_MARKET" && liveSess !== "PRE_MARKET") ||
+            (ahSess === "NIGHT_SESSION" && liveSess !== "NIGHT_SESSION") ||
+            (ahSess === "AFTER_HOURS" && (liveSess === "PRE_MARKET" || liveSess === "NIGHT_SESSION"));
+          const liveBreach = Boolean(inv !== null && lp !== null && lp < inv && (isNightDisp || isPre || liveSess === "INTRADAY"));
+          const showExtSub = !ahSessionMismatch && (
+            (isNightDisp && ahChgVal !== null) ||
+            (isPre && ahChgVal !== null) ||
+            (ahPx !== null && lp !== null && Math.abs(ahPx - lp) >= 0.01)
+          );
           let ahSessLabel = "盘后终盘实测";
-          if (ahSess === "PRE_MARKET") {
+          if (ahSess === "NIGHT_SESSION" || isNightDisp) {
+            ahSessLabel = "23H夜盘实时";
+          } else if (ahSess === "PRE_MARKET" || isPre) {
             ahSessLabel = "盘前实时";
           } else if (liveSess === "AFTER_HOURS") {
             ahSessLabel = "盘后进行中";
@@ -2845,9 +2871,22 @@
             ahSessLabel = "盘后参考";
           }
           const ahTip = [ahSessLabel, ahDateDisp ? `交易日 ${ahDateDisp}` : "", ahTsDisp, ahSrcDisp].filter(Boolean).join(" · ");
-          const ahSubHtml = showAhSub
-            ? `<div class="setup-ah-line" title="${esc(ahTip)}">${esc(fmtPrice(row.symbol, ahPx))}${ahChgVal !== null ? ` <span style="color:${ahChgVal >= 0 ? "var(--up)" : "var(--down)"};">(${ahChgVal > 0 ? "+" : ""}${ahChgVal.toFixed(2)}%)</span>` : ""} · ${esc(ahSessLabel)}</div>`
-            : "";
+          const breachHtml = liveBreach ? `<span class="setup-ah-breach">⚠ 跌破防守位</span>` : "";
+          let ahInnerHtml = "";
+          if (showExtSub) {
+            if (isNightDisp || isPre) {
+              const chgSpan = ahChgVal !== null
+                ? `<span style="color:${ahChgVal >= 0 ? "var(--up)" : "var(--down)"};">${ahChgVal > 0 ? "+" : ""}${ahChgVal.toFixed(2)}%</span>`
+                : "";
+              const closeRef = regCloseRef !== null ? ` · 昨收 ${esc(fmtPrice(row.symbol, regCloseRef))}` : "";
+              ahInnerHtml = `<span>${esc(ahSessLabel)} ${chgSpan}${closeRef}</span>${breachHtml}`;
+            } else {
+              ahInnerHtml = `<span>${esc(fmtPrice(row.symbol, ahPx))}${ahChgVal !== null ? ` <span style="color:${ahChgVal >= 0 ? "var(--up)" : "var(--down)"};">(${ahChgVal > 0 ? "+" : ""}${ahChgVal.toFixed(2)}%)</span>` : ""} · ${esc(ahSessLabel)}</span>${breachHtml}`;
+            }
+          } else if (liveBreach) {
+            ahInnerHtml = breachHtml;
+          }
+          const ahSubHtml = `<div class="setup-ah-line" data-setup-ah title="${esc(ahTip)}"${ahInnerHtml ? "" : " hidden"}>${ahInnerHtml}</div>`;
 
           const rrRatioDisp = numOrNull(row.reward_risk) ?? dispRr;
           const isAvoidCard = fb.tier === "D" || row.category === "avoid" || posPct === 0 && posTone === "terra";
@@ -2868,7 +2907,7 @@
                 <div class="sk-col">
                   <span class="sk-lbl">现价</span>
                   <strong class="sk-val setup-cur-px">${pxHtml}</strong>
-                  <span class="sk-sub">${esc(asOfEtTxt)}</span>
+                  <span class="sk-sub" data-setup-asof>${esc(asOfEtTxt)}</span>
                 </div>
                 <div class="sk-col">
                   <span class="sk-lbl">距52周高</span>
@@ -2905,23 +2944,67 @@
 
       function patchSetupsLive() {
         const qm = quoteMap();
+        const liveSess = STORE.live?.marketSession || "OFF_HOURS";
         document.querySelectorAll(".setup-card[data-setup-sym]").forEach(card => {
           const sym = card.getAttribute("data-setup-sym");
-          const eff = effectiveQuoteDisplay(qm[sym]);
+          const q = qm[sym];
+          const eff = effectiveQuoteDisplay(q);
           if (!eff || numOrNull(eff.price) === null) return;
           const pxValStr = fmtPrice(sym, eff.price);
           const curEl = card.querySelector(".setup-cur-px");
           const ladEl = card.querySelector(".setup-ladder-px");
-          if (curEl) curEl.innerHTML = (eff.isPre ? '<span class="pre-tag" style="margin-right:3px;vertical-align:1px;">盘前</span>' : "") + esc(pxValStr);
-          if (ladEl) ladEl.textContent = (eff.isPre ? "盘前 " : "") + pxValStr;
-          const inv = Number(card.getAttribute("data-inv"));
-          const tgt = Number(card.getAttribute("data-tgt"));
+          const extTag = eff.extTag || "";
+          if (curEl) {
+            curEl.innerHTML = (extTag ? `<span class="pre-tag${eff.isNight ? " is-night" : ""}" style="margin-right:3px;vertical-align:1px;">${esc(extTag)}</span>` : "") + esc(pxValStr);
+          }
+          if (ladEl) ladEl.textContent = (extTag ? extTag + " " : "") + pxValStr;
+          const invRaw = card.getAttribute("data-inv");
+          const tgtRaw = card.getAttribute("data-tgt");
+          const inv = invRaw ? Number(invRaw) : NaN;
+          const tgt = tgtRaw ? Number(tgtRaw) : NaN;
           const pin = card.querySelector(".ladder-pin");
           const track = card.querySelector(".ladder-track");
           if (pin && Number.isFinite(inv) && Number.isFinite(tgt) && tgt > inv) {
             const pct = Math.max(5, Math.min(95, (eff.price - inv) / (tgt - inv) * 100));
             pin.style.left = pct.toFixed(1) + "%";
             if (track) track.style.setProperty("--pin", pct.toFixed(1) + "%");
+          }
+          const asOfEl = card.querySelector("[data-setup-asof]");
+          if (asOfEl && q) {
+            const tsIso = (eff.isNight || eff.isPre) ? (q.ahTsUtc || q.tsUtc) : q.tsUtc;
+            if (tsIso) {
+              const dObj = new Date(tsIso);
+              if (!Number.isNaN(dObj.getTime())) {
+                const pMap = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(dObj).map(p => [p.type, p.value]));
+                asOfEl.textContent = `${pMap.month}/${pMap.day} ${pMap.hour === "24" ? "00" : pMap.hour}:${pMap.minute} 美东`;
+              }
+            }
+          }
+          const ahEl = card.querySelector("[data-setup-ah]");
+          if (ahEl && q) {
+            const liveBreach = Number.isFinite(inv) && eff.price < inv && (eff.isNight || eff.isPre || liveSess === "INTRADAY");
+            const breachHtml = liveBreach ? `<span class="setup-ah-breach">⚠ 跌破防守位</span>` : "";
+            const ahP = numOrNull(q.ahPrice);
+            const ahC = numOrNull(q.ahChg);
+            const ahSess = q.ahSession || null;
+            const mismatch =
+              liveSess === "INTRADAY" ||
+              (ahSess === "PRE_MARKET" && liveSess !== "PRE_MARKET") ||
+              (ahSess === "NIGHT_SESSION" && liveSess !== "NIGHT_SESSION") ||
+              (ahSess === "AFTER_HOURS" && (liveSess === "PRE_MARKET" || liveSess === "NIGHT_SESSION"));
+            let html = "";
+            if (!mismatch && (eff.isNight || eff.isPre) && ahC !== null) {
+              const lbl = eff.isNight ? "23H夜盘实时" : "盘前实时";
+              const closeRef = eff.regPrice !== null ? ` · 昨收 ${esc(fmtPrice(sym, eff.regPrice))}` : "";
+              html = `<span>${lbl} <span style="color:${ahC >= 0 ? "var(--up)" : "var(--down)"};">${ahC > 0 ? "+" : ""}${ahC.toFixed(2)}%</span>${closeRef}</span>${breachHtml}`;
+            } else if (!mismatch && ahP !== null && Math.abs(ahP - eff.price) >= 0.01) {
+              const lbl = liveSess === "AFTER_HOURS" ? "盘后进行中" : "盘后终盘实测";
+              html = `<span>${esc(fmtPrice(sym, ahP))}${ahC !== null ? ` <span style="color:${ahC >= 0 ? "var(--up)" : "var(--down)"};">(${ahC > 0 ? "+" : ""}${ahC.toFixed(2)}%)</span>` : ""} · ${lbl}</span>${breachHtml}`;
+            } else if (liveBreach) {
+              html = breachHtml;
+            }
+            ahEl.hidden = !html;
+            ahEl.innerHTML = html;
           }
         });
       }
@@ -3006,7 +3089,7 @@
           .sort((a, b) => Date.parse(b.sampled_utc) - Date.parse(a.sampled_utc));
         const sig = samples[0] || null;
         const session = STORE.live?.marketSession || STORE.state?.session_rotation?.session || "";
-        const active = ["PRE_MARKET", "INTRADAY"].includes(session);
+        const active = ["NIGHT_SESSION", "PRE_MARKET", "INTRADAY"].includes(session);
         const age = sig ? Date.now() - Date.parse(sig.sampled_utc) : Infinity;
         if (!active || !sig || sig.session !== session || !(age >= -60000 && age < 60 * 60000)) {
           return { active, session, sig: null };
@@ -3025,7 +3108,7 @@
           box.textContent = active ? "当场主题比较等候新一轮有效成交。" : "";
           return;
         }
-        const stage = session === "PRE_MARKET" ? "盘前" : "盘中";
+        const stage = sessionStageLabel(session);
         const fmtTimeSec = stamp => new Date(stamp).toLocaleTimeString("en-GB", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit" });
         const top = sig.themes[0];
         const coverage = `${sig.themes.length}/${sig.universe} 主题 · ${fmtTimeSec(sig.sampled_utc)} ET`;
@@ -3036,7 +3119,7 @@
         const label = top.excess > 0 && top.change > 0 ? stage + "领涨" : stage + "相对最强";
         if (lead) lead.textContent = `${label} · ${top.name}（${fmtChg(top.change)}）`;
         if (noteEl && historic?.name && historic.as_of && top.name !== historic.name) {
-          noteEl.textContent = `今日${stage}实时领涨为「${top.name}」（${fmtChg(top.change)}）；多日收盘动量榜首为「${historic.name}」（5日 ${fmtChg(historic.r5)}）。`;
+          noteEl.textContent = `当下${stage}实时领涨为「${top.name}」（${fmtChg(top.change)}）；多日收盘动量榜首为「${historic.name}」（5日 ${fmtChg(historic.r5)}）。`;
         }
         const renderThemeRow = (t, idx) => {
           const ordered = [...t.members].sort((a, b) => t.change >= 0 ? (b.change - a.change) : (a.change - b.change));
@@ -3070,7 +3153,7 @@
 
       function patchCandidatesLive() {
         const { session, sig } = getActiveSessionRotation();
-        const stage = session === "PRE_MARKET" ? "盘前" : "盘中";
+        const stage = sessionStageLabel(session);
         const themeMap = Object.create(null);
         for (const t of (sig?.themes || [])) if (t?.name) themeMap[t.name] = t;
         document.querySelectorAll(".cand-card[data-cand-name]").forEach(card => {
@@ -3815,7 +3898,10 @@
       function watchdogTick() {
         if (document.hidden) return;
         const now = Date.now();
-        const liveInterval = ["INTRADAY", "PRE_MARKET"].includes(STORE.live?.marketSession) ? 8000 : 25000;
+        const sess = STORE.live?.marketSession || "";
+        const liveInterval = ["INTRADAY", "PRE_MARKET"].includes(sess)
+          ? 8000
+          : (["NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 15000 : 25000);
         if (now - lastOkAt.live >= liveInterval) fetchLive(false);
         if (now - lastOkAt.state >= 45000) fetchState(false);
         if (STORE.activeTab === "news" && now - lastOkAt.news >= 60000) fetchNews(false);

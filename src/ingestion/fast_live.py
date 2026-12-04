@@ -28,14 +28,18 @@ from src.config import (
     format_et_short,
     format_utc_iso,
     get_market_session,
+    get_us_trade_date,
 )
 from src.ingestion.market_data import _parse_yahoo_chart
 from src.ingestion.session_rotation import (
     CNBC_BATCH_URL,
+    CNBC_NIGHT_MKT_TYPES,
     EXTRA_SESSION_SYMBOLS,
     _parse_iso_ts,
     compare_prints,
+    extract_yahoo_overnight_quote,
     fetch_session_snapshot,
+    is_us_cash_overnight_symbol,
     parse_cnbc_print,
 )
 from src.models.schemas import LiveResponse, QuoteItem, SessionPrint, SessionRotation
@@ -222,8 +226,11 @@ def parse_cnbc_live_quote(
     ext = item.get("ExtendedMktQuote")
     if isinstance(ext, dict) and eff_session != "INTRADAY":
         ext_type = str(ext.get("type") or "").strip().upper()
-        # Strict session matching (M6): never accept PRE_MKT during after-hours/off-hours or POST_MKT during pre-market.
-        if eff_session == "PRE_MARKET":
+        # Strict session matching (M6): isolate NIGHT_SESSION, PRE_MARKET, and AFTER_HOURS/OFF_HOURS/HOLIDAY.
+        if eff_session == "NIGHT_SESSION":
+            ext_allowed = ext_type in CNBC_NIGHT_MKT_TYPES
+            mapped_session = "NIGHT_SESSION"
+        elif eff_session == "PRE_MARKET":
             ext_allowed = ext_type == "PRE_MKT"
             mapped_session = "PRE_MARKET"
         else:
@@ -240,7 +247,11 @@ def parse_cnbc_live_quote(
                 if ext_dt > now + timedelta(seconds=30):
                     ext_dt = None
                 else:
-                    ext_trade_date = ext_dt.astimezone(TZ_ET).date().isoformat()
+                    ext_trade_date = (
+                        get_us_trade_date(ext_dt).isoformat()
+                        if mapped_session == "NIGHT_SESSION"
+                        else ext_dt.astimezone(TZ_ET).date().isoformat()
+                    )
             else:
                 raw_ext_ts = str(ext.get("last_time") or "").strip()
                 if len(raw_ext_ts) == 10:
@@ -249,9 +260,11 @@ def parse_cnbc_live_quote(
                     except ValueError:
                         ext_trade_date = None
 
-            # Reject stale prior-day extended quote during live PRE_MARKET
+            # Reject stale prior-day extended quote during live PRE_MARKET or NIGHT_SESSION
             date_ok = True
             if mapped_session == "PRE_MARKET" and ext_trade_date is not None and ext_trade_date != now_et_date:
+                date_ok = False
+            elif mapped_session == "NIGHT_SESSION" and ext_trade_date is not None and ext_trade_date != get_us_trade_date(now).isoformat():
                 date_ok = False
 
             if date_ok and ep is not None and ep > 0 and 0.15 <= (ep / price) <= 3.5:
@@ -340,6 +353,52 @@ async def _fetch_cnbc_batch(
     except Exception as exc:
         logger.debug("Fast CNBC batch failed: %s", exc)
         return []
+
+
+async def _fetch_yahoo_overnight_batch(
+    client: httpx.AsyncClient,
+    symbols: tuple[str, ...] | list[str],
+    now: datetime,
+) -> dict[str, SessionPrint]:
+    """Fetch live 23/5 Night Session quotes via Yahoo v7 spark (`fulldayPrice` vs `regularMarketPrice`)."""
+    us_syms = [s for s in dict.fromkeys(symbols) if is_us_cash_overnight_symbol(s)]
+    if not us_syms:
+        return {}
+
+    async def group(chunk: list[str]) -> dict[str, SessionPrint]:
+        try:
+            response = await client.get(
+                "https://query2.finance.yahoo.com/v7/finance/spark",
+                params={"symbols": ",".join(chunk), "range": "1d", "interval": "5m"},
+                headers={"User-Agent": HTTP_USER_AGENT},
+                timeout=3.5,
+            )
+            response.raise_for_status()
+            rows = (response.json().get("spark") or {}).get("result") or []
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            return {}
+        out: dict[str, SessionPrint] = {}
+        for row in rows:
+            try:
+                meta = row["response"][0]["meta"]
+                sym = str(meta.get("symbol") or "").strip().upper()
+                if sym not in chunk:
+                    continue
+                reg_px = _clean_float(meta.get("regularMarketPrice"))
+                extracted = extract_yahoo_overnight_quote(meta, reg_px, now_utc=now)
+                if extracted is None:
+                    continue
+                night_px, night_chg, night_ts = extracted
+                out[sym] = SessionPrint(sym=sym, price=night_px, change=night_chg, trade_utc=night_ts)
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+        return out
+
+    batches = await asyncio.gather(*(group(us_syms[i:i + 25]) for i in range(0, len(us_syms), 25)))
+    merged: dict[str, SessionPrint] = {}
+    for batch in batches:
+        merged.update(batch)
+    return merged
 
 
 async def _fetch_yahoo_batch(client: httpx.AsyncClient, specs: list[SymbolSpec], now: datetime) -> list[QuoteItem]:
@@ -435,14 +494,21 @@ async def fetch_fast_live(
 
     now_iso = format_utc_iso(ts_now)
     market_session = get_market_session(ts_now)
+    is_night = market_session == "NIGHT_SESSION"
     is_premarket = market_session == "PRE_MARKET"
-    is_session_active = market_session in {"PRE_MARKET", "INTRADAY"}
+    is_session_active = market_session in {"NIGHT_SESSION", "PRE_MARKET", "INTRADAY"}
 
     cached_rotation = cached.session_rotation if cached else None
     if cached_rotation:
         stamp = _parse_iso_ts(cached_rotation.sampled_utc)
-        if (cached_rotation.session != market_session or stamp is None or
-                stamp.astimezone(TZ_ET).date() != ts_now.astimezone(TZ_ET).date()):
+        same_day = (
+            stamp is not None and (
+                get_us_trade_date(stamp) == get_us_trade_date(ts_now)
+                if is_night
+                else stamp.astimezone(TZ_ET).date() == ts_now.astimezone(TZ_ET).date()
+            )
+        )
+        if cached_rotation.session != market_session or not same_day:
             cached_rotation = None
 
     cached_by_sym: dict[str, QuoteItem] = {}
@@ -471,13 +537,27 @@ async def fetch_fast_live(
             except TimeoutError:
                 return []
 
-        equity_items, macro_items, nasdaq_prints = await asyncio.gather(
+        async def bounded_dict(coro):
+            try:
+                return await asyncio.wait_for(coro, timeout=max(0, deadline - loop.time()))
+            except TimeoutError:
+                return {}
+
+        night_coro = (
+            bounded_dict(_fetch_yahoo_overnight_batch(client, CNBC_EQUITY_SYMBOLS, ts_now))
+            if is_night
+            else asyncio.sleep(0, result={})
+        )
+        equity_items, macro_items, nasdaq_prints, yahoo_night_prints = await asyncio.gather(
             bounded(_fetch_cnbc_batch(client, CNBC_EQUITY_SYMBOLS, timeout_sec=min(3.0, timeout_sec))),
             bounded(_fetch_cnbc_batch(client, CNBC_MACRO_SYMBOLS, timeout_sec=min(3.0, timeout_sec))),
             bounded(_fetch_nasdaq_batch(client, ts_now, market_session)),
+            night_coro,
         )
 
         parsed_at = datetime.now(timezone.utc) if now_utc is None else ts_now
+        if is_night and yahoo_night_prints:
+            edge_prints.update(yahoo_night_prints)
         for item in equity_items:
             raw_sym = str(item.get("symbol") or "").strip().upper()
             canon = CNBC_TO_CANONICAL.get(raw_sym, raw_sym)
@@ -597,7 +677,35 @@ async def fetch_fast_live(
                 session_prints[m.sym] = m
     session_prints.update(edge_prints)
 
-    def _apply_premarket(q: QuoteItem) -> QuoteItem:
+    def _apply_extended_session(q: QuoteItem) -> QuoteItem:
+        if is_night:
+            sp = session_prints.get(q.sym)
+            if sp is not None and sp.price is not None:
+                sp_dt = _parse_iso_ts(sp.trade_utc)
+                sp_trade_date = get_us_trade_date(sp_dt).isoformat() if sp_dt else get_us_trade_date(ts_now).isoformat()
+                return q.model_copy(
+                    update={
+                        "ahPrice": sp.price,
+                        "ahChg": sp.change,
+                        "ahSession": "NIGHT_SESSION",
+                        "ahTradeDate": sp_trade_date,
+                        "ahSource": "yahoo_overnight" if q.sym in yahoo_night_prints else "session_rotation",
+                        "ahTsUtc": sp.trade_utc,
+                    }
+                )
+            # In NIGHT_SESSION, never keep stale PRE_MARKET or AFTER_HOURS quotes attached from prior sessions.
+            if q.ahSession in ("PRE_MARKET", "AFTER_HOURS"):
+                return q.model_copy(
+                    update={
+                        "ahPrice": None,
+                        "ahChg": None,
+                        "ahSession": None,
+                        "ahTradeDate": None,
+                        "ahSource": None,
+                        "ahTsUtc": None,
+                    }
+                )
+            return q
         if not is_premarket:
             return q
         sp = session_prints.get(q.sym)
@@ -614,8 +722,8 @@ async def fetch_fast_live(
                     "ahTsUtc": sp.trade_utc,
                 }
             )
-        # In PRE_MARKET, never keep stale AFTER_HOURS extended quotes attached from prior evening
-        if q.ahSession == "AFTER_HOURS":
+        # In PRE_MARKET, never keep stale AFTER_HOURS or NIGHT_SESSION extended quotes attached from prior session.
+        if q.ahSession in ("AFTER_HOURS", "NIGHT_SESSION"):
             return q.model_copy(
                 update={
                     "ahPrice": None,
@@ -644,7 +752,7 @@ async def fetch_fast_live(
                 cnbc_rolled_off_hours = (
                     fresh.source == "cnbc_batch"
                     and spec.sym in CNBC_EQUITY_SYMBOLS
-                    and market_session in ("OFF_HOURS", "HOLIDAY", "PRE_MARKET")
+                    and market_session in ("NIGHT_SESSION", "OFF_HOURS", "HOLIDAY", "PRE_MARKET")
                     and cnbc_status_by_sym.get(spec.sym, "") != "REG_MKT"
                 )
                 if (merged_chg is None and same_close) or (cnbc_rolled_off_hours and exact_close):
@@ -656,9 +764,9 @@ async def fetch_fast_live(
                     "r20": fresh.r20 if fresh.r20 is not None else (old.r20 if old is not None else None),
                 }
             )
-            quotes.append(_apply_premarket(merged))
+            quotes.append(_apply_extended_session(merged))
         elif old is not None:
-            quotes.append(_apply_premarket(old))
+            quotes.append(_apply_extended_session(old))
         else:
             quotes.append(
                 QuoteItem(
@@ -673,7 +781,7 @@ async def fetch_fast_live(
 
     for sym, old in cached_by_sym.items():
         if sym not in live_sym_set:
-            quotes.append(_apply_premarket(old))
+            quotes.append(_apply_extended_session(old))
 
     now_cn = format_cn_timestamp(ts_now)
     now_et = format_et_short(ts_now)

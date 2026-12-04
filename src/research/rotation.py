@@ -72,6 +72,14 @@ def ranked_baskets(market):
     return sorted(rows, key=lambda row: (-row["score"], row["name"]))
 
 
+def _session_stage_label(session: str | None) -> str:
+    if session == "NIGHT_SESSION":
+        return "夜盘"
+    if session == "PRE_MARKET":
+        return "盘前"
+    return "盘中"
+
+
 def rotation_candidates(rows, mainlines, previous, today, *, market=None):
     old = {c.name: c for c in previous}
     session_by_name = {}
@@ -80,7 +88,7 @@ def rotation_candidates(rows, mainlines, previous, today, *, market=None):
     if market is not None:
         sig = getattr(getattr(market, "live", None), "session_rotation", None)
         if sig and sig.themes:
-            session_stage = "盘前" if sig.session == "PRE_MARKET" else "盘中"
+            session_stage = _session_stage_label(sig.session)
             session_by_name = {t.name: t for t in sig.themes}
         tnx_q = market.get_quote("^TNX") if hasattr(market, "get_quote") else None
         if tnx_q and tnx_q.price is not None:
@@ -108,8 +116,8 @@ def rotation_candidates(rows, mainlines, previous, today, *, market=None):
     return result
 
 def overseas_watch(market):
-    """Show same-local-day semiconductor quotes during US premarket only."""
-    if market.live.marketSession != "PRE_MARKET":
+    """Show same-local-day semiconductor quotes during US 23H Night Session and Pre-Market."""
+    if market.live.marketSession not in ("NIGHT_SESSION", "PRE_MARKET"):
         return ""
     points = []
     for sym, label, zone in (("2330.TW", "台积电台股", "Asia/Taipei"),
@@ -129,4 +137,8 @@ def overseas_watch(market):
         if (timedelta(0) <= age <= timedelta(hours=15)
                 and stamp.astimezone(local).date() == market.fetched_at_utc.astimezone(local).date()):
             points.append(f"{label} {quote.chg:+.2f}%")
-    return "、".join(points) + "。开盘后核对美国晶圆与设备股是否承接，光模块须另看自身报价。" if points else ""
+    if not points:
+        return ""
+    if market.live.marketSession == "NIGHT_SESSION":
+        return "、".join(points) + "。对照美股 23H 夜盘晶圆、存储与设备股是否同步承接，并关注盘前与常规盘量能确认。"
+    return "、".join(points) + "。开盘后核对美国晶圆与设备股是否承接，光模块须另看自身报价。"

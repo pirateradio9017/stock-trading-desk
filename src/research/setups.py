@@ -9,7 +9,7 @@ from statistics import median
 from typing import Any, Literal
 from urllib.parse import quote as url_quote
 
-from src.config import ROTATION_THEMES, TZ_ET
+from src.config import ROTATION_THEMES, TZ_ET, get_us_trade_date, is_23h_trading_active
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
 from src.models.schemas import (
     AnchorReview,
@@ -770,6 +770,9 @@ def _build_valuation_tag_and_score(
         pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
         sess_cn = "盘前" if ah_session == "PRE_MARKET" else "盘后"
         return llm_val_tag or f"财报/{sess_cn}破位警示 ({pe_bit}{sess_cn}跌{abs(ah_chg):.1f}%)", 28
+    if ah_chg is not None and ah_chg <= -6.0 and ah_session == "NIGHT_SESSION":
+        pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
+        return llm_val_tag or f"23H夜盘重挫警示 ({pe_bit}夜盘跌{abs(ah_chg):.1f}% · 待盘前量能确认)", 30
 
     if is_crypto_observation_only(sym, series.spec.category):
         return llm_val_tag or "加密高波观察锚 (美元流动性映射 · 不配股票仓位)", 26
@@ -855,11 +858,11 @@ def _validate_extended_quote_for_session(
     q: Any,
     market: MarketSnapshot,
     market_date: date,
-) -> tuple[float | None, float | None, Literal["PRE_MARKET", "AFTER_HOURS"] | None, str | None, str | None, str | None]:
+) -> tuple[float | None, float | None, Literal["NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"] | None, str | None, str | None, str | None]:
     """Validate extended-hours quote against current market session & trading date (M6).
 
-    Prevents pre-market quotes from triggering '盘后重挫' during after-hours, and prevents
-    prior-evening after-hours quotes from leaking into next morning's pre-market.
+    Strictly isolates NIGHT_SESSION, PRE_MARKET, and AFTER_HOURS so stale prints from a prior
+    session never trigger cross-session false alarms or overwrite live overnight/premarket prices.
     """
     if q is None or q.ahPrice is None or q.ahPrice <= 0:
         return None, None, None, None, None, None
@@ -868,7 +871,7 @@ def _validate_extended_quote_for_session(
     if mkt_session == "INTRADAY":
         return None, None, None, None, None, None
 
-    ah_session: Literal["PRE_MARKET", "AFTER_HOURS"] | None = getattr(q, "ahSession", None)
+    ah_session: Literal["NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"] | None = getattr(q, "ahSession", None)
     ah_ts: str | None = getattr(q, "ahTsUtc", None)
     ah_trade_date: str | None = getattr(q, "ahTradeDate", None)
     ah_source: str | None = getattr(q, "ahSource", None) or getattr(q, "source", None)
@@ -882,13 +885,19 @@ def _validate_extended_quote_for_session(
             if dt_ext.tzinfo is None:
                 dt_ext = dt_ext.replace(tzinfo=timezone.utc)
             et_ext = dt_ext.astimezone(TZ_ET)
-            if ah_trade_date is None:
-                ah_trade_date = et_ext.date().isoformat()
             if ah_session is None:
-                if et_ext.hour < 9 or (et_ext.hour == 9 and et_ext.minute < 30):
+                if is_23h_trading_active(dt_ext) and (et_ext.hour >= 21 or et_ext.hour < 4):
+                    ah_session = "NIGHT_SESSION"
+                elif 4 <= et_ext.hour < 9 or (et_ext.hour == 9 and et_ext.minute < 30):
                     ah_session = "PRE_MARKET"
                 elif et_ext.hour >= 16:
                     ah_session = "AFTER_HOURS"
+            if ah_trade_date is None:
+                ah_trade_date = (
+                    get_us_trade_date(dt_ext).isoformat()
+                    if ah_session == "NIGHT_SESSION"
+                    else et_ext.date().isoformat()
+                )
         except ValueError:
             pass
 
@@ -899,7 +908,13 @@ def _validate_extended_quote_for_session(
         else:
             return None, None, None, None, None, None
 
-    if mkt_session == "PRE_MARKET":
+    if mkt_session == "NIGHT_SESSION":
+        if ah_session != "NIGHT_SESSION":
+            return None, None, None, None, None, None
+        expected_trade_date = get_us_trade_date(market.fetched_at_utc).isoformat()
+        if ah_trade_date is not None and ah_trade_date != expected_trade_date:
+            return None, None, None, None, None, None
+    elif mkt_session == "PRE_MARKET":
         if ah_session != "PRE_MARKET":
             return None, None, None, None, None, None
         if ah_trade_date is not None and ah_trade_date != market_date.isoformat():
@@ -1043,11 +1058,20 @@ def _setup(
     )
 
     # Hard extended-hours crash gate: ONLY matching-session valid quotes can trigger session-accurate veto (M6)
+    night_severe_drop = bool(ah_chg is not None and ah_chg <= -7.5 and ah_session == "NIGHT_SESSION")
+    night_sharp_drop = bool(ah_chg is not None and ah_chg <= -4.0 and ah_session == "NIGHT_SESSION")
     if ah_chg is not None and ah_chg <= -5.5 and ah_session in ("AFTER_HOURS", "PRE_MARKET"):
         category = "avoid"
         ah_px_str = f"${ah_price:.2f}" if ah_price else ""
         sess_cn = "盘前" if ah_session == "PRE_MARKET" else "盘后"
         summary = f"{sess_cn}重挫 {ah_chg:+.2f}%{' 至 ' + ah_px_str if ah_px_str else ''}，基本面催化向下破位，严禁左侧抄底接飞刀。"
+    elif night_severe_drop:
+        category = "avoid"
+        ah_px_str = f"${ah_price:.2f}" if ah_price else ""
+        summary = (
+            f"23H夜盘重挫 {ah_chg:+.2f}%{' 至 ' + ah_px_str if ah_px_str else ''}（夜盘流动性较常规盘偏薄但卖压剧烈），"
+            "严禁左侧接刀，须待盘前与常规盘放量企稳再评估。"
+        )
     elif force_avoid_reason:
         category = "avoid"
         summary = force_avoid_reason
@@ -1109,26 +1133,43 @@ def _setup(
     ext_notes_map = getattr(market, "extended_notes", None) or {}
     ext_note_str = ext_notes_map.get(sym, "")
 
+    live_stop_breach_alert = ""
     if has_price:
         cues: list[str] = []
         if quant_profile is not None and not quant_profile.ice_veto:
             if quant_profile.fly_overheat or quant_profile.fly_cmf_div:
                 cues.append("放飞线过热忌追高")
         session_prints = _session_print_map(market)
-        if sym in session_prints:
+        if ext_note_str and market.live.marketSession == "NIGHT_SESSION":
+            cues.append(ext_note_str)
+        elif sym in session_prints:
             sp_chg, sp_sess = session_prints[sym]
-            stage = "盘前" if sp_sess == "PRE_MARKET" else "盘中"
+            stage = "夜盘" if sp_sess == "NIGHT_SESSION" else ("盘前" if sp_sess == "PRE_MARKET" else "盘中")
             cues.append(f"{stage} {sp_chg:+.2f}%")
         elif ext_note_str:
             cues.append(ext_note_str)
-        elif ah_chg is not None and ah_session in ("PRE_MARKET", "AFTER_HOURS"):
-            lbl = "盘前" if ah_session == "PRE_MARKET" else "盘后"
+        elif ah_chg is not None and ah_session in ("NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"):
+            lbl = "夜盘实时" if ah_session == "NIGHT_SESSION" else ("盘前" if ah_session == "PRE_MARKET" else "盘后")
             cues.append(f"{lbl} {ah_chg:+.2f}%")
         peer = _OVERSEAS_PEER_MAP.get(sym)
-        if peer and market.live.marketSession in ("PRE_MARKET", "OFF_HOURS", "HOLIDAY"):
+        if peer and market.live.marketSession in ("NIGHT_SESSION", "PRE_MARKET", "OFF_HOURS", "HOLIDAY"):
             pq = market.get_quote(peer[0])
             if pq and pq.chg is not None and pq.tsUtc[:10] == market.fetched_at_utc.date().isoformat():
                 cues.append(f"{peer[1]} {pq.chg:+.2f}%")
+        if ah_price is not None and low is not None and ah_price < low and ah_session in ("NIGHT_SESSION", "PRE_MARKET"):
+            sess_cn = "23H夜盘" if ah_session == "NIGHT_SESSION" else "盘前"
+            prec_a = 4 if ah_price < 10 else 2
+            live_stop_breach_alert = (
+                f"实时异动警示：{sess_cn}价 ${ah_price:.{prec_a}f}"
+                + (f" ({ah_chg:+.2f}%)" if ah_chg is not None else "")
+                + f" 已跌破参考防守位 ${low:.{prec_a}f}，暂勿追多，盯盘前/开盘能否收回。"
+            )
+            cues.append(f"⚠{sess_cn}跌破防守位${low:.{prec_a}f}")
+        elif night_sharp_drop and not night_severe_drop and ah_price is not None:
+            prec_a = 4 if ah_price < 10 else 2
+            live_stop_breach_alert = (
+                f"23H夜盘显著回撤至 ${ah_price:.{prec_a}f} ({ah_chg:+.2f}%)，夜盘流动性偏薄须防盘前继续测试支撑。"
+            )
         if cues:
             summary = f"{summary.rstrip('。')}；最新映射：{'、'.join(cues)}。"
 
@@ -1157,6 +1198,7 @@ def _setup(
         and conv_tier != "D"
         and bool(risk_guide and risk_guide.eligible)
         and category != "avoid"
+        and not live_stop_breach_alert
         and not (quant_profile and (quant_profile.ice_veto or quant_profile.fly_overheat or quant_profile.fly_cmf_div))
         and hint_alloc >= 4.0
     ):
@@ -1210,6 +1252,18 @@ def _setup(
     )
 
     catalyst_note = hint_thesis or summary
+    if live_stop_breach_alert and live_stop_breach_alert not in catalyst_note and "跌破" not in catalyst_note:
+        catalyst_note = f"{live_stop_breach_alert} {catalyst_note}".strip()
+    elif (
+        has_price
+        and ah_session == "NIGHT_SESSION"
+        and ah_chg is not None
+        and abs(ah_chg) >= 3.0
+        and "夜盘" not in catalyst_note
+        and ah_price is not None
+    ):
+        prec_n = 4 if ah_price < 10 else 2
+        catalyst_note = f"【23H夜盘实时 ${ah_price:.{prec_n}f} ({ah_chg:+.2f}%)】{catalyst_note}".strip()
 
     return ResearchSetup(
         symbol=sym,

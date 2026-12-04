@@ -36,15 +36,22 @@ from src.config import (
     format_utc_iso,
     get_market_close,
     get_market_session,
+    get_us_trade_date,
     is_us_trading_day,
 )
-from src.ingestion.session_rotation import fetch_session_snapshot
+from src.ingestion.session_rotation import (
+    compare_prints,
+    extract_yahoo_overnight_quote,
+    fetch_session_snapshot,
+    is_us_cash_overnight_symbol,
+)
 from src.models.schemas import (
     LinkageTrend,
     LinkageTrendSeries,
     LiveResponse,
     QuoteItem,
     RotationAsset,
+    SessionPrint,
 )
 
 logger = logging.getLogger(__name__)
@@ -318,7 +325,7 @@ def _parse_yahoo_chart(
     ah_price: float | None = None
     ah_chg: float | None = None
     ah_ts_utc: str | None = None
-    ah_session: Literal["PRE_MARKET", "AFTER_HOURS"] | None = None
+    ah_session: Literal["NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"] | None = None
     ah_trade_date: str | None = None
     ah_source: str | None = None
     pre_price = _finite_or_none(meta.get("preMarketPrice"))
@@ -329,8 +336,16 @@ def _parse_yahoo_chart(
     post_ts = meta.get("postMarketTime")
     now_et_date = now_utc.astimezone(TZ_ET).date().isoformat()
 
-    # M6: Strict session isolation — never substitute postMarketPrice into PRE_MARKET or preMarketPrice into AFTER_HOURS.
-    if market_session == "PRE_MARKET":
+    # M6: Strict session isolation — never substitute postMarketPrice into PRE_MARKET/NIGHT_SESSION or preMarketPrice into AFTER_HOURS/NIGHT_SESSION.
+    if market_session == "NIGHT_SESSION":
+        if is_us_cash_overnight_symbol(spec.sym):
+            extracted = extract_yahoo_overnight_quote(meta, price, now_utc=now_utc)
+            if extracted is not None:
+                ah_price, ah_chg, ah_ts_utc = extracted
+                ah_session = "NIGHT_SESSION"
+                ah_trade_date = get_us_trade_date(now_utc).isoformat()
+                ah_source = "yahoo_overnight"
+    elif market_session == "PRE_MARKET":
         if pre_price is not None and pre_price > 0:
             pre_dt = datetime.fromtimestamp(int(pre_ts), tz=timezone.utc) if (isinstance(pre_ts, (int, float)) and pre_ts > 0) else None
             pre_trade_date = pre_dt.astimezone(TZ_ET).date().isoformat() if pre_dt else None
@@ -908,7 +923,8 @@ async def fetch_market_snapshot(
 
     series_map: dict[str, SymbolSeries] = {res.spec.sym: res for res in results}
 
-    # Backfill verified same-day Nasdaq premarket prints when Yahoo chart meta omits preMarketPrice.
+    # Backfill verified same-session prints when Yahoo chart meta omits extended quotes,
+    # and synthesize NIGHT_SESSION rotation from fetched Yahoo overnight quotes with zero extra calls.
     if market_session == "PRE_MARKET" and session_prints:
         for sym, sprint in session_prints.items():
             s = series_map.get(sym)
@@ -921,6 +937,9 @@ async def fetch_market_snapshot(
                         update={
                             "ahPrice": sprint.price,
                             "ahChg": sprint.change,
+                            "ahSession": "PRE_MARKET",
+                            "ahTradeDate": ts_now.astimezone(TZ_ET).date().isoformat(),
+                            "ahSource": "session_rotation",
                             "ahTsUtc": sprint.trade_utc,
                         }
                     ),
@@ -930,6 +949,47 @@ async def fetch_market_snapshot(
                     lows=s.lows,
                     volumes=s.volumes,
                 )
+    elif market_session == "NIGHT_SESSION":
+        night_prints: dict[str, SessionPrint] = dict(session_prints or {})
+        for sym, s in series_map.items():
+            q = s.quote
+            if q is not None and q.ahSession == "NIGHT_SESSION" and q.ahPrice is not None and q.ahChg is not None:
+                night_prints.setdefault(
+                    sym,
+                    SessionPrint(
+                        sym=sym,
+                        change=q.ahChg,
+                        trade_utc=q.ahTsUtc or format_utc_iso(ts_now),
+                        price=q.ahPrice,
+                    ),
+                )
+        for sym, sprint in night_prints.items():
+            s = series_map.get(sym)
+            if s and s.quote is not None and s.quote.ahPrice is None and sprint.price is not None:
+                series_map[sym] = SymbolSeries(
+                    spec=s.spec,
+                    dates=s.dates,
+                    closes=s.closes,
+                    quote=s.quote.model_copy(
+                        update={
+                            "ahPrice": sprint.price,
+                            "ahChg": sprint.change,
+                            "ahSession": "NIGHT_SESSION",
+                            "ahTradeDate": get_us_trade_date(ts_now).isoformat(),
+                            "ahSource": "session_rotation",
+                            "ahTsUtc": sprint.trade_utc,
+                        }
+                    ),
+                    high_52w=s.high_52w,
+                    opens=s.opens,
+                    highs=s.highs,
+                    lows=s.lows,
+                    volumes=s.volumes,
+                )
+        if night_prints:
+            synthesized = compare_prints(night_prints, ts_now, "NIGHT_SESSION")
+            if session_rotation is None or len(synthesized.themes) >= len(session_rotation.themes):
+                session_rotation = synthesized
 
     extended_notes, overnight_paths = await _enrich_intraday_15m_paths(
         series_map,
@@ -1180,6 +1240,37 @@ def _extract_15m_extended_and_path(
         note = f"盘前最新 ${last_px:.{prec}f} ({chg_pct:+.2f}%，盘前区间 ${lo_px:.{prec}f}–${hi_px:.{prec}f})"
         return _round_or_none(last_px, prec), _round_or_none(chg_pct, 2), note, None
 
+    if market_session == "NIGHT_SESSION":
+        # Contrast live NIGHT_SESSION price against last session's 20:00 ET post-market terminal close
+        # without overwriting the live NIGHT_SESSION ahPrice.
+        post_px: float | None = None
+        if series.dates:
+            last_session_str = series.dates[-1]
+            close_t = get_market_close(date.fromisoformat(last_session_str))
+            ah_bars = [
+                b for b in bars
+                if b[0].strftime("%Y-%m-%d") == last_session_str and close_t <= b[0].time() <= time(20, 0)
+            ]
+            if ah_bars:
+                post_px = ah_bars[-1][3]
+        if series.quote.ahSession == "NIGHT_SESSION" and series.quote.ahPrice is not None:
+            night_px = float(series.quote.ahPrice)
+            night_chg = series.quote.ahChg if series.quote.ahChg is not None else ((night_px / reg_px) - 1.0) * 100.0
+            if post_px is not None and post_px > 0:
+                vs_post_pct = ((night_px / post_px) - 1.0) * 100.0
+                if abs(vs_post_pct) >= 0.5:
+                    dir_lbl = "拉升" if vs_post_pct > 0 else "回落"
+                    note = (
+                        f"夜盘实时 ${night_px:.{prec}f} ({night_chg:+.2f}%，"
+                        f"较上日20:00盘后 ${post_px:.{prec}f} {dir_lbl} {vs_post_pct:+.2f}%)"
+                    )
+                else:
+                    note = f"夜盘实时 ${night_px:.{prec}f} ({night_chg:+.2f}%，基本持平上日20:00盘后 ${post_px:.{prec}f})"
+            else:
+                note = f"夜盘实时 ${night_px:.{prec}f} (较上日收盘 {night_chg:+.2f}%)"
+            return None, None, note, None
+        return None, None, None, None
+
     if market_session in ("AFTER_HOURS", "OFF_HOURS") and series.dates:
         last_session_str = series.dates[-1]
         close_t = get_market_close(date.fromisoformat(last_session_str))
@@ -1210,7 +1301,7 @@ async def _enrich_intraday_15m_paths(
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Fetch 5d/15m (includePrePost=true) bars to preserve 20:00 ET post-market closes & futures paths."""
     if target_syms is None:
-        eq_syms = [s for s in _EXTENDED_PRIORITY_SYMS if s in series_map] if market_session in ("AFTER_HOURS", "OFF_HOURS", "PRE_MARKET") else []
+        eq_syms = [s for s in _EXTENDED_PRIORITY_SYMS if s in series_map] if market_session in ("NIGHT_SESSION", "AFTER_HOURS", "OFF_HOURS", "PRE_MARKET") else []
         fut_syms = [s for s in _OVERNIGHT_PATH_SYMS if s in series_map]
         targets = list(dict.fromkeys((*fut_syms, *eq_syms)))
     else:
@@ -1257,7 +1348,7 @@ async def _enrich_intraday_15m_paths(
                         ext_notes[sym] = ext_note
                     if path_note:
                         ov_paths[sym] = path_note
-                    if ah_px is not None and s.quote.ahPrice is None:
+                    if ah_px is not None and s.quote.ahPrice is None and market_session != "NIGHT_SESSION":
                         series_map[sym] = SymbolSeries(
                             spec=s.spec,
                             dates=s.dates,

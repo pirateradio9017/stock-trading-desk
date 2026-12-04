@@ -48,6 +48,7 @@ GovernanceWindow = Literal[
     "POST_CLOSE_SETTLE",
     "REBALANCE_WINDOW",
     "PRE_MARKET",
+    "NIGHT_SESSION",
     "OFF_HOURS",
 ]
 
@@ -176,14 +177,25 @@ def evaluate_governance_window(
             badge_suffix="盘前防抖观察锁定",
         )
 
+    if window == "NIGHT_SESSION":
+        return GovernanceDecision(
+            window=window,
+            market_session=session,
+            allow_structural_rebalance=False,
+            is_holiday=False,
+            holiday_name=None,
+            reason="美股 23 小时夜盘时段 (21:00-04:00 ET)，锁定主线骨架防薄量抖动，实时追踪夜盘报价、亚欧联动与突发消息催化",
+            badge_suffix="23H夜盘实时跟踪锁定",
+        )
+
     return GovernanceDecision(
         window=window,
         market_session=session,
         allow_structural_rebalance=False,
         is_holiday=False,
         holiday_name=None,
-        reason="非交易/周末时段防抖锁定，维持主线结构并跟踪跨市场与公告催化",
-        badge_suffix="盘后/周末防抖动锁定",
+        reason="非交易/日结暂停/周末时段防抖锁定，维持主线结构并跟踪跨市场与公告催化",
+        badge_suffix="休市/日结防抖锁定",
     )
 
 
@@ -849,6 +861,7 @@ def evolve_state(
         )
         if has_live_note and history_note is not None:
             session_type_map = {
+                "NIGHT_SESSION": "夜盘实时巡检",
                 "OFF_HOURS": "亚盘/夜盘巡检",
                 "PRE_MARKET": "盘前巡检",
                 "INTRADAY": "盘中巡检",

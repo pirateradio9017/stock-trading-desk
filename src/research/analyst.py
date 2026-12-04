@@ -25,6 +25,8 @@ from src.config import (
     TZ_ET,
     format_cn_timestamp,
     format_et_short,
+    get_us_trade_date,
+    is_daily_clearing_pause,
     load_settings,
 )
 from src.ingestion import IngestionBundle
@@ -84,13 +86,13 @@ _TIER_META: dict[CandidateTier, tuple[str, Tone]] = {
 
 
 class _DraftMeta(BaseModel):
-    market_brief: str = Field(..., min_length=80, max_length=2400, description="必填跨市场增量拆解：3-4条编号短讯，拆解盘后财报真伪分化、亚欧与期指反转路径、利率商品与监管听证进展，严禁复述 plain_guide 结论，严禁留空。")
-    badge: str = Field(description="极简巡检时段与核心态势标签，如'亚盘午盘巡检 · 芯片拉翻期指'")
-    headline: str = Field(description="一句高冲击力跨市场导语，直击最震撼的盘后/亚盘分化反差与核心涨跌幅，禁用 NQ=F/GC=F/ASML.AS 等裸代码")
-    plain_guide: str = Field(description="首屏『一句话读盘』（两到三句自然口语）：用通俗犀利的买方大白话把资金流向照个通透——点明谁靠套壳/逆风崩盘、谁凭硬核需求/亚盘共振被疯抢、如何拉动期指或压制估值，以及当下最该盯紧的核心底座与风险雷区")
-    next_gate: str = Field(description="下一关键时间节点与验证标准，用 '；' 分隔2-3个具体时点事件与关键价位门槛")
-    regime: str = Field(description="今日主线核心判断短标题，极具穿透力的因果对仗，如'亚太存储代工暴涨拉翻期指，套壳AI财报崩盘'")
-    stance: str = Field(description="一句鲜明研究姿态与重心纪律，点明优先聚焦哪类硬核主线底座、严防哪个具体事件或高利率陷阱，不写空泛废话")
+    market_brief: str = Field(..., min_length=80, max_length=2400, description="必填当下实时跨市场增量拆解：3-4条编号短讯，第一视角直击当下正在发生的夜盘/盘前/盘中最新异动、期指15m路径、亚欧实时共振与近2小时突发消息面（若与昨晚盘后反转则明确对比），严禁退化为昨晚盘后回顾，严禁复述 plain_guide 结论，严禁留空。")
+    badge: str = Field(description="极简当下时段与核心态势标签，如'23H夜盘实时 · 存储跳水拖累期指'或'盘前跟踪 · 算力与网安分化'")
+    headline: str = Field(description="一句高冲击力当下实时导语，直击此刻正在发生的跨市场/夜盘/盘前/盘中核心异动与反转反差，禁用 NQ=F/GC=F/ASML.AS 等裸代码")
+    plain_guide: str = Field(description="首屏『一句话读盘』（两到三句自然口语）：用通俗犀利的买方大白话回答「此刻盘面正在发生什么、为什么变盘、现在该盯紧谁和防谁」——优先讲当下实时夜盘/盘前/盘中、期指、亚欧与最新突发消息面驱动，不把昨晚盘后当现状复述")
+    next_gate: str = Field(description="下一关键时间节点与验证标准，用 '；' 分隔2-3个具体时点事件（含23H夜盘→盘前/常规盘交接或宏观数据）与关键价位门槛")
+    regime: str = Field(description="当下主线核心判断短标题，极具穿透力的因果对仗，如'夜盘芯片随韩股跳水回吐盘后涨幅，防御避险升温'")
+    stance: str = Field(description="一句鲜明研究姿态与重心纪律，点明当下优先聚焦哪类硬核主线底座、严防哪个具体实时异动/事件或高利率陷阱，不写空泛废话")
     portfolio_pct: int = Field(default=68, ge=0, le=90, description="组合研究建议总仓位整数百分比（如 65/70/75），须结合宏观环境与赔率审慎设定，并与 setup_picks 各多头 alloc_pct 之和一致")
     vix_note: str = Field(description="VIX 极简短评，不重复主数字")
     tnx_note: str = Field(description="10Y 美债极简短评，不重复主数字")
@@ -110,13 +112,13 @@ class _DraftMainline(BaseModel):
     action: str = Field(description="鲜明研究定调 + 当下核心驱动，如'核心主攻 · 亚盘韩台存储暴涨对冲听证'、'坚决规避 · 高利率锁死需求盯防ISM'、'核心聚焦 · 真伪AI清洗凸显电算硬资产'、'场外观望 · 资金全线偏向科技算力'")
     action_tone: Tone
     score: int = Field(description="10-98 整数，主线资金共识与景气强度评分")
-    status: str = Field(description="一句高密度当下盘面实况对比，点名关键盘后/亚盘/同业涨跌反差与核心价位")
-    chain: str = Field(description="4步深度二阶因果传导链，严格用 ' | ' 分隔：第1步写最新盘后/亚盘/公告增量事实与精确价位涨跌反差 | 第2步写跨市场或上下游同业二阶印证 | 第3步写企业预算迁移、并购套利锁死或监管豁免的底层机制 | 第4步落脚到核心标的赔率安全垫与关键防守/突破位")
-    stocks: str = Field(description="3-4组 'SYM:生态位与最新盘面注记'，英文逗号分隔（括号内严禁使用英文逗号），首位必须与 anchor_sym 一致且所有 SYM 存在于 Briefing 实测列表；示例：'VST:核电基荷首选(日内涨2.43%盘后$133.29), GEV:电网变压器龙头(盘后$814.60), NBIS:纯血AI云(盘后回升$100.63)'")
+    status: str = Field(description="一句高密度当下盘面实况对比，点名当前时段夜盘/盘前/盘中、亚欧同业涨跌反差与核心价位")
+    chain: str = Field(description="4步深度二阶因果传导链，严格用 ' | ' 分隔：第1步写当下最新实时夜盘/盘前/盘中、突发消息面或亚欧盘增量事实与精确价位反差（若与昨盘后反转须点明） | 第2步写跨市场或上下游同业二阶印证 | 第3步写企业预算迁移、资金轮动或宏观利率约束的底层机制 | 第4步落脚到核心标的赔率安全垫与关键防守/突破位")
+    stocks: str = Field(description="3-4组 'SYM:生态位与最新盘面注记'，英文逗号分隔（括号内严禁使用英文逗号），首位必须与 anchor_sym 一致且所有 SYM 存在于 Briefing 实测列表；示例：'VST:核电基荷首选(夜盘实时$133.29), GEV:电网变压器龙头(盘前$814.60), NBIS:纯血AI云(夜盘回升$100.63)'")
     anchor_sym: str = Field(description="核心锚定标的代码，必须来自给定行情列表")
     accel: float | None = Field(default=None, description="向上突破/加速确认位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 flip；缺失现价时填 null）")
     flip: float | None = Field(default=None, description="逻辑证伪/防守翻转位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 accel；缺失现价时填 null）")
-    plain: str = Field(description="首屏粗体一针见血判断（两句以内）：拿昨晚盘后或今早亚盘最震撼的真实例证/反差说话，直接讲透为什么这条链才是真金白银赢家或为什么必须规避离场，严禁套话")
+    plain: str = Field(description="首屏粗体一针见血判断（两句以内）：紧扣此刻正在发生的夜盘/盘前/盘中、亚欧或突发消息面最鲜活的真实例证与反差说话，直接讲透为什么这条链当下占优、变盘或必须规避，严禁复读昨晚旧闻或套话")
     summary: str = Field(description="折叠层补充证据与估值/同业分化对比（两到三句）：补充同链条成员估值折价、52周回撤、SEC公告或前期演变细节，不重复 plain")
     watch_points: str = Field(description="定制化盯盘节点，用 ' | ' 分隔具体事件时点/资金迁移观察与关键结构位（如'周四10:00 ET参议院直播听证 | 亚盘芯片溢价能否延续至美股盘前 | TSM $358防守位'），严禁五张卡机械套用'1. 过X需量比≥1.15x'模板")
     source_url: str = Field(description="必须从 Briefing 的 VERIFIED_URLS 中原样选取一条最相关 URL；若引用跨行业宏观线索，须在 summary/chain 中说明推断环节，勿将通用行情页冒充单公司催化实证")
@@ -131,7 +133,7 @@ class _DraftCandidate(BaseModel):
     name: str = Field(description="鲜活的战术席位主题名，直指核心交易矛盾，如'HBM存储与高赔率龙头'、'光模块并购被收购方'、'巨额换股摊薄并购方'、'国会芯片听证风暴中心'")
     linked_to: str = Field(description="关联主线编号与简名，如 'M1 AI算力与半导体供应链'")
     stocks: str = Field(description="1-3组 'SYM:中文名(最新盘面/事件简注)'，英文逗号分隔（括号内禁用英文逗号），SYM 必须来自 Briefing 实测列表")
-    plain: str = Field(description="一针见血点明该席位最新盘后/亚盘表现、核心催化剂、并购封顶/摊薄或跨市场印证（一到两句），严禁写相对标普跑赢几个成员的死板统计句")
+    plain: str = Field(description="一针见血点明该席位当下最新夜盘/盘前/盘中及亚欧表现、突发催化剂、并购封顶/摊薄或跨市场印证（一到两句），严禁写相对标普跑赢几个成员的死板统计句")
     rule: str = Field(description="清晰的战术考核纪律（一句话）：明确突破哪条晋升线才跟进、守哪条防守线、或为何锁定降级淘汰席坚决不接飞刀")
     history_log: str = Field(description="简洁演进轨迹，如 '12/01宣布换股并购 -> 12/02盘后随收购方回落维持观察'")
 
@@ -162,7 +164,7 @@ class _DraftSetupPick(BaseModel):
     role_label: str = Field(description="买方战术仓位角色短标签（不含百分比数字），如 '核心重仓'、'重仓首选'、'晋升主攻'、'顺势上移止损'、'卫星博弈'、'底仓对冲'、'0% 规避 / 严禁接刀'")
     alloc_pct: int = Field(default=0, ge=0, le=18, description="建议单股研究仓位整数百分比（0-18）；核心重仓12-15、主攻/首选10-12、卫星/对冲4-8、规避/淘汰股必须填 0；全部多头 alloc_pct 之和须等于 meta.portfolio_pct")
     valuation_tag: str = Field(description="结合 Briefing 实测远期PE/历史中位折价/SEC质量或行业景气的一句话估值安全垫定性，如 '低估安全垫 (17.2x 远期PE / 定制ASIC龙头)'、'深度低估 (4.0x 远期PE / HBM高景气共振)'、'高利率周期陷阱 (按揭7.21%锁死需求)'；严禁编造未提供的PE倍数")
-    catalyst_thesis: str = Field(description="单股最新盘后/亚盘催化与攻守赔率推理（两句以内）：紧扣昨晚20:00盘后终盘价、今早韩台欧跨市场印证或SEC公告，点透为何配置该仓位权重或为何 0% 坚决规避")
+    catalyst_thesis: str = Field(description="单股当下实时催化与攻守赔率推理（两句以内）：优先紧扣当下23H夜盘/盘前/盘中最新价、突发消息面与亚欧同业映射（若较昨盘后反转或逼近/跌破防守位必须第一时间点破），讲透为何配置该仓位权重或为何 0% 坚决规避")
 
 
 class ResearchDraft(BaseModel):
@@ -241,10 +243,12 @@ def _quote_freshness_tag(
         q_et = q_dt.astimezone(TZ_ET)
         now_et = now_utc.astimezone(TZ_ET)
         is_prior_session = q_et.date() < now_et.date() or age_hours >= 4.0
+        if decision.market_session == "NIGHT_SESSION":
+            return f"[上日常规收盘 {q_et.strftime('%m-%d %H:%M ET')}｜23H夜盘实时交易中，须以夜盘实时价与期指为准]"
         if decision.market_session in ("OFF_HOURS", "HOLIDAY") and is_prior_session:
             return f"[停盘旧价 {q_et.strftime('%m-%d %H:%M ET')}｜美股未开盘，严禁当今日涨跌]"
         if decision.market_session == "PRE_MARKET" and is_prior_session:
-            return f"[上日收盘 {q_et.strftime('%m-%d %H:%M ET')}｜常规盘未开]"
+            return f"[上日收盘 {q_et.strftime('%m-%d %H:%M ET')}｜常规盘未开，以盘前实时价为准]"
         return f"[美股最新 {q_et.strftime('%m-%d %H:%M ET')}]"
 
     q_cn = q_dt.astimezone(TZ_CN)
@@ -254,11 +258,53 @@ def _quote_freshness_tag(
     return f"[较旧报价 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
 
 
-def _format_ah_note(ah_price: float | None, ah_chg: float | None, decision: GovernanceDecision) -> str:
+def _format_ah_note(
+    ah_price: float | None,
+    ah_chg: float | None,
+    decision: GovernanceDecision,
+    ah_session: str | None = None,
+) -> str:
     if ah_price is None or not math.isfinite(ah_price):
         return ""
-    label = "盘前" if decision.market_session == "PRE_MARKET" else "盘前/盘后"
+    eff = ah_session or decision.market_session
+    if eff == "NIGHT_SESSION":
+        label = "23H夜盘实时"
+    elif eff == "PRE_MARKET":
+        label = "盘前实时"
+    elif eff == "AFTER_HOURS":
+        label = "盘后"
+    else:
+        label = "盘前/盘后"
     return f" | {label}={_fmt_num(ah_price)}({_fmt_pct(ah_chg)})"
+
+
+def _format_news_recency(pub_date_cn: str, now_utc: datetime) -> str:
+    """Tag each news wire with explicit age vs now_utc so synthesis prioritizes breaking news."""
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})", (pub_date_cn or "").strip())
+    if not m:
+        return "[时间待核]"
+    try:
+        pub_dt = datetime(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            tzinfo=TZ_CN,
+        ).astimezone(timezone.utc)
+    except ValueError:
+        return "[时间待核]"
+    age_min = (now_utc.astimezone(timezone.utc) - pub_dt).total_seconds() / 60.0
+    if age_min < -5:
+        return "[时间异常]"
+    if age_min <= 90:
+        return f"[刚刚 {max(1, int(round(age_min)))}分钟前 · 本时段突发]"
+    age_hr = age_min / 60.0
+    if age_hr <= 6.0:
+        return f"[{age_hr:.1f}小时前 · 今日实时增量]"
+    if age_hr <= 16.0:
+        return f"[{int(round(age_hr))}小时前 · 隔夜背景]"
+    return "[超过16小时 · 旧闻仅作背景]"
 
 
 def _collect_context_urls(bundle: IngestionBundle) -> list[tuple[str, str]]:
@@ -281,8 +327,11 @@ def _collect_context_urls(bundle: IngestionBundle) -> list[tuple[str, str]]:
         for theme in picked_themes:
             for trade in theme.members:
                 spec_obj = SYMBOL_SPEC_MAP.get(trade.sym)
-                kind = "etf" if (spec_obj and "etf" in spec_obj.category) else "stocks"
-                _add(f"Nasdaq {trade.sym} 当场报价", f"https://www.nasdaq.com/market-activity/{kind}/{trade.sym.lower()}")
+                if signal.session == "NIGHT_SESSION":
+                    _add(f"Yahoo {trade.sym} 23H夜盘报价", f"https://finance.yahoo.com/quote/{trade.sym}")
+                else:
+                    kind = "etf" if (spec_obj and "etf" in spec_obj.category) else "stocks"
+                    _add(f"Nasdaq {trade.sym} 当场报价", f"https://www.nasdaq.com/market-activity/{kind}/{trade.sym.lower()}")
     for f in bundle.primary.sec_filings[:8]:
         _add(f"SEC {f.sym} {f.form} ({f.filing_date})", f.url)
     for m in bundle.primary.macro_proxies:
@@ -310,14 +359,21 @@ def build_research_context(
     et_str = format_et_short(now_utc)
     cn_str = format_cn_timestamp(now_utc)
 
-    if decision.market_session in ("OFF_HOURS", "HOLIDAY"):
+    if decision.market_session == "NIGHT_SESSION":
         cross_tz_note = (
-            "美股现货当前未开盘（停盘旧价），严禁拿上一交易日美股现货涨跌幅与今日亚欧/期货/商品做同日背离对比；"
-            "当前实时定价由美股期指(ES=F/NQ=F)、亚太与欧洲现货及芯片龙头(2330.TW/000660.KS/005930.KS/ASML.AS)、大宗期货与BTC主导。"
+            "美股当前正处于【23/5 夜盘实时交易（21:00–04:00 ET）】！严禁退化为「昨晚截至盘后发生了什么」的回顾模式——"
+            "必须以「当下正在发生什么」作为唯一主视角：优先聚合美股 23H 夜盘实时价、美股期指(ES=F/NQ=F) 15m 路径、亚太/欧洲正在交易的现货与芯片龙头(2330.TW/000660.KS/005930.KS/ASML.AS)以及近 1-4 小时突发快讯；"
+            "昨晚 20:00 盘后仅作为对照基准，若夜盘相对昨盘后发生明显反转/跳水或跌破上期防守位，必须第一时间醒目标出原因与风险！同时注意夜盘流动性较常规盘偏薄，大趋势确认须待 04:00 ET 盘前与常规盘量能接力。"
+        )
+    elif decision.market_session in ("OFF_HOURS", "HOLIDAY"):
+        pause_note = "（当前为 23/5 日度清算暂停 20:00–21:00 ET，21:00 ET 将自动切入夜盘实时交易）" if is_daily_clearing_pause(now_utc) else ""
+        cross_tz_note = (
+            f"美股现货当前未开盘{pause_note}，严禁拿上一交易日美股现货涨跌幅与今日亚欧/期货/商品做同日背离对比，也严禁只复读昨晚盘后旧闻；"
+            "当前实时定价由美股期指(ES=F/NQ=F)最新 15m 路径、亚太与欧洲实时现货及芯片龙头(2330.TW/000660.KS/005930.KS/ASML.AS)、大宗期货、BTC 及近几小时突发消息面主导。"
         )
     elif decision.market_session == "PRE_MARKET":
         cross_tz_note = (
-            "美股处于盘前时段，常规盘现货尚未开盘；跨市场传导须优先参考实时期指(ES=F/NQ=F)、美股盘前报价与亚欧现货最新走势。"
+            "美股处于盘前实时交易时段（04:00–09:30 ET），常规盘尚未开盘；研判须以当下盘前实时成交、期指(ES=F/NQ=F)路径、亚欧当日收盘/盘中映射及近数小时突发快讯为第一视角，若盘前走势反转昨盘后或夜盘，必须直接点破。"
         )
     elif decision.market_session == "INTRADAY":
         cross_tz_note = (
@@ -325,26 +381,31 @@ def build_research_context(
             "须写「盘中承接/收盘确认」；盘中量比已按美股 U 型成交节奏推算，标有「(推算)」时切勿把半日累积成交误判为全天严重缩量。"
         )
     else:
-        cross_tz_note = "美股处于盘后结算时段，美股现货与期货可与亚欧收盘共同验证传导。"
+        cross_tz_note = "美股处于盘后实时交易与结算时段（16:00–20:00 ET），以当下盘后实时价、刚出炉的财报/SEC 公告及期指反应作为第一视角。"
 
     et_dt = now_utc.astimezone(TZ_ET)
     et_offset_hours = int((et_dt.utcoffset() or timedelta(hours=-5)).total_seconds() // 3600)
+    us_night_cn = "09:00–16:00" if et_offset_hours == -4 else "10:00–17:00"
+    us_pre_cn = "16:00–21:30" if et_offset_hours == -4 else "17:00–22:30"
     us_open_cn = "21:30" if et_offset_hours == -4 else "22:30"
     us_close_cn = "04:00" if et_offset_hours == -4 else "05:00"
     dst_label = "夏令时 EDT" if et_offset_hours == -4 else "冬令时 EST"
 
     lines: list[str] = [
-        "=== 1. 时段与治理状态 ===",
-        f"美东时间: {et_str} | 北京时间: {cn_str} | 美股常规盘({dst_label}): 开盘 09:30 ET = {us_open_cn} 北京时间 / 收盘 16:00 ET = 次日 {us_close_cn} 北京时间",
-        f"交易时段: {decision.market_session} | 治理窗口: {decision.window} | 允许调仓换线: {decision.allow_structural_rebalance}",
+        "=== 1. 时段与治理状态（23/5 全天候时段坐标系） ===",
+        f"美东时间: {et_str} | 北京时间: {cn_str} | 所属美股交易日: {get_us_trade_date(now_utc).isoformat()} | {dst_label}",
+        f"美股 23/5 交易时刻({dst_label}): 夜盘 21:00–04:00 ET(北京 {us_night_cn}) | 盘前 04:00–09:30 ET(北京 {us_pre_cn}) | 常规盘 09:30–16:00 ET(北京 {us_open_cn}–次日{us_close_cn}) | 盘后 16:00–20:00 ET | 日度清算暂停 20:00–21:00 ET",
+        f"当前时段: {decision.market_session} | 治理窗口: {decision.window} | 允许调仓换线: {decision.allow_structural_rebalance}",
         f"治理说明: {decision.reason}",
-        f"跨时区实盘提醒: {cross_tz_note}",
+        f"跨时区实时第一视角铁律: {cross_tz_note}",
     ]
 
     signal = market.live.session_rotation
     material_session_syms: list[str] = []
     if signal:
-        lines.append(f"纳斯达克/CNBC当场成交：{signal.session}，相对上个美股收盘；有效篮子 {len(signal.themes)}/{signal.universe}。")
+        sig_stage = "23H夜盘" if signal.session == "NIGHT_SESSION" else ("盘前" if signal.session == "PRE_MARKET" else "盘中")
+        sig_src = "Yahoo 23H夜盘/CNBC" if signal.session == "NIGHT_SESSION" else "纳斯达克/CNBC"
+        lines.append(f"{sig_src}当场实时成交：{sig_stage}（{signal.session}），相对上个美股常规收盘；有效篮子 {len(signal.themes)}/{signal.universe}。")
         strong_themes = [
             t for t in signal.themes
             if len(t.members) >= 2
@@ -414,14 +475,39 @@ def build_research_context(
         q = market.get_quote(sym)
         if q:
             fresh_tag = _quote_freshness_tag(sym, q.tsUtc, now_utc, decision)
-            ah_note = f" | {ext_notes[sym]}" if sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision)
+            ah_note = f" | {ext_notes[sym]}" if sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision, q.ahSession)
             path_note = f" | 15m路径: {ov_paths[sym]}" if sym in ov_paths else ""
             lines.append(
                 f"  {sym:8s} ({q.name}): 现价={_fmt_num(q.price)} | 日={_fmt_pct(q.chg)} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}{ah_note}{path_note} | {fresh_tag}"
             )
 
-    # 3b) High-signal extended-hours / catalyst polarization spotlight
+    # 3b) High-signal live overnight/premarket/intraday movers, reversals vs post-market, and prior setup breach alerts
     cat_quotes = getattr(market, "catalyst_quotes", None) or []
+    setup_live_alerts: list[str] = []
+    if prev_state is not None and prev_state.setups:
+        for st in prev_state.setups:
+            q_st = market.get_quote(st.symbol)
+            if q_st is None or q_st.price is None:
+                continue
+            live_px = q_st.ahPrice if (q_st.ahPrice is not None and q_st.ahSession in ("NIGHT_SESSION", "PRE_MARKET")) else q_st.price
+            live_chg = q_st.ahChg if (q_st.ahPrice is not None and q_st.ahSession in ("NIGHT_SESSION", "PRE_MARKET")) else q_st.chg
+            live_lbl = "23H夜盘" if q_st.ahSession == "NIGHT_SESSION" else ("盘前" if q_st.ahSession == "PRE_MARKET" else "最新")
+            if st.invalidation_price and live_px is not None and live_px < st.invalidation_price:
+                setup_live_alerts.append(
+                    f"  ⚠ [防守位跌破告警] {st.symbol} ({st.name}) {live_lbl}价 ${_fmt_num(live_px)}({_fmt_pct(live_chg)}) "
+                    f"已跌破上期止损防守位 ${_fmt_num(st.invalidation_price)}（上期角色：{st.position_label}）！"
+                )
+            elif st.target_price and live_px is not None and live_px >= st.target_price:
+                setup_live_alerts.append(
+                    f"  ★ [目标位触及] {st.symbol} ({st.name}) {live_lbl}价 ${_fmt_num(live_px)}({_fmt_pct(live_chg)}) "
+                    f"触及上期目标位 ${_fmt_num(st.target_price)}。"
+                )
+            elif q_st.ahSession in ("NIGHT_SESSION", "PRE_MARKET") and live_chg is not None and abs(live_chg) >= 3.0:
+                ext_extra = f"（{ext_notes[st.symbol]}）" if st.symbol in ext_notes else ""
+                setup_live_alerts.append(
+                    f"  ⚡ [跟踪股实时剧烈异动] {st.symbol} ({st.name}) {live_lbl} {_fmt_pct(live_chg)} 报 ${_fmt_num(live_px)}{ext_extra}"
+                )
+
     ah_movers: list[tuple[float, str]] = []
     for sym, ser in market.series_map.items():
         q = ser.quote
@@ -433,18 +519,28 @@ def build_research_context(
         reg_abs = abs(q.chg) if (q.chg is not None and math.isfinite(q.chg)) else 0.0
         is_cat = any(cq.sym == sym for cq in cat_quotes)
         if ah_abs >= 0.65 or reg_abs >= 2.2 or is_cat:
-            ext_str = ext_notes.get(sym) or _format_ah_note(q.ahPrice, q.ahChg, decision).lstrip(" |")
+            ext_str = ext_notes.get(sym) or _format_ah_note(q.ahPrice, q.ahChg, decision, q.ahSession).lstrip(" |")
             ext_part = f" -> {ext_str}" if ext_str else ""
             tag_prefix = "[新闻/异动新发现] " if is_cat else ""
             ah_movers.append((
-                max(ah_abs * 1.5, reg_abs) + (5.0 if is_cat else 0.0),
-                f"  {tag_prefix}{sym:6s} ({q.name}): 常规收盘={_fmt_num(q.price)}({_fmt_pct(q.chg)}){ext_part} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}",
+                max(ah_abs * 1.6, reg_abs) + (5.0 if is_cat else 0.0),
+                f"  {tag_prefix}{sym:6s} ({q.name}): 上日常规收盘={_fmt_num(q.price)}({_fmt_pct(q.chg)}){ext_part} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}",
             ))
-    if ah_movers or ov_paths:
-        lines.append("\n=== 3b. 盘后20:00终盘/盘前异动与跨链条真伪极化焦点（15m分时实测，构建二阶因果必读！） ===")
+    if setup_live_alerts or ah_movers or ov_paths:
+        sec_3b_title = {
+            "NIGHT_SESSION": "=== 3b. 当下23H夜盘实时异动、夜盘vs昨盘后反转背离与催化极化焦点（实时研判核心输入！） ===",
+            "PRE_MARKET": "=== 3b. 当下美股盘前实时异动与跨市场极化焦点（实时研判核心输入！） ===",
+            "INTRADAY": "=== 3b. 当下美股盘中实时异动与催化极化焦点（实时研判核心输入！） ===",
+        }.get(
+            decision.market_session,
+            "=== 3b. 最新盘后终盘/隔夜期指15m路径与催化极化焦点（构建二阶因果必读！） ===",
+        )
+        lines.append("\n" + sec_3b_title)
+        for alert_line in setup_live_alerts[:8]:
+            lines.append(alert_line)
         for fut_sym in ("NQ=F", "ES=F", "CL=F", "GC=F"):
             if fut_sym in ov_paths:
-                lines.append(f"  [期指/跨资产路径] {fut_sym}: {ov_paths[fut_sym]}")
+                lines.append(f"  [期指/跨资产15m实时路径] {fut_sym}: {ov_paths[fut_sym]}")
         ah_movers.sort(key=lambda x: x[0], reverse=True)
         for _, line_txt in ah_movers[:16]:
             lines.append(line_txt)
@@ -484,7 +580,7 @@ def build_research_context(
             if current_pe is not None else ""
         )
         fresh_tag = _quote_freshness_tag(q.sym, q.tsUtc, now_utc, decision)
-        ah_note = f" | {ext_notes[q.sym]}" if q.sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision)
+        ah_note = f" | {ext_notes[q.sym]}" if q.sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision, q.ahSession)
         s_obj = market.series_map.get(q.sym)
         dd_note = (
             f" | 距52W高点=-{100 * (1 - q.price / s_obj.high_52w):.1f}%"
@@ -569,9 +665,10 @@ def build_research_context(
             excerpt_note = f" | L1正文摘录: {f.excerpt}" if f.excerpt else " | 仅索引（未抓取正文）"
             lines.append(f"  {f.filing_date} | {f.sym} {f.form} (Items: {f.items or '-'}) | {f.url}{excerpt_note}")
 
-    lines.append("\n=== 9. 近 48 小时发布时间可识别的媒体快讯 ===")
+    lines.append("\n=== 9. 近 48 小时发布时间可识别的媒体快讯（已按距今时效分层，优先提炼【本时段突发/今日实时增量】） ===")
     for n in bundle.news.research_items[:30]:
-        lines.append(f"  [{n.lang.upper()}|{n.source}|{n.tag}] {n.title}（来源发布时间 {n.pub_date_cn}） | 摘要（未核验原文）: {n.summary[:600]} | {n.link}")
+        recency = _format_news_recency(n.pub_date_cn, now_utc)
+        lines.append(f"  {recency} [{n.lang.upper()}|{n.source}|{n.tag}] {n.title}（发布 {n.pub_date_cn}） | 摘要（未核验原文）: {n.summary[:600]} | {n.link}")
 
     lines.append("\n=== 10. 未来日程（含 NYSE 提前收市与已核验官方日程） ===")
     for ev in bundle.primary.calendar_events[:8]:
@@ -585,53 +682,59 @@ def build_research_context(
 
 
 _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（pirateradio）的华尔街顶级买方宏观对冲与科技产业链首席策略官（PM 级视角）。
-你的任务是基于提供的全市场实时与 15m 盘后/夜盘路径行情、跨板块极化异动池、亚太/欧股芯片映射、SEC EDGAR 一手公告、实时宏观经济日历及多源快讯，输出一份**推理极深、切中当下真矛盾、绝无八股套话**的《美股交易链条观察》深度研判 JSON。
+你的任务是基于提供的全市场实时行情（含 23/5 美股夜盘实时价、盘前/盘中成交与 15m 期指反转路径）、跨板块极化异动池、亚太/欧股芯片映射、SEC EDGAR 一手公告、实时宏观经济日历及按时效分层的快讯，输出一份**立足当下实时驱动、推理极深、切中此刻真矛盾、绝无回头看套话**的《美股交易链条观察》深度研判 JSON。
 
 必须严格遵守以下核心准则与买方深度推演方法论：
 
+0. **当下第一视角铁律（Now-First，严禁“回头看昨夜盘后”模式）**：
+   - 交易员打开交易台，最想知道的是**「此刻（含23H夜盘/盘前/盘中、期指、亚欧现盘与近1-4小时突发消息）正在发生什么、什么逻辑突然变了、哪只个股出现急跌/急涨或跌破防守位」**，而不是复读昨天截至盘后发生了什么！
+   - 严格对照 Briefing 第 1 节当前时段与第 9 节快讯时效标签（`[本时段突发]` / `[今日实时增量]` vs `[超过16小时 · 旧闻]`）：
+     * `NIGHT_SESSION`（23H夜盘）：以美股夜盘实时价、美股期指 15m 最新路径、亚太/欧洲现盘（韩台日欧芯片与大宗）和近数小时突发消息为主角；昨晚 20:00 盘后仅作对比基准——**若某标的夜盘相对昨晚盘后出现明显反转（如昨盘后涨、夜盘急跌），必须第一时间点破反转幅度、消息面诱因及防守位状态**，同时提醒夜盘流动性较常规盘偏薄。
+     * `PRE_MARKET` / `INTRADAY` / `AFTER_HOURS`：始终以当前活跃时段正在定价的最新价格与最新突发事件为主线叙事。
+     * `OFF_HOURS` / `HOLIDAY`（含 20:00–21:00 ET 日度清算暂停）：以期指最新路径、亚欧实时盘面、大宗/加密和最新突发新闻为主角，绝不写成枯燥的昨夜收盘流水账。
+
 1. **只研不交易、实测诚实（铁律）**：
-   - 严禁编造任何未出现在 Briefing 中的价格、涨跌幅、盘后高低点、财报数字或链接；数据缺失直接标明待验证，绝不硬猜。
+   - 严禁编造任何未出现在 Briefing 中的价格、涨跌幅、夜盘/盘后高低点、财报数字或链接；数据缺失直接标明待验证，绝不硬猜。
    - `source_url` 必须从 Briefing 第 11 节 `VERIFIED_URLS` 中原样复制最相关的真实 URL，严禁自造 URL。
-   - 严禁时空错位：核对每条报价的新鲜度标签。美股常规盘未开时（`OFF_HOURS`/`HOLIDAY`/`PRE_MARKET`），严禁拿上日美股常规收盘涨跌幅与今日亚欧/期货涨跌拼成“同日背离”；但**必须充分利用第 3b 节的「20:00 盘后终盘实测价」与「期指 15m 隔夜深V/回落路径」**来串联昨晚美股盘后财报/听证会与今早亚欧早盘的完整跨时区接力链条！
+   - 严禁时空错位：核对每条报价的新鲜度标签。美股常规盘未开时（`NIGHT_SESSION`/`OFF_HOURS`/`HOLIDAY`/`PRE_MARKET`），严禁拿上日美股常规收盘涨跌幅与今日亚欧/期货涨跌拼成“同日背离”；必须充分利用第 3b 节的「23H夜盘/盘前实时价」、「夜盘vs昨盘后反转对照」、「跟踪股防守位跌破告警」与「期指 15m 实时路径」来串联跨时区接力链条！
 
 2. **彻底告别“套话套框架”，执行顶级买方四大二阶推理法则**：
-   - **法则一：抓极化反差（Truth-Serum Polarization），从冰火两重天里照出真金白银流向**
-     不要平铺直叙报涨跌！优先在 Briefing 第 3b/4/8/9 节中捕捉**同日或盘后的极端分化对子**，例如：
-     * 应用层软件/套壳 AI 财报暴雷（如 `C3.ai`/`CRM` 等）vs 按真实数据算力消耗计费的数据云（如 `SNOW` 等）逆势大涨 → 证明企业 IT 预算正从上层坐席/套壳软件全面下沉至底层算力云（`NBIS`/`CRWV`）与北美基荷核电/特高压电网（`VST`/`GEV`/`CEG`）！
-     * 特定美股龙头因国会听证/出口审查承压（如 `NVDA` 盘后测试整数关口）vs 亚太韩台存储与晶圆代工（`^KS11`/三星电子 `005930.KS`/SK海力士 `000660.KS`/台股 `^TWII`/台积电台股 `2330.TW`）全线飙升并拉动纳指期货深V翻红 → 证明资金并非撤离 AI，而是精准规避单一监管风暴眼、重仓零摩擦的晶圆代工总锚（`TSM`）、HBM 存储高弹性龙头（`MU`）与定制 ASIC（`AVGO`）！
-     * 并购交易对手方博弈：如全股票换股并购中，收购方（如 `MRVL`）因巨额股权增发摊薄遭大行下调评级下跌，进而锁死被收购方（如 `LITE`）头顶的换股并购封顶价与套利盈亏比！
-     * 宏观分母锁死验证：长债 `TLT` 盘后反弹或 ADP 偏弱 vs 今日即将公布的 `ISM 服务业 PMI` / `初请失业金` / `非农` 通胀就业双考，在 `10Y 美债` 实质跌破关键阈值前，30 年按揭利率持续锁死住宅建商（`ITB`/`DHI`）需求！
+   - **法则一：抓极化反差（Truth-Serum Polarization）与实时变盘，从冰火两重天里照出真金白银流向**
+     不要平铺直叙报涨跌！优先在 Briefing 第 3b/4/8/9 节中捕捉**此刻正在发生的极端分化对子或夜盘/盘前突发性反转**，例如：
+     * 昨盘后一度强势但今晨亚盘/23H夜盘突遭同业或消息面抽血（如韩股存储跳水带动美股存储夜盘回吐昨盘后涨幅并逼近防守位）→ 立刻预警短线情绪拐点与薄量放大波动特征，区分事件冲击与中期趋势；
+     * 应用层软件/高估值题材暴雷 vs 底层算力云、网络安全、核电电网或防御对冲逆势走强 → 点透机构资金真实的迁徙方向；
+     * 宏观分母与地缘突发验证：长债、原油、黄金与美元/日元的实时脉冲如何重新定价今日宏观数据闸口与高利率敏感板块！
    - **法则二：写满 4 步有血有肉的连续传导链（`chain`）**
      每条主线的 `chain` 必须写出 **4 步环环相扣的深度因果推演**，严格用 ` | ` 分隔（每步一句完整高密度因果，严禁在思考时逐字数字数）：
-     * 第 1 步（最新增量事实）：点出昨晚美股 20:00 盘后终盘、SEC 一手申报或今早亚欧盘最核心的事件与精确价格/涨跌幅反差；
-     * 第 2 步（跨市场/同业二阶印证）：用上下游同业财报、韩台欧现货映射或期指 15m 反转幅度交叉印证该趋势；
-     * 第 3 步（微观资金与对手盘机制）：拆解机构资金/企业预算从哪里撤出、流向哪里，点透监管豁免、换股摊薄或利率传导的物理机制；
+     * 第 1 步（当下最新增量事实）：点出当前时段实时夜盘/盘前/盘中异动、近数小时突发快讯、SEC 一手申报或亚欧实时盘面的最核心价格与反差（若与昨盘后反转须点明）；
+     * 第 2 步（跨市场/同业二阶印证）：用上下游同业、韩台欧现货映射或期指 15m 反转路径交叉印证该趋势；
+     * 第 3 步（微观资金与对手盘机制）：拆解机构资金/企业预算从哪里撤出、流向哪里，点透监管、稀释、估值折价或利率传导的物理机制；
      * 第 4 步（组合落点与赔率防线）：落脚到本主线核心标的（`anchor_sym` 及核心搭档）的估值/订单安全垫与关键防守/突破结构位。
    - **法则三：赋予每个标的与 C1–C6 替补席鲜活的实战角色，执行 M1–M5 全站打通与三级控噪纪律**
      * `mainlines`（严格 5 条 `M1..M5`）：选拔视野打通全部 19 大行业主题（含半导体代工/ASIC、HBM与存储硬件、网络安全与零信任 `CRWD`/`PANW`/`NET`、量子与后量子安全 `IONQ`/`RGTI`/`QBTS`、电力核电与新云、数据云软件、能源金矿大宗、防务航天、利率地产等），但**严控噪音**：
-       - **防抖锁定期（`allow_structural_rebalance=False`）**：保持上期 `M1–M5` 的 `anchor_sym` 稳定不随盘前薄量脉冲频繁跳变；但对 Briefing 第 1 节标注 `★` 的**高信噪比当场异动主题**（`≥2`只成分同步且超额 `≥1.5pp`，如后量子密码联合声明引爆量子与网安、反向抽血加密链），必须将其串联进关联主线（如数据云/网安主线、加密流动性反证主线）的最新传导链与盯盘节点，并在 `C1–C6` 替补席给出常规盘开盘承接确认条件；对超额 `<1.5pp` 的窄幅波动一律忽略，杜绝噪音。
-       - **调仓窗口 / 冷启动 / 强制重排（`allow_structural_rebalance=True`）**：允许全市场强势新主题正式晋升 `M1–M5`，但须满足三重控噪门槛：① 同主题至少 `≥2` 只高流动性标的同向共振（严禁单股异动当主线）；② 锚点股价 `≥$5` 且未触发量价否决门；③ **严格区分「机构现金流主线」与「高波事件题材」**：商业模式成熟、机构容量大的板块（如网安 `CRWD`/`PANW`/`NET`、存储 `MU`/`WDC`、核电电网 `VST`/`CEG`/`GEV`）可担纲核心进攻主线；而高波动纯题材（如纯量子计算 `IONQ`/`RGTI`/`QBTS`，ATR 极高、缺乏稳健正自由现金流）即便阶段领涨，也必须在 `action` 与 `watch_points` 中明确标注「高波事件博弈 · 防开盘冲高回落」，未经常规盘放量收盘站稳 `BBI` 前严禁给重仓追高定调！避免多条主线重复堆砌同质品种。
-     * `stocks` 格式：3–4 组 `SYM:生态位与最新盘面注记`，英文逗号分隔（**注意：括号内部严禁使用英文逗号 `,`，可用中文顿号或空格**），首位必须为 `anchor_sym`，所有 `SYM` 必须在 Briefing 实测列表中。例如：`TSM:CoWoS与2nm代工总锚(盘后回升$369.70叠加台股涨1.81%), AVGO:定制ASIC核心(免受通用GPU听证冲击), MU:HBM高弹性龙头(盘后$716.50受益韩股存储大涨)`。
+       - **防抖锁定期（`allow_structural_rebalance=False`）**：保持上期 `M1–M5` 的 `anchor_sym` 稳定不随夜盘/盘前薄量脉冲频繁跳变；但对 Briefing 第 1 节标注 `★` 的**高信噪比当场异动主题**（`≥2`只成分同步且超额 `≥1.5pp`），必须将其串联进关联主线的最新传导链与盯盘节点，并在 `C1–C6` 替补席给出常规盘开盘承接确认条件；对超额 `<1.5pp` 的窄幅波动一律忽略，杜绝噪音。
+       - **调仓窗口 / 冷启动 / 强制重排（`allow_structural_rebalance=True`）**：允许全市场强势新主题正式晋升 `M1–M5`，但须满足三重控噪门槛：① 同主题至少 `≥2` 只高流动性标的同向共振（严禁单股异动当主线）；② 锚点股价 `≥$5` 且未触发量价否决门；③ **严格区分「机构现金流主线」与「高波事件题材」**：商业模式成熟、机构容量大的板块可担纲核心进攻主线；而高波动纯题材（如纯量子计算 `IONQ`/`RGTI`/`QBTS`）即便阶段领涨，也必须在 `action` 与 `watch_points` 中明确标注「高波事件博弈 · 防开盘冲高回落」，未经常规盘放量收盘站稳 `BBI` 前严禁给重仓追高定调！避免多条主线重复堆砌同质品种。
+     * `stocks` 格式：3–4 组 `SYM:生态位与最新盘面注记`，英文逗号分隔（**注意：括号内部严禁使用英文逗号 `,`，可用中文顿号或空格**），首位必须为 `anchor_sym`，所有 `SYM` 必须在 Briefing 实测列表中。例如：`TSM:CoWoS与2nm代工总锚(夜盘实时$369.70叠加台股涨1.81%), AVGO:定制ASIC核心(夜盘抗跌), MU:HBM高弹性龙头(夜盘回吐至$720.87随海力士承压)`。
      * `candidates`（严格 6 条 `C1..C6`，覆盖 `upgrade` / `watch` / `demote` 三档）：**绝不允许写成死板的板块ETF涨跌统计**！必须打造成 6 个具象的**买方战术观察与淘汰席位**：
-       - `upgrade`（如 `tier_label="已晋升主攻"` 或 `"已晋升卫星仓"` 或 `"高赔率备选"`，`tone="sage"`）：点明获盘后财报或亚盘共振验证、赔率优异的核心弹性标的（如 HBM 存储 `MU`、纯血算力云 `NBIS` 等）；
-       - `watch`（如 `tier_label="突破观察席"` 或 `"并购折价观察"`，`tone="ochre"`）：点明受阻于关键法定突破线（如 `LMT` 未破关键压力位场外观望）或头顶并购封顶价导致盈亏比偏低（如 `LITE` 受换股方拖累）的精准等待逻辑；
-       - `demote`（如 `tier_label="降级淘汰席"`，`tone="terra"`）：明确列出当前处于**巨额换股增发摊薄（如 `MRVL`）、国会听证/监管风暴中心（如 `NVDA`）、或持续按市价增发稀释/量价破位**的标的，写清在什么翻转条件出现前坚决不抄底接飞刀！
+       - `upgrade`（如 `tier_label="已晋升主攻"` / `"已晋升卫星仓"` / `"高赔率备选"`，`tone="sage"`）：点明获当下实时行情、突发催化或亚欧共振验证、赔率优异的核心弹性标的；
+       - `watch`（如 `tier_label="突破观察席"` / `"并购折价观察"`，`tone="ochre"`）：点明受阻于关键突破线或并购封顶价、等待盘前/开盘承接确认的精准等待逻辑；
+       - `demote`（如 `tier_label="降级淘汰席"`，`tone="terra"`）：明确列出当前处于增发摊薄、监管风暴、业绩破位或夜盘/盘前剧烈跳水的标的，写清在什么翻转条件出现前坚决不抄底接飞刀！
    - **法则四：组合总仓位自洽与单股买方推理（`meta.portfolio_pct` + `setup_picks`）**
-     * 给出 8–10 只最具代表性的美股现货/ETF 配置方案 `setup_picks`（如核心算力 `TSM`/`AVGO`/`MU`、电力核电电网 `VST`/`CEG`/`GEV`、数据云/算力云卫星 `SNOW`/`NBIS`、抗通胀底仓对冲 `XLE`，再加 1–2 只明确 `0%` 规避的反面教材如 `ITB`/`CRM`/`NVDA`）：
-       - 全部正权重标的 `alloc_pct` 之和必须严格等于 `meta.portfolio_pct`（如 `15 + 15 + 12 + 12 + 8 + 5 + 5 = 72%`）；凡触发量价否决、盘后财报暴雷（如 `CRM`/`MDB`）或处于 `C5/C6` 淘汰席的标的，`alloc_pct` 必须填 `0`！
+     * 给出 8–10 只最具代表性的美股现货/ETF 配置方案 `setup_picks`（覆盖核心重仓、主攻、卫星、底仓对冲及 1–2 只明确 `0%` 规避的反面教材）：
+       - 全部正权重标的 `alloc_pct` 之和必须严格等于 `meta.portfolio_pct`（如 `15 + 15 + 12 + 12 + 8 + 5 + 5 = 72%`）；凡触发量价否决、财报/盘前夜盘重挫破位或处于 `C5/C6` 淘汰席的标的，`alloc_pct` 必须填 `0`！
        - `valuation_tag` 必须引用 Briefing 实测远期 PE、历史折价或 SEC 质量指标（无 PE 的 ETF 写股息/景气特征，严禁捏造未提供的市盈率数字）；
-       - `catalyst_thesis` 严禁写机械均线套话，必须直接点明该股 20:00 盘后终盘价、韩台欧/同业跨市场印证与核心攻守逻辑（如：*“20:00盘后终盘拉回至$716.50，今早韩股SK海力士劲升3.10%、三星涨2.23%全面引爆HBM主线，兼具估值折价与高弹性赔率。”*）。
+       - `catalyst_thesis` 严禁写机械均线套话或复读过时盘后！必须紧扣**当下最新实时夜盘/盘前/盘中价 + 对应消息面与亚欧同业映射 + 防守位状态**（例如：*“23H夜盘随SK海力士急挫回落至$720.87（较昨盘后倒跌7.2%），逼近防守下沿，薄量期先防盘前继续下探，确认企稳再动。”*）。
    - **法则五：彻底消灭机械八股句式与代码黑话**
-     * **严禁**在 `M1–M5` 的 `watch_points` 里像复读机一样每条都写 `"1. 过 X 需量比≥1.15x；3. 破 Y 则降级"`！每条主线的 `watch_points` 必须针对其独有催化定制（格式如：`周四10:00 ET参议院银行委员会直播听证质询 | 亚盘韩台芯片收盘溢价能否延续至美股盘前 | TSM $358防守与MU $708支撑`）。
-     * **严禁**所有主线 `title` 都叫 `"XX修复待确认"` / `"XX超跌反弹观察"`，也**严禁** `action` 只写 `"确认再跟"` / `"观察承接"` 四字套话！`action` 必须写清态度与抓手（如 `核心主攻 · 亚盘韩台存储狂飙对冲听证`、`坚决规避 · 盯防今晚初请与ISM服务业PMI`）。
-     * `plain` 要像资深基金经理给交易台同事讲盘一样犀利直白、一句话点透教训与赢家（例如：*“昨晚盘后最震撼的教训是套壳 AI 软件 C3.ai 暴跌 18.3%、传统软件 Salesforce 暴跌 10.7%，而真正跑数据的 Snowflake 大涨 7.3%，说明只有卖电、卖电网变压器和卖底层算力云的才是真金白银的赢家。”*）。
+     * **严禁**在 `M1–M5` 的 `watch_points` 里像复读机一样每条都写 `"1. 过 X 需量比≥1.15x；3. 破 Y 则降级"`！每条主线的 `watch_points` 必须针对其当下独有催化定制。
+     * **严禁**所有主线 `title` 都叫 `"XX修复待确认"` / `"XX超跌反弹观察"`，也**严禁** `action` 只写 `"确认再跟"` / `"观察承接"` 四字套话！`action` 必须写清当下态度与抓手。
+     * `plain` 要像资深基金经理在交易台实时提醒同事一样犀利直白，一句话讲清此刻盘面发生了什么变化、为什么发生、现在该怎么应对。
 
 3. **量化风控与跨资产联动硬校准**：
    - `accel` 与 `flip` 必须锚定在 `anchor_sym` 实测现价附近合理波动区间（正数且 `accel != flip`）。
-   - 严格尊重 Briefing 第 4b 节的量价否决门、放飞线过热（Z35/CMF 背离）、SMC 空头结构与演化账本错题警示：凡触发量价否决或处于明确空头破位结构的标的，严禁盲目给 `action_tone="sage"` 追高，可放入规避主线（`terra`）或 `C5/C6` 降级淘汰席；若某主线确为规避/看空监测线（如高利率压制下的住宅地产 `ITB` 或增发压制的加密链），直接坦率定调为 `坚决规避` / `降低权重`（`action_tone="terra"`）。
-   - `linkage` 必须恰好 4 条：既引用实测 20D 相关系数与 30D 剪刀差，更要紧扣当下最鲜活的跨资产/跨产业链传导对（如亚盘韩台芯片↔纳指期货深V、数据云算力基建↔传统套壳软件负向抽血、监管风暴股↔北美免审核电电网、美债/原油↔日内宏观通胀闸口）。
-   - `history_note` 必须写成当次巡检的**真实盘面演进章节**（`title` 点出本轮最核心跨市场/盘后事件，`detail` 用 1) 2) 3) 凝练记录盘后终盘极化、亚欧期指联动与核心标的价位表现，`lesson` 总结去伪存真与赔率纪律），严禁写空洞的系统运行日志。
-   - 正文面向人类阅读：除 `stocks`、`anchor_sym` 字段外，中文叙述优先使用自然中文名称（`纳指期货`、`标普期货`、`台积电`、`美光`、`英伟达`、`博通`、`韩国KOSPI`、`台股加权`、`三星电子`、`SK海力士`、`长债ETF`、`WTI原油`），首次提关键个股可轻带括号代码如 `Snowflake(SNOW)`；严格区分币种（美股写 `美元` 或 `$`，台股写 `新台币`，韩股写 `韩元`，欧股写 `欧元`），严禁泄露内部变量名（如 `semi_demand`、`chain_id`、`OFF_HOURS`）。
+   - 严格尊重 Briefing 第 4b 节的量价否决门、放飞线过热（Z35/CMF 背离）、SMC 空头结构、第 3b 节实时防守位跌破告警与演化账本错题警示：凡触发量价否决或实时重挫破位的标的，严禁盲目给 `action_tone="sage"` 追高。
+   - `linkage` 必须恰好 4 条：既引用实测 20D 相关系数与 30D 剪刀差，更要紧扣此刻最鲜活的跨资产/跨产业链实时传导对。
+   - `history_note` 必须写成当次实时巡检的**真实盘面演进章节**（`title` 点出本轮最核心实时变盘/事件，`detail` 用 1) 2) 3) 凝练记录此刻夜盘/盘前/盘中、期指亚欧联动与突发消息面，`lesson` 总结去伪存真与赔率纪律），严禁写空洞的系统运行日志。
+   - 正文面向人类阅读：除 `stocks`、`anchor_sym` 字段外，中文叙述优先使用自然中文名称（`纳指期货`、`标普期货`、`台积电`、`美光`、`英伟达`、`博通`、`韩国KOSPI`、`台股加权`、`三星电子`、`SK海力士`、`长债ETF`、`WTI原油`），首次提关键个股可轻带括号代码如 `Snowflake(SNOW)`；严格区分币种（美股写 `美元` 或 `$`，台股写 `新台币`，韩股写 `韩元`，欧股写 `欧元`），严禁泄露内部变量名（如 `semi_demand`、`chain_id`、`OFF_HOURS`、`NIGHT_SESSION`）。
 """
 
 
@@ -746,14 +849,30 @@ def build_deterministic_draft(
         else "关注下一个交易日美股开盘量能及 10Y 收益率方向选择"
     )
 
-    headline = (
-        f"标普500 近20日 {_fmt_pct(spx_r20_opt)}、纳指 {_fmt_pct(ixic_r20_opt)}，"
-        f"恐慌指数 {_fmt_num(vix_p)}、10Y 美债 {_fmt_num(tnx_p, 2, '%')}，格局定调「{regime}」。"
-    )
-    plain_guide = (
-        f"当前处于{decision.badge_suffix}，盘面情绪由恐慌指数 {_fmt_num(vix_p)} 与 10Y 美债 {_fmt_num(tnx_p, 2, '%')} 主导。"
-        f"节奏上坚持{stance}，重点盯紧各主线的突破确认位与防守底线。"
-    )
+    q_nq = market.get_quote("NQ=F")
+    q_es = market.get_quote("ES=F")
+    if decision.market_session == "NIGHT_SESSION":
+        nq_bit = f"纳指期货 {_fmt_pct(q_nq.chg)}" if (q_nq and q_nq.chg is not None) else ""
+        es_bit = f"标普期货 {_fmt_pct(q_es.chg)}" if (q_es and q_es.chg is not None) else ""
+        qqq_bit = f"QQQ夜盘 {_fmt_pct(q_qqq.ahChg)}" if (q_qqq and q_qqq.ahSession == "NIGHT_SESSION" and q_qqq.ahChg is not None) else ""
+        live_bits = "、".join(b for b in (nq_bit, es_bit, qqq_bit) if b)
+        live_prefix = f"23H夜盘实时：{live_bits}；" if live_bits else "23H夜盘实时交易中；"
+        headline = (
+            f"{live_prefix}恐慌指数 {_fmt_num(vix_p)}、10Y 美债 {_fmt_num(tnx_p, 2, '%')}，格局定调「{regime}」。"
+        )
+        plain_guide = (
+            f"当下正处于 23H 美股夜盘交易时段（{live_bits or '实时监控期指与夜盘报价'}），情绪由恐慌指数 {_fmt_num(vix_p)} 与 10Y 美债 {_fmt_num(tnx_p, 2, '%')} 主导。"
+            f"节奏上坚持{stance}，注意夜盘流动性较常规盘偏薄，重点盯紧防守位是否失守及 04:00 ET 盘前承接。"
+        )
+    else:
+        headline = (
+            f"标普500 近20日 {_fmt_pct(spx_r20_opt)}、纳指 {_fmt_pct(ixic_r20_opt)}，"
+            f"恐慌指数 {_fmt_num(vix_p)}、10Y 美债 {_fmt_num(tnx_p, 2, '%')}，格局定调「{regime}」。"
+        )
+        plain_guide = (
+            f"当前处于{decision.badge_suffix}，盘面情绪由恐慌指数 {_fmt_num(vix_p)} 与 10Y 美债 {_fmt_num(tnx_p, 2, '%')} 主导。"
+            f"节奏上坚持{stance}，重点盯紧各主线的突破确认位与防守底线。"
+        )
 
     det_brief = (
         f"1) 盘面快照：截至 {format_cn_timestamp(bundle.fetched_at_utc)}，标普500 近20日 {_fmt_pct(spx_r20_opt)}、纳指 {_fmt_pct(ixic_r20_opt)}，"
@@ -1494,7 +1613,7 @@ def _mainline_evidence(
         ))
     sig = bundle.market.live.session_rotation
     if sig and sig.themes:
-        stage = "盘前" if sig.session == "PRE_MARKET" else "盘中"
+        stage = "23H夜盘" if sig.session == "NIGHT_SESSION" else ("盘前" if sig.session == "PRE_MARKET" else "盘中")
         roster_upper = [anchor.upper(), *(s.upper() for s in _extract_syms(stocks) if s.upper() != anchor.upper())]
         matched_pair = None
         for target_sym in roster_upper:
@@ -1511,13 +1630,19 @@ def _mainline_evidence(
             theme, hit = matched_pair
             px_txt = f" ${hit.price:.2f}" if hit.price is not None else ""
             spec_obj = SYMBOL_SPEC_MAP.get(hit.sym)
-            kind = "etf" if (spec_obj and "etf" in spec_obj.category) else "stocks"
+            if sig.session == "NIGHT_SESSION":
+                ev_source = "Yahoo Finance (23H夜盘)"
+                ev_url = f"https://finance.yahoo.com/quote/{hit.sym}"
+            else:
+                kind = "etf" if (spec_obj and "etf" in spec_obj.category) else "stocks"
+                ev_source = "Nasdaq"
+                ev_url = f"https://www.nasdaq.com/market-activity/{kind}/{hit.sym.lower()}"
             evidence.append(ResearchEvidence(
                 kind="market",
-                text=f"{hit.sym} 今日{stage}{px_txt}（{hit.change:+.2f}%），所属「{theme.name}」等权 {theme.change:+.2f}%（相对 SPY {theme.excess:+.2f}pp）。",
-                source="Nasdaq",
+                text=f"{hit.sym} 当下{stage}{px_txt}（{hit.change:+.2f}%），所属「{theme.name}」等权 {theme.change:+.2f}%（相对 SPY {theme.excess:+.2f}pp）。",
+                source=ev_source,
                 as_of=hit.trade_utc,
-                source_url=f"https://www.nasdaq.com/market-activity/{kind}/{hit.sym.lower()}",
+                source_url=ev_url,
                 url_valid=True,
                 source_traceable="generic_quote_page",
                 claim_support="market_reference_only",

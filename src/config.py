@@ -447,11 +447,13 @@ TZ_CN = ZoneInfo("Asia/Shanghai")
 TZ_UTC = timezone.utc
 
 SESSION_WINDOWS_ET: dict[str, tuple[time, time] | time] = {
+    "NIGHT_SESSION": (time(21, 0), time(4, 0)),
     "PRE_MARKET": (time(4, 0), time(9, 30)),
     "INTRADAY": (time(9, 30), time(15, 30)),
     "MARKET_CLOSE": time(16, 0),
     "REBALANCE_WINDOW": (time(16, 30), time(17, 0)),
     "AFTER_HOURS": (time(16, 0), time(20, 0)),
+    "DAILY_PAUSE": (time(20, 0), time(21, 0)),
 }
 
 MARKET_CALENDAR_PATH = Path(__file__).resolve().parent / "us_market_calendar.json"
@@ -479,6 +481,10 @@ EARLY_CLOSE_DATES: frozenset[date] = frozenset(
     date.fromisoformat(d_str)
     for d_str in (_US_MARKET_CALENDAR.get("early_close_dates") or [])
 )
+_NIGHT_23H_CFG: dict[str, Any] = _US_MARKET_CALENDAR.get("night_session_23h") or {}
+NIGHT_SESSION_23H_EFFECTIVE_ET: datetime = datetime.fromisoformat(
+    str(_NIGHT_23H_CFG.get("effective_start_et", "2026-12-06T21:00:00"))
+).replace(tzinfo=TZ_ET)
 
 
 def is_date_within_verified_calendar(d: date) -> bool:
@@ -613,22 +619,91 @@ def get_market_close(d: date) -> time:
     return time(13, 0) if d in EARLY_CLOSE_DATES else time(16, 0)
 
 
-def get_market_session(
-    dt: datetime | None = None,
-) -> Literal["PRE_MARKET", "INTRADAY", "AFTER_HOURS", "OFF_HOURS", "HOLIDAY"]:
-    """Classify an instant into the live US market session in America/New_York.
+def is_23h_trading_active(dt: datetime | None = None) -> bool:
+    """Return True once US 23/5 trading (effective 2026-12-06 21:00 ET) is in force.
+
+    Naive ``datetime`` inputs are interpreted as UTC; ``None`` uses the current UTC time.
+    """
+    return _to_utc(dt).astimezone(TZ_ET) >= NIGHT_SESSION_23H_EFFECTIVE_ET
+
+
+def get_us_trade_date(dt: datetime | None = None) -> date:
+    """Return the exchange trade date in ET (under 23/5, 21:00-24:00 ET belongs to the next trading day).
 
     Naive ``datetime`` inputs are interpreted as UTC; ``None`` uses the current UTC time.
     """
     et = _to_utc(dt).astimezone(TZ_ET)
-    if is_us_market_holiday(et.date()):
+    d = et.date()
+    if et >= NIGHT_SESSION_23H_EFFECTIVE_ET and et.time() >= time(21, 0):
+        next_day = d + timedelta(days=1)
+        if is_us_trading_day(next_day):
+            return next_day
+    return d
+
+
+def is_daily_clearing_pause(dt: datetime | None = None) -> bool:
+    """Return True during the 23/5 daily 20:00-21:00 ET industry clearing/maintenance pause.
+
+    Naive ``datetime`` inputs are interpreted as UTC; ``None`` uses the current UTC time.
+    """
+    et = _to_utc(dt).astimezone(TZ_ET)
+    if et < NIGHT_SESSION_23H_EFFECTIVE_ET:
+        return False
+    t = et.time()
+    return time(20, 0) <= t < time(21, 0) and is_us_trading_day(et.date() + timedelta(days=1))
+
+
+def is_overnight_capture_window(dt: datetime | None = None) -> bool:
+    """Return True when live US overnight/24h equity pricing (23/5 Night Session or ATS overnight) is active.
+
+    Naive ``datetime`` inputs are interpreted as UTC; ``None`` uses the current UTC time.
+    """
+    now_utc = _to_utc(dt)
+    et = now_utc.astimezone(TZ_ET)
+    d = et.date()
+    t = et.time()
+    if et >= NIGHT_SESSION_23H_EFFECTIVE_ET:
+        if t >= time(21, 0) and is_us_trading_day(d + timedelta(days=1)):
+            return True
+        if t < time(4, 0) and is_us_trading_day(d):
+            return True
+        return False
+    # Pre-23/5 ATS overnight window (Sun-Thu 20:00-04:00 ET ahead of a US trading day)
+    if t >= time(20, 0) and is_us_trading_day(d + timedelta(days=1)):
+        return True
+    if t < time(4, 0) and is_us_trading_day(d):
+        return True
+    return False
+
+
+def get_market_session(
+    dt: datetime | None = None,
+) -> Literal["NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "OFF_HOURS", "HOLIDAY"]:
+    """Classify an instant into the live US market session in America/New_York (with 23/5 Night Session).
+
+    Naive ``datetime`` inputs are interpreted as UTC; ``None`` uses the current UTC time.
+    """
+    et = _to_utc(dt).astimezone(TZ_ET)
+    d = et.date()
+    t = et.time()
+    if et >= NIGHT_SESSION_23H_EFFECTIVE_ET:
+        # 23/5 Night Session: 21:00-24:00 ET opens when the next calendar day is a US trading day
+        # (including Sun 21:00 ET for Mon and Mon-holiday 21:00 ET for Tue).
+        if t >= time(21, 0):
+            return "NIGHT_SESSION" if is_us_trading_day(d + timedelta(days=1)) else "OFF_HOURS"
+        # 00:00-04:00 ET continues the current trading day's Night Session (03:55-04:00 ET is transition pause).
+        if t < time(4, 0):
+            if is_us_market_holiday(d):
+                return "HOLIDAY"
+            return "NIGHT_SESSION" if is_us_trading_day(d) else "OFF_HOURS"
+
+    if is_us_market_holiday(d):
         return "HOLIDAY"
     if et.weekday() >= 5:
         return "OFF_HOURS"
-    t = et.time()
     if time(4, 0) <= t < time(9, 30):
         return "PRE_MARKET"
-    close = get_market_close(et.date())
+    close = get_market_close(d)
     if time(9, 30) <= t < close:
         return "INTRADAY"
     if close <= t < (time(17, 0) if close.hour == 13 else time(20, 0)):
@@ -644,13 +719,17 @@ def get_research_window(
     "POST_CLOSE_SETTLE",
     "REBALANCE_WINDOW",
     "PRE_MARKET",
+    "NIGHT_SESSION",
     "OFF_HOURS",
 ]:
     """Classify an instant into the research state-machine governance window.
 
     Naive ``datetime`` inputs are interpreted as UTC; ``None`` uses the current UTC time.
     """
-    et = _to_utc(dt).astimezone(TZ_ET)
+    now_utc = _to_utc(dt)
+    et = now_utc.astimezone(TZ_ET)
+    if get_market_session(now_utc) == "NIGHT_SESSION":
+        return "NIGHT_SESSION"
     if is_us_market_holiday(et.date()):
         return "HOLIDAY_LOCK"
     if et.weekday() >= 5:
@@ -706,13 +785,14 @@ class ScheduleSlotDecision:
 
     run: bool
     catchup_rebalance: bool
-    session: Literal["PRE_MARKET", "INTRADAY", "AFTER_HOURS", "OFF_HOURS", "HOLIDAY"]
+    session: Literal["NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "OFF_HOURS", "HOLIDAY"]
     window: Literal[
         "HOLIDAY_LOCK",
         "INTRADAY_LOCK",
         "POST_CLOSE_SETTLE",
         "REBALANCE_WINDOW",
         "PRE_MARKET",
+        "NIGHT_SESSION",
         "OFF_HOURS",
     ]
     reason: str
@@ -741,7 +821,7 @@ def resolve_research_schedule(
 
     if sched == SCHEDULE_ACTIVE_HALF_HOUR_CRON:
         return ScheduleSlotDecision(
-            session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"},
+            session in {"NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS"},
             False,
             session,
             window,
@@ -766,6 +846,6 @@ def resolve_research_schedule(
             return ScheduleSlotDecision(True, True, session, window, "rebalance_catchup")
         return ScheduleSlotDecision(False, False, session, window, "outside_rebalance_window")
 
-    if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+    if session in {"NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
         return ScheduleSlotDecision(True, False, session, window, "active_us_hourly")
     return ScheduleSlotDecision(False, False, session, window, "off_hours_skip")

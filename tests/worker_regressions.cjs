@@ -258,6 +258,8 @@ process.on('beforeExit', () => {
   let totalFetchCount = 0;
   let cnbcCalls = 0;
   let yahooCalls = 0;
+  let yahooSparkCalls = 0;
+  const isNightRightNow = ctx.detectMarketSession(new Date()).marketSession === 'NIGHT_SESSION';
   const liveEnv = {
     DESK_STATE: {
       get: async (k) => kvStore.get(k) || null,
@@ -291,6 +293,10 @@ process.on('beforeExit', () => {
         }),
       };
     }
+    if (u.includes('/v7/finance/spark')) {
+      yahooSparkCalls++;
+      return { ok: true, json: async () => ({ spark: { result: [] } }) };
+    }
     yahooCalls++;
     await new Promise((r) => setTimeout(r, 10));
     return makeYahooResponse(555);
@@ -307,7 +313,8 @@ process.on('beforeExit', () => {
   await Promise.all(pendingWaitUntil);
   assert.equal(cnbcCalls, 2, 'Live refresh should issue exactly 2 CNBC batch requests');
   assert.equal(yahooCalls, 2, 'Only the 2 KR stocks not on CNBC should fall back to Yahoo');
-  assert.equal(totalFetchCount, 4, 'Full 52-symbol refresh must stay at 4 subrequests (well under CF 50 limit)');
+  assert.equal(totalFetchCount, 4 + yahooSparkCalls, 'Full refresh must stay well under CF 50 subrequest limit');
+  if (!isNightRightNow) assert.equal(yahooSparkCalls, 0);
   assert.equal(kvPutCount, 2, 'Ordered refresh should persist both immutable kv_v version key and live mirror to KV');
 
   // Next hit serves fresh quotes from warm cache with 0 additional fetches
@@ -316,7 +323,7 @@ process.on('beforeExit', () => {
   assert.equal(warmResp.headers.get('x-desk-cache'), 'MEM-HIT');
   const warmJson = await warmResp.json();
   assert.equal(warmJson.quotes[0].price, 555);
-  assert.equal(totalFetchCount, 4, 'Warm hit must not invoke upstream fetch');
+  assert.equal(totalFetchCount, 4 + yahooSparkCalls, 'Warm hit must not invoke upstream fetch');
 
   // Filtered ?sym=NVDA gets distinct ETag and shares canonical cache
   const fullEtag = warmResp.headers.get('etag');
@@ -326,7 +333,7 @@ process.on('beforeExit', () => {
   const symJson = await symResp.json();
   assert.equal(symJson.count, 1);
   assert.equal(symJson.quotes[0].sym, 'NVDA');
-  assert.equal(totalFetchCount, 4, 'Filtered ?sym= should reuse canonical cache');
+  assert.equal(totalFetchCount, 4 + yahooSparkCalls, 'Filtered ?sym= should reuse canonical cache');
 
   // 4. Bounded concurrency + single-flight deduplication + hard Yahoo fallback cap (< 50 CF subrequests even during total CNBC outage)
   ctx.resetWorkerCaches();
@@ -1296,10 +1303,83 @@ process.on('beforeExit', () => {
     });
     assert.ok(chipsVerified.includes('已核对正文'));
     assert.ok(!chipsVerified.includes('仅有量价信号'));
+
+    // 23/5 US Night Session: Worker calendar, Yahoo fulldayPrice, dispatch, and frontend display
+    assert.equal(ctx.detectMarketSession(new Date('2026-12-07T01:30:00Z')).marketSession, 'OFF_HOURS'); // Sun 20:30 ET pre-launch
+    assert.equal(ctx.detectMarketSession(new Date('2026-12-07T02:00:00Z')).marketSession, 'NIGHT_SESSION'); // Sun 21:00 ET launch
+    assert.equal(ctx.getUsTradeDateEt(new Date('2026-12-07T02:00:00Z')), '2026-12-07');
+    assert.equal(ctx.detectMarketSession(new Date('2026-12-07T08:58:00Z')).marketSession, 'NIGHT_SESSION'); // Mon 03:58 ET
+    assert.equal(ctx.detectMarketSession(new Date('2026-12-07T09:00:00Z')).marketSession, 'PRE_MARKET'); // Mon 04:00 ET
+    assert.equal(ctx.detectMarketSession(new Date('2026-12-08T01:30:00Z')).marketSession, 'OFF_HOURS'); // Mon 20:30 ET daily pause
+    assert.equal(ctx.detectMarketSession(new Date('2026-12-08T02:00:00Z')).marketSession, 'NIGHT_SESSION'); // Mon 21:00 ET
+    assert.equal(ctx.getUsTradeDateEt(new Date('2026-12-08T02:00:00Z')), '2026-12-08');
+    assert.equal(ctx.detectMarketSession(new Date('2026-12-12T02:30:00Z')).marketSession, 'OFF_HOURS'); // Fri 21:30 ET closed
+    assert.equal(ctx.detectMarketSession(new Date('2026-12-25T02:30:00Z')).marketSession, 'OFF_HOURS'); // Thu Dec 24 21:30 ET before Xmas
+
+    // Yahoo overnight manual % computation (ignores broken fulldayChangePercent)
+    ctx.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        chart: {
+          result: [{
+            meta: {
+              symbol: 'MU',
+              regularMarketPrice: 761.10,
+              regularMarketChangePercent: 1.15,
+              hasPrePostMarketData: true,
+              fulldayPrice: 720.87,
+              fulldayChangePercent: 0.19,
+              postMarketPrice: 776.76,
+            },
+            timestamp: [1796331600, 1796418000],
+            indicators: { quote: [{ close: [752.45, 761.10] }] },
+          }],
+        },
+      }),
+    });
+    const nightQuote = await ctx.fetchYahooSymbol('MU', '美光科技', '2026-12-07T07:30:00Z', 'NIGHT_SESSION');
+    assert.equal(nightQuote.ahSession, 'NIGHT_SESSION');
+    assert.equal(nightQuote.ahPrice, 720.87);
+    assert.equal(nightQuote.ahChg, -5.29);
+    assert.equal(nightQuote.ahSource, 'yahoo_overnight');
+    assert.equal(nightQuote.ahTradeDate, '2026-12-07');
+
+    // Research dispatch transitions: night_session_open + night_30m_due
+    const dNightOpen = ctx.evaluateResearchDispatch(
+      { serverSyncedAt: ctx.formatCnTimestamp(new Date('2026-12-07T01:50:00Z')), history: [] },
+      null,
+      new Date('2026-12-07T02:10:00Z') // Sun 21:10 ET
+    );
+    assert.equal(dNightOpen.shouldDispatch, true);
+    assert.equal(dNightOpen.reason, 'night_session_open');
+    const dNight30m = ctx.evaluateResearchDispatch(
+      { serverSyncedAt: ctx.formatCnTimestamp(new Date('2026-12-07T05:50:00Z')), history: [] },
+      null,
+      new Date('2026-12-07T06:25:00Z') // Mon 01:25 ET (35m old)
+    );
+    assert.equal(dNight30m.shouldDispatch, true);
+    assert.equal(dNight30m.reason, 'night_30m_due');
+
+    // Frontend effectiveQuoteDisplay & sessionCn in NIGHT_SESSION
+    const feNightCtx = vm.createContext({
+      STORE: { live: { marketSession: 'NIGHT_SESSION' } },
+      numOrNull: (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null),
+    });
+    vm.runInContext([extractFn('sessionCn'), extractFn('sessionStageLabel'), extractFn('effectiveQuoteDisplay')].join('\n'), feNightCtx);
+    assert.equal(feNightCtx.sessionCn('NIGHT_SESSION'), '23H夜盘');
+    assert.equal(feNightCtx.sessionStageLabel('NIGHT_SESSION'), '夜盘');
+    const effNight = feNightCtx.effectiveQuoteDisplay({ price: 761.10, chg: 1.15, ahPrice: 720.87, ahChg: -5.29, ahSession: 'NIGHT_SESSION' });
+    assert.equal(effNight.isNight, true);
+    assert.equal(effNight.extTag, '夜盘');
+    assert.equal(effNight.price, 720.87);
+    assert.equal(effNight.chg, -5.29);
+    const effStaleAh = feNightCtx.effectiveQuoteDisplay({ price: 761.10, chg: 1.15, ahPrice: 776.76, ahChg: 2.06, ahSession: 'AFTER_HOURS' });
+    assert.equal(effStaleAh.isNight, false);
+    assert.equal(effStaleAh.price, 761.10);
   }
 
   testsCompleted = true;
-  console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode + rollover/news fixes + H1/M4/M5/M6/M8 v2 handoff checks)');
+  console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode + rollover/news fixes + H1/M4/M5/M6/M8 + 23H Night Session checks)');
 })().catch((e) => {
   testsCompleted = true;
   console.error(e);

@@ -55,6 +55,7 @@ class ServerHealthResponse(HealthResponse):
 FRONTEND_PATH = PROJECT_ROOT / "frontend" / "index.html"
 CACHE_TTL_SEC = 25.0
 LIVE_CACHE_TTL_ACTIVE_SEC = 8.0
+LIVE_CACHE_TTL_NIGHT_SEC = 15.0
 LIVE_CACHE_TTL_IDLE_SEC = 90.0
 NEWS_CACHE_TTL_SEC = 60.0
 
@@ -260,11 +261,12 @@ def _json_response(
 
 
 def _live_cache_ttl_sec() -> float:
-    return (
-        LIVE_CACHE_TTL_ACTIVE_SEC
-        if get_market_session() in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}
-        else LIVE_CACHE_TTL_IDLE_SEC
-    )
+    session = get_market_session()
+    if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+        return LIVE_CACHE_TTL_ACTIVE_SEC
+    if session == "NIGHT_SESSION":
+        return LIVE_CACHE_TTL_NIGHT_SEC
+    return LIVE_CACHE_TTL_IDLE_SEC
 
 
 def _live_entry_fresh(entry: _HotEntry, ttl_sec: float) -> bool:
@@ -385,6 +387,12 @@ def _scheduler_load_state() -> StateResponse | None:
     return entry.model if entry is not None else None
 
 
+def _scheduler_load_live() -> LiveResponse | None:
+    live_path = _data_dir() / "live.json"
+    entry, _ = _get_hot_or_disk("live", live_path, LiveResponse, allow_mem_newer_than_disk=True)
+    return entry.model if entry is not None else None
+
+
 async def _scheduler_run_research(
     reason: str,
     force_rebalance: bool,
@@ -415,6 +423,7 @@ def _ensure_scheduler() -> DeskScheduler:
             refresh_live_cb=_scheduler_refresh_live,
             refresh_news_cb=_scheduler_refresh_news,
             load_state_cb=_scheduler_load_state,
+            load_live_cb=_scheduler_load_live,
             run_research_cb=_scheduler_run_research,
         )
     return _scheduler
@@ -435,6 +444,7 @@ async def _lifespan(_app: FastAPI):
         refresh_live_cb=_scheduler_refresh_live,
         refresh_news_cb=_scheduler_refresh_news,
         load_state_cb=_scheduler_load_state,
+        load_live_cb=_scheduler_load_live,
         run_research_cb=_scheduler_run_research,
     )
     if cfg.enabled:

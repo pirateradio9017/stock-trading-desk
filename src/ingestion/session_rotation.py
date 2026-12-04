@@ -6,13 +6,73 @@ from statistics import mean
 
 import requests
 
-from src.config import ROTATION_THEMES, SYMBOL_SPEC_MAP, TZ_ET, format_utc_iso, get_market_session
+from src.config import (
+    ROTATION_THEMES,
+    SYMBOL_SPEC_MAP,
+    TZ_ET,
+    format_utc_iso,
+    get_market_session,
+    get_us_trade_date,
+)
 from src.models.schemas import SessionPrint, SessionRotation, SessionTheme
 
 CNBC_BATCH_URL = "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
 EXTRA_SESSION_SYMBOLS = ("QQQ", "TLT", "XLP", "SOXX", "SMH", "AAPL", "LMT", "HYG", "LQD", "GLD")
 MAX_EXTENDED_ABS_CHG_PCT = 250.0
 MAX_ALIGNMENT_SPREAD = timedelta(minutes=10)
+CNBC_NIGHT_MKT_TYPES = frozenset({"NIGHT_MKT", "OVERNIGHT", "OVERNIGHT_MKT", "24HR"})
+
+
+def is_us_cash_overnight_symbol(sym: str) -> bool:
+    """Return True if symbol is a US cash equity/ETF eligible for 23/5 Night Session prints."""
+    s = (sym or "").strip().upper()
+    if not s or any(ch in s for ch in ("^", "=", ".")) or s.endswith("-USD"):
+        return False
+    spec = SYMBOL_SPEC_MAP.get(s)
+    if spec is None:
+        return True
+    return spec.region == "US" or s in {"ASML", "TSM"}
+
+
+def extract_yahoo_overnight_quote(
+    meta: dict,
+    reg_price: float | None,
+    *,
+    now_utc: datetime,
+) -> tuple[float, float, str] | None:
+    """Extract live US 23/5 Night Session price from Yahoo chart/spark meta.
+
+    CRITICAL: Yahoo's `fulldayChangePercent` is unreliable (measures vs T-2 close before 03:55 ET
+    and resets to 0.0 at 03:55 ET). Always compute change manually vs `regularMarketPrice`.
+    Future-proofs for dedicated `overnightMarketPrice` / `overnightMarketTime` fields as well.
+    """
+    if not isinstance(meta, dict) or reg_price is None or reg_price <= 0:
+        return None
+    if not meta.get("hasPrePostMarketData"):
+        return None
+    ov_px = _clean_pos_price(meta.get("overnightMarketPrice"))
+    ov_ts = meta.get("overnightMarketTime")
+    if ov_px is not None:
+        cand_px = ov_px
+        if isinstance(ov_ts, (int, float)) and ov_ts > 0:
+            ts_dt = datetime.fromtimestamp(int(ov_ts), tz=timezone.utc)
+            if ts_dt > now_utc + timedelta(seconds=30):
+                ts_dt = now_utc
+        else:
+            ts_dt = now_utc
+    else:
+        cand_px = _clean_pos_price(meta.get("fulldayPrice"))
+        ts_dt = now_utc
+    if cand_px is None:
+        return None
+    ratio = cand_px / reg_price
+    if ratio < 0.15 or ratio > 3.5:
+        return None
+    chg = ((cand_px / reg_price) - 1.0) * 100.0
+    if not math.isfinite(chg) or abs(chg) > MAX_EXTENDED_ABS_CHG_PCT:
+        return None
+    px_digits = 4 if cand_px < 10 else 2
+    return round(cand_px, px_digits), round(chg, 2), format_utc_iso(ts_dt)
 
 
 def _parse_iso_ts(raw):
@@ -63,7 +123,22 @@ def parse_cnbc_print(item, now, session):
     if not sym:
         return None
     reg_px = _clean_pos_price(item.get("last"))
-    if session == "PRE_MARKET":
+    if session == "NIGHT_SESSION":
+        ext = item.get("ExtendedMktQuote")
+        if not isinstance(ext, dict):
+            return None
+        ext_type = str(ext.get("type") or item.get("curmktstatus") or "").strip().upper()
+        if ext_type not in CNBC_NIGHT_MKT_TYPES:
+            return None
+        price = _clean_pos_price(ext.get("last"))
+        change = _parse_pct_change(ext.get("change_pct"))
+        stamp = _parse_iso_ts(ext.get("last_time"))
+        if price is not None and reg_px is not None:
+            if price / reg_px > 3.5 or price / reg_px < 0.15:
+                return None
+            if change is None:
+                change = ((price / reg_px) - 1.0) * 100.0
+    elif session == "PRE_MARKET":
         ext = item.get("ExtendedMktQuote")
         if not isinstance(ext, dict):
             return None
@@ -94,8 +169,12 @@ def parse_cnbc_print(item, now, session):
         return None
     if abs(change) > MAX_EXTENDED_ABS_CHG_PCT:
         return None
-    stamp_et = stamp.astimezone(TZ_ET)
-    if (stamp_et.date() != now.astimezone(TZ_ET).date() or get_market_session(stamp) != session
+    same_trade_date = (
+        get_us_trade_date(stamp) == get_us_trade_date(now)
+        if session == "NIGHT_SESSION"
+        else stamp.astimezone(TZ_ET).date() == now.astimezone(TZ_ET).date()
+    )
+    if (not same_trade_date or get_market_session(stamp) != session
             or not -timedelta(seconds=30) <= now - stamp <= timedelta(minutes=20)):
         return None
     px_digits = 4 if price < 10 else 2
@@ -232,14 +311,57 @@ def _fetch_cnbc_batch_sync(symbols, now, session):
     return out
 
 
+def _fetch_yahoo_overnight_prints_sync(symbols, now):
+    """Fetch live 23/5 Night Session prints via Yahoo v7 spark (`fulldayPrice` vs `regularMarketPrice`)."""
+    out = {}
+    us_syms = [s for s in symbols if is_us_cash_overnight_symbol(s)]
+    for i in range(0, len(us_syms), 25):
+        chunk = us_syms[i:i + 25]
+        try:
+            r = requests.get(
+                "https://query2.finance.yahoo.com/v7/finance/spark",
+                params={"symbols": ",".join(chunk), "range": "1d", "interval": "5m"},
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                timeout=6,
+            )
+            r.raise_for_status()
+            rows = (r.json().get("spark") or {}).get("result") or []
+        except (requests.RequestException, ValueError, AttributeError):
+            continue
+        for row in rows:
+            try:
+                meta = row["response"][0]["meta"]
+                sym = str(meta.get("symbol") or "").strip().upper()
+                if sym not in chunk:
+                    continue
+                reg_px = _clean_pos_price(meta.get("regularMarketPrice"))
+                extracted = extract_yahoo_overnight_quote(meta, reg_px, now_utc=now)
+                if extracted is None:
+                    continue
+                night_px, night_chg, night_ts = extracted
+                out[sym] = SessionPrint(sym=sym, change=night_chg, trade_utc=night_ts, price=night_px)
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+    return out
+
+
 async def fetch_session_snapshot(now, session):
-    """Fetch timestamped same-session prints (CNBC batch primary, Nasdaq fallback) and aggregate rotation."""
-    if session not in {"PRE_MARKET", "INTRADAY"}:
+    """Fetch timestamped same-session prints (CNBC primary, Yahoo overnight for 23H Night, Nasdaq fallback)."""
+    if session not in {"NIGHT_SESSION", "PRE_MARKET", "INTRADAY"}:
         return None, {}
     loop = asyncio.get_running_loop()
     start = loop.time()
     rotation_symbols = sorted({"SPY"}.union(*ROTATION_THEMES.values()))
     batch_symbols = sorted(set(rotation_symbols).union(EXTRA_SESSION_SYMBOLS))
+
+    if session == "NIGHT_SESSION":
+        cnbc_prints, yahoo_prints = await asyncio.gather(
+            asyncio.to_thread(_fetch_cnbc_batch_sync, batch_symbols, now, session),
+            asyncio.to_thread(_fetch_yahoo_overnight_prints_sync, batch_symbols, now),
+        )
+        prints = {**yahoo_prints, **cnbc_prints}
+        rotation = compare_prints(prints, now + timedelta(seconds=loop.time() - start), session)
+        return rotation, prints
 
     prints = await asyncio.to_thread(_fetch_cnbc_batch_sync, batch_symbols, now, session)
     rotation = compare_prints(prints, now + timedelta(seconds=loop.time() - start), session)

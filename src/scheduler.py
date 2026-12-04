@@ -18,7 +18,7 @@ from src.config import (
     get_market_session,
     is_us_trading_day,
 )
-from src.models.schemas import StateResponse
+from src.models.schemas import LiveResponse, StateResponse
 from src.pipeline import _already_rebalanced_after_close
 
 logger = logging.getLogger(__name__)
@@ -77,17 +77,21 @@ def parse_cn_timestamp_utc(raw: str | None) -> datetime | None:
 
 @dataclass(frozen=True)
 class SchedulerConfig:
-    """Tuning knobs for the always-on VPS daemon loops."""
+    """Tuning knobs for the always-on VPS daemon loops (23/5 trading aware)."""
 
     enabled: bool = False
     live_active_sec: float = 10.0
+    live_night_sec: float = 20.0
     live_idle_sec: float = 90.0
     live_persist_sec: float = 60.0
     news_active_sec: float = 60.0
+    news_night_sec: float = 60.0
     news_idle_sec: float = 180.0
     research_active_min: int = 20
+    research_night_min: int = 30
     research_weekday_idle_min: int = 60
     research_idle_min: int = 120
+    research_shock_min: int = 12
     research_cooldown_min: int = 10
     research_retry_base_sec: int = 180
     research_retry_max_sec: int = 900
@@ -100,13 +104,17 @@ class SchedulerConfig:
         return cls(
             enabled=_env_bool("DESK_ENABLE_SCHEDULER", False),
             live_active_sec=_env_float("DESK_LIVE_ACTIVE_SEC", 10.0, minimum=5.0),
+            live_night_sec=_env_float("DESK_LIVE_NIGHT_SEC", 20.0, minimum=8.0),
             live_idle_sec=_env_float("DESK_LIVE_IDLE_SEC", 90.0, minimum=15.0),
             live_persist_sec=_env_float("DESK_LIVE_PERSIST_SEC", 60.0, minimum=10.0),
             news_active_sec=_env_float("DESK_NEWS_ACTIVE_SEC", 60.0, minimum=20.0),
+            news_night_sec=_env_float("DESK_NEWS_NIGHT_SEC", 60.0, minimum=20.0),
             news_idle_sec=_env_float("DESK_NEWS_IDLE_SEC", 180.0, minimum=30.0),
             research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 20, minimum=5),
+            research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 30, minimum=10),
             research_weekday_idle_min=_env_int("DESK_RESEARCH_WEEKDAY_IDLE_MIN", 60, minimum=15),
             research_idle_min=_env_int("DESK_RESEARCH_IDLE_MIN", 120, minimum=30),
+            research_shock_min=_env_int("DESK_RESEARCH_SHOCK_MIN", 12, minimum=10),
             research_cooldown_min=_env_int("DESK_RESEARCH_COOLDOWN_MIN", 10, minimum=1),
             research_retry_base_sec=_env_int("DESK_RESEARCH_RETRY_BASE_SEC", 180, minimum=30),
             research_retry_max_sec=_env_int("DESK_RESEARCH_RETRY_MAX_SEC", 900, minimum=60),
@@ -184,11 +192,53 @@ def _is_cross_market_window_due(
     return False, ""
 
 
+def _is_session_transition_window_due(
+    state_synced_utc: datetime | None,
+    now_utc: datetime,
+    session: str,
+) -> tuple[bool, str]:
+    """Trigger immediate refresh right after 23/5 Night Session open (21:05 ET) or Pre-Market open (04:05 ET)."""
+    et = now_utc.astimezone(TZ_ET)
+    et_min = et.hour * 60 + et.minute
+    if session == "NIGHT_SESSION" and 21 * 60 + 5 <= et_min < 21 * 60 + 40:
+        win_start = et.replace(hour=21, minute=5, second=0, microsecond=0).astimezone(timezone.utc)
+        win_reason = "night_session_open"
+    elif session == "PRE_MARKET" and 4 * 60 + 5 <= et_min < 4 * 60 + 35:
+        win_start = et.replace(hour=4, minute=5, second=0, microsecond=0).astimezone(timezone.utc)
+        win_reason = "premarket_open"
+    else:
+        return False, ""
+    if state_synced_utc is None or state_synced_utc < win_start:
+        return True, win_reason
+    return False, ""
+
+
+def _has_material_live_shock(live: LiveResponse | None, session: str) -> bool:
+    """Detect acute cross-market or overnight benchmark dislocations worthy of early research acceleration."""
+    if live is None or not live.quotes:
+        return False
+    if session not in {"NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+        return False
+    qmap = {q.sym: q for q in live.quotes}
+    for sym, thresh in (("NQ=F", 2.0), ("ES=F", 1.4)):
+        q = qmap.get(sym)
+        if q and q.chg is not None and abs(q.chg) >= thresh:
+            return True
+    if session in {"NIGHT_SESSION", "PRE_MARKET"}:
+        for sym, thresh in (("QQQ", 2.0), ("SPY", 1.5)):
+            q = qmap.get(sym)
+            if q and q.ahSession == session and q.ahChg is not None and abs(q.ahChg) >= thresh:
+                return True
+    return False
+
+
 def evaluate_research_due(
     state: StateResponse | None,
     status: ResearchRuntimeStatus,
     now_utc: datetime,
     config: SchedulerConfig | None = None,
+    *,
+    live: LiveResponse | None = None,
 ) -> ResearchScheduleDecision:
     """Decide whether the background research pipeline should execute at `now_utc`."""
     cfg = config or SchedulerConfig()
@@ -229,19 +279,36 @@ def evaluate_research_due(
         return ResearchScheduleDecision(True, cross_reason, state_age_min=state_age_min)
 
     session = get_market_session(now_utc)
+    trans_due, trans_reason = _is_session_transition_window_due(synced_utc, now_utc, session)
+    if trans_due:
+        return ResearchScheduleDecision(True, trans_reason, state_age_min=state_age_min)
+
+    if session in {"NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS"} and _has_material_live_shock(live, session):
+        if age_sec is None or age_sec < 0 or age_sec >= max(cfg.research_cooldown_min, cfg.research_shock_min) * 60:
+            return ResearchScheduleDecision(True, "shock_move_refresh", state_age_min=state_age_min)
+
     active = session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}
+    is_night = session == "NIGHT_SESSION"
     et = now_utc.astimezone(TZ_ET)
     is_workday = is_us_trading_day(et.date())
     max_age_min = (
         cfg.research_active_min
         if active
-        else (cfg.research_weekday_idle_min if is_workday else cfg.research_idle_min)
+        else (
+            cfg.research_night_min
+            if is_night
+            else (cfg.research_weekday_idle_min if is_workday else cfg.research_idle_min)
+        )
     )
     if age_sec is None or age_sec < 0 or age_sec >= max_age_min * 60:
         reason = (
             f"active_{cfg.research_active_min}m_due"
             if active
-            else ("weekday_hourly_due" if is_workday else "idle_2h_due")
+            else (
+                f"night_{cfg.research_night_min}m_due"
+                if is_night
+                else ("weekday_hourly_due" if is_workday else "idle_2h_due")
+            )
         )
         return ResearchScheduleDecision(True, reason, state_age_min=state_age_min)
 
@@ -259,11 +326,13 @@ class DeskScheduler:
         refresh_news_cb: Callable[[], Awaitable[None]],
         load_state_cb: Callable[[], StateResponse | None],
         run_research_cb: Callable[[str, bool, bool], Awaitable[dict[str, object]]],
+        load_live_cb: Callable[[], LiveResponse | None] | None = None,
     ) -> None:
         self.config = config
         self._refresh_live_cb = refresh_live_cb
         self._refresh_news_cb = refresh_news_cb
         self._load_state_cb = load_state_cb
+        self._load_live_cb = load_live_cb
         self._run_research_cb = run_research_cb
         self.status = ResearchRuntimeStatus()
         self._tasks: list[asyncio.Task[None]] = []
@@ -285,12 +354,15 @@ class DeskScheduler:
             asyncio.create_task(self._research_loop(), name="desk-research-loop"),
         ]
         logger.info(
-            "VPS DeskScheduler started (live=%ss/%ss, news=%ss/%ss, research=%sm/%sm/%sm)",
+            "VPS DeskScheduler started (live=%ss/%ss/%ss, news=%ss/%ss/%ss, research=%sm/%sm/%sm/%sm)",
             int(self.config.live_active_sec),
+            int(self.config.live_night_sec),
             int(self.config.live_idle_sec),
             int(self.config.news_active_sec),
+            int(self.config.news_night_sec),
             int(self.config.news_idle_sec),
             self.config.research_active_min,
+            self.config.research_night_min,
             self.config.research_weekday_idle_min,
             self.config.research_idle_min,
         )
@@ -328,8 +400,12 @@ class DeskScheduler:
                 logger.warning("Background live refresh error: %s", exc)
 
             session = get_market_session()
-            active = session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}
-            delay = self.config.live_active_sec if active else self.config.live_idle_sec
+            if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+                delay = self.config.live_active_sec
+            elif session == "NIGHT_SESSION":
+                delay = self.config.live_night_sec
+            else:
+                delay = self.config.live_idle_sec
             if await self._sleep_or_stop(max(1, delay - (loop.time() - now_mono))):
                 break
 
@@ -346,8 +422,12 @@ class DeskScheduler:
                 logger.warning("Background news refresh error: %s", exc)
 
             session = get_market_session()
-            active = session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}
-            delay = self.config.news_active_sec if active else self.config.news_idle_sec
+            if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+                delay = self.config.news_active_sec
+            elif session == "NIGHT_SESSION":
+                delay = self.config.news_night_sec
+            else:
+                delay = self.config.news_idle_sec
             if await self._sleep_or_stop(delay):
                 break
 
@@ -440,7 +520,8 @@ class DeskScheduler:
             try:
                 now_utc = datetime.now(timezone.utc)
                 state = self._load_state_cb()
-                decision = evaluate_research_due(state, self.status, now_utc, self.config)
+                live = self._load_live_cb() if self._load_live_cb is not None else None
+                decision = evaluate_research_due(state, self.status, now_utc, self.config, live=live)
                 if decision.should_run:
                     await self.execute_research_once(
                         reason=decision.reason,

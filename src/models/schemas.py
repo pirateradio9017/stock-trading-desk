@@ -18,7 +18,7 @@ from pydantic import (
 )
 
 Tone = Literal["sage", "terra", "ochre", "slate"]
-MarketSession = Literal["OFF_HOURS", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "HOLIDAY"]
+MarketSession = Literal["OFF_HOURS", "NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "HOLIDAY"]
 CandidateTier = Literal["upgrade", "watch", "demote"]
 MacroChainId = Literal["rate", "credit", "sentiment", "compute", "semi_demand"]
 
@@ -207,7 +207,7 @@ class QuoteItem(_DeskModel):
     chg: FiniteFloat | None = None
     ahPrice: FiniteFloat | None = Field(default=None, ge=0)
     ahChg: FiniteFloat | None = None
-    ahSession: Literal["PRE_MARKET", "AFTER_HOURS"] | None = None
+    ahSession: Literal["NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"] | None = None
     ahTradeDate: IsoDateStr | None = None
     ahSource: str | None = None
     r5: FiniteFloat | None = None
@@ -233,7 +233,7 @@ class SessionTheme(_DeskModel):
 
 
 class SessionRotation(_DeskModel):
-    session: Literal["PRE_MARKET", "INTRADAY"]
+    session: Literal["NIGHT_SESSION", "PRE_MARKET", "INTRADAY"]
     sampled_utc: CleanTimestampStr
     benchmark: SessionPrint | None
     themes: list[SessionTheme]
@@ -729,7 +729,7 @@ class ResearchSetup(_DeskModel):
     valuation_score: int | None = Field(default=None, ge=0, le=100)
     ah_price: FiniteFloat | None = Field(default=None, gt=0)
     ah_chg: FiniteFloat | None = None
-    ah_session: Literal["PRE_MARKET", "AFTER_HOURS"] | None = None
+    ah_session: Literal["NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"] | None = None
     ah_ts_utc: CleanTimestampStr | None = None
     ah_trade_date: IsoDateStr | None = None
     ah_source: str | None = None

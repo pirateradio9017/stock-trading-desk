@@ -73,6 +73,21 @@ def classify_quote_freshness(
             return True, True, "盘中实时成交"
         return False, True, f"盘中报价陈旧({int(age_sec // 60)}分钟前)"
 
+    if market_session == "NIGHT_SESSION":
+        if q.ahSession == "NIGHT_SESSION" and q.ahPrice is not None and q.ahTsUtc:
+            try:
+                ah_dt = datetime.fromisoformat(q.ahTsUtc.replace("Z", "+00:00"))
+                if ah_dt.tzinfo is None:
+                    ah_dt = ah_dt.replace(tzinfo=timezone.utc)
+                ah_age = (utc_now - ah_dt.astimezone(timezone.utc)).total_seconds()
+                if -300 <= ah_age <= 1800:
+                    return True, True, "23H夜盘实时成交"
+            except ValueError:
+                pass
+        if age_sec <= 4.5 * 86400:
+            return True, True, "23H夜盘沿用上日收盘基准"
+        return False, True, f"报价时间过时({stamp}，距今 {age_sec / 86400:.1f} 天)"
+
     if age_sec <= 4.5 * 86400:
         return True, True, "休市/盘前后有效最新报价"
     return False, True, f"报价时间过时({stamp}，距今 {age_sec / 86400:.1f} 天)"

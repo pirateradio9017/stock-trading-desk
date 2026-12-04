@@ -163,9 +163,9 @@ async def run_research_cycle(
         sig = bundle.market.live.session_rotation
         note = f"美股收盘动量截至 {ranks[0]['as_of']} · {len(ranks)}/{len(THEMES)} 个主题数据齐全（1日40%/5日45%/20日15%相对标普加权，展示前六）。"
         if sig and sig.themes and sig.themes[0].name != ranks[0]["name"]:
-            stage = "盘前" if sig.session == "PRE_MARKET" else "盘中"
+            stage = "夜盘" if sig.session == "NIGHT_SESSION" else ("盘前" if sig.session == "PRE_MARKET" else "盘中")
             note = (
-                f"口径对照：今日{stage}实时领涨为「{sig.themes[0].name}」（{sig.themes[0].change:+.2f}%）；"
+                f"口径对照：当下{stage}实时领涨为「{sig.themes[0].name}」（{sig.themes[0].change:+.2f}%）；"
                 f"多日收盘动量截至 {ranks[0]['as_of']} 榜首为「{ranks[0]['name']}」（5日 {ranks[0]['r5']:+.2f}%），可在上方展开查看全部主题 RRG 象限。"
             )
     else:

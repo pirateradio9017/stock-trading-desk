@@ -9,6 +9,15 @@ const EARLY_CLOSE_ET_DATES = new Set(
   Array.isArray(US_MARKET_CALENDAR?.early_close_dates) ? US_MARKET_CALENDAR.early_close_dates : []
 );
 const EXTRA_HOLIDAY_ET_DATES = new Set(Object.keys(US_MARKET_CALENDAR?.extra_holidays || {}));
+const NIGHT_23H_EFFECTIVE_STR = String(
+  US_MARKET_CALENDAR?.night_session_23h?.effective_start_et || "2026-12-06T21:00:00"
+);
+const NIGHT_23H_EFFECTIVE_WALL = (() => {
+  const m = NIGHT_23H_EFFECTIVE_STR.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return Date.UTC(2026, 11, 6, 21, 0, 0);
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), 0);
+})();
+const CNBC_NIGHT_MKT_TYPES = new Set(["NIGHT_MKT", "OVERNIGHT", "OVERNIGHT_MKT", "24HR"]);
 const CACHE_TTL_MS = 90_000;
 
 const WORKER_CONFIG = {
@@ -20,6 +29,7 @@ const WORKER_CONFIG = {
   LIVE_REFRESH_BUDGET_MS: 6500,
   LIVE_CRON_BUDGET_MS: 16_000,
   LIVE_FRESH_ACTIVE_MS: 25_000,
+  LIVE_FRESH_NIGHT_MS: 30_000,
   LIVE_FRESH_IDLE_MS: CACHE_TTL_MS,
   LIVE_SWR_MAX_AGE_MS: 15 * 60_000,
   LIVE_STALE_WAIT_MS: 3500,
@@ -40,6 +50,7 @@ const WORKER_CONFIG = {
   KV_LIVE_WRITE_MIN_MS: 210_000,
   KV_NEWS_WRITE_MIN_MS: 110_000,
   RESEARCH_ACTIVE_MAX_AGE_MS: 20 * 60_000,
+  RESEARCH_NIGHT_MAX_AGE_MS: 30 * 60_000,
   RESEARCH_WEEKDAY_IDLE_MAX_AGE_MS: 55 * 60_000,
   RESEARCH_IDLE_MAX_AGE_MS: 115 * 60_000,
   DISPATCH_COOLDOWN_MS: 12 * 60_000,
@@ -641,17 +652,70 @@ function isNyseHolidayEt(year, month, day) {
   return fixed.has(key);
 }
 
+function is23hTradingActiveEt(etParts) {
+  const wall = Date.UTC(etParts.year, etParts.month - 1, etParts.day, etParts.hour, etParts.minute, 0);
+  return wall >= NIGHT_23H_EFFECTIVE_WALL;
+}
+
+function addCalendarDaysEt(year, month, day, delta) {
+  const dt = new Date(Date.UTC(year, month - 1, day + delta));
+  return {
+    year: dt.getUTCFullYear(),
+    month: dt.getUTCMonth() + 1,
+    day: dt.getUTCDate(),
+    weekdayNum: dt.getUTCDay(),
+  };
+}
+
+function isUsTradingDayEt(year, month, day) {
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  const wd = dt.getUTCDay();
+  if (wd === 0 || wd === 6) return false;
+  return !isNyseHolidayEt(year, month, day);
+}
+
+function getUsTradeDateEt(date = new Date()) {
+  const et = getEtParts(date);
+  if (is23hTradingActiveEt(et) && et.hour >= 21) {
+    const next = addCalendarDaysEt(et.year, et.month, et.day, 1);
+    if (isUsTradingDayEt(next.year, next.month, next.day)) {
+      return formatEtIsoDate(next.year, next.month, next.day);
+    }
+  }
+  return formatEtIsoDate(et.year, et.month, et.day);
+}
+
 function detectMarketSession(date = new Date()) {
   const et = getEtParts(date);
   const etShort = `${et.mm}-${et.dd} ${et.hh}:${et.min} ET`;
   const calendarVerified = isDateInVerifiedCalendarRange(et.year, et.month, et.day);
+  const mins = et.hour * 60 + et.minute;
+  if (is23hTradingActiveEt(et)) {
+    if (mins >= 21 * 60) {
+      const next = addCalendarDaysEt(et.year, et.month, et.day, 1);
+      return {
+        marketSession: isUsTradingDayEt(next.year, next.month, next.day) ? "NIGHT_SESSION" : "OFF_HOURS",
+        updatedAtEt: etShort,
+        calendarVerified,
+      };
+    }
+    if (mins < 4 * 60) {
+      if (isNyseHolidayEt(et.year, et.month, et.day)) {
+        return { marketSession: "HOLIDAY", updatedAtEt: etShort, calendarVerified };
+      }
+      return {
+        marketSession: isUsTradingDayEt(et.year, et.month, et.day) ? "NIGHT_SESSION" : "OFF_HOURS",
+        updatedAtEt: etShort,
+        calendarVerified,
+      };
+    }
+  }
   if (isNyseHolidayEt(et.year, et.month, et.day)) {
     return { marketSession: "HOLIDAY", updatedAtEt: etShort, calendarVerified };
   }
   if (et.weekday === "Sat" || et.weekday === "Sun") {
     return { marketSession: "OFF_HOURS", updatedAtEt: etShort, calendarVerified };
   }
-  const mins = et.hour * 60 + et.minute;
   if (mins >= 240 && mins < 570) return { marketSession: "PRE_MARKET", updatedAtEt: etShort, calendarVerified };
   const close = getMarketCloseMinutesEt(et.year, et.month, et.day);
   if (mins >= 570 && mins < close) return { marketSession: "INTRADAY", updatedAtEt: etShort, calendarVerified };
@@ -662,6 +726,46 @@ function detectMarketSession(date = new Date()) {
 function isActiveMarketSession(date = new Date()) {
   const s = detectMarketSession(date).marketSession;
   return s === "PRE_MARKET" || s === "INTRADAY" || s === "AFTER_HOURS";
+}
+
+function isUsCashOvernightSymbol(sym) {
+  const s = String(sym || "").trim().toUpperCase();
+  if (!s || /[\^=.]/.test(s) || s.endsWith("-USD")) return false;
+  return true;
+}
+
+function extractYahooOvernightQuote(meta, regPrice, nowIso) {
+  if (!meta || typeof meta !== "object" || regPrice === null || regPrice <= 0) return null;
+  if (!meta.hasPrePostMarketData) return null;
+  const ovPx = finiteOrNull(meta.overnightMarketPrice);
+  const ovTs = Number(meta.overnightMarketTime);
+  let candPx = null;
+  let tsUtc = nowIso;
+  if (ovPx !== null && ovPx > 0) {
+    candPx = ovPx;
+    if (Number.isFinite(ovTs) && ovTs > 0) {
+      const ovDt = new Date(ovTs * 1000);
+      const nowMs = Date.parse(nowIso);
+      if (Number.isFinite(ovDt.getTime()) && (!Number.isFinite(nowMs) || ovDt.getTime() <= nowMs + 30_000)) {
+        tsUtc = formatUtcIso(ovDt);
+      }
+    }
+  } else {
+    const fdPx = finiteOrNull(meta.fulldayPrice);
+    if (fdPx !== null && fdPx > 0) candPx = fdPx;
+  }
+  if (candPx === null) return null;
+  const ratio = candPx / regPrice;
+  if (ratio < 0.15 || ratio > 3.5) return null;
+  // CRITICAL: Never trust Yahoo fulldayChangePercent (measures vs T-2 close before 03:55 ET and resets at 03:55 ET).
+  const chg = ((candPx / regPrice) - 1) * 100;
+  if (!Number.isFinite(chg) || Math.abs(chg) > MAX_EXTENDED_ABS_CHG_PCT) return null;
+  const digits = candPx < 10 ? 4 : 2;
+  return {
+    price: roundOrNull(candPx, digits),
+    chg: roundOrNull(chg, 2),
+    tsUtc,
+  };
 }
 
 function finiteOrNull(v) {
@@ -760,14 +864,26 @@ async function fetchYahooSymbol(sym, name, nowIso, isPreMarketOverride) {
     const nowEtParts = getEtParts(new Date(nowIso));
     const nowEtDateStr = `${nowEtParts.year}-${nowEtParts.mm}-${nowEtParts.dd}`;
 
-    // M6: Strict extended-hours session isolation (never fall back PRE <-> POST across sessions).
+    // M6: Strict extended-hours session isolation (never fall back NIGHT / PRE / POST across sessions).
     let ahPrice = null;
     let ahChg = null;
     let ahTsUtc = null;
     let ahSession = null;
     let ahTradeDate = null;
     let ahSource = null;
-    if (effSession === "PRE_MARKET") {
+    if (effSession === "NIGHT_SESSION") {
+      if (isUsCashOvernightSymbol(sym)) {
+        const extracted = extractYahooOvernightQuote(meta, price, nowIso);
+        if (extracted) {
+          ahPrice = extracted.price;
+          ahChg = extracted.chg;
+          ahTsUtc = extracted.tsUtc;
+          ahSession = "NIGHT_SESSION";
+          ahTradeDate = getUsTradeDateEt(new Date(nowIso));
+          ahSource = "yahoo_overnight";
+        }
+      }
+    } else if (effSession === "PRE_MARKET") {
       const prePx = finiteOrNull(meta.preMarketPrice);
       const preRawTs = Number(meta.preMarketTime);
       const preDt = Number.isFinite(preRawTs) && preRawTs > 0 ? new Date(preRawTs * 1000) : null;
@@ -899,7 +1015,19 @@ function parseCnbcPrint(item, nowDate, session) {
   let price = null;
   let change = null;
   let stamp = null;
-  if (session === "PRE_MARKET") {
+  if (session === "NIGHT_SESSION") {
+    const ext = item.ExtendedMktQuote;
+    if (!ext || typeof ext !== "object") return null;
+    const extType = String(ext.type || item.curmktstatus || "").trim().toUpperCase();
+    if (!CNBC_NIGHT_MKT_TYPES.has(extType)) return null;
+    price = parsePosPriceVal(ext.last);
+    change = parsePctChangeVal(ext.change_pct);
+    stamp = parseIsoTimestamp(ext.last_time);
+    if (price !== null && regPx !== null) {
+      if (price / regPx > 3.5 || price / regPx < 0.15) return null;
+      if (change === null) change = ((price / regPx) - 1) * 100;
+    }
+  } else if (session === "PRE_MARKET") {
     const ext = item.ExtendedMktQuote;
     if (!ext || typeof ext !== "object") return null;
     const extType = String(ext.type || item.curmktstatus || "").trim().toUpperCase();
@@ -923,9 +1051,14 @@ function parseCnbcPrint(item, nowDate, session) {
   }
   if (price === null || change === null || !stamp || !Number.isFinite(stamp.getTime())) return null;
   if (Math.abs(change) > MAX_EXTENDED_ABS_CHG_PCT) return null;
-  const nowEt = getEtParts(nowDate);
-  const stampEt = getEtParts(stamp);
-  if (stampEt.year !== nowEt.year || stampEt.month !== nowEt.month || stampEt.day !== nowEt.day) return null;
+  const sameTradeDate = session === "NIGHT_SESSION"
+    ? getUsTradeDateEt(stamp) === getUsTradeDateEt(nowDate)
+    : (() => {
+        const nowEt = getEtParts(nowDate);
+        const stampEt = getEtParts(stamp);
+        return stampEt.year === nowEt.year && stampEt.month === nowEt.month && stampEt.day === nowEt.day;
+      })();
+  if (!sameTradeDate) return null;
   if (detectMarketSession(stamp).marketSession !== session) return null;
   const ageMs = nowDate.getTime() - stamp.getTime();
   if (ageMs < -30_000 || ageMs > 20 * 60_000) return null;
@@ -1076,21 +1209,33 @@ function parseCnbcLiveQuote(item, canonicalSym, displayName, nowIso, isPreMarket
   const ext = item.ExtendedMktQuote;
   if (ext && typeof ext === "object" && effSession !== "INTRADAY") {
     const extType = String(ext.type || "").trim().toUpperCase();
-    // M6: Strict session isolation — PRE_MKT only in PRE_MARKET, POST_MKT only in AFTER_HOURS/OFF_HOURS/HOLIDAY
-    const extAllowed = effSession === "PRE_MARKET" ? extType === "PRE_MKT" : extType === "POST_MKT";
-    const mappedSession = effSession === "PRE_MARKET" ? "PRE_MARKET" : "AFTER_HOURS";
+    // M6: Strict session isolation — NIGHT_SESSION, PRE_MARKET, and AFTER_HOURS/OFF_HOURS/HOLIDAY never mix.
+    const extAllowed = effSession === "NIGHT_SESSION"
+      ? CNBC_NIGHT_MKT_TYPES.has(extType)
+      : (effSession === "PRE_MARKET" ? extType === "PRE_MKT" : extType === "POST_MKT");
+    const mappedSession = effSession === "NIGHT_SESSION"
+      ? "NIGHT_SESSION"
+      : (effSession === "PRE_MARKET" ? "PRE_MARKET" : "AFTER_HOURS");
     if (extAllowed) {
       const ep = parsePosPriceVal(ext.last);
       const ec = parsePctChangeVal(ext.change_pct);
       const extStamp = parseIsoTimestamp(ext.last_time);
       let extDateStr = null;
       if (extStamp) {
-        const etP = getEtParts(extStamp);
-        extDateStr = `${etP.year}-${etP.mm}-${etP.dd}`;
+        extDateStr = mappedSession === "NIGHT_SESSION"
+          ? getUsTradeDateEt(extStamp)
+          : (() => {
+              const etP = getEtParts(extStamp);
+              return `${etP.year}-${etP.mm}-${etP.dd}`;
+            })();
       } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(ext.last_time || "").trim())) {
         extDateStr = String(ext.last_time).trim();
       }
-      const dateOk = !(mappedSession === "PRE_MARKET" && extDateStr && extDateStr !== nowEtDateStr);
+      const dateOk = mappedSession === "PRE_MARKET"
+        ? !(extDateStr && extDateStr !== nowEtDateStr)
+        : (mappedSession === "NIGHT_SESSION"
+          ? !(extDateStr && extDateStr !== getUsTradeDateEt(new Date(nowIso)))
+          : true);
       if (dateOk && ep !== null && ep / price >= 0.15 && ep / price <= 3.5) {
         const candChg = ec !== null ? ec : ((ep / price - 1) * 100);
         if (Math.abs(candChg) <= MAX_EXTENDED_ABS_CHG_PCT) {
@@ -1163,8 +1308,47 @@ async function fetchCnbcSessionPrints(nowDate, marketSession) {
   return prints;
 }
 
+async function fetchYahooOvernightBatch(symbols, nowIso) {
+  const usSyms = Array.from(new Set(symbols)).filter(isUsCashOvernightSymbol);
+  const prints = new Map();
+  if (usSyms.length === 0) return prints;
+  const chunks = [];
+  for (let i = 0; i < usSyms.length; i += 30) {
+    chunks.push(usSyms.slice(i, i + 30));
+  }
+  const results = await Promise.all(
+    chunks.map(async (chunk) => {
+      const url = `https://query2.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(chunk.join(","))}&range=1d&interval=5m`;
+      const payload = await fetchJsonWithTimeout(
+        url,
+        { headers: { "User-Agent": "Mozilla/5.0 StockTradingDesk/2.0", "Accept": "application/json" } },
+        WORKER_CONFIG.YAHOO_TIMEOUT_MS
+      );
+      const rows = payload?.spark?.result;
+      return Array.isArray(rows) ? { chunk: new Set(chunk), rows } : { chunk: new Set(chunk), rows: [] };
+    })
+  );
+  for (const { chunk, rows } of results) {
+    for (const row of rows) {
+      const meta = row?.response?.[0]?.meta;
+      const sym = String(meta?.symbol || "").trim().toUpperCase();
+      if (!sym || !chunk.has(sym)) continue;
+      const regPx = finiteOrNull(meta?.regularMarketPrice);
+      const extracted = extractYahooOvernightQuote(meta, regPx, nowIso);
+      if (!extracted) continue;
+      prints.set(sym, {
+        sym,
+        price: extracted.price,
+        change: extracted.chg,
+        trade_utc: extracted.tsUtc,
+      });
+    }
+  }
+  return prints;
+}
+
 async function fetchEdgeSessionRotation(nowDate, marketSession, cachedRotation, opts = {}) {
-  if (marketSession !== "PRE_MARKET" && marketSession !== "INTRADAY") {
+  if (marketSession !== "NIGHT_SESSION" && marketSession !== "PRE_MARKET" && marketSession !== "INTRADAY") {
     return { rotation: null, prints: new Map() };
   }
   const force = Boolean(opts && opts.force);
@@ -1185,6 +1369,20 @@ async function fetchEdgeSessionRotation(nowDate, marketSession, cachedRotation, 
   }
   if (!force && reusableCached && Number.isFinite(cachedAgeMs) && cachedAgeMs >= 0 && cachedAgeMs < WORKER_CONFIG.SESSION_ROTATION_FRESH_MS) {
     return { rotation: reusableCached, prints: printsFromCached };
+  }
+
+  if (marketSession === "NIGHT_SESSION") {
+    const nowIso = formatUtcIso(nowDate);
+    const [cnbcPrints, yahooPrints] = await Promise.all([
+      fetchCnbcSessionPrints(nowDate, marketSession).catch(() => new Map()),
+      fetchYahooOvernightBatch(CNBC_SESSION_SYMBOLS, nowIso).catch(() => new Map()),
+    ]);
+    const livePrints = new Map([...yahooPrints.entries(), ...cnbcPrints.entries()]);
+    const built = livePrints.size > 0 ? compareEdgeSessionPrints(livePrints, new Date(), marketSession) : null;
+    if (built && (built.themes.length >= 2 || !reusableCached)) {
+      return { rotation: built, prints: livePrints };
+    }
+    return { rotation: reusableCached, prints: livePrints.size > 0 ? livePrints : printsFromCached };
   }
 
   // Primary: single-request CNBC NLS/CTA batch covers all rotation tickers + core US equities.
@@ -1487,6 +1685,8 @@ function isValidLivePayload(payload) {
 }
 
 function getLiveFreshWindowMs(now = new Date()) {
+  const s = detectMarketSession(now).marketSession;
+  if (s === "NIGHT_SESSION") return WORKER_CONFIG.LIVE_FRESH_NIGHT_MS;
   return isActiveMarketSession(now)
     ? WORKER_CONFIG.LIVE_FRESH_ACTIVE_MS
     : WORKER_CONFIG.LIVE_FRESH_IDLE_MS;
@@ -1530,8 +1730,9 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
   const now = new Date();
   const nowIso = formatUtcIso(now);
   const { marketSession, updatedAtEt } = detectMarketSession(now);
+  const isNight = marketSession === "NIGHT_SESSION";
   const isPreMarket = marketSession === "PRE_MARKET";
-  const isSessionActive = marketSession === "PRE_MARKET" || marketSession === "INTRADAY";
+  const isSessionActive = isNight || isPreMarket || marketSession === "INTRADAY";
   const cachedBySym = Object.create(null);
   if (cached && Array.isArray(cached.quotes)) {
     for (const q of cached.quotes) {
@@ -1545,9 +1746,11 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
   const deadlineMs = Date.now() + budgetMs;
 
   // Primary: 2 parallel CNBC batch requests cover 50/52 live quotes + all 21 session_rotation tickers in ~500ms (2 subrequests).
-  const [equityItems, macroItems] = await Promise.all([
+  // During 23/5 NIGHT_SESSION, concurrently fetch Yahoo v7 spark (`fulldayPrice`) for live US overnight prints.
+  const [equityItems, macroItems, yahooNightPrints] = await Promise.all([
     fetchCnbcBatchRaw(CNBC_SESSION_SYMBOLS).catch(() => []),
     fetchCnbcBatchRaw(CNBC_MACRO_SYMS).catch(() => []),
+    isNight ? fetchYahooOvernightBatch(CNBC_SESSION_SYMBOLS, nowIso).catch(() => new Map()) : Promise.resolve(new Map()),
   ]);
 
   const fetched = new Array(LIVE_SYMBOLS.length).fill(null);
@@ -1556,6 +1759,11 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
   const edgePrints = new Map();
   let freshCount = 0;
   const parsedAt = new Date();
+  if (isNight && yahooNightPrints.size > 0) {
+    for (const [sym, sp] of yahooNightPrints.entries()) {
+      edgePrints.set(sym, sp);
+    }
+  }
 
   for (const item of equityItems) {
     const rawSym = String(item?.symbol || "").trim().toUpperCase();
@@ -1646,9 +1854,37 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
     sessionPrints.set(sym, p);
   }
   const nowEtParts = getEtParts(now);
-  const nowEtDateStr = `${nowEtParts.year}-${nowEtParts.mm}-${nowEtParts.dd}`;
-  const applyPremarketPrint = (q) => {
-    if (!isPreMarket || !q) return q;
+  const nowTradeDateStr = getUsTradeDateEt(now);
+  const applyExtendedSessionPrint = (q) => {
+    if (!q) return q;
+    if (isNight) {
+      const sp = sessionPrints.get(q.sym);
+      if (sp && finiteOrNull(sp.price) !== null && finiteOrNull(sp.change) !== null) {
+        const spDt = parseIsoTimestamp(sp.trade_utc);
+        return {
+          ...q,
+          ahPrice: sp.price,
+          ahChg: sp.change,
+          ahSession: "NIGHT_SESSION",
+          ahTradeDate: spDt ? getUsTradeDateEt(spDt) : nowTradeDateStr,
+          ahSource: yahooNightPrints.has(q.sym) ? "yahoo_overnight" : "session_rotation",
+          ahTsUtc: sp.trade_utc || q.ahTsUtc || null,
+        };
+      }
+      if (q.ahSession === "AFTER_HOURS" || q.ahSession === "PRE_MARKET") {
+        return {
+          ...q,
+          ahPrice: null,
+          ahChg: null,
+          ahSession: null,
+          ahTradeDate: null,
+          ahSource: null,
+          ahTsUtc: null,
+        };
+      }
+      return q;
+    }
+    if (!isPreMarket) return q;
     const sp = sessionPrints.get(q.sym);
     if (sp && finiteOrNull(sp.price) !== null && finiteOrNull(sp.change) !== null) {
       const spDt = parseIsoTimestamp(sp.trade_utc);
@@ -1663,7 +1899,7 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
         ahTsUtc: sp.trade_utc || q.ahTsUtc || null,
       };
     }
-    if (q.ahSession === "AFTER_HOURS") {
+    if (q.ahSession === "AFTER_HOURS" || q.ahSession === "NIGHT_SESSION") {
       return {
         ...q,
         ahPrice: null,
@@ -1690,20 +1926,20 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
         const cnbcRolledOffHours =
           fresh.source === "cnbc_batch" &&
           cnbcEquitySymSet.has(sym) &&
-          (marketSession === "OFF_HOURS" || marketSession === "HOLIDAY" || marketSession === "PRE_MARKET") &&
+          (marketSession === "NIGHT_SESSION" || marketSession === "OFF_HOURS" || marketSession === "HOLIDAY" || marketSession === "PRE_MARKET") &&
           cnbcStatusBySym[sym] !== "REG_MKT";
         if ((mergedChg === null && sameClose) || (cnbcRolledOffHours && exactClose)) {
           mergedChg = old.chg;
         }
       }
-      return applyPremarketPrint({
+      return applyExtendedSessionPrint({
         ...fresh,
         chg: mergedChg,
         r5: fresh.r5 !== null ? fresh.r5 : (old ? old.r5 : null),
         r20: fresh.r20 !== null ? fresh.r20 : (old ? old.r20 : null),
       });
     }
-    if (old) return applyPremarketPrint(old);
+    if (old) return applyExtendedSessionPrint(old);
     return {
       sym,
       name,
@@ -1721,7 +1957,7 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
   // Preserve extra regional benchmarks cached by the Python pipeline (APAC/EU).
   for (const [sym, old] of Object.entries(cachedBySym)) {
     if (!liveSymSet.has(sym) && old) {
-      quotes.push(applyPremarketPrint(old));
+      quotes.push(applyExtendedSessionPrint(old));
     }
   }
 
@@ -2170,6 +2406,30 @@ function isCrossMarketWindowDue(stateObj, now = new Date()) {
   return { due: false, reason: "" };
 }
 
+function isSessionTransitionWindowDue(stateObj, now = new Date()) {
+  const et = getEtParts(now);
+  const sess = detectMarketSession(now).marketSession;
+  const nowMin = et.hour * 60 + et.minute;
+  let winStartMin = null;
+  let winReason = "";
+  if (sess === "NIGHT_SESSION" && nowMin >= 21 * 60 + 5 && nowMin < 21 * 60 + 40) {
+    winStartMin = 21 * 60 + 5;
+    winReason = "night_session_open";
+  } else if (sess === "PRE_MARKET" && nowMin >= 4 * 60 + 5 && nowMin < 4 * 60 + 35) {
+    winStartMin = 4 * 60 + 5;
+    winReason = "premarket_open";
+  } else {
+    return { due: false, reason: "" };
+  }
+  const winStartUtcMs = now.getTime() - (nowMin - winStartMin) * 60_000;
+  const ageMs = parseCnTimestampAgeMs(stateObj?.serverSyncedAt, now.getTime());
+  const syncedMs = ageMs !== null && ageMs >= 0 ? now.getTime() - ageMs : null;
+  if (syncedMs === null || syncedMs < winStartUtcMs) {
+    return { due: true, reason: winReason };
+  }
+  return { due: false, reason: "" };
+}
+
 function evaluateResearchDispatch(stateObj, dispatchMeta, now = new Date()) {
   const nowMs = now.getTime();
   const stateAgeMs = parseCnTimestampAgeMs(stateObj?.serverSyncedAt, nowMs);
@@ -2190,6 +2450,16 @@ function evaluateResearchDispatch(stateObj, dispatchMeta, now = new Date()) {
     };
   }
 
+  const transition = isSessionTransitionWindowDue(stateObj, now);
+  if (transition.due) {
+    return {
+      shouldDispatch: true,
+      reason: transition.reason,
+      forceRebalance: false,
+      stateAgeMin,
+    };
+  }
+
   const crossMarket = isCrossMarketWindowDue(stateObj, now);
   if (crossMarket.due) {
     return {
@@ -2200,17 +2470,23 @@ function evaluateResearchDispatch(stateObj, dispatchMeta, now = new Date()) {
     };
   }
 
+  const session = detectMarketSession(now).marketSession;
   const active = isActiveMarketSession(now);
+  const isNight = session === "NIGHT_SESSION";
   const et = getEtParts(now);
   const isWeekdayWorkday =
     et.weekday !== "Sat" && et.weekday !== "Sun" && !isNyseHolidayEt(et.year, et.month, et.day);
   const maxAgeMs = active
     ? WORKER_CONFIG.RESEARCH_ACTIVE_MAX_AGE_MS
-    : (isWeekdayWorkday ? WORKER_CONFIG.RESEARCH_WEEKDAY_IDLE_MAX_AGE_MS : WORKER_CONFIG.RESEARCH_IDLE_MAX_AGE_MS);
+    : (isNight
+      ? WORKER_CONFIG.RESEARCH_NIGHT_MAX_AGE_MS
+      : (isWeekdayWorkday ? WORKER_CONFIG.RESEARCH_WEEKDAY_IDLE_MAX_AGE_MS : WORKER_CONFIG.RESEARCH_IDLE_MAX_AGE_MS));
   if (stateAgeMs === null || stateAgeMs < 0 || stateAgeMs >= maxAgeMs) {
     return {
       shouldDispatch: true,
-      reason: active ? "active_20m_due" : (isWeekdayWorkday ? "weekday_hourly_due" : "idle_2h_due"),
+      reason: active
+        ? "active_20m_due"
+        : (isNight ? "night_30m_due" : (isWeekdayWorkday ? "weekday_hourly_due" : "idle_2h_due")),
       forceRebalance: false,
       stateAgeMin,
     };
@@ -2284,7 +2560,7 @@ async function maybeDispatchResearchWorkflow(env, ctx, now = new Date()) {
 
 async function runScheduledMaintenance(env, ctx, now = new Date()) {
   const { marketSession, updatedAtEt } = detectMarketSession(now);
-  const active = marketSession === "PRE_MARKET" || marketSession === "INTRADAY" || marketSession === "AFTER_HOURS";
+  const active = marketSession === "NIGHT_SESSION" || marketSession === "PRE_MARKET" || marketSession === "INTRADAY" || marketSession === "AFTER_HOURS";
   const liveMaxAgeMs = active ? WORKER_CONFIG.CRON_LIVE_ACTIVE_MS : WORKER_CONFIG.CRON_LIVE_IDLE_MS;
   const newsMaxAgeMs = active ? WORKER_CONFIG.CRON_NEWS_ACTIVE_MS : WORKER_CONFIG.CRON_NEWS_IDLE_MS;
 
@@ -2374,7 +2650,7 @@ async function runScheduledMaintenance(env, ctx, now = new Date()) {
           return null;
         })
     );
-  } else if ((marketSession === "PRE_MARKET" || marketSession === "INTRADAY") && isValidLivePayload(cachedLive)) {
+  } else if ((marketSession === "NIGHT_SESSION" || marketSession === "PRE_MARKET" || marketSession === "INTRADAY") && isValidLivePayload(cachedLive)) {
     channels.rotation.attempted = true;
     tasks.push(
       fetchEdgeSessionRotation(now, marketSession, cachedLive.session_rotation || null, {
@@ -2389,8 +2665,9 @@ async function runScheduledMaintenance(env, ctx, now = new Date()) {
           const prints = edgeRes.prints instanceof Map ? edgeRes.prints : new Map();
           let updatedQuoteCount = 0;
           const nowEtP = getEtParts(now);
+          const nowTradeStr = getUsTradeDateEt(now);
           const updatedQuotes = cachedLive.quotes.map((q) => {
-            if (marketSession !== "PRE_MARKET" || !q) return q;
+            if ((marketSession !== "PRE_MARKET" && marketSession !== "NIGHT_SESSION") || !q) return q;
             const sp = prints.get(q.sym);
             if (sp && finiteOrNull(sp.price) !== null && finiteOrNull(sp.change) !== null) {
               updatedQuoteCount++;
@@ -2400,13 +2677,15 @@ async function runScheduledMaintenance(env, ctx, now = new Date()) {
                 ...q,
                 ahPrice: sp.price,
                 ahChg: sp.change,
-                ahSession: "PRE_MARKET",
-                ahTradeDate: `${spEt.year}-${spEt.mm}-${spEt.dd}`,
-                ahSource: "session_rotation",
+                ahSession: marketSession,
+                ahTradeDate: marketSession === "NIGHT_SESSION"
+                  ? (spDt ? getUsTradeDateEt(spDt) : nowTradeStr)
+                  : `${spEt.year}-${spEt.mm}-${spEt.dd}`,
+                ahSource: marketSession === "NIGHT_SESSION" ? "yahoo_overnight" : "session_rotation",
                 ahTsUtc: sp.trade_utc || formatUtcIso(now),
               };
             }
-            if (q.ahSession === "AFTER_HOURS") {
+            if (q.ahSession && q.ahSession !== marketSession) {
               return {
                 ...q,
                 ahPrice: null,
