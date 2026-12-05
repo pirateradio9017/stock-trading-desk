@@ -295,7 +295,8 @@ def parse_cnbc_live_quote(
             day = date.fromisoformat(str(item.get("last_time") or ""))
         except ValueError:
             return None
-        if day > now.date():
+        # Allow +14h timezone lead for APAC exchanges (Tokyo/Seoul/Taipei date can be UTC+1 day).
+        if day > (now + timedelta(hours=14)).date():
             return None
         ts_utc = day.isoformat()
 
@@ -428,7 +429,7 @@ async def _fetch_yahoo_batch(client: httpx.AsyncClient, specs: list[SymbolSpec],
                 previous = _clean_float(meta.get("previousClose") or meta.get("chartPreviousClose"))
                 trade = datetime.fromtimestamp(meta["regularMarketTime"], tz=timezone.utc)
                 if (not price or price <= 0 or not previous or previous <= 0 or trade > now + timedelta(seconds=30)
-                        or trade.date() != now.date() or get_market_session(trade) != "INTRADAY"):
+                        or trade.astimezone(TZ_ET).date() != now.astimezone(TZ_ET).date() or get_market_session(trade) != "INTRADAY"):
                     continue
                 quotes.append(QuoteItem(sym=spec.sym, name=spec.name, price=_round_px(price),
                                         chg=round((price / previous - 1) * 100, 2),
@@ -707,6 +708,23 @@ async def fetch_fast_live(
                 )
             return q
         if not is_premarket:
+            # Clear stale prior-session extended fields when transitioning out of NIGHT_SESSION/PRE_MARKET.
+            clear_sessions = (
+                ("PRE_MARKET", "NIGHT_SESSION", "AFTER_HOURS")
+                if market_session == "INTRADAY"
+                else ("PRE_MARKET", "NIGHT_SESSION")
+            )
+            if q.ahSession in clear_sessions:
+                return q.model_copy(
+                    update={
+                        "ahPrice": None,
+                        "ahChg": None,
+                        "ahSession": None,
+                        "ahTradeDate": None,
+                        "ahSource": None,
+                        "ahTsUtc": None,
+                    }
+                )
             return q
         sp = session_prints.get(q.sym)
         if sp is not None and sp.price is not None:

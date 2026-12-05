@@ -1153,8 +1153,10 @@ def _setup(
             cues.append(f"{lbl} {ah_chg:+.2f}%")
         peer = _OVERSEAS_PEER_MAP.get(sym)
         if peer and market.live.marketSession in ("NIGHT_SESSION", "PRE_MARKET", "OFF_HOURS", "HOLIDAY"):
+            from src.config import is_same_local_exchange_day
+
             pq = market.get_quote(peer[0])
-            if pq and pq.chg is not None and pq.tsUtc[:10] == market.fetched_at_utc.date().isoformat():
+            if pq and pq.chg is not None and is_same_local_exchange_day(pq.tsUtc, market.fetched_at_utc, peer[0]):
                 cues.append(f"{peer[1]} {pq.chg:+.2f}%")
         if ah_price is not None and low is not None and ah_price < low and ah_session in ("NIGHT_SESSION", "PRE_MARKET"):
             sess_cn = "23H夜盘" if ah_session == "NIGHT_SESSION" else "盘前"

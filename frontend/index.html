@@ -1387,12 +1387,77 @@
         });
       }
       function sessionCn(s) {
+        if (s === "OFF_HOURS" && isUsWeekendClosedNow()) return "周末闭市";
         return { NIGHT_SESSION: "23H夜盘", PRE_MARKET: "盘前", INTRADAY: "盘中", AFTER_HOURS: "盘后", HOLIDAY: "休市", OFF_HOURS: "闭市" }[s] || "已同步";
       }
       function sessionStageLabel(s) {
         if (s === "NIGHT_SESSION") return "夜盘";
         if (s === "PRE_MARKET") return "盘前";
         return "盘中";
+      }
+
+      /* Algorithmic NYSE full-day holiday check (supports all years + NYSE Rule 7.2 Dec 31 open) */
+      function _easterSundayYmd(year) {
+        const a = year % 19;
+        const b = Math.floor(year / 100);
+        const c = year % 100;
+        const d = Math.floor(b / 4);
+        const e = b % 4;
+        const f = Math.floor((b + 8) / 25);
+        const g = Math.floor((b - f + 1) / 3);
+        const h = (19 * a + b - d - g + 15) % 30;
+        const i = Math.floor(c / 4);
+        const k = c % 4;
+        const ell = (32 + 2 * e + 2 * i - h - k) % 7;
+        const m = Math.floor((a + 11 * h + 22 * ell) / 451);
+        const month = Math.floor((h + ell - 7 * m + 114) / 31);
+        const day = ((h + ell - 7 * m + 114) % 31) + 1;
+        return [year, month, day];
+      }
+      function _isoYmd(y, m, d) {
+        return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      }
+      function _observedYmd(y, m, d) {
+        const dt = new Date(Date.UTC(y, m - 1, d));
+        const wd = dt.getUTCDay();
+        if (wd === 6) dt.setUTCDate(dt.getUTCDate() - 1);
+        else if (wd === 0) dt.setUTCDate(dt.getUTCDate() + 1);
+        return _isoYmd(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+      }
+      function _nthWeekdayYmd(y, m, wdTarget, n) {
+        const first = new Date(Date.UTC(y, m - 1, 1));
+        const off = (wdTarget - first.getUTCDay() + 7) % 7;
+        return _isoYmd(y, m, 1 + off + (n - 1) * 7);
+      }
+      function _lastWeekdayYmd(y, m, wdTarget) {
+        const last = new Date(Date.UTC(y, m, 0));
+        const off = (last.getUTCDay() - wdTarget + 7) % 7;
+        return _isoYmd(y, m, last.getUTCDate() - off);
+      }
+      const _NYSE_HOL_CACHE = new Map();
+      function isNyseHolidayDateStr(dateStr) {
+        if (NYSE_HOLIDAYS.has(dateStr)) return true;
+        const y = Number(String(dateStr).slice(0, 4));
+        if (!Number.isFinite(y) || y < 2000) return false;
+        let set = _NYSE_HOL_CACHE.get(y);
+        if (!set) {
+          set = new Set();
+          const nyd = _observedYmd(y, 1, 1);
+          if (nyd.startsWith(`${y}-`)) set.add(nyd); // NYSE Rule 7.2: Dec 31 prior year remains open
+          set.add(_nthWeekdayYmd(y, 1, 1, 3)); // MLK
+          set.add(_nthWeekdayYmd(y, 2, 1, 3)); // Presidents
+          const [ey, em, ed] = _easterSundayYmd(y);
+          const gf = new Date(Date.UTC(ey, em - 1, ed - 2));
+          set.add(_isoYmd(gf.getUTCFullYear(), gf.getUTCMonth() + 1, gf.getUTCDate())); // Good Friday
+          set.add(_lastWeekdayYmd(y, 5, 1)); // Memorial
+          if (y >= 2022) set.add(_observedYmd(y, 6, 19)); // Juneteenth
+          set.add(_observedYmd(y, 7, 4)); // Independence
+          set.add(_nthWeekdayYmd(y, 9, 1, 1)); // Labor
+          set.add(_nthWeekdayYmd(y, 11, 4, 4)); // Thanksgiving
+          set.add(_observedYmd(y, 12, 25)); // Christmas
+          _NYSE_HOL_CACHE.set(y, set);
+        }
+        return set.has(dateStr);
       }
 
       /* Honest US Session Calibration Staleness Check (11-28 Data Honesty + 11-30 Quiet Pill) */
@@ -1420,7 +1485,27 @@
       function isNyseSession(dateStr) {
         const [y, m, d] = dateStr.split("-").map(Number);
         const wd = nyParts(new Date(Date.UTC(y, m - 1, d, 17, 0, 0))).weekday;
-        return wd !== "Sat" && wd !== "Sun" && !NYSE_HOLIDAYS.has(dateStr);
+        return wd !== "Sat" && wd !== "Sun" && !isNyseHolidayDateStr(dateStr);
+      }
+      function nextNyseSession(dateStr, strict = true) {
+        let cursor = strict ? shiftDate(dateStr, 1) : dateStr;
+        for (let i = 0; i < 14; i++) {
+          if (isNyseSession(cursor)) return cursor;
+          cursor = shiftDate(cursor, 1);
+        }
+        return cursor;
+      }
+      function isUsWeekendClosedNow(now = new Date()) {
+        const ny = nyParts(now);
+        const sess = STORE.live?.marketSession || "";
+        if (sess === "NIGHT_SESSION") return false;
+        if (ny.weekday === "Sat") return true;
+        if (ny.weekday === "Sun") return ny.minutes < 21 * 60 || !isNyseSession(shiftDate(ny.date, 1));
+        if (ny.weekday === "Fri") {
+          const ahEnd = NYSE_EARLY_CLOSE.has(ny.date) ? 17 * 60 : 20 * 60;
+          return ny.minutes >= ahEnd;
+        }
+        return false;
       }
       function lastUsCashClose(now = new Date()) {
         const ny = nyParts(now);
@@ -1504,10 +1589,15 @@
       }
 
       function etToUtcMs(year, month, day, hour, minute) {
-        let utcMs = Date.UTC(year, month - 1, day, hour + 5, minute);
-        const ny = nyParts(new Date(utcMs));
-        if (ny.minutes !== hour * 60 + minute) utcMs -= 3600000;
-        return utcMs;
+        const targetDate = _isoYmd(year, month, day);
+        const targetMin = hour * 60 + minute;
+        const estMs = Date.UTC(year, month - 1, day, hour + 5, minute);
+        const nyEst = nyParts(new Date(estMs));
+        if (nyEst.date === targetDate && nyEst.minutes === targetMin) return estMs;
+        const edtMs = Date.UTC(year, month - 1, day, hour + 4, minute);
+        const nyEdt = nyParts(new Date(edtMs));
+        if (nyEdt.date === targetDate && nyEdt.minutes === targetMin) return edtMs;
+        return estMs;
       }
 
       function cleanGateText(raw) {
@@ -1621,18 +1711,65 @@
         return out;
       }
 
-      function computeGateRel(item, now = new Date()) {
+      function resolveGateItemCalendar(item, now = new Date()) {
         const meta = item?.meta;
-        if (!meta) return null;
+        if (!meta) return item;
         const nowCn = cnParts(now);
+        const nowNy = nyParts(now);
+        const [nyY, nyMo] = nowNy.date.split("-").map(Number);
         let year, month, day;
         if (meta.kind === "date") {
           month = meta.month;
           day = meta.day;
-          year = meta.year || nowCn.year;
+          const refY = meta.tz === "ET" ? nyY : nowCn.year;
+          const refMo = meta.tz === "ET" ? nyMo : nowCn.month;
+          year = meta.year || refY;
           if (!meta.year) {
-            if (month === 1 && nowCn.month === 12) year = nowCn.year + 1;
-            else if (month === 12 && nowCn.month === 1) year = nowCn.year - 1;
+            if (month === 1 && refMo === 12) year = refY + 1;
+            else if (month === 12 && refMo === 1) year = refY - 1;
+          }
+        } else {
+          return item;
+        }
+        const iso = _isoYmd(year, month, day);
+        const titleOnly = String(item.title || "");
+        const claimsSession = /(盘前|开盘|常规盘|盘中|盘后|收盘|期货|期指|夜盘|23H)/.test(titleOnly);
+        const alwaysExempt = /(BTC|比特币|休市)/.test(titleOnly);
+        if (meta.tz === "ET" && !isNyseSession(iso) && claimsSession && !alwaysExempt) {
+          const wd = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+          const validSunNight = wd === 0 && meta.hour !== null && meta.hour >= 21 && isNyseSession(shiftDate(iso, 1)) && /(夜盘|23H|23\/5)/.test(titleOnly);
+          const validSunFut = wd === 0 && meta.hour !== null && meta.hour >= 18 && /(期货|期指)/.test(titleOnly) && !/(盘前|常规盘)/.test(titleOnly);
+          if (!validSunNight && !validSunFut) {
+            const fixedIso = nextNyseSession(iso, true);
+            const [fy, fm, fd] = fixedIso.split("-").map(Number);
+            const pad2 = n => String(n).padStart(2, "0");
+            const hmPart = meta.hour !== null && meta.minute !== null ? ` ${pad2(meta.hour)}:${pad2(meta.minute)} ET` : "";
+            return {
+              ...item,
+              time: `${pad2(fm)}-${pad2(fd)}${hmPart}`,
+              meta: { ...meta, year: fy, month: fm, day: fd },
+            };
+          }
+        }
+        return item;
+      }
+
+      function computeGateRel(item, now = new Date()) {
+        const meta = item?.meta;
+        if (!meta) return null;
+        const nowCn = cnParts(now);
+        const nowNy = nyParts(now);
+        const [nyY, nyMo, nyD] = nowNy.date.split("-").map(Number);
+        let year, month, day;
+        if (meta.kind === "date") {
+          month = meta.month;
+          day = meta.day;
+          const refY = meta.tz === "ET" ? nyY : nowCn.year;
+          const refMo = meta.tz === "ET" ? nyMo : nowCn.month;
+          year = meta.year || refY;
+          if (!meta.year) {
+            if (month === 1 && refMo === 12) year = refY + 1;
+            else if (month === 12 && refMo === 1) year = refY - 1;
           }
         } else if (meta.kind === "relDay") {
           const base = stateAnchorDate(meta.tz || "CN", now);
@@ -1664,7 +1801,10 @@
           return null;
         }
 
-        const dayDiff = Math.round((Date.UTC(year, month - 1, day) - Date.UTC(nowCn.year, nowCn.month - 1, nowCn.day)) / 86400000);
+        const baseDateMs = meta.tz === "ET"
+          ? Date.UTC(nyY, nyMo - 1, nyD)
+          : Date.UTC(nowCn.year, nowCn.month - 1, nowCn.day);
+        const dayDiff = Math.round((Date.UTC(year, month - 1, day) - baseDateMs) / 86400000);
         if (dayDiff < 0) return { text: "已过", tone: "past" };
         if (dayDiff === 0) return { text: "今日", tone: "soon" };
         if (dayDiff === 1) return { text: "明日", tone: "upcoming" };
@@ -1673,8 +1813,8 @@
       }
 
       function buildNextGateInnerHtml(rawGate, calCount = 0) {
-        const items = splitNextGate(rawGate || "");
         const now = new Date();
+        const items = splitNextGate(rawGate || "").map(g => resolveGateItemCalendar(g, now));
         const enriched = items.map(g => ({ ...g, rel: computeGateRel(g, now) }));
         const nextIdx = enriched.findIndex(g => g.rel?.tone !== "past");
         const activeIdx = nextIdx >= 0 ? nextIdx : 0;
@@ -1773,7 +1913,7 @@
           if (cnm) {
             const cMo = cnm[1] ? Number(cnm[1]) : mo;
             const cDay = cnm[2] ? Number(cnm[2]) : d;
-            const cYr = y + (cMo === 1 && mo === 12 ? 1 : 0);
+            const cYr = y + (cMo === 1 && mo === 12 ? 1 : (cMo === 12 && mo === 1 ? -1 : 0));
             return Date.UTC(cYr, cMo - 1, cDay, Number(cnm[3]) - 8, Number(cnm[4]));
           }
         }
@@ -2028,9 +2168,14 @@
 
         const stanceClean = humanizeCopy(meta.stance || "").replace(/[（(][^）)]*风险预算[^）)]*[）)]/g, "").trim();
 
+        const sessNow = STORE.live?.marketSession || "";
+        const heroKicker = sessNow === "HOLIDAY"
+          ? "休市复盘判断"
+          : (sessNow === "OFF_HOURS" && isUsWeekendClosedNow() ? "周末复盘判断" : "今日主线判断");
+
         el.innerHTML = `
           <div class="hero-top">
-            <span class="judgment-kicker" style="margin-top:0;">今日主线判断</span>
+            <span class="judgment-kicker" style="margin-top:0;">${heroKicker}</span>
             <span class="pill tone-slate">${fmtHtml(meta.badge || "主线研判")}</span>
           </div>
           <h2 class="judgment">${esc(judge)}</h2>
@@ -2170,6 +2315,12 @@
           return { status: "unknown", label: "", title: formatQuoteTimeLabel(q) };
         }
         const ageMs = nowMs - parsedMs;
+        if (String(q.sym || "").toUpperCase().endsWith("-USD")) {
+          if (ageMs >= 7200000) {
+            return { status: "stale_intraday", label: "旧报价", title: `24/7 加密报价滞后 ${Math.floor(ageMs / 60000)} 分钟 (${stamp})` };
+          }
+          return { status: "fresh", label: "", title: `24/7 实时成交 · ${formatQuoteTimeLabel(q)}` };
+        }
         if (marketSession === "INTRADAY" && !nonUsEq && ageMs >= 90000) {
           return { status: "stale_intraday", label: "旧成交", title: `盘中成交已滞后 ${Math.floor(ageMs / 60000)} 分钟 (${stamp})` };
         }
@@ -4203,11 +4354,12 @@
           || STORE.health?.pipelineRunning
           || clientPulse.active
         );
+        const isWkndClosed = sess === "OFF_HOURS" && isUsWeekendClosedNow(new Date(now));
         const liveInterval = pulseMode
           ? 6000
           : (["INTRADAY", "PRE_MARKET"].includes(sess)
             ? 8000
-            : (["NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 15000 : 25000));
+            : (["NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 15000 : (isWkndClosed ? 90000 : 25000)));
         const stateInterval = pulseMode ? 12000 : 45000;
         const newsInterval = pulseMode ? 12000 : (STORE.activeTab === "news" ? 45000 : 60000);
         const healthInterval = pulseMode ? 10000 : 30000;

@@ -11,7 +11,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from statistics import mean, median
 from typing import Any, Literal
 
@@ -25,8 +25,18 @@ from src.config import (
     TZ_ET,
     format_cn_timestamp,
     format_et_short,
+    format_weekday_cn,
+    get_last_us_trading_day,
+    get_next_us_market_milestone,
+    get_next_us_trading_day,
+    get_us_holiday_name,
     get_us_trade_date,
+    is_23h_trading_active,
+    is_cme_futures_open,
     is_daily_clearing_pause,
+    is_same_local_exchange_day,
+    is_us_trading_day,
+    is_us_weekend_closed,
     load_settings,
 )
 from src.ingestion import IngestionBundle
@@ -254,6 +264,24 @@ def _quote_freshness_tag(
 
     q_cn = q_dt.astimezone(TZ_CN)
     now_cn = now_utc.astimezone(TZ_CN)
+    # True 24/7 crypto (BTC-USD) trades continuously on weekends & holidays.
+    if category == "crypto" or sym.upper().endswith("-USD"):
+        if age_hours <= 2.0:
+            return f"[24/7实时 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
+        return f"[加密较旧报价 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
+
+    # CME futures / commodities / FX / VIX are closed Fri 17:00 ET -> Sun 18:00 ET & major holidays!
+    if category in {"index_future", "commodity", "fx", "volatility"}:
+        q_et = q_dt.astimezone(TZ_ET)
+        if not is_cme_futures_open(now_utc):
+            return f"[休市收盘价 {q_et.strftime('%m-%d %H:%M ET')}｜期货/衍生品周末或节假日休市中，严禁当今日实盘]"
+        if age_hours <= 4.0:
+            return f"[期指/宏观实时 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
+        return f"[较旧报价 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
+
+    # APAC / EU equities (2330.TW / 000660.KS / ^N225 / ASML.AS) are closed on weekends.
+    if not is_same_local_exchange_day(ts_utc_str, now_utc, sym):
+        return f"[上日收盘 {q_cn.strftime('%m-%d %H:%M UTC+8')}｜海外现货当前非今日盘面]"
     if age_hours <= 12.0 or q_cn.date() == now_cn.date():
         return f"[今日最新 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
     return f"[较旧报价 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
@@ -362,13 +390,36 @@ def build_research_context(
     et_str = format_et_short(now_utc)
     cn_str = format_cn_timestamp(now_utc)
 
+    et_dt = now_utc.astimezone(TZ_ET)
+    cn_dt = now_utc.astimezone(TZ_CN)
+    et_wd = format_weekday_cn(et_dt.date())
+    cn_wd = format_weekday_cn(cn_dt.date())
+    weekend_closed = is_us_weekend_closed(now_utc)
+    cme_open = is_cme_futures_open(now_utc)
+    holiday_name = get_us_holiday_name(et_dt.date())
+    is_closed_non_trading_day = weekend_closed or decision.market_session == "HOLIDAY"
+    milestone = get_next_us_market_milestone(now_utc)
+
     if decision.market_session == "NIGHT_SESSION":
         cross_tz_note = (
             "美股当前正处于【23/5 夜盘实时交易（21:00–04:00 ET）】！严禁退化为「昨晚截至盘后发生了什么」的回顾模式——"
             "必须以「当下正在发生什么」作为唯一主视角：优先聚合美股 23H 夜盘实时价、美股期指(ES=F/NQ=F) 15m 路径、亚太/欧洲正在交易的现货与芯片龙头(2330.TW/000660.KS/005930.KS/ASML.AS)以及近 1-4 小时突发快讯；"
             "昨晚 20:00 盘后仅作为对照基准，若夜盘相对昨盘后发生明显反转/跳水或跌破上期防守位，必须第一时间醒目标出原因与风险！同时注意夜盘流动性较常规盘偏薄，大趋势确认须待 04:00 ET 盘前与常规盘量能接力。"
         )
-    elif decision.market_session in ("OFF_HOURS", "HOLIDAY"):
+    elif is_closed_non_trading_day:
+        closed_tag = f"美国法定节假日（{holiday_name}）休市" if decision.market_session == "HOLIDAY" and holiday_name else f"周末双休闭市（美东 {et_wd} / 北京 {cn_wd}）"
+        if not cme_open:
+            asset_status = "美股现货、CME股指/大宗期货(ES=F/NQ=F/GC=F/CL=F)、亚太与欧洲现货均处于休市状态！唯一 24/7 连续交易资产仅比特币(BTC-USD)。"
+        else:
+            asset_status = "美股现货当前仍休市，但 CME 股指/大宗期货已先行恢复交易，比特币(BTC-USD) 24/7 连续交易。"
+        cross_tz_note = (
+            f"【休市复盘铁律】当前为{closed_tag}，非美股交易日！{asset_status}"
+            f"严禁将今日（{et_dt.strftime('%m-%d')} {et_wd}）写成开盘日、严禁写「今天要盯盘前」「今日盘前开启」「今天盯期指实时收复」等工作日措辞，"
+            f"严禁在 next_gate 中编造周末或节假日的 04:00 ET 盘前/09:30 ET 开盘时间！"
+            f"研判必须切换为「上个交易日收盘复盘 + 周末突发催化/BTC风险偏好 + 下个开市窗口预案」，"
+            f"下一真实开市节点必须严格锚定：{milestone['primary_gate_str']}（常规盘：{milestone['cash_open_str']}）。"
+        )
+    elif decision.market_session == "OFF_HOURS":
         pause_note = "（当前为 23/5 日度清算暂停 20:00–21:00 ET，21:00 ET 将自动切入夜盘实时交易）" if is_daily_clearing_pause(now_utc) else ""
         cross_tz_note = (
             f"美股现货当前未开盘{pause_note}，严禁拿上一交易日美股现货涨跌幅与今日亚欧/期货/商品做同日背离对比，也严禁只复读昨晚盘后旧闻；"
@@ -386,13 +437,25 @@ def build_research_context(
     else:
         cross_tz_note = "美股处于盘后实时交易与结算时段（16:00–20:00 ET），以当下盘后实时价、刚出炉的财报/SEC 公告及期指反应作为第一视角。"
 
-    et_dt = now_utc.astimezone(TZ_ET)
     et_offset_hours = int((et_dt.utcoffset() or timedelta(hours=-5)).total_seconds() // 3600)
     us_night_cn = "09:00–16:00" if et_offset_hours == -4 else "10:00–17:00"
     us_pre_cn = "16:00–21:30" if et_offset_hours == -4 else "17:00–22:30"
     us_open_cn = "21:30" if et_offset_hours == -4 else "22:30"
     us_close_cn = "04:00" if et_offset_hours == -4 else "05:00"
     dst_label = "夏令时 EDT" if et_offset_hours == -4 else "冬令时 EST"
+
+    trade_d = get_us_trade_date(now_utc)
+    if is_us_trading_day(trade_d):
+        trade_day_line = f"所属美股交易日: {trade_d.isoformat()} ({format_weekday_cn(trade_d)})"
+    else:
+        last_td = get_last_us_trading_day(et_dt.date())
+        next_td = get_next_us_trading_day(et_dt.date(), strict=True)
+        closed_reason = f"节假日休市({holiday_name})" if holiday_name else "周末双休，美股与A股均不开盘"
+        trade_day_line = (
+            f"今日为非交易日（{et_dt.date().isoformat()} {et_wd} · {closed_reason}）"
+            f" | 上一有效交易日: {last_td.isoformat()} ({format_weekday_cn(last_td)})"
+            f" | 下一美股交易日: {next_td.isoformat()} ({format_weekday_cn(next_td)})"
+        )
 
     lines: list[str] = []
     if fast_event_mode or event_context:
@@ -412,11 +475,18 @@ def build_research_context(
                 stars = "★★★" if getattr(br, "importance", 1) >= 3 else "★★"
                 lines.append(f"  [{stars}|{br.tag}|{br.pub_date_cn}] {br.title} | {br.summary[:220]}")
         lines.append("")
+    schedule_note = (
+        f"美股 23/5 交易时刻({dst_label}，仅交易日有效): 夜盘 21:00–04:00 ET(北京 {us_night_cn}) | 盘前 04:00–09:30 ET(北京 {us_pre_cn}) | 常规盘 09:30–16:00 ET(北京 {us_open_cn}–次日{us_close_cn}) | 盘后 16:00–20:00 ET | 日度清算暂停 20:00–21:00 ET"
+        if is_23h_trading_active(now_utc)
+        else f"美股交易时刻({dst_label}，仅周一至周五非节假日有效；2026-12-06 21:00 ET起启用23/5夜盘): 盘前 04:00–09:30 ET(北京 {us_pre_cn}) | 常规盘 09:30–16:00 ET(北京 {us_open_cn}–次日{us_close_cn}) | 盘后 16:00–20:00 ET"
+    )
     lines.extend([
         "=== 1. 时段与治理状态（23/5 全天候时段坐标系） ===",
-        f"美东时间: {et_str} | 北京时间: {cn_str} | 所属美股交易日: {get_us_trade_date(now_utc).isoformat()} | {dst_label}",
-        f"美股 23/5 交易时刻({dst_label}): 夜盘 21:00–04:00 ET(北京 {us_night_cn}) | 盘前 04:00–09:30 ET(北京 {us_pre_cn}) | 常规盘 09:30–16:00 ET(北京 {us_open_cn}–次日{us_close_cn}) | 盘后 16:00–20:00 ET | 日度清算暂停 20:00–21:00 ET",
-        f"当前时段: {decision.market_session} | 治理窗口: {decision.window} | 允许调仓换线: {decision.allow_structural_rebalance}",
+        f"美东时间: {et_dt.strftime('%Y-%m-%d')} ({et_wd}) {et_dt.strftime('%H:%M')} ET | 北京时间: {cn_str} ({cn_wd}) | {dst_label}",
+        trade_day_line,
+        f"下一真实开市/关键时间节点（权威日历，严禁编造休市日盘前或开盘）: {milestone['primary_gate_str']} | 常规盘: {milestone['cash_open_str']}",
+        schedule_note,
+        f"当前时段: {decision.market_session} | CME期货开盘: {cme_open} | 治理窗口: {decision.window} | 允许调仓换线: {decision.allow_structural_rebalance}",
         f"治理说明: {decision.reason}",
         f"跨时区实时第一视角铁律: {cross_tz_note}",
     ])
@@ -723,7 +793,8 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
    - 严格对照 Briefing 第 1 节当前时段与第 9 节快讯时效标签（`[本时段突发]` / `[今日实时增量]` vs `[超过16小时 · 旧闻]`）：
      * `NIGHT_SESSION`（23H夜盘）：以美股夜盘实时价、美股期指 15m 最新路径、亚太/欧洲现盘（韩台日欧芯片与大宗）和近数小时突发消息为主角；昨晚 20:00 盘后仅作对比基准——**若某标的夜盘相对昨晚盘后出现明显反转（如昨盘后涨、夜盘急跌），必须第一时间点破反转幅度、消息面诱因及防守位状态**，同时提醒夜盘流动性较常规盘偏薄。
      * `PRE_MARKET` / `INTRADAY` / `AFTER_HOURS`：始终以当前活跃时段正在定价的最新价格与最新突发事件为主线叙事。
-     * `OFF_HOURS` / `HOLIDAY`（含 20:00–21:00 ET 日度清算暂停）：以期指最新路径、亚欧实时盘面、大宗/加密和最新突发新闻为主角，绝不写成枯燥的昨夜收盘流水账。
+     * 工作日 `OFF_HOURS`（含工作日 20:00–21:00 ET 日度清算暂停与亚欧盘面时段）：以期指最新路径、亚欧实时盘面、大宗/加密和最新突发新闻为主角，绝不写成枯燥的昨夜收盘流水账。
+     * 周末双休闭市或美股法定节假日（`HOLIDAY` / 非交易日）：美股现货、CME期货（周五17:00 ET–周日18:00 ET）与亚欧现货均休市，唯一 24/7 实时定价为比特币(BTC-USD)。**严禁将周末或节假日写成今日开盘日或编造当日 04:00 ET 盘前开启**；`next_gate` 必须严格使用 Briefing 第 1 节提供的「下一真实开市节点」及下周已核验宏观日程，正文聚焦「上个交易日收盘定格 + 周末突发消息/BTC情绪 + 下个开市窗口预案」。
 
 1. **只研不交易、实测诚实（铁律）**：
    - 严禁编造任何未出现在 Briefing 中的价格、涨跌幅、夜盘/盘后高低点、财报数字或链接；数据缺失直接标明待验证，绝不硬猜。
@@ -874,12 +945,34 @@ def build_deterministic_draft(
         badge = f"{macro_env.label} · 攻守双线拉锯"
         stance = "精选右侧共振链条，回避触发量价否决标的"
 
-    next_cal = bundle.primary.calendar_events[0] if bundle.primary.calendar_events else None
-    next_gate = (
-        f"{next_cal.day} {next_cal.time} {next_cal.title}（{next_cal.tag}）"
-        if next_cal
-        else "关注下一个交易日美股开盘量能及 10Y 收益率方向选择"
-    )
+    now_et = bundle.fetched_at_utc.astimezone(TZ_ET)
+    milestone = get_next_us_market_milestone(bundle.fetched_at_utc)
+    upcoming_cals: list[CalendarEvent] = []
+    for ev in bundle.primary.calendar_events:
+        try:
+            ev_d = date.fromisoformat(ev.day[:10])
+        except ValueError:
+            continue
+        if ev_d < now_et.date():
+            continue
+        if ev_d == now_et.date():
+            m_et = re.search(r"(\d{1,2}):(\d{2})\s*ET", ev.time or "", re.IGNORECASE)
+            if m_et:
+                ev_dt = datetime(ev_d.year, ev_d.month, ev_d.day, int(m_et.group(1)), int(m_et.group(2)), tzinfo=TZ_ET)
+                if ev_dt < now_et - timedelta(minutes=30):
+                    continue
+        upcoming_cals.append(ev)
+
+    next_cal = upcoming_cals[0] if upcoming_cals else None
+    if is_us_weekend_closed(bundle.fetched_at_utc) or decision.market_session == "HOLIDAY":
+        extra_cal = next((e for e in upcoming_cals if "休市结束" not in e.tag and "恢复开盘" not in e.title), None)
+        next_gate = milestone["primary_gate_str"]
+        if extra_cal:
+            next_gate += f" → {extra_cal.day[5:]} {extra_cal.time.split(' ')[0]} {extra_cal.title}"
+    elif next_cal:
+        next_gate = f"{next_cal.day} {next_cal.time} {next_cal.title}（{next_cal.tag}）"
+    else:
+        next_gate = milestone["primary_gate_str"]
 
     q_nq = market.get_quote("NQ=F")
     q_es = market.get_quote("ES=F")
@@ -895,6 +988,16 @@ def build_deterministic_draft(
         plain_guide = (
             f"当下正处于 23H 美股夜盘交易时段（{live_bits or '实时监控期指与夜盘报价'}），情绪由恐慌指数 {_fmt_num(vix_p)} 与 10Y 美债 {_fmt_num(tnx_p, 2, '%')} 主导。"
             f"节奏上坚持{stance}，注意夜盘流动性较常规盘偏薄，重点盯紧防守位是否失守及 04:00 ET 盘前承接。"
+        )
+    elif is_us_weekend_closed(bundle.fetched_at_utc) or decision.market_session == "HOLIDAY":
+        closed_lbl = f"{get_us_holiday_name(now_et.date())}休市" if decision.market_session == "HOLIDAY" and get_us_holiday_name(now_et.date()) else f"周末休市（美东{format_weekday_cn(now_et.date())}）"
+        headline = (
+            f"{closed_lbl}复盘：标普500 近20日 {_fmt_pct(spx_r20_opt)}、纳指 {_fmt_pct(ixic_r20_opt)}，"
+            f"恐慌指数 {_fmt_num(vix_p)}、10Y 美债 {_fmt_num(tnx_p, 2, '%')}，格局定调「{regime}」。"
+        )
+        plain_guide = (
+            f"当前处于{closed_lbl}（美股与传统期货均未开盘，仅比特币 24/7 连续定价），盘面沿用上个交易日收盘锚点（恐慌指数 {_fmt_num(vix_p)}、10Y 美债 {_fmt_num(tnx_p, 2, '%')}）。"
+            f"节奏上坚持{stance}，下一开市节点关注 {milestone['primary_gate_str']}。"
         )
     else:
         headline = (
@@ -1707,7 +1810,7 @@ def _mainline_evidence(
     if anchor.upper() in {"NVDA", "TSM", "ASML", "AVGO", "SMH", "SOXX"}:
         for overseas_sym, label in (("2330.TW", "台积电台股"), ("000660.KS", "SK海力士"), ("ASML.AS", "阿斯麦欧股")):
             oq = bundle.market.get_quote(overseas_sym)
-            if oq and oq.chg is not None and oq.tsUtc[:10] == bundle.fetched_at_utc.date().isoformat():
+            if oq and oq.chg is not None and is_same_local_exchange_day(oq.tsUtc, bundle.fetched_at_utc, overseas_sym):
                 evidence.append(ResearchEvidence(
                     kind="market",
                     text=f"跨时区芯片映射：{label}({overseas_sym}) 当日 {oq.chg:+.2f}%。",

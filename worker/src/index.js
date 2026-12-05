@@ -674,6 +674,17 @@ function isUsTradingDayEt(year, month, day) {
   return !isNyseHolidayEt(year, month, day);
 }
 
+function getLastUsTradingDayEt(year, month, day) {
+  let cur = { year, month, day };
+  for (let i = 0; i < 10; i++) {
+    if (isUsTradingDayEt(cur.year, cur.month, cur.day)) {
+      return formatEtIsoDate(cur.year, cur.month, cur.day);
+    }
+    cur = addCalendarDaysEt(cur.year, cur.month, cur.day, -1);
+  }
+  return formatEtIsoDate(year, month, day);
+}
+
 function getUsTradeDateEt(date = new Date()) {
   const et = getEtParts(date);
   if (is23hTradingActiveEt(et) && et.hour >= 21) {
@@ -903,7 +914,14 @@ async function fetchYahooSymbol(sym, name, nowIso, isPreMarketOverride) {
       const postDt = Number.isFinite(postRawTs) && postRawTs > 0 ? new Date(postRawTs * 1000) : null;
       const postEt = postDt ? getEtParts(postDt) : null;
       const postDateStr = postEt ? `${postEt.year}-${postEt.mm}-${postEt.dd}` : null;
-      if (postPx !== null && postPx > 0) {
+      const lastTdStr = getLastUsTradingDayEt(nowEtParts.year, nowEtParts.month, nowEtParts.day);
+      const postAgeMs = postDt ? (new Date(nowIso).getTime() - postDt.getTime()) : 0;
+      const postValid = !postDt || (
+        (postDateStr === nowEtDateStr || postDateStr === lastTdStr)
+        && postAgeMs >= -300_000
+        && postAgeMs <= 4.5 * 86_400_000
+      );
+      if (postPx !== null && postPx > 0 && postValid) {
         ahPrice = postPx;
         ahChg = finiteOrNull(meta.postMarketChangePercent);
         ahTsUtc = postDt ? formatUtcIso(postDt) : null;
@@ -1884,7 +1902,23 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
       }
       return q;
     }
-    if (!isPreMarket) return q;
+    if (!isPreMarket) {
+      const clearStale = marketSession === "INTRADAY"
+        ? (q.ahSession === "PRE_MARKET" || q.ahSession === "NIGHT_SESSION" || q.ahSession === "AFTER_HOURS")
+        : (q.ahSession === "PRE_MARKET" || q.ahSession === "NIGHT_SESSION");
+      if (clearStale) {
+        return {
+          ...q,
+          ahPrice: null,
+          ahChg: null,
+          ahSession: null,
+          ahTradeDate: null,
+          ahSource: null,
+          ahTsUtc: null,
+        };
+      }
+      return q;
+    }
     const sp = sessionPrints.get(q.sym);
     if (sp && finiteOrNull(sp.price) !== null && finiteOrNull(sp.change) !== null) {
       const spDt = parseIsoTimestamp(sp.trade_utc);

@@ -68,6 +68,12 @@ def classify_quote_freshness(
     if age_sec < -300:
         return False, True, f"报价时间超前当前时刻({stamp})"
 
+    # True 24/7 crypto assets (e.g. BTC-USD) trade continuously on weekends & holidays.
+    if q.sym.upper().endswith("-USD"):
+        if age_sec <= 7200:
+            return True, True, "24/7实时成交"
+        return False, True, f"24/7加密报价陈旧({int(age_sec // 60)}分钟前)"
+
     if market_session == "INTRADAY":
         if age_sec <= 1800:
             return True, True, "盘中实时成交"

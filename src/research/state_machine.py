@@ -23,7 +23,10 @@ from src.config import (
     get_market_close,
     get_research_window,
     get_us_holiday_name,
+    get_us_trade_date,
+    is_daily_clearing_pause,
     is_us_market_holiday,
+    is_us_weekend_closed,
     load_settings,
 )
 from src.ingestion import classify_quote_freshness
@@ -188,14 +191,36 @@ def evaluate_governance_window(
             badge_suffix="23H夜盘实时跟踪锁定",
         )
 
+    if is_us_weekend_closed(now_utc):
+        return GovernanceDecision(
+            window=window,
+            market_session=session,
+            allow_structural_rebalance=False,
+            is_holiday=False,
+            holiday_name=None,
+            reason="美股周末双休闭市（周五盘后至周日开市前），锁定周五收盘主线骨架并跟踪周末突发催化与下周开盘预案",
+            badge_suffix="周末休市复盘锁定",
+        )
+
+    if is_daily_clearing_pause(now_utc):
+        return GovernanceDecision(
+            window=window,
+            market_session=session,
+            allow_structural_rebalance=False,
+            is_holiday=False,
+            holiday_name=None,
+            reason="美股 23/5 日度清算维护暂停 (20:00-21:00 ET)，维持主线结构待 21:00 ET 夜盘开启",
+            badge_suffix="23/5 日度清算暂停",
+        )
+
     return GovernanceDecision(
         window=window,
         market_session=session,
         allow_structural_rebalance=False,
         is_holiday=False,
         holiday_name=None,
-        reason="非交易/日结暂停/周末时段防抖锁定，维持主线结构并跟踪跨市场与公告催化",
-        badge_suffix="休市/日结防抖锁定",
+        reason="非交易/跨市场时段防抖锁定，维持主线结构并跟踪期指、亚欧盘面与公告催化",
+        badge_suffix="休市/跨市场防抖锁定",
     )
 
 
@@ -862,7 +887,7 @@ def evolve_state(
         if has_live_note and history_note is not None:
             session_type_map = {
                 "NIGHT_SESSION": "夜盘实时巡检",
-                "OFF_HOURS": "亚盘/夜盘巡检",
+                "OFF_HOURS": "周末休市复盘" if is_us_weekend_closed(now_utc) else "亚盘/夜盘巡检",
                 "PRE_MARKET": "盘前巡检",
                 "INTRADAY": "盘中巡检",
                 "AFTER_HOURS": "盘后巡检",

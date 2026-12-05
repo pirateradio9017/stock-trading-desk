@@ -363,15 +363,27 @@ def _parse_yahoo_chart(
         if post_price is not None and post_price > 0:
             post_dt = datetime.fromtimestamp(int(post_ts), tz=timezone.utc) if (isinstance(post_ts, (int, float)) and post_ts > 0) else None
             post_trade_date = post_dt.astimezone(TZ_ET).date().isoformat() if post_dt else None
-            ah_price = post_price
-            ah_chg = post_chg
-            ah_session = "AFTER_HOURS"
-            ah_trade_date = post_trade_date
-            ah_source = "yahoo_v8"
-            if post_dt is not None:
-                ah_ts_utc = format_utc_iso(post_dt)
-            if ah_chg is None and price and price > 0:
-                ah_chg = ((post_price / price) - 1.0) * 100.0
+            from src.config import get_last_us_trading_day
+
+            last_td_str = get_last_us_trading_day(now_utc.astimezone(TZ_ET).date()).isoformat()
+            post_age_sec = (now_utc - post_dt).total_seconds() if post_dt is not None else 0.0
+            post_valid = (
+                post_dt is None
+                or (
+                    post_trade_date in (now_et_date, last_td_str)
+                    and -300 <= post_age_sec <= 4.5 * 86400
+                )
+            )
+            if post_valid:
+                ah_price = post_price
+                ah_chg = post_chg
+                ah_session = "AFTER_HOURS"
+                ah_trade_date = post_trade_date
+                ah_source = "yahoo_v8"
+                if post_dt is not None:
+                    ah_ts_utc = format_utc_iso(post_dt)
+                if ah_chg is None and price and price > 0:
+                    ah_chg = ((post_price / price) - 1.0) * 100.0
 
     reg_ts = meta.get("regularMarketTime")
     if isinstance(reg_ts, (int, float)) and reg_ts > 0:
@@ -1200,6 +1212,11 @@ def _extract_15m_extended_and_path(
 
     # 1) Futures / 24h assets: compute overnight/session trough -> peak -> current reversal path
     if sym in _OVERNIGHT_PATH_SYMS:
+        from src.config import is_cme_futures_open
+
+        if not sym.upper().endswith("-USD") and not is_cme_futures_open(now_utc):
+            # CME futures are closed on weekend/major holiday; do not emit prior-day 15m path as live action.
+            return None, None, None, None
         recent = bars[-64:]
         cur_chg = series.quote.chg
         if cur_chg is None or (1.0 + cur_chg / 100.0) <= 0 or len(recent) < 4:
@@ -1271,12 +1288,16 @@ def _extract_15m_extended_and_path(
             return None, None, note, None
         return None, None, None, None
 
-    if market_session in ("AFTER_HOURS", "OFF_HOURS") and series.dates:
+    if market_session in ("AFTER_HOURS", "OFF_HOURS", "HOLIDAY") and series.dates:
+        from src.config import get_after_hours_close
+
         last_session_str = series.dates[-1]
-        close_t = get_market_close(date.fromisoformat(last_session_str))
+        last_session_d = date.fromisoformat(last_session_str)
+        close_t = get_market_close(last_session_d)
+        ah_end_t = get_after_hours_close(last_session_d)
         ah_bars = [
             b for b in bars
-            if b[0].strftime("%Y-%m-%d") == last_session_str and close_t <= b[0].time() <= time(20, 0)
+            if b[0].strftime("%Y-%m-%d") == last_session_str and close_t <= b[0].time() <= ah_end_t
         ]
         if not ah_bars:
             return None, None, None, None
@@ -1284,8 +1305,14 @@ def _extract_15m_extended_and_path(
         lo_px = min(b[1] for b in ah_bars)
         hi_px = max(b[2] for b in ah_bars)
         chg_pct = ((last_px / reg_px) - 1.0) * 100.0
-        end_lbl = "20:00盘后终盘" if (last_dt.hour == 19 and last_dt.minute >= 45) or last_dt.hour == 20 else f"{last_dt.strftime('%H:%M')}盘后"
-        note = f"{end_lbl} ${last_px:.{prec}f} ({chg_pct:+.2f}%，盘后低/高 ${lo_px:.{prec}f}/${hi_px:.{prec}f})"
+        end_hour = ah_end_t.hour
+        is_terminal = (last_dt.hour == end_hour - 1 and last_dt.minute >= 45) or last_dt.hour == end_hour
+        if is_terminal:
+            end_lbl = "17:00半日市盘后终盘" if end_hour == 17 else "20:00盘后终盘"
+        else:
+            end_lbl = f"{last_dt.strftime('%H:%M')}盘后"
+        date_prefix = f"{last_session_str[5:]} " if last_session_str != now_et.date().isoformat() else ""
+        note = f"{date_prefix}{end_lbl} ${last_px:.{prec}f} ({chg_pct:+.2f}%，盘后低/高 ${lo_px:.{prec}f}/${hi_px:.{prec}f})"
         return _round_or_none(last_px, prec), _round_or_none(chg_pct, 2), note, None
 
     return None, None, None, None
@@ -1301,8 +1328,18 @@ async def _enrich_intraday_15m_paths(
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Fetch 5d/15m (includePrePost=true) bars to preserve 20:00 ET post-market closes & futures paths."""
     if target_syms is None:
-        eq_syms = [s for s in _EXTENDED_PRIORITY_SYMS if s in series_map] if market_session in ("NIGHT_SESSION", "AFTER_HOURS", "OFF_HOURS", "PRE_MARKET") else []
-        fut_syms = [s for s in _OVERNIGHT_PATH_SYMS if s in series_map]
+        from src.config import is_cme_futures_open
+
+        eq_syms = (
+            [s for s in _EXTENDED_PRIORITY_SYMS if s in series_map]
+            if market_session in ("NIGHT_SESSION", "AFTER_HOURS", "OFF_HOURS", "PRE_MARKET", "HOLIDAY")
+            else []
+        )
+        cme_open = is_cme_futures_open(now_utc)
+        fut_syms = [
+            s for s in _OVERNIGHT_PATH_SYMS
+            if s in series_map and (s.upper().endswith("-USD") or cme_open)
+        ]
         targets = list(dict.fromkeys((*fut_syms, *eq_syms)))
     else:
         targets = [s for s in target_syms if s in series_map]

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta
 import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from src.config import CORR_LABELS
+from src.config import (
+    CORR_LABELS,
+    TZ_ET,
+    get_next_us_market_milestone,
+    is_us_trading_day,
+    is_us_weekend_closed,
+)
 from src.ingestion import IngestionBundle, classify_quote_freshness
 from src.models.schemas import (
     AnalyticsData,
@@ -663,6 +669,89 @@ def _sanitize_intraday_phrasing(text: str) -> str:
     return out
 
 
+_WEEKEND_ACTIVE_PHRASE_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"今天要盯的是"), "下个开市窗口要盯的是"),
+    (re.compile(r"今日要盯的是"), "下个开市窗口要盯的是"),
+    (re.compile(r"今[天日]盘前"), "下个交易日盘前"),
+    (re.compile(r"今晚美股开盘"), "下个交易日美股开盘"),
+    (re.compile(r"今晚开盘"), "下个交易日开盘"),
+    (re.compile(r"今[天日]美股开盘"), "下个交易日美股开盘"),
+    (re.compile(r"今[天日]开盘"), "下个交易日开盘"),
+)
+
+_GATE_DATE_RE = re.compile(
+    r"^(?:(20\d{2})[-/年]\s*)?(\d{1,2})[-/月]\s*(\d{1,2})日?(?:\s+(\d{1,2}:\d{2})(?:\s*(ET|EST|EDT|UTC\+8))?)?[\s：:·\-]*(.*)$",
+    re.IGNORECASE,
+)
+_EQUITY_SESSION_WORD_RE = re.compile(r"盘前|开盘|常规盘|盘中|盘后|收盘|期货|期指|夜盘|23H")
+_ALWAYS_EXEMPT_GATE_RE = re.compile(r"BTC|比特币|休市")
+
+
+def _sanitize_weekend_phrasing(text: str) -> str:
+    out = text
+    for pat, repl in _WEEKEND_ACTIVE_PHRASE_SUBS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _sanitize_closed_day_next_gate(next_gate: str, now_utc: datetime) -> tuple[str, bool]:
+    """Intercept and repair any next_gate segment claiming a market open/session on a weekend/NYSE holiday."""
+    raw = (next_gate or "").strip()
+    if not raw:
+        return raw, False
+    now_et = now_utc.astimezone(TZ_ET)
+    sep = " → " if "→" in raw else (" -> " if "->" in raw else "；")
+    parts = [p.strip() for p in re.split(r"\s*(?:→|->|；|;|\r?\n)\s*", raw) if p.strip()]
+    changed = False
+    repaired_parts: list[str] = []
+    milestone = get_next_us_market_milestone(now_utc)
+    for part in parts:
+        m = _GATE_DATE_RE.match(part)
+        if m:
+            yr_s, mo_s, dy_s, hm_s, tz_s, rest = m.groups()
+            yr = int(yr_s) if yr_s else now_et.year
+            mo, dy = int(mo_s), int(dy_s)
+            if not yr_s:
+                if mo == 1 and now_et.month == 12:
+                    yr += 1
+                elif mo == 12 and now_et.month == 1:
+                    yr -= 1
+            try:
+                cand_d = date(yr, mo, dy)
+            except ValueError:
+                cand_d = None
+            tz_u = (tz_s or "").upper()
+            # Inspect the gate headline BEFORE colon so analytical detail mentioning "纳指期货" never exempts a fake "盘前开启"!
+            head_title = re.split(r"[：:]", rest, maxsplit=1)[0].strip()
+            if cand_d is not None and not is_us_trading_day(cand_d) and tz_u in ("", "ET", "EST", "EDT"):
+                claims_market_session = bool(_EQUITY_SESSION_WORD_RE.search(head_title))
+                always_exempt = bool(_ALWAYS_EXEMPT_GATE_RE.search(head_title))
+                hm_hour = int(hm_s.split(":")[0]) if hm_s else None
+                # Valid reopen windows on non-trading days: Sun >=21:00 ET 23H night (ahead of Mon trading day) or Sun >=18:00 ET CME futures
+                is_valid_sun_night = (
+                    cand_d.weekday() == 6
+                    and hm_hour is not None
+                    and hm_hour >= 21
+                    and is_us_trading_day(cand_d + timedelta(days=1))
+                    and bool(re.search(r"夜盘|23H|23/5", head_title))
+                )
+                is_valid_sun_fut = (
+                    cand_d.weekday() == 6
+                    and hm_hour is not None
+                    and hm_hour >= 18
+                    and bool(re.search(r"期货|期指", head_title))
+                    and not bool(re.search(r"盘前|常规盘", head_title))
+                )
+                if claims_market_session and not always_exempt and not is_valid_sun_night and not is_valid_sun_fut:
+                    detail_m = re.search(r"[：:]\s*(.+)$", rest)
+                    detail_suffix = f"：{detail_m.group(1).strip()}" if detail_m else ""
+                    repaired_parts.append(f"{milestone['primary_gate_str']}{detail_suffix}")
+                    changed = True
+                    continue
+        repaired_parts.append(part)
+    return (sep.join(repaired_parts), True) if changed else (raw, False)
+
+
 _UNVERIFIED_URL_PREFIX = "【原引用未匹配本轮采集，以下论述待核验；链接仅作查阅入口】"
 
 
@@ -1030,6 +1119,23 @@ def audit_and_repair_state(
                 if fixed != val:
                     meta_updates[f_name] = fixed
                     repairs.append(f"meta.{f_name}: 修正盘中时段仍残留的「今晚开盘/未开盘」措辞")
+
+    # Always guard meta.next_gate against claiming equity open/pre-market on a weekend or NYSE holiday.
+    cur_gate = meta_updates.get("next_gate", getattr(state.meta, "next_gate", ""))
+    if cur_gate:
+        fixed_gate, gate_changed = _sanitize_closed_day_next_gate(cur_gate, bundle.fetched_at_utc)
+        if gate_changed:
+            meta_updates["next_gate"] = fixed_gate
+            repairs.append("meta.next_gate: 拦截休市日（周末/美股节假日）误标的盘前/开盘节点并校准为真实下个开市时间")
+
+    if is_us_weekend_closed(bundle.fetched_at_utc) or bundle.market.live.marketSession == "HOLIDAY":
+        for f_name in ("headline", "plain_guide", "next_gate", "market_brief"):
+            val = meta_updates.get(f_name, getattr(state.meta, f_name, ""))
+            if val:
+                fixed = _sanitize_weekend_phrasing(val)
+                if fixed != val:
+                    meta_updates[f_name] = fixed
+                    repairs.append(f"meta.{f_name}: 修正周末/节假日休市期间仍残留的「今日开盘/今天要盯」措辞")
 
     repaired_state = state.model_copy(
         update={

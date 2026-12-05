@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Literal
 
 import numpy as np
@@ -566,7 +566,7 @@ def _clean_aligned_ohlcv(
 
     cutoff_date: str | None = None
     if now_utc is not None and has_dates:
-        utc_dt = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+        utc_dt = now_utc.astimezone(timezone.utc) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
         today_et = utc_dt.astimezone(TZ_ET).date().isoformat()
         if series.spec.category in _CONTINUOUS_24H_CATEGORIES:
             cutoff_date = max(today_et, utc_dt.date().isoformat())
@@ -679,8 +679,9 @@ def compute_symbol_quant_profile(
     is_incomplete_intraday = False
     is_us_intraday_bar = False
     if now_utc is not None and dates_clean:
-        today_et = now_utc.astimezone(TZ_ET).date().isoformat()
-        today_utc = now_utc.date().isoformat()
+        utc_norm = now_utc.astimezone(timezone.utc) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+        today_et = utc_norm.astimezone(TZ_ET).date().isoformat()
+        today_utc = utc_norm.date().isoformat()
         last_bar_date = dates_clean[-1]
         if _is_us_equity_session_symbol(series):
             if get_market_session(now_utc) == "INTRADAY" and last_bar_date == today_et:

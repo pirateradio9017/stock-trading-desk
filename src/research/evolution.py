@@ -21,8 +21,9 @@ import re
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
-from src.config import TZ_CN, TZ_ET, get_market_close, is_us_trading_day
+from src.config import TZ_CN, TZ_ET, get_market_close, get_us_trade_date, is_us_trading_day
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
 from src.models.schemas import (
     EvolutionCohortStats,
@@ -205,9 +206,18 @@ def _is_bar_completed(bar_date_str: str, series: SymbolSeries | None, as_of_utc:
 
     region = (series.spec.region if series else "US").upper()
     if region in ("APAC", "KR", "TW", "JP"):
-        return et_now.time() >= time(6, 0)
+        sym_u = (series.spec.sym if series else "").upper()
+        if sym_u.endswith(".TW"):
+            loc = utc_dt.astimezone(ZoneInfo("Asia/Taipei"))
+            return loc.date() > bar_day or (loc.date() == bar_day and loc.time() >= time(13, 35))
+        if sym_u.endswith(".KS"):
+            loc = utc_dt.astimezone(ZoneInfo("Asia/Seoul"))
+            return loc.date() > bar_day or (loc.date() == bar_day and loc.time() >= time(15, 35))
+        loc = utc_dt.astimezone(ZoneInfo("Asia/Tokyo"))
+        return loc.date() > bar_day or (loc.date() == bar_day and loc.time() >= time(15, 35))
     if region == "EU":
-        return et_now.time() >= time(12, 0)
+        loc = utc_dt.astimezone(ZoneInfo("Europe/Amsterdam"))
+        return loc.date() > bar_day or (loc.date() == bar_day and loc.time() >= time(17, 40))
 
     if not is_us_trading_day(bar_day):
         return False
@@ -1304,14 +1314,18 @@ def record_cycle_predictions(
     l_path = ledger_path_for(state_path)
     entries = _load_raw_ledger(l_path)
 
-    today_et = market.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
-    new_calls = _extract_entries_from_state(
-        state,
-        market,
-        today_et,
-        publish_batch_id=publish_batch_id,
-    )
-    merged = _merge_cycle_calls(entries, new_calls)
+    eff_trade_d = get_us_trade_date(market.fetched_at_utc)
+    if is_us_trading_day(eff_trade_d):
+        new_calls = _extract_entries_from_state(
+            state,
+            market,
+            eff_trade_d.isoformat(),
+            publish_batch_id=publish_batch_id,
+        )
+        merged = _merge_cycle_calls(entries, new_calls)
+    else:
+        # Never pollute prediction ledger with duplicate calls on weekends or NYSE full-day holidays.
+        merged = list(entries)
     graded_entries = [_grade_single_entry(e, market) for e in merged]
     if persist:
         _save_raw_ledger(l_path, graded_entries)

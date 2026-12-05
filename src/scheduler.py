@@ -304,7 +304,12 @@ def parse_calendar_event_utc(ev: CalendarEvent | Any) -> datetime | None:
             if 0 <= hh <= 23 and 0 <= mm <= 59:
                 month = int(m_cn.group(1)) if m_cn.group(1) else ev_date.month
                 day = int(m_cn.group(2)) if m_cn.group(2) else ev_date.day
-                year = ev_date.year + (1 if month == 1 and ev_date.month == 12 else 0)
+                if month == 1 and ev_date.month == 12:
+                    year = ev_date.year + 1
+                elif month == 12 and ev_date.month == 1:
+                    year = ev_date.year - 1
+                else:
+                    year = ev_date.year
                 try:
                     return datetime(year, month, day, hh, mm, tzinfo=TZ_CN).astimezone(timezone.utc)
                 except ValueError:

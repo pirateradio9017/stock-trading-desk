@@ -641,16 +641,247 @@ def get_us_trade_date(dt: datetime | None = None) -> date:
     return d
 
 
-def is_daily_clearing_pause(dt: datetime | None = None) -> bool:
-    """Return True during the 23/5 daily 20:00-21:00 ET industry clearing/maintenance pause.
+WEEKDAY_CN: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
+
+def format_weekday_cn(d: date) -> str:
+    """Return short Chinese weekday label ('周一'..'周日')."""
+    return WEEKDAY_CN[d.weekday()]
+
+
+def get_last_us_trading_day(d: date) -> date:
+    """Return `d` if it is a US trading day, otherwise walk backward to the latest NYSE trading day."""
+    cur = d
+    while not is_us_trading_day(cur):
+        cur -= timedelta(days=1)
+    return cur
+
+
+def get_next_us_trading_day(d: date, *, strict: bool = False) -> date:
+    """Return the next valid NYSE trading day on or after `d` (strictly after when `strict=True`)."""
+    cur = d + timedelta(days=1) if strict else d
+    while not is_us_trading_day(cur):
+        cur += timedelta(days=1)
+    return cur
+
+
+def get_after_hours_close(d: date) -> time:
+    """Return US post-market end time in ET (17:00 on early-close half-days, 20:00 otherwise)."""
+    return time(17, 0) if get_market_close(d).hour == 13 else time(20, 0)
+
+
+def is_us_weekend_closed(dt: datetime | None = None) -> bool:
+    """Return True when US cash equities are closed specifically for the weekend (Fri post-close to Sun open)."""
+    now_utc = _to_utc(dt)
+    if get_market_session(now_utc) != "OFF_HOURS":
+        return False
+    et = now_utc.astimezone(TZ_ET)
+    wd = et.weekday()
+    if wd in (5, 6):
+        return True
+    if wd == 4 and et.time() >= get_after_hours_close(et.date()):
+        return True
+    return False
+
+
+def is_cme_futures_open(dt: datetime | None = None) -> bool:
+    """Return True when CME Globex US equity/commodity futures are open in America/New_York.
+
+    CME Globex runs Sun 18:00 ET -> Fri 17:00 ET with a Mon-Thu 17:00-18:00 ET daily break.
+    On Saturday full day, Fri >= 17:00 ET, and Sun < 18:00 ET, CME futures are closed.
+    On major full-day holidays (New Year's, Good Friday, Christmas) CME is closed until 18:00 ET
+    (or all day if next day is weekend/holiday).
+    """
+    et = _to_utc(dt).astimezone(TZ_ET)
+    d = et.date()
+    t = et.time()
+    wd = et.weekday()
+    if wd == 5:  # Saturday: always closed
+        return False
+    if wd == 6:  # Sunday: opens 18:00 ET unless Monday is Christmas/New Year's/full closed
+        if t < time(18, 0):
+            return False
+        next_hol = get_us_holiday_name(d + timedelta(days=1))
+        return next_hol not in {"New Year's Day", "Christmas Day"}
+    if wd == 4 and t >= time(17, 0):  # Friday >= 17:00 ET: weekend closed
+        return False
+    if time(17, 0) <= t < time(18, 0):  # Mon-Thu daily maintenance break
+        return False
+    hol = get_us_holiday_name(d)
+    if hol in {"New Year's Day", "Good Friday", "Christmas Day"}:
+        if t < time(18, 0):
+            return False
+        return is_us_trading_day(d + timedelta(days=1))
+    if hol is not None and t >= time(13, 0) and t < time(18, 0):
+        # Other NYSE holidays (MLK, Presidents, Memorial, Juneteenth, July 4, Labor, Thanksgiving): CME halts 13:00-18:00 ET
+        return False
+    return True
+
+
+def is_us_equity_and_futures_closed(dt: datetime | None = None) -> bool:
+    """Return True when BOTH US cash equities and CME futures are closed (e.g. Fri 20:00 ET - Sun 18:00 ET)."""
+    now_utc = _to_utc(dt)
+    return get_market_session(now_utc) in ("OFF_HOURS", "HOLIDAY") and not is_cme_futures_open(now_utc)
+
+
+def get_next_us_market_milestone(dt: datetime | None = None) -> dict[str, Any]:
+    """Deterministically compute the next real US equity / futures open milestone (never a weekend/holiday)."""
+    now_utc = _to_utc(dt)
+    et = now_utc.astimezone(TZ_ET)
+    d = et.date()
+    t = et.time()
+    sess = get_market_session(now_utc)
+
+    def _fmt_pair(target_et: datetime) -> tuple[str, str, str]:
+        wd_et = format_weekday_cn(target_et.date())
+        target_cn = target_et.astimezone(TZ_CN)
+        wd_cn = format_weekday_cn(target_cn.date())
+        et_s = f"{target_et.strftime('%m-%d %H:%M')} ET"
+        cn_s = f"北京{wd_cn} {target_cn.strftime('%m-%d %H:%M')}"
+        return et_s, cn_s, wd_et
+
+    if sess == "PRE_MARKET":
+        open_et = datetime(d.year, d.month, d.day, 9, 30, tzinfo=TZ_ET)
+        et_s, cn_s, wd_et = _fmt_pair(open_et)
+        return {
+            "kind": "cash_open",
+            "trade_date": d.isoformat(),
+            "et_iso": open_et.isoformat(),
+            "et_short": et_s,
+            "cn_short": cn_s,
+            "weekday_cn": wd_et,
+            "primary_gate_str": f"{et_s} 美股常规盘开盘（{wd_et}，{cn_s}）",
+            "cash_open_str": f"{et_s} 美股常规盘开盘（{wd_et}，{cn_s}）",
+        }
+
+    if sess == "INTRADAY":
+        close_t = get_market_close(d)
+        close_et = datetime(d.year, d.month, d.day, close_t.hour, close_t.minute, tzinfo=TZ_ET)
+        et_s, cn_s, wd_et = _fmt_pair(close_et)
+        close_lbl = "美股半日市提前收盘" if close_t.hour == 13 else "美股常规盘收盘"
+        return {
+            "kind": "cash_close",
+            "trade_date": d.isoformat(),
+            "et_iso": close_et.isoformat(),
+            "et_short": et_s,
+            "cn_short": cn_s,
+            "weekday_cn": wd_et,
+            "primary_gate_str": f"{et_s} {close_lbl}（{wd_et}，{cn_s}）",
+            "cash_open_str": f"{et_s} {close_lbl}（{wd_et}，{cn_s}）",
+        }
+
+    if sess == "NIGHT_SESSION":
+        td = get_us_trade_date(now_utc)
+        pre_et = datetime(td.year, td.month, td.day, 4, 0, tzinfo=TZ_ET)
+        open_et = datetime(td.year, td.month, td.day, 9, 30, tzinfo=TZ_ET)
+        et_s, cn_s, wd_et = _fmt_pair(pre_et)
+        open_et_s, open_cn_s, _ = _fmt_pair(open_et)
+        return {
+            "kind": "premarket_open",
+            "trade_date": td.isoformat(),
+            "et_iso": pre_et.isoformat(),
+            "et_short": et_s,
+            "cn_short": cn_s,
+            "weekday_cn": wd_et,
+            "primary_gate_str": f"{et_s} 美股盘前开启（{wd_et}，{cn_s}）",
+            "cash_open_str": f"{open_et_s} 美股常规盘开盘（{wd_et}，{open_cn_s}）",
+        }
+
+    # Early morning on a trading day (pre-23/5 00:00-03:59 ET) -> today's 04:00 ET pre-market
+    if is_us_trading_day(d) and t < time(4, 0):
+        next_td = d
+    else:
+        next_td = get_next_us_trading_day(d, strict=True)
+
+    pre_et = datetime(next_td.year, next_td.month, next_td.day, 4, 0, tzinfo=TZ_ET)
+    open_et = datetime(next_td.year, next_td.month, next_td.day, 9, 30, tzinfo=TZ_ET)
+    open_et_s, open_cn_s, open_wd = _fmt_pair(open_et)
+    pre_et_s, pre_cn_s, _ = _fmt_pair(pre_et)
+
+    night_day = next_td - timedelta(days=1)
+    night_et = datetime(night_day.year, night_day.month, night_day.day, 21, 0, tzinfo=TZ_ET)
+    cme_note = ""
+    if not is_cme_futures_open(now_utc):
+        # Find CME reopen on night_day (e.g. Sun 18:00 ET) if strictly ahead of now
+        cme_et = datetime(night_day.year, night_day.month, night_day.day, 18, 0, tzinfo=TZ_ET)
+        if cme_et > et and is_cme_futures_open(cme_et.astimezone(TZ_UTC)):
+            cme_et_s, cme_cn_s, cme_wd = _fmt_pair(cme_et)
+            cme_note = f"；CME期指先于 {cme_et_s}（{cme_wd}，{cme_cn_s}）开盘"
+
+    if night_et > et and night_et >= NIGHT_SESSION_23H_EFFECTIVE_ET:
+        n_et_s, n_cn_s, n_wd = _fmt_pair(night_et)
+        return {
+            "kind": "night_session_open",
+            "trade_date": next_td.isoformat(),
+            "et_iso": night_et.isoformat(),
+            "et_short": n_et_s,
+            "cn_short": n_cn_s,
+            "weekday_cn": n_wd,
+            "premarket_str": f"{pre_et_s} 美股盘前开启（{open_wd}，{pre_cn_s}）",
+            "primary_gate_str": f"{n_et_s} 美股23H夜盘开启（{n_wd}，{n_cn_s}{cme_note}）",
+            "cash_open_str": f"{open_et_s} 美股常规盘开盘（{open_wd}，{open_cn_s}）",
+        }
+
+    return {
+        "kind": "premarket_open",
+        "trade_date": next_td.isoformat(),
+        "et_iso": pre_et.isoformat(),
+        "et_short": pre_et_s,
+        "cn_short": pre_cn_s,
+        "weekday_cn": open_wd,
+        "premarket_str": f"{pre_et_s} 美股盘前开启（{open_wd}，{pre_cn_s}）",
+        "primary_gate_str": f"{pre_et_s} 美股盘前开启（{open_wd}，{pre_cn_s}{cme_note}）",
+        "cash_open_str": f"{open_et_s} 美股常规盘开盘（{open_wd}，{open_cn_s}）",
+    }
+
+
+def is_same_local_exchange_day(ts_utc_str: str | None, now_utc: datetime, sym: str) -> bool:
+    """Return True if a quote timestamp falls on the same local exchange calendar day as `now_utc`."""
+    s = (ts_utc_str or "").strip()
+    if not s:
+        return False
+    up = sym.upper()
+    if up.endswith(".TW"):
+        tz = ZoneInfo("Asia/Taipei")
+    elif up.endswith(".KS"):
+        tz = ZoneInfo("Asia/Seoul")
+    elif up in ("^N225",) or up.endswith(".T"):
+        tz = ZoneInfo("Asia/Tokyo")
+    elif up.endswith(".AS") or up.endswith(".DE") or up.endswith(".PA"):
+        tz = ZoneInfo("Europe/Amsterdam")
+    else:
+        tz = TZ_ET
+    now_local = _to_utc(now_utc).astimezone(tz)
+    if now_local.weekday() >= 5:
+        return False
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return s == now_local.date().isoformat()
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ_UTC)
+        return dt.astimezone(tz).date() == now_local.date()
+    except ValueError:
+        return False
+
+
+def is_daily_clearing_pause(dt: datetime | None = None) -> bool:
+    """Return True during the 23/5 workday 20:00-21:00 ET industry clearing/maintenance pause.
+
+    Only applies after an actual US trading day when the next calendar day is also a US trading day
+    (Mon-Thu trading evenings); Sunday or Monday-holiday 20:00-21:00 ET is weekend/holiday closure.
     Naive ``datetime`` inputs are interpreted as UTC; ``None`` uses the current UTC time.
     """
     et = _to_utc(dt).astimezone(TZ_ET)
     if et < NIGHT_SESSION_23H_EFFECTIVE_ET:
         return False
     t = et.time()
-    return time(20, 0) <= t < time(21, 0) and is_us_trading_day(et.date() + timedelta(days=1))
+    d = et.date()
+    return (
+        time(20, 0) <= t < time(21, 0)
+        and is_us_trading_day(d)
+        and is_us_trading_day(d + timedelta(days=1))
+    )
 
 
 def is_overnight_capture_window(dt: datetime | None = None) -> bool:

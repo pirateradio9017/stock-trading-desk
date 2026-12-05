@@ -1231,6 +1231,7 @@ def _next_valid_trading_day(start_day: date) -> date:
 
 
 _FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+_FF_NEXTWEEK_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_nextweek.json"
 _USD_MACRO_NAME_MAP: tuple[tuple[str, str, str, str], ...] = (
     ("non-farm employment change", "美国非农就业人口变动 (NFP)", "宏观就业", "https://www.bls.gov/schedule/news_release/empsit.htm"),
     ("unemployment rate", "美国失业率", "宏观就业", "https://www.bls.gov/schedule/news_release/empsit.htm"),
@@ -1269,24 +1270,30 @@ async def _fetch_live_usd_macro_calendar(
     client: httpx.AsyncClient,
     today_et: date,
 ) -> list[CalendarEvent]:
-    """Fetch verified current-week US High/Medium economic calendar releases with consensus forecasts."""
-    try:
-        resp = await client.get(
-            _FF_CALENDAR_URL,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json"},
-            timeout=6.0,
-        )
-        if resp.status_code != 200:
-            return []
-        items = resp.json()
-        if not isinstance(items, list):
-            return []
-    except Exception as exc:
-        logger.debug("Live USD macro calendar unavailable: %s", exc)
+    """Fetch verified current-week (and next-week on Fri/Sat/Sun) US High/Medium economic calendar releases."""
+    urls = [_FF_CALENDAR_URL]
+    if today_et.weekday() >= 4:
+        # On Friday, Saturday, or Sunday, current-week Mon-Fri releases have mostly/all elapsed; fetch next week too.
+        urls.append(_FF_NEXTWEEK_CALENDAR_URL)
+
+    items: list[dict[str, Any]] = []
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json"}
+    for url in urls:
+        try:
+            resp = await client.get(url, headers=hdrs, timeout=6.0)
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            if isinstance(payload, list):
+                items.extend(x for x in payload if isinstance(x, dict))
+        except Exception as exc:
+            logger.debug("Live USD macro calendar unavailable (%s): %s", url, exc)
+    if not items:
         return []
 
     horizon = today_et + timedelta(days=7)
     out: list[CalendarEvent] = []
+    seen_raw: set[tuple[str, str]] = set()
     for raw in items:
         if not isinstance(raw, dict) or str(raw.get("country") or "").upper() != "USD":
             continue
@@ -1306,6 +1313,10 @@ async def _fetch_live_usd_macro_calendar(
         ev_day = dt_et.date()
         if not (today_et <= ev_day <= horizon) or not is_us_trading_day(ev_day):
             continue
+        dedup_key = (ev_day.isoformat(), low_title)
+        if dedup_key in seen_raw:
+            continue
+        seen_raw.add(dedup_key)
 
         cn_title, tag, official_url = _translate_usd_macro_event(raw_title)
         dt_cn = dt_et.astimezone(TZ_CN)
@@ -1354,13 +1365,19 @@ def build_holiday_safe_calendar(
             seen_days_titles.add(key)
             events.append(ev)
 
+    from src.config import (
+        format_weekday_cn,
+        get_next_us_market_milestone,
+        is_us_weekend_closed,
+    )
+
     holiday_name = get_us_holiday_name(today_et)
-    reopen_early_handled = False
+    reopen_early_day: date | None = None
     if holiday_name:
         reopen_day = _next_valid_trading_day(today_et + timedelta(days=1))
         open_cn = datetime(reopen_day.year, reopen_day.month, reopen_day.day, 9, 30, tzinfo=TZ_ET).astimezone(TZ_CN).strftime("%H:%M UTC+8")
         if reopen_day in EARLY_CLOSE_DATES:
-            reopen_early_handled = True
+            reopen_early_day = reopen_day
             close_t = get_market_close(reopen_day)
             close_cn = datetime(reopen_day.year, reopen_day.month, reopen_day.day, close_t.hour, close_t.minute, tzinfo=TZ_ET).astimezone(TZ_CN).strftime("%H:%M UTC+8")
             _push(
@@ -1386,11 +1403,42 @@ def build_holiday_safe_calendar(
                     source_url="https://www.nyse.com/trade/hours-calendars",
                 )
             )
+    elif is_us_weekend_closed(now_utc):
+        ms = get_next_us_market_milestone(now_utc)
+        reopen_day = _next_valid_trading_day(today_et + timedelta(days=1))
+        wd_today = format_weekday_cn(today_et)
+        wd_reopen = format_weekday_cn(reopen_day)
+        open_cn = datetime(reopen_day.year, reopen_day.month, reopen_day.day, 9, 30, tzinfo=TZ_ET).astimezone(TZ_CN).strftime("%H:%M UTC+8")
+        if ms.get("kind") == "night_session_open":
+            night_day = reopen_day - timedelta(days=1)
+            _push(
+                CalendarEvent(
+                    day=night_day.isoformat(),
+                    time=f"21:00 ET ({ms['cn_short']})",
+                    title=f"美股23H夜盘恢复开盘（CME期指 18:00 ET 先行开盘）",
+                    tag="周末休市结束",
+                    tone="slate",
+                    desc=f"当前（{today_et.isoformat()} {wd_today}）为美股周末双休闭市；CME股指期货于 {night_day.isoformat()} 18:00 ET 先行开盘，美股 23/5 夜盘于 21:00 ET 恢复交易，{reopen_day.isoformat()}（{wd_reopen}）09:30 ET（{open_cn}）常规盘开盘。",
+                    source_url="https://www.nyse.com/trade/hours-calendars",
+                )
+            )
+        else:
+            _push(
+                CalendarEvent(
+                    day=reopen_day.isoformat(),
+                    time=f"04:00 ET 盘前 · 09:30 ET 开盘（{open_cn}）",
+                    title=f"美股下周恢复开盘（{wd_reopen}常规交易日）",
+                    tag="周末休市结束",
+                    tone="slate",
+                    desc=f"当前（{today_et.isoformat()} {wd_today}）为美股周末双休闭市；下一合法美股交易日为 {reopen_day.isoformat()}（{wd_reopen}），04:00 ET 盘前开启、09:30 ET（{open_cn}）常规盘开盘。",
+                    source_url="https://www.nyse.com/trade/hours-calendars",
+                )
+            )
 
     # Upcoming NYSE early-close half-days within the next 5 calendar days.
     for offset in range(0, 6):
         d = today_et + timedelta(days=offset)
-        if d in EARLY_CLOSE_DATES and is_us_trading_day(d) and not (reopen_early_handled and offset == 1):
+        if d in EARLY_CLOSE_DATES and is_us_trading_day(d) and d != reopen_early_day:
             close_t = get_market_close(d)
             open_cn = datetime(d.year, d.month, d.day, 9, 30, tzinfo=TZ_ET).astimezone(TZ_CN).strftime("%H:%M UTC+8")
             _push(

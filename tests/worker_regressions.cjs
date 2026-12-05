@@ -1376,6 +1376,72 @@ process.on('beforeExit', () => {
     const effStaleAh = feNightCtx.effectiveQuoteDisplay({ price: 761.10, chg: 1.15, ahPrice: 776.76, ahChg: 2.06, ahSession: 'AFTER_HOURS' });
     assert.equal(effStaleAh.isNight, false);
     assert.equal(effStaleAh.price, 761.10);
+
+    // Weekend & Holiday frontend calendar, next_gate defense, ET date-only rel, and 24/7 BTC freshness
+    const feDateCtx = vm.createContext({
+      NYSE_HOLIDAYS: new Set(['2026-12-25', '2026-11-26']),
+      NYSE_EARLY_CLOSE: new Set(['2026-11-27', '2026-12-24']),
+      STORE: { state: { serverSyncedAt: '2026/12/05 15:04:00 UTC+8' }, live: { marketSession: 'OFF_HOURS' } },
+      humanizeCopy: (s) => String(s || ''),
+      stripSystemBoilerplate: (s) => String(s || ''),
+      Intl,
+      Date,
+      Set,
+      Map,
+    });
+    vm.runInContext([
+      'const _NYSE_HOL_CACHE = new Map();',
+      extractFn('_easterSundayYmd'),
+      extractFn('_isoYmd'),
+      extractFn('_observedYmd'),
+      extractFn('_nthWeekdayYmd'),
+      extractFn('_lastWeekdayYmd'),
+      extractFn('isNyseHolidayDateStr'),
+      extractFn('nyParts'),
+      extractFn('shiftDate'),
+      extractFn('isNyseSession'),
+      extractFn('nextNyseSession'),
+      extractFn('isUsWeekendClosedNow'),
+      extractFn('cnParts'),
+      extractFn('stateAnchorDate'),
+      extractFn('etToUtcMs'),
+      extractFn('cleanGateText'),
+      extractFn('splitNextGate'),
+      extractFn('resolveGateItemCalendar'),
+      extractFn('computeGateRel'),
+    ].join('\n'), feDateCtx);
+
+    // Algorithmic NYSE calendar beyond 2028 + Rule 7.2 (2027-12-31 open!)
+    assert.equal(feDateCtx.isNyseHolidayDateStr('2027-12-31'), false, 'NYSE Rule 7.2: 2027-12-31 must be open');
+    assert.equal(feDateCtx.isNyseHolidayDateStr('2029-11-22'), true, '2029 Thanksgiving must be algorithmic holiday');
+    assert.equal(feDateCtx.isNyseSession('2026-12-05'), false);
+    assert.equal(feDateCtx.isNyseSession('2026-12-06'), false);
+    assert.equal(feDateCtx.isNyseSession('2026-12-07'), true);
+
+    // Exact Saturday screenshot bug: "12-05 04:00 ET 盘前开启" at Sat 02:04 ET MUST shift to Mon 12-07 04:00 ET (NOT 1h56m后)
+    const satNow = new Date('2026-12-05T07:04:00Z'); // Sat 02:04 EST / 15:04 UTC+8
+    assert.equal(feDateCtx.isUsWeekendClosedNow(satNow), true);
+    const satItems = feDateCtx.splitNextGate('12-05 04:00 ET 盘前开启：先看纳指期货 → 12-09 14:00 ET 美联储 FOMC 点阵图');
+    const fixedFirst = feDateCtx.resolveGateItemCalendar(satItems[0], satNow);
+    const fixedSecond = feDateCtx.resolveGateItemCalendar(satItems[1], satNow);
+    assert.equal(fixedFirst.time, '12-07 04:00 ET');
+    const relFirst = feDateCtx.computeGateRel(fixedFirst, satNow);
+    assert.notEqual(relFirst.text, '1h56m后');
+    assert.equal(relFirst.text, '2天后');
+    assert.equal(fixedSecond.time, '12-09 14:00 ET');
+
+    // Date-only ET event during Beijing early morning (01:00 UTC+8 = prior day 12:00 ET) MUST be 今日, NOT 已过
+    const cnEarlyMorning = new Date('2026-12-03T17:00:00Z'); // Thu Dec 3 12:00 ET = Fri Dec 4 01:00 UTC+8
+    const etDateOnlyRel = feDateCtx.computeGateRel(
+      { meta: { kind: 'date', year: 2026, month: 12, day: 3, hour: null, minute: null, tz: 'ET' } },
+      cnEarlyMorning
+    );
+    assert.equal(etDateOnlyRel.text, '今日');
+
+    // 24/7 BTC freshness during OFF_HOURS
+    const btcFresh = feCtx.classifyQuoteFreshness({ sym: 'BTC-USD', price: 44843, tsUtc: '2026-12-05T07:00:00Z' }, 'OFF_HOURS', Date.parse('2026-12-05T07:08:00Z'));
+    assert.equal(btcFresh.status, 'fresh');
+    assert.ok(btcFresh.title.includes('24/7'));
   }
 
   testsCompleted = true;
