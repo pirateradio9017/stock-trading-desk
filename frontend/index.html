@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>美股交易链条观察 · v3.9 真金白银进化版</title>
+  <title>美股交易链观察 · v3.9 真金白银进化版</title>
   <style>
     :root {
       --bg: #F6F4EF;
@@ -64,7 +64,7 @@
     .hdr { margin-bottom: 12px; }
     .hdr-top { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 10px; }
     .hdr-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .hdr h1 { margin: 0; padding-left: 1em; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; color: var(--ink); }
+    .hdr h1 { margin: 0; padding-left: 10px; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; color: var(--ink); }
     .btn-row { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin-left: auto; }
     .time-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin-top: 9px; min-width: 0; }
 
@@ -366,12 +366,34 @@
     .drawer-body p + p { margin-top: 7px; padding-top: 7px; border-top: 1px dashed var(--border); }
 
     /* Ticker Strip */
-    .ticker-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; }
+    .ribbon-head {
+      align-items: center; justify-content: space-between; gap: 6px 10px;
+      flex-wrap: nowrap; margin-bottom: 8px;
+    }
+    .ribbon-head-right {
+      display: inline-flex; align-items: center; gap: 8px; margin-left: auto; min-width: 0;
+    }
+    .ribbon-head-right .muted {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+    }
+    .ribbon-toggle-btn {
+      flex: 0 0 auto; appearance: none;
+      border: 1px solid var(--border); background: var(--card); color: var(--muted);
+      border-radius: 999px; padding: 3px 9px; font: 600 11px/1.35 var(--sans);
+      cursor: pointer; white-space: nowrap;
+      transition: background .15s, border-color .15s, color .15s;
+    }
+    .ribbon-toggle-btn:hover { background: var(--sub); color: var(--ink); border-color: rgba(30,35,32,.22); }
+    .ribbon-toggle-btn[aria-expanded="true"] {
+      background: var(--sage-bg); color: var(--sage); border-color: rgba(46,111,94,.28);
+    }
+    .ticker-strip { display: flex; flex-wrap: nowrap; gap: 8px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
     .ticker-strip::-webkit-scrollbar { display: none; }
+    .ticker-strip.is-expanded { flex-wrap: wrap; overflow-x: visible; padding-bottom: 0; }
     .ticker-item {
       flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7px;
       background: var(--sub); border: 1px solid var(--border); border-radius: 12px;
-      padding: 7px 11px; font-size: 12px;
+      padding: 7px 11px; font-size: 12px; max-width: 100%;
     }
     .ticker-item strong { font-weight: 700; color: var(--ink); }
     .ticker-item .px { font-family: var(--mono); color: #3D4540; }
@@ -579,13 +601,14 @@
     .archive-card { background: #FAF9F5; border: 1px solid rgba(30,35,32,.07); }
     .archive-fold + .archive-fold { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(30,35,32,.07); }
     .archive-fold > summary {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      display: flex; align-items: center; justify-content: flex-start; gap: 5px 8px; flex-wrap: wrap;
       list-style: none; font-size: 13px; font-weight: 700; color: var(--ink); padding: 2px 0;
     }
     .archive-fold > summary::-webkit-details-marker { display: none; }
-    .archive-fold > summary::before { content: "▸ "; color: var(--muted); margin-right: 4px; }
-    .archive-fold[open] > summary::before { content: "▾ "; color: var(--sage); }
-    .archive-sub { font-size: 11.5px; font-weight: 500; color: var(--muted); margin-left: auto; }
+    .archive-fold > summary::before { content: "▸"; color: var(--muted); flex-shrink: 0; }
+    .archive-fold[open] > summary::before { content: "▾"; color: var(--sage); }
+    .archive-fold > summary > :first-child { margin-right: auto; text-align: left; }
+    .archive-sub { font-size: 11.5px; font-weight: 500; color: var(--muted); line-height: 1.5; }
     .ladder-labels { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; font-family: var(--mono); color: var(--muted); margin-bottom: 6px; gap: 6px; }
     .ladder-track {
       position: relative; height: 8px; border-radius: 999px;
@@ -901,7 +924,7 @@
     }
     @media (max-width: 640px) {
       .wrap { padding: 14px 12px 44px; }
-      .hdr h1 { font-size: 20px; padding-left: 1em; }
+      .hdr h1 { font-size: 20px; padding-left: 8px; }
       .time-row { gap: 5px; margin-top: 8px; }
       .sync-pill { padding: 3.5px 8px; font-size: 10.5px; gap: 4px; }
       .sync-dot { width: 6px; height: 6px; }
@@ -928,6 +951,8 @@
       .setup-ml-tag { font-size: 10.5px; padding: 2px 6px; }
       .setup-pos-pill { font-size: 11px; padding: 2.5px 8.5px; }
       .setup-card { padding: 15px 14px; }
+      .ticker-strip.is-expanded { gap: 6px; }
+      .ticker-strip.is-expanded .ticker-item { padding: 6px 9px; gap: 5px; font-size: 11.5px; }
     }
   </style>
 </head>
@@ -936,7 +961,7 @@
     <header class="hdr">
       <div class="hdr-top">
         <div class="hdr-left">
-          <h1>美股交易链条观察</h1>
+          <h1>美股交易链观察</h1>
         </div>
         <div class="btn-row">
           <button type="button" class="btn" id="btnRefreshAll">刷新</button>
@@ -967,10 +992,13 @@
           <div class="empty-box">正在加载全市场主线研判...</div>
         </div>
 
-        <div class="card" style="padding:12px 16px;">
-          <div class="sec-head" style="margin-bottom:6px;">
+        <div class="card" id="quoteRibbonCard" style="padding:12px 16px;">
+          <div class="sec-head ribbon-head">
             <h2 class="sec-title" style="font-size:13px;">核心标的</h2>
-            <span id="quoteRibbonTime" class="muted" style="font-size:11px;">等待行情</span>
+            <div class="ribbon-head-right">
+              <span id="quoteRibbonTime" class="muted" style="font-size:11px;">等待行情</span>
+              <button type="button" class="ribbon-toggle-btn" id="toggleQuoteRibbon" aria-expanded="false" aria-controls="quoteRibbon" hidden>展开 ▾</button>
+            </div>
           </div>
           <div id="quoteRibbon" class="ticker-strip" role="region" aria-label="核心标的"></div>
         </div>
@@ -1178,6 +1206,7 @@
         mainlineFilter: "",
         setupCategory: "all",
         setupPlotMode: "conviction", // "conviction" | "pe"
+        quoteRibbonExpanded: false,
         historyExpanded: false,
         redUp: true,
         hiddenSeries: { overview: new Set(), linkage: new Set() },
@@ -2350,6 +2379,20 @@
       }
 
       /* Ticker Strip */
+      const RIBBON_EXPAND_KEY = "desk-ribbon-expanded-v1";
+      function syncQuoteRibbonToggle(count) {
+        const el = document.getElementById("quoteRibbon");
+        const btn = document.getElementById("toggleQuoteRibbon");
+        const expanded = Boolean(STORE.quoteRibbonExpanded);
+        if (el) el.classList.toggle("is-expanded", expanded);
+        if (!btn) return;
+        const n = Number(count || 0);
+        btn.hidden = n <= 0;
+        btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        btn.textContent = expanded ? "收起 ▴" : "展开 ▾";
+        btn.title = expanded ? "收起为单行横滑" : `展开查看全部 ${n} 只核心标的`;
+      }
+
       function renderQuoteRibbon() {
         const el = document.getElementById("quoteRibbon");
         const timeEl = document.getElementById("quoteRibbonTime");
@@ -2380,6 +2423,7 @@
         ])].filter(s => qm[s] && numOrNull(qm[s].price) !== null).slice(0, 15);
         if (!syms.length) {
           el.innerHTML = `<div class="empty-box" style="width:100%;">${STORE.liveBusy ? "正在同步实时行情..." : "暂无实时行情"}</div>`;
+          syncQuoteRibbonToggle(0);
           return;
         }
         el.innerHTML = syms.map(sym => {
@@ -2396,6 +2440,7 @@
           const detail = freshInfo.title || formatQuoteTimeLabel(q);
           return `<div class="ticker-item" title="${esc(detail)}"><strong>${esc(lbl)}</strong>${sub}${preBadge}${tradeLabel}<span class="px">${esc(fmtPrice(sym, eff.price))}</span><span class="pct ${chgCls(eff.chg)}">${esc(fmtChg(eff.chg))}</span></div>`;
         }).join("");
+        syncQuoteRibbonToggle(syms.length);
       }
 
       function matchMainlineSessionTheme(m, sig) {
@@ -4322,6 +4367,11 @@
       document.getElementById("mainlineTrend").ontoggle = () => {
         if (document.getElementById("mainlineTrend").open) renderOverviewTrend();
       };
+      document.getElementById("toggleQuoteRibbon").onclick = () => {
+        STORE.quoteRibbonExpanded = !STORE.quoteRibbonExpanded;
+        try { localStorage.setItem(RIBBON_EXPAND_KEY, STORE.quoteRibbonExpanded ? "1" : "0"); } catch (_) {}
+        syncQuoteRibbonToggle(document.querySelectorAll("#quoteRibbon .ticker-item").length);
+      };
       document.getElementById("toggleHistory").onclick = () => {
         STORE.historyExpanded = !STORE.historyExpanded; renderMacro();
       };
@@ -4338,6 +4388,7 @@
         }
       }).observe(document.getElementById("setupPlot"));
 
+      try { STORE.quoteRibbonExpanded = localStorage.getItem(RIBBON_EXPAND_KEY) === "1"; } catch (_) {}
       loadCache();
       if (STORE.state) applyState(); else if (STORE.live) renderQuoteRibbon();
       if (STORE.news) renderNews();

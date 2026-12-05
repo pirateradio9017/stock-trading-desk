@@ -496,7 +496,7 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="美股交易链条观察 · Stock Trading Desk",
+    title="美股交易链观察 · Stock Trading Desk",
     version=APP_VERSION,
     lifespan=_lifespan,
 )

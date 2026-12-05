@@ -175,7 +175,7 @@ def test_pipeline_and_server_roundtrip(tmp_path: Path, monkeypatch: pytest.Monke
     r_root = client.get("/")
     assert r_root.status_code == 200
     assert "text/html" in r_root.headers.get("content-type", "")
-    assert "美股交易链条观察" in r_root.text
+    assert "美股交易链观察" in r_root.text
 
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
