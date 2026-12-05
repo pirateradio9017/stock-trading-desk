@@ -1016,12 +1016,25 @@
         </section>
       </section>
 
-      <!-- ==================== TAB 2: 替补与轮动（底部折叠复盘与进化） ==================== -->
+      <!-- ==================== TAB 2: 替补与轮动（顶部默认展开动量图，底部折叠复盘与进化） ==================== -->
       <section id="panel-candidates" class="tab-panel">
         <div class="card">
-          <div class="sec-head">
+          <div class="sec-head" style="margin-bottom:10px;">
             <div style="width:100%;">
               <h2 class="sec-title">板块轮动与潜力替补池</h2>
+              <details class="quiet cand-charts-fold" id="candChartsFold" open style="margin:10px 0 12px;">
+                <summary>动量象限与涨跌对比图</summary>
+                <div class="grid-2" style="margin-top:10px;">
+                  <div class="chart-box">
+                    <h3>动量四象限（20日 vs 5日）</h3>
+                    <div id="candQuadSvg"></div>
+                  </div>
+                  <div class="chart-box">
+                    <h3>5日（深色）vs 20日（浅色）</h3>
+                    <div id="candBarSvg"></div>
+                  </div>
+                </div>
+              </details>
               <div id="sessionRotation"></div>
               <h3 class="rotation-subhead">美股多日动量</h3>
               <p class="sec-sub" id="rotationNote"></p>
@@ -1036,18 +1049,6 @@
           </div>
           <details class="quiet comparison"><summary>全部主题排名与 RRG 象限</summary><div id="themeComparison" class="table-scroll"></div></details>
           <div id="candidatesContainer" class="grid-2"></div>
-          <details class="quiet" style="margin-top:12px;"><summary>查看动量象限与涨跌对比图</summary>
-            <div class="grid-2" style="margin-top:10px;">
-              <div class="chart-box">
-                <h3>动量四象限（20日 vs 5日）</h3>
-                <div id="candQuadSvg"></div>
-              </div>
-              <div class="chart-box">
-                <h3>5日（深色）vs 20日（浅色）</h3>
-                <div id="candBarSvg"></div>
-              </div>
-            </div>
-          </details>
         </div>
 
         <div class="card archive-card">
@@ -3250,7 +3251,7 @@
           .filter(p => p.x !== null && p.y !== null);
 
         if (pts.length) {
-          const W = 440, H = 220, P = 30;
+          const W = 440, H = 224, P = 30;
           const xMax = Math.max(8, ...pts.map(p => Math.abs(p.x))) * 1.25;
           const yMax = Math.max(4, ...pts.map(p => Math.abs(p.y))) * 1.25;
           const gx = v => P + (v + xMax) / (2 * xMax) * (W - 2 * P);
@@ -3258,21 +3259,54 @@
           const axes = `
             <line x1="${P}" y1="${gy(0).toFixed(1)}" x2="${W - P}" y2="${gy(0).toFixed(1)}" stroke="#D6D1C6" stroke-dasharray="4 4"/>
             <line x1="${gx(0).toFixed(1)}" y1="${P - 10}" x2="${gx(0).toFixed(1)}" y2="${H - P}" stroke="#D6D1C6" stroke-dasharray="4 4"/>
-            <text x="${W / 2}" y="${H - 6}" text-anchor="middle" fill="#666F69" font-size="10.5">20日涨跌幅 (%)</text>
+            <text x="${W - P}" y="${P - 12}" text-anchor="end" fill="#8C958E" font-size="9.5">双强领涨</text>
+            <text x="${P}" y="${P - 12}" text-anchor="start" fill="#8C958E" font-size="9.5">短线反抽</text>
+            <text x="${W - P}" y="${H - P + 12}" text-anchor="end" fill="#8C958E" font-size="9.5">高位回踩</text>
+            <text x="${P}" y="${H - P + 12}" text-anchor="start" fill="#8C958E" font-size="9.5">弱势滞涨</text>
+            <text x="${W / 2}" y="${H - 5}" text-anchor="middle" fill="#666F69" font-size="10.5">20日涨跌幅 (%) · 纵轴 5日 (%)</text>
           `;
           const placed = [];
           const dots = pts.map(p => {
             const cx = gx(p.x), cy = gy(p.y);
-            const cands = [[cx + 10, cy + 4], [cx + 10, cy + 16], [cx + 10, cy - 9], [cx - 26, cy + 4]];
-            let [lx, ly] = cands[0];
-            for (const [tx, ty] of cands) {
-              const inBox = tx >= 8 && tx <= W - 26 && ty >= 14 && ty <= H - 18;
-              const hitPt = pts.some(o => Math.hypot(gx(o.x) - (tx + 8), gy(o.y) - (ty - 4)) < 14);
-              const hitLbl = placed.some(q => Math.abs(q.x - tx) < 26 && Math.abs(q.y - ty) < 13);
-              if (inBox && !hitPt && !hitLbl) { lx = tx; ly = ty; break; }
+            const lblW = Math.max(20, String(p.id || "").length * 7.6);
+            const cands = [
+              [cx + 10, cy + 4],
+              [cx - lblW - 9, cy + 4],
+              [cx - lblW / 2, cy - 12],
+              [cx - lblW / 2, cy + 19],
+              [cx + 10, cy - 11],
+              [cx + 10, cy + 18],
+              [cx - lblW - 9, cy - 11],
+              [cx - lblW - 9, cy + 18],
+              [cx - lblW / 2, cy - 23],
+              [cx - lblW / 2, cy + 29],
+            ];
+            let best = cands[0], bestPenalty = Infinity;
+            for (let ci = 0; ci < cands.length; ci++) {
+              const [tx, ty] = cands[ci];
+              const cxLbl = tx + lblW / 2, cyLbl = ty - 4;
+              let pen = ci * 0.4;
+              if (tx < 6 || tx + lblW > W - 6 || ty < 16 || ty > H - 20) pen += 200;
+              for (const o of pts) {
+                const dist = Math.hypot(gx(o.x) - cxLbl, gy(o.y) - cyLbl);
+                if (dist < 16) pen += (16 - dist) * 14;
+              }
+              for (const q of placed) {
+                const ox = Math.max(0, (lblW + q.w) / 2 + 4 - Math.abs(cxLbl - q.cx));
+                const oy = Math.max(0, 14 - Math.abs(cyLbl - q.cy));
+                if (ox > 0 && oy > 0) pen += ox * oy * 3;
+              }
+              if (pen < bestPenalty) { bestPenalty = pen; best = [tx, ty]; }
             }
-            placed.push({ x: lx, y: ly });
+            const [lx, ly] = best;
+            placed.push({ cx: lx + lblW / 2, cy: ly - 4, w: lblW });
+            const leadDist = Math.hypot((lx + lblW / 2) - cx, (ly - 4) - cy);
+            const leader = leadDist > 22
+              ? `<line x1="${cx.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${(lx + lblW / 2).toFixed(1)}" y2="${(ly - 4).toFixed(1)}" stroke="#C8C2B5" stroke-width="1" stroke-dasharray="2 2"/>`
+              : "";
             return `<g data-cand-focus="${esc(p.id)}" style="cursor:pointer;">
+              <title>${esc(`${p.id} ${p.name} · 5日 ${fmtChg(p.y)} / 20日 ${fmtChg(p.x)}`)}</title>
+              ${leader}
               <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7" fill="${p.color}" stroke="#FFF" stroke-width="2"/>
               <text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" fill="#1E2320" font-size="11.5" font-weight="700" font-family="var(--mono)">${esc(p.id)}</text>
             </g>`;
@@ -3283,7 +3317,7 @@
         }
 
         if (rows.length) {
-          const W = 440, H = 220, T = 18, B = 28, L = 18, R = 18;
+          const W = 440, H = 224, T = 18, B = 28, L = 18, R = 18;
           const maxV = Math.max(5, ...rows.flatMap(r => [Math.abs(r.r5 || 0), Math.abs(r.r20 || 0)])) * 1.15;
           const zeroY = T + (H - T - B) * 0.5;
           const scale = (H - T - B) * 0.48 / maxV;
@@ -3299,8 +3333,11 @@
               const y = n >= 0 ? zeroY - h : zeroY;
               return `<rect x="${(cx + dx).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${n >= 0 ? up : dn}" opacity="${op}"/>`;
             };
-            return drawBar(r.r5, -bw - 2, "1") + drawBar(r.r20, 2, "0.45")
-              + `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#1E2320" font-size="11.5" font-weight="700" font-family="var(--mono)">${esc(r.id)}</text>`;
+            return `<g data-cand-focus="${esc(r.id)}" style="cursor:pointer;">
+              <title>${esc(`${r.id} ${r.name} · 5日 ${fmtChg(r.r5)} / 20日 ${fmtChg(r.r20)}`)}</title>
+              ${drawBar(r.r5, -bw - 2, "1")}${drawBar(r.r20, 2, "0.45")}
+              <text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#1E2320" font-size="11.5" font-weight="700" font-family="var(--mono)">${esc(r.id)}</text>
+            </g>`;
           }).join("");
           barEl.innerHTML = `<svg viewBox="0 0 ${W} ${H}"><line x1="${L}" y1="${zeroY.toFixed(1)}" x2="${W - R}" y2="${zeroY.toFixed(1)}" stroke="#D6D1C6"/>${bars}</svg>`;
         } else {
