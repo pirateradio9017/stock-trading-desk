@@ -23,10 +23,14 @@ from src.research.auditor import AuditCheck, AuditReport, audit_and_repair_state
 from src.config import TZ_CN, TZ_ET
 from src.research.evolution import (
     EVAL_HORIZON_SESSIONS,
+    EVOLUTION_RULES_VERSION,
+    _make_publish_batch_id,
     _run_causal_walkforward_replay,
     evaluate_and_calibrate_evolution,
+    prepare_cycle_predictions,
     record_cycle_predictions,
 )
+from src.storage import commit_research_batch
 from src.research.macro_regime_signals import build_macro_regime_signals
 from src.research.quant_signals import (
     compute_symbol_quant_profile,
@@ -116,11 +120,12 @@ async def run_research_cycle(
         window_days=20,
         horizon=EVAL_HORIZON_SESSIONS,
     )
+    # Evaluate in memory first (persist=False) so ledger NEVER commits ahead of validated state.json.
     pre_evolution, cal_map = evaluate_and_calibrate_evolution(
         bundle.market,
         prev_state,
         state_path=target_path,
-        persist=persist,
+        persist=False,
         replay_entries=replay_entries,
     )
 
@@ -289,15 +294,17 @@ async def run_research_cycle(
             "red_team_review": red_team_review,
         }
     )
-    final_evolution = record_cycle_predictions(
+    publish_batch_id = _make_publish_batch_id(pre_evo_state, now_utc)
+    final_evolution, ledger_payload = prepare_cycle_predictions(
         pre_evo_state,
         bundle.market,
         state_path=target_path,
-        persist=persist,
+        prev_state=prev_state,
         replay_entries=replay_entries,
+        publish_batch_id=publish_batch_id,
     )
 
-    # Re-validate after recomputing setups/anchor_reviews and evolution ledger.
+    # Validate final StateResponse completely BEFORE touching disk so failed validation never leaves orphaned ledger entries.
     audited_state = StateResponse.model_validate(
         pre_evo_state.model_copy(
             update={
@@ -308,7 +315,18 @@ async def run_research_cycle(
 
     saved: Path | None = None
     if persist:
-        saved = save_state(audited_state, target_path)
+        if target_path.name == "state.json":
+            commit_research_batch(
+                target_path.parent,
+                batch_id=publish_batch_id,
+                rules_version=final_evolution.rules_version or EVOLUTION_RULES_VERSION,
+                state_payload=audited_state.model_dump(mode="json"),
+                ledger_payload=ledger_payload,
+                ledger_sha256=final_evolution.ledger_sha256,
+            )
+            saved = target_path
+        else:
+            saved = save_state(audited_state, target_path)
 
     return ResearchResult(
         state=audited_state,

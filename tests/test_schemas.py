@@ -204,11 +204,15 @@ def test_live_response_round_trip_and_session_validation() -> None:
     payload["batchUpdatedAtEt"] = None
     payload["rotationUpdatedAt"] = None
     payload["rotationUpdatedAtEt"] = None
+    payload["staleCount"] = 0
     for q in payload["quotes"]:
         q["ahSession"] = None
         q["ahTradeDate"] = None
         q["ahSource"] = None
         q["ahTsUtc"] = None
+        q["fetchedAtUtc"] = None
+        q["isStale"] = None
+        q["freshnessNote"] = ""
     assert model.model_dump() == payload
     assert LiveResponse.model_validate_json(model.model_dump_json()) == model
 
@@ -285,6 +289,7 @@ def test_state_response_full_round_trip() -> None:
         macro_regime_signals=None,
     )
     payload["candidates"][0].update(as_of=None, excess5=None)
+    payload["calendar"][0].update(url_audit_status="verified", url_audit_note="")
     assert model.model_dump() == payload
     assert StateResponse.model_validate_json(model.model_dump_json()) == model
     # Legacy persisted state.json files carrying retired macro_canary/playbook keys must still deserialize cleanly.

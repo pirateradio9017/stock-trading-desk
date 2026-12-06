@@ -11,8 +11,14 @@ set -euo pipefail
 #      sudo CF_TUNNEL_TOKEN=eyJ... bash install_vps.sh
 
 APP_DIR="/opt/stock-trading-desk"
+REPO_CACHE="${APP_DIR}/repo"
+RELEASES_DIR="${APP_DIR}/releases"
+CURRENT_LINK="${APP_DIR}/current"
+SERVICE_USER="stockdesk"
 REPO_URL="${DESK_REPO_URL:-https://github.com/pirateradio9017/stock-trading-desk.git}"
 BRANCH="${DESK_BRANCH:-main}"
+TARGET_COMMIT="${DESK_COMMIT:-}"
+USE_LOCK="${DESK_PIP_USE_LOCK:-1}"
 LEGACY_ORIGIN="${DESK_LEGACY_ORIGIN:-https://stock-trading-desk.pirateradio9017.workers.dev}"
 DESK_DOMAIN="${DESK_DOMAIN:-}"
 CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
@@ -28,31 +34,50 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq python3 python3-venv python3-pip git curl ca-certificates gnupg debian-keyring debian-archive-keyring apt-transport-https
 
-echo "==> [2/7] 同步交易台仓库到 ${APP_DIR}..."
-if [[ -d "${APP_DIR}/.git" ]]; then
-  git -C "${APP_DIR}" fetch origin "${BRANCH}" --quiet
-  git -C "${APP_DIR}" checkout "${BRANCH}" --quiet
-  git -C "${APP_DIR}" reset --hard "origin/${BRANCH}" --quiet
+echo "==> [2/7] 创建最小权限系统账户并拉取不可变发布版本到 ${RELEASES_DIR}..."
+if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
+fi
+mkdir -p "${APP_DIR}/data/snapshots" "${APP_DIR}/data/batches" "${RELEASES_DIR}"
+if [[ -d "${REPO_CACHE}/.git" ]]; then
+  git -C "${REPO_CACHE}" fetch --tags origin "${BRANCH}" --quiet
 else
-  rm -rf "${APP_DIR}"
-  git clone --depth 1 --branch "${BRANCH}" "${REPO_URL}" "${APP_DIR}"
+  rm -rf "${REPO_CACHE}"
+  git clone --branch "${BRANCH}" "${REPO_URL}" "${REPO_CACHE}"
 fi
-mkdir -p "${APP_DIR}/data/snapshots"
+if [[ -n "${TARGET_COMMIT}" ]]; then
+  TARGET_SHA="$(git -C "${REPO_CACHE}" rev-parse --verify "${TARGET_COMMIT}^{commit}")"
+else
+  TARGET_SHA="$(git -C "${REPO_CACHE}" rev-parse --verify "origin/${BRANCH}^{commit}")"
+fi
+RELEASE_DIR="${RELEASES_DIR}/$(date -u +%Y%m%dT%H%M%SZ)-${TARGET_SHA:0:10}"
+mkdir -p "${RELEASE_DIR}"
+git -C "${REPO_CACHE}" archive "${TARGET_SHA}" | tar -x -C "${RELEASE_DIR}"
+printf '%s\n' "${TARGET_SHA}" > "${RELEASE_DIR}/.release_commit"
+ln -sfn "${RELEASE_DIR}" "${CURRENT_LINK}.next"
+mv -Tf "${CURRENT_LINK}.next" "${CURRENT_LINK}"
 
-echo "==> [3/7] 创建 Python 虚拟环境并安装依赖..."
-if [[ ! -x "${APP_DIR}/.venv/bin/python" ]]; then
-  python3 -m venv "${APP_DIR}/.venv"
+echo "==> [3/7] 创建独立 Python 虚拟环境并安装锁定依赖..."
+python3 -m venv "${RELEASE_DIR}/.venv"
+"${RELEASE_DIR}/.venv/bin/pip" install --quiet --upgrade pip
+if [[ "${USE_LOCK}" == "1" && -f "${RELEASE_DIR}/requirements.lock.txt" ]]; then
+  "${RELEASE_DIR}/.venv/bin/pip" install --quiet -r "${RELEASE_DIR}/requirements.lock.txt"
+else
+  "${RELEASE_DIR}/.venv/bin/pip" install --quiet -r "${RELEASE_DIR}/requirements.txt"
 fi
-"${APP_DIR}/.venv/bin/pip" install --quiet --upgrade pip
-"${APP_DIR}/.venv/bin/pip" install --quiet -r "${APP_DIR}/requirements.txt"
+chown -R "root:${SERVICE_USER}" "${RELEASE_DIR}"
+chmod -R a+rX,go-w "${RELEASE_DIR}"
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}/data"
+chmod 750 "${APP_DIR}/data"
 
 echo "==> [4/7] 从现网平滑迁移历史状态 (state/live/news)..."
 for key in state live news; do
   target="${APP_DIR}/data/${key}.json"
   if [[ ! -s "${target}" ]]; then
     if curl -fsSL --max-time 15 "${LEGACY_ORIGIN}/api/${key}" -o "${target}.tmp"; then
-      if "${APP_DIR}/.venv/bin/python" -c "import json,sys; json.load(open(sys.argv[1], encoding='utf-8'))" "${target}.tmp" 2>/dev/null; then
+      if "${CURRENT_LINK}/.venv/bin/python" -c "import json,sys; json.load(open(sys.argv[1], encoding='utf-8'))" "${target}.tmp" 2>/dev/null; then
         mv "${target}.tmp" "${target}"
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${target}"
         echo "    已迁移现网 ${key}.json"
       else
         rm -f "${target}.tmp"
@@ -126,15 +151,17 @@ DESK_RESEARCH_CHECK_SEC=15
 DESK_ADMIN_TOKEN=${ADMIN_TOK}
 DESK_ORIGIN_SECRET=${ORIGIN_SEC}
 EOF
-  chmod 600 "${ENV_FILE}"
-  echo "    已生成 ${ENV_FILE}（权限 600）"
+  chown "root:${SERVICE_USER}" "${ENV_FILE}"
+  chmod 640 "${ENV_FILE}"
+  echo "    已生成 ${ENV_FILE}（权限 640，属组 ${SERVICE_USER} 只读）"
 else
-  chmod 600 "${ENV_FILE}"
+  chown "root:${SERVICE_USER}" "${ENV_FILE}"
+  chmod 640 "${ENV_FILE}"
   echo "    保留已有 ${ENV_FILE}"
 fi
 
 echo "==> [6/7] 注册并启动 systemd 常驻服务..."
-cp "${APP_DIR}/deploy/stock-trading-desk.service" /etc/systemd/system/stock-trading-desk.service
+cp "${CURRENT_LINK}/deploy/stock-trading-desk.service" /etc/systemd/system/stock-trading-desk.service
 systemctl daemon-reload
 systemctl enable stock-trading-desk.service >/dev/null
 systemctl restart stock-trading-desk.service
@@ -197,7 +224,7 @@ set -a
 # shellcheck disable=SC1090
 source "${ENV_FILE}"
 set +a
-"${APP_DIR}/.venv/bin/python" "${APP_DIR}/deploy/check_connectivity.py" || true
+"${CURRENT_LINK}/.venv/bin/python" "${CURRENT_LINK}/deploy/check_connectivity.py" || true
 
 echo "============================================================"
 echo " 部署完成！"
@@ -205,5 +232,5 @@ echo " 访问入口: ${ACCESS_URL}"
 echo " 服务状态: systemctl status stock-trading-desk"
 echo " 实时日志: journalctl -u stock-trading-desk -f"
 echo " 密钥配置: nano ${ENV_FILE}  (修改后执行 systemctl restart stock-trading-desk)"
-echo " 热更新  : sudo bash ${APP_DIR}/deploy/update_vps.sh"
+echo " 安全更新: sudo bash ${CURRENT_LINK}/deploy/update_vps.sh"
 echo "============================================================"

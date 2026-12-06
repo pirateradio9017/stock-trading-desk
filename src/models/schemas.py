@@ -215,6 +215,9 @@ class QuoteItem(_DeskModel):
     source: str = Field(default="yahoo_v8", min_length=1)
     tsUtc: CleanTimestampStr
     ahTsUtc: CleanTimestampStr | None = None
+    fetchedAtUtc: CleanTimestampStr | None = None
+    isStale: bool | None = None
+    freshnessNote: str = ""
 
 
 class SessionPrint(_DeskModel):
@@ -250,6 +253,7 @@ class LiveResponse(_DeskModel):
     rotationUpdatedAtEt: EtTimestampStr | None = None
     marketSession: MarketSession
     count: int = Field(ge=0)
+    staleCount: int = Field(default=0, ge=0)
     quotes: list[QuoteItem] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -520,6 +524,8 @@ class CalendarEvent(_DeskModel):
     tone: Tone
     desc: str = Field(min_length=1)
     source_url: OptionalHttpUrl = ""
+    url_audit_status: Literal["verified", "unverified_preserved", "matched_official", "invalid_cleared"] = "verified"
+    url_audit_note: str = ""
 
 
 class HistoryEntry(_DeskModel):
@@ -606,6 +612,8 @@ class PlaybookCalibration(_DeskModel):
     key: str = Field(min_length=1)
     label: str = Field(min_length=1)
     samples: int = Field(ge=0)
+    live_samples: int = Field(default=0, ge=0)
+    replay_samples: int = Field(default=0, ge=0)
     win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
     avg_return_pct: FiniteFloat | None = None
     avg_excess_pct: FiniteFloat | None = None
@@ -628,13 +636,24 @@ class EvolutionCohortStats(_DeskModel):
     avg_return_pct: FiniteFloat | None = None
     avg_excess_pct: FiniteFloat | None = None
     benchmark_matched_samples: int = Field(default=0, ge=0)
+    avg_next_open_return_pct: FiniteFloat | None = None
+    next_open_samples: int = Field(default=0, ge=0)
 
 
 class GradedCallItem(_DeskModel):
     """Auditable outcome of a recorded or causally replayed research call."""
 
+    call_id: str | None = None
     recorded_date: IsoDateStr
     evaluated_date: IsoDateStr
+    holding_sessions: int | None = Field(default=None, ge=1)
+    first_hit_date: IsoDateStr | None = None
+    barrier_outcome: Literal["target_hit", "stop_hit", "both_hit_stop_first", "time_exit"] | None = None
+    exit_price_rule: str = ""
+    fixed_horizon_date: IsoDateStr | None = None
+    fixed_horizon_return_pct: FiniteFloat | None = None
+    benchmark_missing_dates: list[IsoDateStr] = Field(default_factory=list)
+    next_open_return_pct: FiniteFloat | None = None
     kind: Literal["mainline", "setup_long", "setup_veto"]
     symbol: str = Field(min_length=1)
     label: str = Field(min_length=1)
@@ -657,8 +676,14 @@ class GradedCallItem(_DeskModel):
 class EvolutionSummary(_DeskModel):
     """Closed-loop review scorecard & self-evolving calibration state."""
 
-    rules_version: str = "2.0"
+    rules_version: str = "2.1"
     scoring_basis: str = "first_published_per_day"
+    publish_batch_id: str = ""
+    ledger_sha256: str = ""
+    ledger_entry_count: int = Field(default=0, ge=0)
+    reconciliation_status: Literal["matched", "mismatch", "unverified"] = "unverified"
+    reconciliation_note: str = ""
+    replay_execution_note: str = ""
     updated_at: CleanTimestampStr
     live_total_graded: int = Field(default=0, ge=0)
     live_pending_calls: int = Field(default=0, ge=0)

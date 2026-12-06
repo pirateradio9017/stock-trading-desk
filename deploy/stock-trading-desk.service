@@ -5,15 +5,20 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/opt/stock-trading-desk
+User=stockdesk
+Group=stockdesk
+WorkingDirectory=/opt/stock-trading-desk/current
 EnvironmentFile=/opt/stock-trading-desk/.env
-ExecStart=/opt/stock-trading-desk/.venv/bin/python -m src.server
+ExecStart=/opt/stock-trading-desk/current/.venv/bin/python -m src.server
 Restart=always
 RestartSec=5
 TimeoutStopSec=20
 MemoryMax=1400M
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/stock-trading-desk/data
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=stock-trading-desk

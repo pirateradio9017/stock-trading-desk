@@ -42,6 +42,7 @@ from src.models.schemas import (
     StateResponse,
 )
 from src.research.quant_signals import compute_atr_ruler, compute_symbol_quant_profile
+from src.storage import atomic_write_json_file, resolve_committed_artifact_path
 
 logger = logging.getLogger(__name__)
 
@@ -231,7 +232,7 @@ def default_state_path() -> Path:
 
 def load_previous_state(state_path: Path | None = None) -> StateResponse | None:
     """Load and validate previous state.json; return None when missing and raise ValueError on parse/schema failure."""
-    path = state_path or default_state_path()
+    path = resolve_committed_artifact_path(state_path or default_state_path(), "state")
     if not path.exists():
         return None
     try:
@@ -243,17 +244,10 @@ def load_previous_state(state_path: Path | None = None) -> StateResponse | None:
 
 
 def save_state(state: StateResponse, state_path: Path | None = None) -> Path:
-    """Atomically persist StateResponse to state.json."""
+    """Atomically persist StateResponse to state.json using a unique temp file."""
     path = state_path or default_state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".json.tmp")
     payload = state.model_dump(mode="json")
-    tmp_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    os.replace(tmp_path, path)
-    return path
+    return atomic_write_json_file(path, payload)
 
 
 def _extract_syms(stocks_str: str) -> list[str]:

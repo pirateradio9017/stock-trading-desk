@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import math
 import re
 from typing import Any
 
-from src.config import TZ_ET
+from src.config import SYMBOL_SPEC_MAP, TZ_ET, format_utc_iso, get_market_close, is_us_trading_day
 from src.ingestion.market_data import (
     MarketSnapshot,
     enrich_snapshot_with_catalysts,
@@ -21,18 +21,43 @@ from src.models.schemas import LiveResponse, NewsResponse, QuoteItem
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+def _latest_expected_us_close_day(now_utc: datetime) -> date:
+    """Return the most recent NYSE trading day expected to have a completed closing print."""
+    et_now = now_utc.astimezone(TZ_ET)
+    d = et_now.date()
+    if is_us_trading_day(d) and et_now.time() >= get_market_close(d):
+        return d
+    d -= timedelta(days=1)
+    while not is_us_trading_day(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def _us_trading_days_between(older_day: date, newer_day: date) -> int:
+    """Count NYSE trading days strictly after `older_day` up to and including `newer_day`."""
+    if older_day >= newer_day:
+        return 0
+    cnt = 0
+    cur = older_day + timedelta(days=1)
+    while cur <= newer_day:
+        if is_us_trading_day(cur):
+            cnt += 1
+        cur += timedelta(days=1)
+    return cnt
+
+
 def classify_quote_freshness(
     q: QuoteItem | None,
     *,
     now_utc: datetime,
     market_session: str,
 ) -> tuple[bool, bool, str]:
-    """Classify a quote into (is_fresh_for_session, has_exact_timestamp, reason) (H3, M4).
+    """Classify a quote into (is_fresh_for_session, has_exact_timestamp, reason) (H3, M4 + market calendar).
 
     Distinguishes:
     - priced vs missing
     - exact trade timestamp vs date-only trading day stamp
-    - fresh within active/closed session vs stale
+    - per-market calendar staleness (e.g., missing >=2 completed US trading sessions even on weekends)
     """
     if q is None or q.price is None or not math.isfinite(q.price) or q.price <= 0:
         return False, False, "缺失本轮有效报价"
@@ -40,6 +65,10 @@ def classify_quote_freshness(
     utc_now = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
     et_today = utc_now.astimezone(TZ_ET).date()
     stamp = (q.tsUtc or "").strip()
+    sym_u = q.sym.upper()
+    spec = SYMBOL_SPEC_MAP.get(sym_u)
+    region = (spec.region if spec else "US").upper()
+    expected_us_day = _latest_expected_us_close_day(utc_now)
 
     if _DATE_ONLY_RE.match(stamp):
         try:
@@ -51,6 +80,11 @@ def classify_quote_freshness(
             if gap_days == 0:
                 return True, False, f"当日交易日口径({stamp})"
             return False, False, f"盘中时段仅有前日日期级报价({stamp})"
+        if region == "US":
+            missed_sessions = _us_trading_days_between(q_day, expected_us_day)
+            if missed_sessions >= 1:
+                return False, False, f"美股报价滞后 {missed_sessions} 个交易日({stamp} vs 应最新 {expected_us_day.isoformat()})"
+            return True, False, f"休市沿用所属交易日收盘({stamp})"
         if -1 <= gap_days <= 4:
             return True, False, f"休市沿用所属交易日收盘({stamp})"
         return False, False, f"报价日期过时({stamp}，距今 {gap_days} 天)"
@@ -69,7 +103,7 @@ def classify_quote_freshness(
         return False, True, f"报价时间超前当前时刻({stamp})"
 
     # True 24/7 crypto assets (e.g. BTC-USD) trade continuously on weekends & holidays.
-    if q.sym.upper().endswith("-USD"):
+    if sym_u.endswith("-USD"):
         if age_sec <= 7200:
             return True, True, "24/7实时成交"
         return False, True, f"24/7加密报价陈旧({int(age_sec // 60)}分钟前)"
@@ -90,13 +124,54 @@ def classify_quote_freshness(
                     return True, True, "23H夜盘实时成交"
             except ValueError:
                 pass
+        if region == "US":
+            q_et_day = q_dt.astimezone(TZ_ET).date()
+            missed = _us_trading_days_between(q_et_day, expected_us_day)
+            if missed >= 2:
+                return False, True, f"23H夜盘报价滞后 {missed} 个交易日({q_et_day.isoformat()} vs 应最新 {expected_us_day.isoformat()})"
         if age_sec <= 4.5 * 86400:
             return True, True, "23H夜盘沿用上日收盘基准"
         return False, True, f"报价时间过时({stamp}，距今 {age_sec / 86400:.1f} 天)"
 
+    # Off-hours / pre-market / after-hours / holiday: check per-market missed trading sessions (e.g. Dec 2 quote on Dec 5).
+    if region == "US" and not ("=" in sym_u or sym_u.endswith(".NYB")):
+        q_et_day = q_dt.astimezone(TZ_ET).date()
+        missed_sessions = _us_trading_days_between(q_et_day, expected_us_day)
+        if missed_sessions >= 2:
+            return (
+                False,
+                True,
+                f"美股报价滞后 {missed_sessions} 个交易日({q_et_day.isoformat()} vs 应最新 {expected_us_day.isoformat()})",
+            )
     if age_sec <= 4.5 * 86400:
         return True, True, "休市/盘前后有效最新报价"
     return False, True, f"报价时间过时({stamp}，距今 {age_sec / 86400:.1f} 天)"
+
+
+def annotate_live_quote_freshness(live: LiveResponse, now_utc: datetime) -> LiveResponse:
+    """Attach per-symbol `fetchedAtUtc`, `isStale`, `freshnessNote`, and `staleCount` to LiveResponse."""
+    fetched_iso = format_utc_iso(now_utc)
+    annotated: list[QuoteItem] = []
+    stale_count = 0
+    for q in live.quotes:
+        is_fresh, _, reason = classify_quote_freshness(
+            q,
+            now_utc=now_utc,
+            market_session=live.marketSession,
+        )
+        is_stale = not is_fresh
+        if is_stale:
+            stale_count += 1
+        annotated.append(
+            q.model_copy(
+                update={
+                    "fetchedAtUtc": fetched_iso,
+                    "isStale": is_stale,
+                    "freshnessNote": reason,
+                }
+            )
+        )
+    return live.model_copy(update={"quotes": annotated, "staleCount": stale_count})
 
 
 @dataclass
@@ -184,6 +259,7 @@ async def run_ingestion(
         fast_event_mode=fast_event_mode,
     )
 
+    market.live = annotate_live_quote_freshness(market.live, market.fetched_at_utc)
     return IngestionBundle(
         fetched_at_utc=market.fetched_at_utc,
         market=market,
@@ -197,6 +273,7 @@ __all__ = [
     "IngestionBundle",
     "MarketSnapshot",
     "PrimarySignals",
+    "annotate_live_quote_freshness",
     "classify_quote_freshness",
     "fetch_aggregated_news",
     "fetch_market_snapshot",

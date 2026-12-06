@@ -687,6 +687,35 @@ _EQUITY_SESSION_WORD_RE = re.compile(r"盘前|开盘|常规盘|盘中|盘后|收
 _ALWAYS_EXEMPT_GATE_RE = re.compile(r"BTC|比特币|休市")
 
 
+_UNVERIFIED_CAUSAL_CLAIM_RE = re.compile(r"(拉翻|拖垮|倒逼|血洗|直接导致|强行带崩)")
+
+
+def _match_official_calendar_url(ev: CalendarEvent) -> tuple[str | None, str]:
+    """Match an event to its specific official agency schedule URL; never misassign FOMC to unrelated events."""
+    blob = f"{ev.title} {ev.tag} {ev.desc}".lower()
+    if any(k in blob for k in ("fomc", "美联储", "fed ", "利率决议", "powell", "鲍威尔", "褐皮书", "点阵图")):
+        return "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm", "匹配美联储 FOMC 官方日程"
+    if any(k in blob for k in ("cpi", "ppi", "非农", "就业", "失业", "jolts", "payroll", "bls")):
+        return "https://www.bls.gov/schedule/news_release/", "匹配美国劳工统计局 BLS 官方日程"
+    if any(k in blob for k in ("pce", "gdp", "个人消费", "bea")):
+        return "https://www.bea.gov/news/schedule", "匹配美国经济分析局 BEA 官方日程"
+    if any(k in blob for k in ("财报", "季报", "earnings", "10-q", "10-k", "8-k", "sec")):
+        return "https://www.sec.gov/edgar/searchedgar/companysearch", "匹配 SEC EDGAR 官方公告入口"
+    if any(k in blob for k in ("nyse", "休市", "提前收市", "交易所", "纳斯达克", "nasdaq")):
+        return "https://www.nyse.com/markets/hours-calendars", "匹配 NYSE 官方交易日历"
+    return None, ""
+
+
+def _soften_unsupported_causal_headline(text: str) -> tuple[str, bool]:
+    """Replace strong unverified causal verbs (e.g. '拉翻') with associative wording when lacking direct proof."""
+    if not text or not _UNVERIFIED_CAUSAL_CLAIM_RE.search(text):
+        return text, False
+    updated = _UNVERIFIED_CAUSAL_CLAIM_RE.sub("同期联动影响", text)
+    if "因果待证" not in updated:
+        updated = f"{updated}（跨市场因果待证）"
+    return updated, updated != text
+
+
 def _sanitize_weekend_phrasing(text: str) -> str:
     out = text
     for pat, repl in _WEEKEND_ACTIVE_PHRASE_SUBS:
@@ -1049,15 +1078,54 @@ def audit_and_repair_state(
                 updates[f_name] = fallback_val or "DATA_PENDING"
         repaired_macro.append(item.model_copy(update=updates) if updates else item)
 
-    # --- Calendar URL check ---
+    # --- Calendar URL check (preserve unverified URLs with audit note; never force unrelated events to FOMC) ---
     repaired_calendar: list[CalendarEvent] = []
     for idx, ev in enumerate(state.calendar):
-        if not _is_trusted_url(ev.source_url, verified_urls):
-            repaired_calendar.append(ev.model_copy(update={"source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}))
-            url_repaired = True
-            repairs.append(f"calendar[{idx}]: 修正 source_url")
+        if _is_trusted_url(ev.source_url, verified_urls):
+            repaired_calendar.append(
+                ev.model_copy(
+                    update={
+                        "url_audit_status": "verified",
+                        "url_audit_note": ev.url_audit_note or "白名单/本轮采集来源已核验",
+                    }
+                )
+            )
         else:
-            repaired_calendar.append(ev)
+            matched_url, match_reason = _match_official_calendar_url(ev)
+            if matched_url:
+                repaired_calendar.append(
+                    ev.model_copy(
+                        update={
+                            "source_url": matched_url,
+                            "url_audit_status": "matched_official",
+                            "url_audit_note": f"原引用未在白名单核验，按事件类型{match_reason}",
+                        }
+                    )
+                )
+                url_repaired = True
+                repairs.append(f"calendar[{idx}]: 按事件类型匹配官方日程 ({match_reason})")
+            elif _is_valid_http_url(ev.source_url):
+                repaired_calendar.append(
+                    ev.model_copy(
+                        update={
+                            "url_audit_status": "unverified_preserved",
+                            "url_audit_note": "来源未在白名单核验且无精确官方日程映射，保留原引用供人工复核",
+                        }
+                    )
+                )
+                warnings.append(f"calendar[{idx}]({ev.title[:16]}): 引用链接未在白名单核验，已保留原地址")
+            else:
+                repaired_calendar.append(
+                    ev.model_copy(
+                        update={
+                            "source_url": "",
+                            "url_audit_status": "invalid_cleared",
+                            "url_audit_note": "原引用链接缺失或格式非法，已置空避免错配官方来源",
+                        }
+                    )
+                )
+                url_repaired = True
+                repairs.append(f"calendar[{idx}]: 清理非法日历链接（未错配 FOMC）")
     if not repaired_calendar and bundle.primary.calendar_events:
         repaired_calendar = list(bundle.primary.calendar_events)
 
@@ -1308,13 +1376,30 @@ def audit_and_repair_state(
         if alert.severity in ("warn", "high"):
             warnings.append(f"{alert.title}：{alert.detail}")
 
+    # Separate structural self-audit pass from causal-evidence grounding; flag unverified strong causal verbs in headline.
+    headline_now = repaired_state.meta.headline
+    causal_headline_repaired = False
+    if claim_direct == 0 and headline_now:
+        softened, changed = _soften_unsupported_causal_headline(headline_now)
+        if changed:
+            repaired_state = repaired_state.model_copy(
+                update={"meta": repaired_state.meta.model_copy(update={"headline": softened})}
+            )
+            causal_headline_repaired = True
+            repairs.append("meta.headline: 缺少直接正文因果证据，将强归因动词柔化为同期联动并标注因果待证")
+            warnings.append("meta.headline 含强因果措辞但本轮无直接正文证据支持，已标注跨市场因果待证")
+
     passed_count = sum(1 for c in checks if c.passed)
     overall_ok = passed_count == len(checks)
     mode_tag = f"{engine_mode} ({model_used})" if engine_mode in ("gemini", "deepseek") else "定量降级引擎"
     repair_note = f"自动修复 {len(repairs)} 项" if repairs else "未触发自动修复（不代表事实已逐项核验）"
     guard_note = f" | 量化风控提示 {len(quant_alerts)} 条" if quant_alerts else ""
+    causal_badge = (
+        f"因果证据: 实证{claim_direct}/{total_mls}·推断{claim_macro}·待证{claim_unverified}"
+        + ("(标题已柔化)" if causal_headline_repaired else "")
+    )
     summary_text = (
-        f"6维自审 {passed_count}/6 通过 | 引擎: {mode_tag} | "
+        f"6维自审 {passed_count}/6 通过(仅结构合规) | {causal_badge} | 引擎: {mode_tag} | "
         f"行情 {live_ok}/{live_total} | SEC {len(bundle.primary.sec_filings)} | "
         f"新闻 {bundle.news.response.count} | {repair_note}{guard_note}"
     )

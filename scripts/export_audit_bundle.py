@@ -22,11 +22,12 @@ from scripts.deploy_worker import (  # noqa: E402
     sync_worker_assets,
 )
 
-_CODE_DIRS: tuple[str, ...] = ("src", "frontend", "scripts", "tests", "worker", ".agents")
+_CODE_DIRS: tuple[str, ...] = ("src", "frontend", "scripts", "tests", "worker", "deploy", ".agents")
 _CODE_FILES: tuple[str, ...] = (
     "README.md",
     "pyproject.toml",
     "requirements.txt",
+    "requirements.lock.txt",
     ".gitignore",
     ".gitattributes",
     ".github/workflows/pipeline.yml",
@@ -201,6 +202,30 @@ def build_audit_bundle(
         for rel_data in _DATA_FILES:
             _add_file(zf, root / rel_data, rel_data)
 
+        # Include deterministic state/ledger reconciliation manifest inside exported bundle.
+        state_p = root / "data" / "state.json"
+        ledger_p = root / "data" / "evolution_ledger.json"
+        reconciliation_report: dict[str, object] | None = None
+        if state_p.is_file():
+            try:
+                import json as _json
+                from src.research.evolution import reconcile_state_and_ledger
+
+                st_obj = _json.loads(state_p.read_text(encoding="utf-8"))
+                ld_obj = _json.loads(ledger_p.read_text(encoding="utf-8")) if ledger_p.is_file() else None
+                reconciliation_report = reconcile_state_and_ledger(st_obj, ld_obj)
+                zf.writestr(
+                    "data/reconciliation_report.json",
+                    _json.dumps(reconciliation_report, ensure_ascii=False, indent=2),
+                )
+                added.append("data/reconciliation_report.json")
+            except Exception as exc:
+                zf.writestr(
+                    "data/reconciliation_report.json",
+                    f'{{"status": "error", "error": "{str(exc).replace(chr(34), chr(39))}"}}',
+                )
+                added.append("data/reconciliation_report.json")
+
         snap_dir = root / "data" / "snapshots"
         if include_snapshots > 0 and snap_dir.is_dir():
             snaps = sorted(snap_dir.glob("*.json"))[-include_snapshots:]
@@ -213,6 +238,7 @@ def build_audit_bundle(
         "has_spa_html_js": "code/worker/src/spa_html.js" in added,
         "has_calendar_data_js": "code/worker/src/calendar_data.js" in added,
         "has_workflow_in_code": "code/.github/workflows/pipeline.yml" in added,
+        "reconciliation_matched": bool(reconciliation_report.get("matched")) if reconciliation_report else None,
         "spa_source": str(FRONTEND_HTML),
         "spa_artifact": str(WORKER_SPA_JS),
         "calendar_source": str(CALENDAR_JSON),

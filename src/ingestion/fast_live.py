@@ -825,7 +825,7 @@ async def fetch_fast_live(
         rot_cn = None
         rot_et = None
 
-    return LiveResponse(
+    live_resp = LiveResponse(
         session_rotation=reusable_rotation,
         updatedAt=batch_cn,
         updatedAtEt=batch_et,
@@ -837,3 +837,6 @@ async def fetch_fast_live(
         count=len(quotes),
         quotes=quotes,
     )
+    from src.ingestion import annotate_live_quote_freshness
+
+    return annotate_live_quote_freshness(live_resp, ts_now)

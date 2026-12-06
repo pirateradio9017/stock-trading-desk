@@ -31,6 +31,7 @@ from src.ingestion.market_data import fetch_market_snapshot
 from src.ingestion.news_aggregator import fetch_aggregated_news
 from src.models.schemas import HealthResponse, LiveResponse, NewsResponse, StateResponse
 from src.pipeline import atomic_write_json, run_pipeline
+from src.storage import resolve_committed_artifact_path
 from src.scheduler import (
     DeskScheduler,
     SchedulerConfig,
@@ -135,6 +136,11 @@ def _file_sig(path: Path) -> tuple[int, int] | None:
 
 def _data_dir() -> Path:
     return load_settings().data_dir
+
+
+def _state_file_path(data_dir: Path | None = None) -> Path:
+    base = data_dir or _data_dir()
+    return resolve_committed_artifact_path(base / "state.json", "state")
 
 
 def _is_force(val: str | None) -> bool:
@@ -408,7 +414,7 @@ async def _scheduler_refresh_news() -> None:
 
 
 def _scheduler_load_state() -> StateResponse | None:
-    state_path = _data_dir() / "state.json"
+    state_path = _state_file_path()
     entry, _ = _get_hot_or_disk("state", state_path, StateResponse)
     return entry.model if entry is not None else None
 
@@ -446,7 +452,7 @@ async def _scheduler_run_research(
         event_context=event_context,
     )
     # Immediately hydrate hot RAM caches from freshly persisted files.
-    _get_hot_or_disk("state", data_dir / "state.json", StateResponse)
+    _get_hot_or_disk("state", _state_file_path(data_dir), StateResponse)
     _get_hot_or_disk("live", data_dir / "live.json", LiveResponse)
     _get_hot_or_disk("news", data_dir / "news.json", NewsResponse)
     return summary
@@ -473,7 +479,7 @@ async def _lifespan(_app: FastAPI):
     cfg = SchedulerConfig.from_env()
     data_dir = _data_dir()
     # Pre-warm RAM caches from existing disk artifacts on startup.
-    _get_hot_or_disk("state", data_dir / "state.json", StateResponse)
+    _get_hot_or_disk("state", _state_file_path(data_dir), StateResponse)
     _get_hot_or_disk("live", data_dir / "live.json", LiveResponse)
     _get_hot_or_disk("news", data_dir / "news.json", NewsResponse)
 
@@ -588,7 +594,7 @@ async def api_health(
     force: str | None = Query(default=None),
 ) -> Response:
     data_dir = _data_dir()
-    state_path = data_dir / "state.json"
+    state_path = _state_file_path(data_dir)
     live_path = data_dir / "live.json"
     news_path = data_dir / "news.json"
 
@@ -724,7 +730,7 @@ async def api_state(
     force: str | None = Query(default=None),
 ) -> Response:
     is_forced = _is_force(force)
-    state_path = _data_dir() / "state.json"
+    state_path = _state_file_path()
     if is_forced:
         _HOT_CACHE.pop("state", None)
     entry, cache_status = _get_hot_or_disk("state", state_path, StateResponse)

@@ -21,6 +21,7 @@ from src.config import TZ_CN, TZ_ET, format_utc_iso, get_market_close, load_sett
 from src.ingestion import IngestionBundle, run_ingestion
 from src.models.schemas import LiveResponse, NewsResponse, StateResponse
 from src.research import ResearchResult, load_previous_state, run_research_cycle
+from src.storage import atomic_write_json_file, cross_process_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -158,14 +159,9 @@ async def _put_kv_value_with_retry(
 
 
 def atomic_write_json(path: Path, payload: BaseModel | dict[str, Any]) -> Path:
-    """Atomically write JSON payload to disk using temp-file + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Atomically write JSON payload to disk using a unique temp file + os.replace."""
     data = payload.model_dump(mode="json") if isinstance(payload, BaseModel) else payload
-    serialized = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
-    tmp_path = path.with_name(f"{path.name}.tmp")
-    tmp_path.write_text(serialized, encoding="utf-8")
-    os.replace(tmp_path, path)
-    return path
+    return atomic_write_json_file(path, data)
 
 
 def _make_release_id(now_utc: datetime | None = None) -> str:
@@ -465,9 +461,16 @@ def _write_snapshot(
     snap_name = f"{et_now.strftime('%Y-%m-%d_%H%M%S')}_et.json"
     audit_passed = sum(1 for c in research.audit.checks if c.passed)
     audit_total = len(research.audit.checks)
-    publish_batch_id = f"batch-{et_now.strftime('%Y%m%dT%H%M%S')}-et"
+    evo = research.state.evolution
+    publish_batch_id = (
+        evo.publish_batch_id
+        if (evo is not None and evo.publish_batch_id)
+        else f"batch-{et_now.strftime('%Y%m%dT%H%M%S')}-et"
+    )
     snapshot_payload = {
         "publishBatchId": publish_batch_id,
+        "evolutionRulesVersion": evo.rules_version if evo is not None else None,
+        "ledgerSha256": evo.ledger_sha256 if evo is not None else None,
         "generatedAtUtc": format_utc_iso(now_utc),
         "etTime": et_now.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "serverSyncedAt": research.state.serverSyncedAt,

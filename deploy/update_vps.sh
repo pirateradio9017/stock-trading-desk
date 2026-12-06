@@ -1,21 +1,130 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Stock Trading Desk v2.0 — 可复现、原子切换、失败自动回滚的 VPS 更新脚本
+# 可选环境变量：
+#   DESK_BRANCH=main                跟踪分支
+#   DESK_COMMIT=<full_or_short_sha> 锁定精确已验证提交（推荐生产环境指定）
+#   DESK_PIP_USE_LOCK=1             默认优先使用 requirements.lock.txt 锁版本安装
+#   DESK_KEEP_RELEASES=5            保留最近 N 个历史发布目录供回滚
+#   SKIP_REFRESH=0                  设为 1 跳过更新后触发一轮后台研判
+
 APP_DIR="/opt/stock-trading-desk"
+RELEASES_DIR="${APP_DIR}/releases"
+REPO_CACHE="${APP_DIR}/repo"
+CURRENT_LINK="${APP_DIR}/current"
+DATA_DIR="${APP_DIR}/data"
+SERVICE_USER="stockdesk"
 BRANCH="${DESK_BRANCH:-main}"
+TARGET_COMMIT="${DESK_COMMIT:-}"
+USE_LOCK="${DESK_PIP_USE_LOCK:-1}"
+KEEP_RELEASES="${DESK_KEEP_RELEASES:-5}"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "[ERROR] 请使用 root 或 sudo 运行此脚本。" >&2
   exit 1
 fi
 
-echo "==> 拉取最新代码 (${BRANCH})..."
-git -C "${APP_DIR}" fetch origin "${BRANCH}"
-git -C "${APP_DIR}" checkout "${BRANCH}"
-git -C "${APP_DIR}" reset --hard "origin/${BRANCH}"
+ensure_service_user() {
+  if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
+  fi
+  mkdir -p "${RELEASES_DIR}" "${DATA_DIR}/snapshots" "${DATA_DIR}/batches"
+  chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}"
+  chmod 750 "${DATA_DIR}"
+  if [[ -f "${APP_DIR}/.env" ]]; then
+    chown "root:${SERVICE_USER}" "${APP_DIR}/.env"
+    chmod 640 "${APP_DIR}/.env"
+  fi
+}
 
-echo "==> 同步 Python 依赖..."
-"${APP_DIR}/.venv/bin/pip" install --quiet -r "${APP_DIR}/requirements.txt"
+verify_service_health() {
+  local port="$1"
+  local py_bin="$2"
+  local health_json=""
+  for _i in $(seq 1 20); do
+    if health_json="$(curl -fsS --max-time 4 "http://127.0.0.1:${port}/api/health" 2>/dev/null)"; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ -z "${health_json}" ]]; then
+    echo "[ERROR] /api/health 在 20 秒内未就绪" >&2
+    return 1
+  fi
+  printf '%s\n' "${health_json}" | "${py_bin}" -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("ok") is True, f"health ok != True: {d}"
+print(json.dumps(d, ensure_ascii=False, indent=2))
+' || return 1
+
+  # 若已存在状态文件，进一步验证 /api/state 可读、有有效同步时间与主线
+  if [[ -s "${DATA_DIR}/state.json" || -s "${DATA_DIR}/current_batch.json" ]]; then
+    local state_json=""
+    if ! state_json="$(curl -fsS --max-time 6 "http://127.0.0.1:${port}/api/state" 2>/dev/null)"; then
+      echo "[ERROR] /api/state 不可读" >&2
+      return 1
+    fi
+    printf '%s\n' "${state_json}" | "${py_bin}" -c '
+import json, sys
+s = json.load(sys.stdin)
+assert isinstance(s.get("serverSyncedAt"), str) and s["serverSyncedAt"].strip(), "missing serverSyncedAt"
+assert isinstance(s.get("mainlines"), list) and len(s["mainlines"]) >= 1, "empty mainlines"
+print(f"[OK] /api/state verified: serverSyncedAt={s[\"serverSyncedAt\"]}, mainlines={len(s[\"mainlines\"])}")
+' || return 1
+  fi
+  return 0
+}
+
+ensure_service_user
+
+# 兼容旧版原地部署：若 APP_DIR 本身是 git 仓库且尚无 REPO_CACHE，迁移仓库缓存
+if [[ ! -d "${REPO_CACHE}/.git" ]]; then
+  if [[ -d "${APP_DIR}/.git" ]]; then
+    echo "==> 迁移本地 Git 仓库至只读缓存 ${REPO_CACHE}..."
+    git clone --quiet "${APP_DIR}" "${REPO_CACHE}"
+    git -C "${REPO_CACHE}" remote set-url origin "$(git -C "${APP_DIR}" remote get-url origin)"
+  else
+    git clone --quiet --branch "${BRANCH}" "${DESK_REPO_URL:-https://github.com/pirateradio9017/stock-trading-desk.git}" "${REPO_CACHE}"
+  fi
+fi
+
+echo "==> 拉取远端代码 (${BRANCH})..."
+git -C "${REPO_CACHE}" fetch --tags origin "${BRANCH}" --quiet
+if [[ -n "${TARGET_COMMIT}" ]]; then
+  TARGET_SHA="$(git -C "${REPO_CACHE}" rev-parse --verify "${TARGET_COMMIT}^{commit}")"
+else
+  TARGET_SHA="$(git -C "${REPO_CACHE}" rev-parse --verify "origin/${BRANCH}^{commit}")"
+fi
+SHORT_SHA="${TARGET_SHA:0:10}"
+RELEASE_NAME="$(date -u +%Y%m%dT%H%M%SZ)-${SHORT_SHA}"
+RELEASE_DIR="${RELEASES_DIR}/${RELEASE_NAME}"
+
+PREV_RELEASE=""
+if [[ -L "${CURRENT_LINK}" ]]; then
+  PREV_RELEASE="$(readlink -f "${CURRENT_LINK}" || true)"
+fi
+
+echo "==> 构建不可变发布目录 ${RELEASE_DIR} (commit ${SHORT_SHA})..."
+mkdir -p "${RELEASE_DIR}"
+git -C "${REPO_CACHE}" archive "${TARGET_SHA}" | tar -x -C "${RELEASE_DIR}"
+printf '%s\n' "${TARGET_SHA}" > "${RELEASE_DIR}/.release_commit"
+
+echo "==> 创建独立 Python 虚拟环境并安装锁定依赖..."
+python3 -m venv "${RELEASE_DIR}/.venv"
+"${RELEASE_DIR}/.venv/bin/pip" install --quiet --upgrade pip
+if [[ "${USE_LOCK}" == "1" && -f "${RELEASE_DIR}/requirements.lock.txt" ]]; then
+  echo "    使用 requirements.lock.txt 锁定依赖版本"
+  "${RELEASE_DIR}/.venv/bin/pip" install --quiet -r "${RELEASE_DIR}/requirements.lock.txt"
+else
+  echo "    使用 requirements.txt 安装依赖"
+  "${RELEASE_DIR}/.venv/bin/pip" install --quiet -r "${RELEASE_DIR}/requirements.txt"
+fi
+
+# 代码目录仅 root 可写，服务账户 stockdesk 只读
+chown -R "root:${SERVICE_USER}" "${RELEASE_DIR}"
+chmod -R a+rX,go-w "${RELEASE_DIR}"
 
 if [[ -f "${APP_DIR}/.env" ]]; then
   if grep -qE '^DEEPSEEK_MODEL=deepseek-v4-pro[[:space:]]*$' "${APP_DIR}/.env"; then
@@ -29,56 +138,79 @@ if [[ -f "${APP_DIR}/.env" ]]; then
   grep -qE '^DESK_NEWS_EVENT_SEC=' "${APP_DIR}/.env" || echo 'DESK_NEWS_EVENT_SEC=12' >> "${APP_DIR}/.env"
   grep -qE '^DESK_LIVE_EVENT_SEC=' "${APP_DIR}/.env" || echo 'DESK_LIVE_EVENT_SEC=6' >> "${APP_DIR}/.env"
   grep -qE '^DESK_RESEARCH_CHECK_SEC=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_CHECK_SEC=15' >> "${APP_DIR}/.env"
-  # 仅迁移旧默认高频研判间隔，保留用户自定义的特殊值
-  sed -i 's/^DESK_RESEARCH_ACTIVE_MIN=20[[:space:]]*$/DESK_RESEARCH_ACTIVE_MIN=45/' "${APP_DIR}/.env"
-  sed -i 's/^DESK_RESEARCH_NIGHT_MIN=30[[:space:]]*$/DESK_RESEARCH_NIGHT_MIN=90/' "${APP_DIR}/.env"
-  sed -i 's/^DESK_RESEARCH_WEEKDAY_IDLE_MIN=60[[:space:]]*$/DESK_RESEARCH_WEEKDAY_IDLE_MIN=120/' "${APP_DIR}/.env"
-  sed -i 's/^DESK_RESEARCH_IDLE_MIN=120[[:space:]]*$/DESK_RESEARCH_IDLE_MIN=360/' "${APP_DIR}/.env"
-  sed -i 's/^DESK_RESEARCH_SHOCK_MIN=12[[:space:]]*$/DESK_RESEARCH_SHOCK_MIN=20/' "${APP_DIR}/.env"
+  chown "root:${SERVICE_USER}" "${APP_DIR}/.env"
+  chmod 640 "${APP_DIR}/.env"
 fi
 
-echo "==> 更新 systemd 服务并重启..."
-cp "${APP_DIR}/deploy/stock-trading-desk.service" /etc/systemd/system/stock-trading-desk.service
-systemctl daemon-reload
-systemctl restart stock-trading-desk.service
-
-sleep 2
 PORT="$(grep -E '^DESK_PORT=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ' || true)"
 PORT="${PORT:-8787}"
 
-echo "==> 健康检查:"
-HEALTH_JSON=""
-for _i in {1..15}; do
-  if HEALTH_JSON="$(curl -fsS "http://127.0.0.1:${PORT}/api/health" 2>/dev/null)"; then
-    break
+echo "==> 原子切换 current -> ${RELEASE_DIR} 并重启 systemd 服务..."
+ln -sfn "${RELEASE_DIR}" "${CURRENT_LINK}.next"
+mv -Tf "${CURRENT_LINK}.next" "${CURRENT_LINK}"
+cp "${CURRENT_LINK}/deploy/stock-trading-desk.service" /etc/systemd/system/stock-trading-desk.service
+systemctl daemon-reload
+systemctl restart stock-trading-desk.service
+
+echo "==> 执行健康与状态可读性检查..."
+if ! verify_service_health "${PORT}" "${CURRENT_LINK}/.venv/bin/python"; then
+  echo "[ERROR] 新版本 ${RELEASE_NAME} 健康检查失败！" >&2
+  if [[ -n "${PREV_RELEASE}" && -d "${PREV_RELEASE}" ]]; then
+    echo "==> 自动回滚至上一版本 ${PREV_RELEASE}..." >&2
+    ln -sfn "${PREV_RELEASE}" "${CURRENT_LINK}.rollback"
+    mv -Tf "${CURRENT_LINK}.rollback" "${CURRENT_LINK}"
+    if [[ -f "${CURRENT_LINK}/deploy/stock-trading-desk.service" ]]; then
+      cp "${CURRENT_LINK}/deploy/stock-trading-desk.service" /etc/systemd/system/stock-trading-desk.service
+      systemctl daemon-reload
+    fi
+    systemctl restart stock-trading-desk.service
+    verify_service_health "${PORT}" "${CURRENT_LINK}/.venv/bin/python" || true
   fi
-  sleep 1
-done
-if [[ -z "${HEALTH_JSON}" ]]; then
-  echo "[ERROR] 服务端口 ${PORT} 在 15 秒内未就绪" >&2
   exit 1
 fi
-printf '%s\n' "${HEALTH_JSON}" | "${APP_DIR}/.venv/bin/python" -m json.tool
+
+# 清理超出保留数量的旧 release（永不删除当前版本）
+if [[ "${KEEP_RELEASES}" -gt 0 ]]; then
+  mapfile -t ALL_RELEASES < <(ls -1dt "${RELEASES_DIR}"/* 2>/dev/null || true)
+  kept=0
+  for r in "${ALL_RELEASES[@]}"; do
+    if [[ "${r}" == "${RELEASE_DIR}" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [[ "${kept}" -lt "${KEEP_RELEASES}" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    rm -rf "${r}"
+  done
+fi
 
 if [[ "${SKIP_REFRESH:-0}" != "1" ]]; then
   ADMIN_TOKEN="$(grep -E '^DESK_ADMIN_TOKEN=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ' || true)"
   if [[ -n "${ADMIN_TOKEN}" ]]; then
     echo "==> 触发守护进程后台立即刷新一轮研判 (state/live/news)..."
     if curl -fsS -X POST "http://127.0.0.1:${PORT}/api/admin/run-pipeline" \
-      -H "X-Admin-Token: ${ADMIN_TOKEN}" | "${APP_DIR}/.venv/bin/python" -m json.tool; then
-      echo "==> 后台研判已启动（约 60-90 秒后刷新线上 state.json，可用 journalctl -u stock-trading-desk -f 查看进度）。"
+      -H "X-Admin-Token: ${ADMIN_TOKEN}" | "${CURRENT_LINK}/.venv/bin/python" -m json.tool; then
+      echo "==> 后台研判已启动（由常驻守护进程统一持有写入锁）。"
     else
-      echo "[WARN] /api/admin/run-pipeline 触发失败，改用 systemd-run 后台执行一轮 pipeline..."
+      echo "[WARN] /api/admin/run-pipeline 触发失败，以最小权限用户 ${SERVICE_USER} 启动后台 pipeline..."
       systemd-run --no-block --collect --unit="stock-desk-refresh-$(date +%s)" \
-        --property="WorkingDirectory=${APP_DIR}" \
+        --property="User=${SERVICE_USER}" \
+        --property="Group=${SERVICE_USER}" \
+        --property="WorkingDirectory=${CURRENT_LINK}" \
         --property="EnvironmentFile=${APP_DIR}/.env" \
-        "${APP_DIR}/.venv/bin/python" -m src.pipeline
+        "${CURRENT_LINK}/.venv/bin/python" -m src.pipeline
     fi
   else
-    echo "==> 未配置 DESK_ADMIN_TOKEN，使用 systemd-run 后台立即刷新一轮研判 (约 60-90 秒)..."
+    echo "==> 未配置 DESK_ADMIN_TOKEN，以最小权限用户 ${SERVICE_USER} 后台刷新一轮研判..."
     systemd-run --no-block --collect --unit="stock-desk-refresh-$(date +%s)" \
-      --property="WorkingDirectory=${APP_DIR}" \
+      --property="User=${SERVICE_USER}" \
+      --property="Group=${SERVICE_USER}" \
+      --property="WorkingDirectory=${CURRENT_LINK}" \
       --property="EnvironmentFile=${APP_DIR}/.env" \
-      "${APP_DIR}/.venv/bin/python" -m src.pipeline
+      "${CURRENT_LINK}/.venv/bin/python" -m src.pipeline
   fi
 fi
+
+echo "==> 发布成功: ${RELEASE_NAME} (commit ${TARGET_SHA})"

@@ -34,10 +34,15 @@ from src.models.schemas import (
     StateResponse,
 )
 from src.research.quant_signals import compute_symbol_quant_profile, is_crypto_observation_only
+from src.storage import (
+    atomic_write_json_file,
+    canonical_ledger_sha256,
+    resolve_committed_artifact_path,
+)
 
 logger = logging.getLogger(__name__)
 
-EVOLUTION_RULES_VERSION = "2.0"
+EVOLUTION_RULES_VERSION = "2.1"
 SCORING_BASIS = "first_published_per_day"
 MAX_LEDGER_ENTRIES = 260
 EVAL_HORIZON_SESSIONS = 3
@@ -66,9 +71,9 @@ _ARCHETYPE_CAUTION_HINTS: dict[str, str] = {
 }
 
 BLENDED_RULE_NOTE = (
-    "混合口径(v2.0)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + "
-    "近20日3期因果回放(1x权重)；统一3个已完成交易日窗口与一致胜负阈值"
-    "（WIN: 触目标或收益≥+1.0%或超额≥+0.8%且正收益；LOSS: 触止损或收益≤-1.0%且超额<0）；"
+    "混合口径(v2.1)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + "
+    "近20日3期因果回放(1x权重)；严格要求标的与基准起止交易日精确对齐（缺日超额置空），"
+    "触价退出按规则定价（普通触价按限价/止损价、跳空按开盘价、同日双触保守按止损计）并独立记录实际持有日数与固定3日收盘收益；"
     "同日改判仅计首判样本，避免重复放大权重。"
 )
 
@@ -81,24 +86,38 @@ def ledger_path_for(state_path: Path) -> Path:
     return state_path.parent / "evolution_ledger.json"
 
 
+def _is_excluded_crypto_setup_entry(entry: dict[str, Any]) -> bool:
+    """Exclude crypto observation-only symbols from setup_* ledger entries consistently across write/read/reconcile."""
+    return (
+        str(entry.get("kind") or "").startswith("setup_")
+        and is_crypto_observation_only(str(entry.get("symbol") or ""))
+    )
+
+
+def _filter_ledger_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [x for x in entries if isinstance(x, dict) and not _is_excluded_crypto_setup_entry(x)]
+
+
 def _load_raw_ledger(path: Path) -> list[dict[str, Any]]:
     """Load durable prediction ledger.
 
+    - Resolves active committed batch pointer when reading the canonical `evolution_ledger.json`.
     - Returns `[]` ONLY when `path` truly does not exist (first startup) or is a valid empty ledger.
     - Raises `EvolutionLedgerCorruptedError` without modifying original bytes when an existing file
       contains truncated JSON or an invalid root structure (H6).
     """
-    if not path.exists():
+    resolved = resolve_committed_artifact_path(path, "ledger")
+    if not resolved.exists():
         return []
-    if not path.is_file():
-        raise EvolutionLedgerCorruptedError(f"Evolution ledger path is not a regular file: {path}")
+    if not resolved.is_file():
+        raise EvolutionLedgerCorruptedError(f"Evolution ledger path is not a regular file: {resolved}")
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text = resolved.read_text(encoding="utf-8")
         data = json.loads(raw_text)
     except Exception as exc:
-        logger.error("Corrupted evolution ledger %s (original bytes preserved): %s", path, exc)
+        logger.error("Corrupted evolution ledger %s (original bytes preserved): %s", resolved, exc)
         raise EvolutionLedgerCorruptedError(
-            f"Evolution ledger corrupted (invalid JSON): {path}: {exc}"
+            f"Evolution ledger corrupted (invalid JSON): {resolved}: {exc}"
         ) from exc
 
     raw_list: list[Any]
@@ -121,28 +140,37 @@ def _load_raw_ledger(path: Path) -> list[dict[str, Any]]:
                 f"Evolution ledger entry #{idx} is not an object ({type(item).__name__}): {path}"
             )
 
-    return [
-        x
-        for x in raw_list
-        if not (
-            str(x.get("kind") or "").startswith("setup_")
-            and is_crypto_observation_only(str(x.get("symbol") or ""))
-        )
-    ]
+    return _filter_ledger_entries(raw_list)
 
 
-def _save_raw_ledger(path: Path, entries: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    trimmed = entries[-MAX_LEDGER_ENTRIES:]
-    payload = {
+def build_ledger_payload(
+    entries: list[dict[str, Any]],
+    *,
+    publish_batch_id: str = "",
+) -> dict[str, Any]:
+    """Build canonical serialized ledger payload with batch ID, rules version, and entry digest."""
+    trimmed = _filter_ledger_entries(entries)[-MAX_LEDGER_ENTRIES:]
+    digest = canonical_ledger_sha256(trimmed)
+    return {
         "version": 2,
         "rules_version": EVOLUTION_RULES_VERSION,
         "scoring_basis": SCORING_BASIS,
+        "publish_batch_id": publish_batch_id,
+        "ledger_sha256": digest,
+        "entry_count": len(trimmed),
         "entries": trimmed,
     }
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+
+
+def _save_raw_ledger(
+    path: Path,
+    entries: list[dict[str, Any]],
+    *,
+    publish_batch_id: str = "",
+) -> dict[str, Any]:
+    payload = build_ledger_payload(entries, publish_batch_id=publish_batch_id)
+    atomic_write_json_file(path, payload)
+    return payload
 
 
 def _extract_state_et_date(state: StateResponse) -> str | None:
@@ -230,8 +258,13 @@ def _resolve_benchmark_close(
     *,
     required_symbol: str | None = None,
     as_of_utc: datetime | None = None,
+    exact_date: bool = False,
 ) -> tuple[str | None, str | None, float | None]:
-    """Resolve benchmark (symbol, bar_date, close) strictly within one series (never mix SPY & ^GSPC) (H5)."""
+    """Resolve benchmark (symbol, bar_date, close) strictly within one series (never mix SPY & ^GSPC) (H5).
+
+    When `exact_date=True`, only matches a completed bar whose ISO date equals `target_date` exactly,
+    preventing mismatched-date excess return subtraction.
+    """
     smap = getattr(market, "series_map", None) or {}
     candidates = (required_symbol,) if required_symbol else ("SPY", "^GSPC")
     for bench_sym in candidates:
@@ -243,10 +276,16 @@ def _resolve_benchmark_close(
         best_date: str | None = None
         best_px: float | None = None
         for d, c in zip(ser.dates, ser.closes):
-            if d <= target_date and c is not None and math.isfinite(c) and c > 0:
+            if exact_date and d != target_date:
+                continue
+            if (not exact_date) and d > target_date:
+                continue
+            if c is not None and math.isfinite(c) and c > 0:
                 if _is_bar_completed(d, ser, as_of_utc):
                     best_date = d
                     best_px = float(c)
+                    if exact_date:
+                        break
         if best_px is not None and best_date is not None:
             return bench_sym, best_date, best_px
     return None, None, None
@@ -334,16 +373,23 @@ def _extract_entries_from_state(
     batch_id = publish_batch_id or _make_publish_batch_id(state, market.fetched_at_utc)
 
     bench_sym, bench_date, bench_px = _resolve_benchmark_close(
-        market, recorded_date, as_of_utc=None
+        market, recorded_date, as_of_utc=None, exact_date=True
     )
     if bench_px is None:
         for cand_sym in ("SPY", "^GSPC"):
             q_b = market.get_quote(cand_sym)
-            if q_b and q_b.price and q_b.price > 0:
+            if q_b and q_b.price and q_b.price > 0 and (q_b.tsUtc or "")[:10] == recorded_date:
                 bench_sym = cand_sym
-                bench_date = (q_b.tsUtc or recorded_date)[:10]
+                bench_date = recorded_date
                 bench_px = float(q_b.price)
                 break
+        if bench_px is None:
+            # Preserve benchmark symbol identity without fabricating an off-date entry price;
+            # exact_date lookup will resolve recorded_date once finalized bars arrive.
+            smap_keys = getattr(market, "series_map", None) or {}
+            bench_sym = "SPY" if "SPY" in smap_keys else ("^GSPC" if "^GSPC" in smap_keys else "SPY")
+            bench_date = None
+            bench_px = None
 
     out: list[dict[str, Any]] = []
 
@@ -557,13 +603,152 @@ def _merge_cycle_calls(
     return out
 
 
+def _simulate_barrier_exit_on_bar(
+    *,
+    entry_px: float,
+    stop_px: float | None,
+    tgt_px: float | None,
+    bar_open: float | None,
+    bar_high: float,
+    bar_low: float,
+    bar_close: float,
+    has_hl: bool,
+) -> tuple[
+    Literal["stop", "target"] | None,
+    Literal["target_hit", "stop_hit", "both_hit_stop_first"] | None,
+    float | None,
+    str,
+    str,
+]:
+    """Deterministic exit pricing rules for normal barrier touch, opening gaps, and same-day dual touch.
+
+    Rules (v2.1):
+    - Gap past stop (open <= stop): fill at actual open (`gap_stop_open`).
+    - Gap past target (open >= target): fill at actual open (`gap_target_open`).
+    - Same-day dual touch (low <= stop and high >= target, no opening gap): conservative stop fill
+      at `stop_px` (`same_day_both_conservative_stop`, `barrier_outcome="both_hit_stop_first"`).
+    - Normal stop touch: fill at `stop_px` (never post-hoc min(close, stop)).
+    - Normal target touch: fill at `tgt_px` (never post-hoc max(close, target)).
+    """
+    valid_stop = isinstance(stop_px, (int, float)) and math.isfinite(stop_px) and 0 < float(stop_px) < entry_px
+    valid_tgt = isinstance(tgt_px, (int, float)) and math.isfinite(tgt_px) and float(tgt_px) > entry_px
+    stop_val = float(stop_px) if valid_stop else None
+    tgt_val = float(tgt_px) if valid_tgt else None
+
+    hit_stop = stop_val is not None and bar_low <= stop_val
+    hit_tgt = tgt_val is not None and bar_high >= tgt_val
+    if not hit_stop and not hit_tgt:
+        return None, None, None, "", ""
+
+    has_op = bar_open is not None and math.isfinite(bar_open) and bar_open > 0
+
+    if hit_stop and hit_tgt:
+        assert stop_val is not None and tgt_val is not None
+        if has_op and float(bar_open) <= stop_val:
+            return (
+                "stop",
+                "both_hit_stop_first",
+                float(bar_open),
+                "gap_stop_open",
+                f"向下跳空击穿防守位 ${stop_val:.2f}（开盘 ${float(bar_open):.2f}，同日亦触目标）",
+            )
+        if has_op and float(bar_open) >= tgt_val:
+            return (
+                "target",
+                "target_hit",
+                float(bar_open),
+                "gap_target_open",
+                f"向上跳空越过目标位 ${tgt_val:.2f}（开盘 ${float(bar_open):.2f}）",
+            )
+        return (
+            "stop",
+            "both_hit_stop_first",
+            stop_val if has_hl else bar_close,
+            "same_day_both_conservative_stop" if has_hl else "close_stop",
+            f"同日双触防守/目标位，保守按防守位 ${stop_val:.2f} 退出",
+        )
+
+    if hit_stop:
+        assert stop_val is not None
+        if has_op and float(bar_open) <= stop_val:
+            return (
+                "stop",
+                "stop_hit",
+                float(bar_open),
+                "gap_stop_open",
+                f"向下跳空击穿防守位 ${stop_val:.2f}（按开盘 ${float(bar_open):.2f} 退出）",
+            )
+        return (
+            "stop",
+            "stop_hit",
+            stop_val if has_hl else bar_close,
+            "stop_limit" if has_hl else "close_stop",
+            f"触及防守证伪位 ${stop_val:.2f}",
+        )
+
+    assert tgt_val is not None
+    if has_op and float(bar_open) >= tgt_val:
+        return (
+            "target",
+            "target_hit",
+            float(bar_open),
+            "gap_target_open",
+            f"向上跳空越过目标位 ${tgt_val:.2f}（按开盘 ${float(bar_open):.2f} 退出）",
+        )
+    return (
+        "target",
+        "target_hit",
+        tgt_val if has_hl else bar_close,
+        "target_limit" if has_hl else "close_target",
+        f"触及向上确认/目标位 ${tgt_val:.2f}",
+    )
+
+
+def enrich_fixed_horizon_returns(
+    entries: list[dict[str, Any]],
+    market: MarketSnapshot,
+) -> list[dict[str, Any]]:
+    """Backfill fixed 3-completed-session close return independently from early barrier exits."""
+    smap = getattr(market, "series_map", None) or {}
+    out: list[dict[str, Any]] = []
+    for raw in entries:
+        item = dict(raw)
+        if item.get("status") != "graded" or item.get("fixed_horizon_return_pct") is not None:
+            out.append(item)
+            continue
+        sym = str(item.get("symbol") or "").upper()
+        rec_date = str(item.get("recorded_date") or "")
+        entry_px = item.get("entry_price")
+        ser = smap.get(sym)
+        if ser is None or not ser.dates or not isinstance(entry_px, (int, float)) or entry_px <= 0:
+            out.append(item)
+            continue
+        completed = [
+            i
+            for i, d in enumerate(ser.dates)
+            if d > rec_date
+            and ser.closes[i] is not None
+            and math.isfinite(ser.closes[i])
+            and ser.closes[i] > 0
+            and _is_bar_completed(d, ser, market.fetched_at_utc)
+        ]
+        if len(completed) >= EVAL_HORIZON_SESSIONS:
+            h_idx = completed[EVAL_HORIZON_SESSIONS - 1]
+            h_close = float(ser.closes[h_idx])
+            item["fixed_horizon_date"] = ser.dates[h_idx]
+            item["fixed_horizon_close"] = round(h_close, 4)
+            item["fixed_horizon_return_pct"] = round((h_close / float(entry_px) - 1.0) * 100.0, 2)
+        out.append(item)
+    return out
+
+
 def _grade_single_entry(
     entry: dict[str, Any],
     market: MarketSnapshot,
     *,
     force_regrade: bool = False,
 ) -> dict[str, Any]:
-    """Deterministically grade an open ledger entry over a fixed 3-completed-session window (H4, H5)."""
+    """Deterministically grade an open ledger entry over a fixed 3-completed-session window (v2.1)."""
     if entry.get("status") == "graded" and not force_regrade:
         return entry
 
@@ -579,6 +764,7 @@ def _grade_single_entry(
         return entry
 
     has_hl = len(ser.highs) == len(ser.closes) and len(ser.lows) == len(ser.closes)
+    has_op = len(ser.opens) == len(ser.closes)
     # Only include finalized/completed daily bars strictly after recorded_date (H4)
     completed_future_indices = [
         i
@@ -599,29 +785,41 @@ def _grade_single_entry(
     window_idx = completed_future_indices[:EVAL_HORIZON_SESSIONS]
 
     barrier_hit_type: Literal["stop", "target"] | None = None
+    barrier_outcome: Literal["target_hit", "stop_hit", "both_hit_stop_first", "time_exit"] = "time_exit"
+    exit_price_rule = "horizon_close"
+    first_hit_date: str | None = None
+    actual_hold_sessions = EVAL_HORIZON_SESSIONS
     eval_idx: int | None = None
     exit_px: float | None = None
     eval_date: str | None = None
     barrier_note = ""
 
     if kind in ("mainline", "setup_long"):
-        for idx in window_idx:
+        for step_num, idx in enumerate(window_idx, start=1):
             hi = float(ser.highs[idx]) if has_hl else float(ser.closes[idx])
             lo = float(ser.lows[idx]) if has_hl else float(ser.closes[idx])
             cl = float(ser.closes[idx])
-            if isinstance(stop_px, (int, float)) and 0 < stop_px < entry_px and lo <= stop_px:
-                barrier_hit_type = "stop"
+            op = float(ser.opens[idx]) if (has_op and ser.opens[idx] is not None) else None
+            hit_type, b_out, fill_px, fill_rule, fill_note = _simulate_barrier_exit_on_bar(
+                entry_px=float(entry_px),
+                stop_px=stop_px,
+                tgt_px=tgt_px,
+                bar_open=op,
+                bar_high=hi,
+                bar_low=lo,
+                bar_close=cl,
+                has_hl=has_hl,
+            )
+            if hit_type is not None and b_out is not None and fill_px is not None:
+                barrier_hit_type = hit_type
+                barrier_outcome = b_out
+                exit_price_rule = fill_rule
                 eval_idx = idx
                 eval_date = ser.dates[idx]
-                exit_px = float(cl if not has_hl else min(cl, stop_px))
-                barrier_note = f"触及防守证伪位 ${stop_px:.2f}"
-                break
-            if isinstance(tgt_px, (int, float)) and tgt_px > entry_px and hi >= tgt_px:
-                barrier_hit_type = "target"
-                eval_idx = idx
-                eval_date = ser.dates[idx]
-                exit_px = float(cl if not has_hl else max(cl, tgt_px))
-                barrier_note = f"触及向上确认/目标位 ${tgt_px:.2f}"
+                first_hit_date = eval_date
+                actual_hold_sessions = step_num
+                exit_px = fill_px
+                barrier_note = fill_note
                 break
 
     if barrier_hit_type is None:
@@ -630,7 +828,23 @@ def _grade_single_entry(
             if force_regrade:
                 reopened = dict(entry)
                 reopened["status"] = "open"
-                for k in ("evaluated_date", "exit_price", "return_pct", "excess_vs_spy_pct", "outcome", "note"):
+                for k in (
+                    "evaluated_date",
+                    "exit_price",
+                    "return_pct",
+                    "excess_vs_spy_pct",
+                    "outcome",
+                    "note",
+                    "first_hit_date",
+                    "barrier_outcome",
+                    "exit_price_rule",
+                    "holding_sessions",
+                    "actual_hold_sessions",
+                    "fixed_horizon_date",
+                    "fixed_horizon_close",
+                    "fixed_horizon_return_pct",
+                    "benchmark_missing_dates",
+                ):
                     reopened.pop(k, None)
                 reopened["rules_version"] = EVOLUTION_RULES_VERSION
                 return reopened
@@ -638,20 +852,47 @@ def _grade_single_entry(
         eval_idx = window_idx[EVAL_HORIZON_SESSIONS - 1]
         exit_px = float(ser.closes[eval_idx])
         eval_date = ser.dates[eval_idx]
+        actual_hold_sessions = EVAL_HORIZON_SESSIONS
+        barrier_outcome = "time_exit"
+        exit_price_rule = "horizon_close"
 
-    assert exit_px is not None and eval_date is not None
+    assert exit_px is not None and eval_date is not None and eval_idx is not None
     ret_pct = round((exit_px / float(entry_px) - 1.0) * 100.0, 2)
 
-    # Strict same-series benchmark lookup (H5): NEVER divide ^GSPC by SPY or vice versa
+    # Record fixed 3-day close return immediately if eval_idx is bar 3 (preserves H4 schedule-invariance;
+    # for early barrier exits < 3 sessions, `enrich_fixed_horizon_returns` backfills once bar 3 finalizes).
+    fixed_horizon_date: str | None = None
+    fixed_horizon_close: float | None = None
+    fixed_horizon_return_pct: float | None = None
+    if actual_hold_sessions == EVAL_HORIZON_SESSIONS:
+        fh_close = float(ser.closes[eval_idx])
+        fixed_horizon_date = eval_date
+        fixed_horizon_close = round(fh_close, 4)
+        fixed_horizon_return_pct = round((fh_close / float(entry_px) - 1.0) * 100.0, 2)
+
+    # Strict same-series AND exact start/end trading-date benchmark lookup (H5 + v2.1 exact-date guard)
     bench_sym: str | None = entry.get("benchmark_symbol")
     bench_entry_px: float | None = entry.get("benchmark_entry_price")
     bench_entry_date: str | None = entry.get("benchmark_entry_date")
+    benchmark_missing_dates: list[str] = []
 
     if bench_sym:
-        if bench_entry_px is None or bench_entry_px <= 0:
-            _, bench_entry_date, bench_entry_px = _resolve_benchmark_close(
-                market, rec_date, required_symbol=bench_sym, as_of_utc=market.fetched_at_utc
+        if bench_entry_px is None or bench_entry_px <= 0 or (bench_entry_date is not None and bench_entry_date != rec_date):
+            _, exact_ed, exact_epx = _resolve_benchmark_close(
+                market, rec_date, required_symbol=bench_sym, as_of_utc=market.fetched_at_utc, exact_date=True
             )
+            bench_entry_date = exact_ed
+            bench_entry_px = exact_epx
+        elif bench_entry_date is None:
+            # Legacy entry provided benchmark_entry_price without benchmark_entry_date: verify or assume rec_date
+            _, exact_ed, exact_epx = _resolve_benchmark_close(
+                market, rec_date, required_symbol=bench_sym, as_of_utc=market.fetched_at_utc, exact_date=True
+            )
+            if exact_ed == rec_date and exact_epx is not None:
+                bench_entry_date = exact_ed
+                bench_entry_px = exact_epx
+            else:
+                bench_entry_date = rec_date
     elif entry.get("spy_entry_price") is not None and float(entry["spy_entry_price"]) > 0:
         # Legacy v1 entries recorded SPY; lock required_symbol to "SPY" so ^GSPC can never be substituted
         bench_sym = "SPY"
@@ -659,43 +900,68 @@ def _grade_single_entry(
         bench_entry_date = rec_date
     else:
         bench_sym, bench_entry_date, bench_entry_px = _resolve_benchmark_close(
-            market, rec_date, as_of_utc=market.fetched_at_utc
+            market, rec_date, as_of_utc=market.fetched_at_utc, exact_date=True
         )
+
+    if bench_entry_date != rec_date or bench_entry_px is None or bench_entry_px <= 0:
+        benchmark_missing_dates.append(rec_date)
+        bench_entry_date = None
+        bench_entry_px = None
 
     bench_exit_date: str | None = None
     bench_exit_px: float | None = None
     excess_pct: float | None = None
-    if bench_sym and bench_entry_px is not None and bench_entry_px > 0:
-        _, bench_exit_date, bench_exit_px = _resolve_benchmark_close(
-            market, eval_date, required_symbol=bench_sym, as_of_utc=market.fetched_at_utc
+    if bench_sym:
+        _, exact_xd, exact_xpx = _resolve_benchmark_close(
+            market, eval_date, required_symbol=bench_sym, as_of_utc=market.fetched_at_utc, exact_date=True
         )
-        if (
-            bench_exit_px is not None
-            and bench_exit_px > 0
-            and bench_exit_date is not None
-            and bench_exit_date > rec_date
-        ):
-            bench_ret = (bench_exit_px / float(bench_entry_px) - 1.0) * 100.0
-            excess_pct = round(ret_pct - bench_ret, 2)
+        if exact_xd == eval_date and exact_xpx is not None and exact_xpx > 0:
+            bench_exit_date = exact_xd
+            bench_exit_px = exact_xpx
         else:
-            bench_exit_px = None
-            bench_exit_date = None
+            if eval_date not in benchmark_missing_dates:
+                benchmark_missing_dates.append(eval_date)
+
+    if (
+        bench_sym
+        and bench_entry_date == rec_date
+        and bench_exit_date == eval_date
+        and bench_entry_px is not None
+        and bench_entry_px > 0
+        and bench_exit_px is not None
+        and bench_exit_px > 0
+    ):
+        bench_ret = (bench_exit_px / float(bench_entry_px) - 1.0) * 100.0
+        excess_pct = round(ret_pct - bench_ret, 2)
 
     outcome, default_note = _classify_eval_outcome(
         kind, ret_pct, excess_pct, barrier_hit_type=barrier_hit_type
     )
     note = barrier_note or default_note
+    if benchmark_missing_dates:
+        miss_txt = ",".join(benchmark_missing_dates)
+        if "基准缺日" not in note:
+            note = f"{note}（基准缺日 {miss_txt}，超额置空）"
 
     updated = dict(entry)
     updated.update(
         {
             "status": "graded",
             "rules_version": EVOLUTION_RULES_VERSION,
-            "holding_sessions": EVAL_HORIZON_SESSIONS,
+            "horizon_sessions": EVAL_HORIZON_SESSIONS,
+            "holding_sessions": actual_hold_sessions,
+            "actual_hold_sessions": actual_hold_sessions,
+            "first_hit_date": first_hit_date,
+            "barrier_outcome": barrier_outcome,
+            "exit_price_rule": exit_price_rule,
             "evaluated_date": eval_date,
             "exit_price": round(exit_px, 4),
             "return_pct": ret_pct,
+            "fixed_horizon_date": fixed_horizon_date,
+            "fixed_horizon_close": fixed_horizon_close,
+            "fixed_horizon_return_pct": fixed_horizon_return_pct,
             "excess_vs_spy_pct": excess_pct,
+            "benchmark_missing_dates": benchmark_missing_dates,
             "benchmark_symbol": bench_sym,
             "benchmark_entry_date": bench_entry_date,
             "benchmark_entry_price": round(float(bench_entry_px), 4) if bench_entry_px else None,
@@ -732,13 +998,15 @@ def recalculate_ledger_entries(
 
         graded = _grade_single_entry(item, market, force_regrade=True)
         if graded.get("status") == "graded" and graded.get("excess_vs_spy_pct") is None:
-            graded["recalc_note"] = "已按v2.0重算绝对收益与胜负；缺少匹配同序列基准，超额收益置空"
+            miss = graded.get("benchmark_missing_dates") or []
+            miss_txt = f"（缺日 {','.join(miss)}）" if miss else ""
+            graded["recalc_note"] = f"已按v{EVOLUTION_RULES_VERSION}重算绝对收益与胜负；缺少日期匹配的同序列基准{miss_txt}，超额收益置空"
         elif graded.get("status") == "open":
-            graded["recalc_note"] = "按v2.0已完成3期规则尚未满期（原记录提前结算已退回在途）"
+            graded["recalc_note"] = f"按v{EVOLUTION_RULES_VERSION}已完成3期规则尚未满期（原记录提前结算已退回在途）"
         else:
-            graded["recalc_note"] = "已按v2.0规则完整重算"
+            graded["recalc_note"] = f"已按v{EVOLUTION_RULES_VERSION}规则完整重算"
         recalculated.append(graded)
-    return recalculated
+    return enrich_fixed_horizon_returns(recalculated, market)
 
 
 def _truncated_series(series: SymbolSeries, end_exclusive: int) -> SymbolSeries:
@@ -801,6 +1069,15 @@ def _run_causal_walkforward_replay(
         for d, c in zip(spy.dates, spy.closes)
         if c is not None and math.isfinite(c) and c > 0 and _is_bar_completed(d, spy, market.fetched_at_utc)
     }
+    spy_open_by_date = (
+        {
+            d: float(o)
+            for d, o in zip(spy.dates, spy.opens)
+            if o is not None and math.isfinite(o) and o > 0 and _is_bar_completed(d, spy, market.fetched_at_utc)
+        }
+        if len(spy.opens) == len(spy.dates)
+        else {}
+    )
     records: list[dict[str, Any]] = []
 
     for sym, series in smap.items():
@@ -879,6 +1156,21 @@ def _run_causal_walkforward_replay(
             s0 = spy_by_date.get(rec_date)
             s1 = spy_by_date.get(eval_date)
             excess = round(ret_pct - ((s1 / s0 - 1.0) * 100.0), 2) if (s0 and s1 and s0 > 0) else None
+            bench_missing = [d for d, v in ((rec_date, s0), (eval_date, s1)) if not (v and v > 0)]
+
+            # Executable next-available-price (bar t+1 open) benchmarked separately from bar-t close signal drift.
+            next_open_px: float | None = None
+            next_open_ret: float | None = None
+            next_open_excess: float | None = None
+            if len(series.opens) == len(series.closes) and (t + 1) < len(series.opens):
+                cand_open = series.opens[t + 1]
+                if cand_open is not None and math.isfinite(cand_open) and cand_open > 0:
+                    next_open_px = round(float(cand_open), 4)
+                    next_open_ret = round((exit_px / float(cand_open) - 1.0) * 100.0, 2)
+                    next_open_date = series.dates[t + 1]
+                    so0 = spy_open_by_date.get(next_open_date)
+                    if so0 and s1 and so0 > 0:
+                        next_open_excess = round(next_open_ret - ((s1 / so0 - 1.0) * 100.0), 2)
 
             outcome, _ = _classify_eval_outcome(kind, ret_pct, excess)
 
@@ -887,6 +1179,11 @@ def _run_causal_walkforward_replay(
                     "recorded_date": rec_date,
                     "evaluated_date": eval_date,
                     "holding_sessions": horizon,
+                    "actual_hold_sessions": horizon,
+                    "barrier_outcome": "time_exit",
+                    "exit_price_rule": "horizon_close",
+                    "fixed_horizon_date": eval_date,
+                    "fixed_horizon_return_pct": ret_pct,
                     "kind": kind,
                     "playbook_key": pb_key,
                     "symbol": sym,
@@ -895,13 +1192,18 @@ def _run_causal_walkforward_replay(
                     "entry_price": round(float(entry_px), 2),
                     "exit_price": round(float(exit_px), 2),
                     "return_pct": ret_pct,
+                    "next_open_entry_price": next_open_px,
+                    "next_open_return_pct": next_open_ret,
+                    "next_open_excess_pct": next_open_excess,
                     "excess_vs_spy_pct": excess,
+                    "benchmark_missing_dates": bench_missing,
                     "benchmark_symbol": bench_sym if excess is not None else None,
                     "outcome": outcome,
                     "source_mode": "causal_replay",
                     "rules_version": EVOLUTION_RULES_VERSION,
                     "note": (
-                        f"3日因果回放 {ret_pct:+.2f}%"
+                        f"3日因果回放(t收→t+3收) {ret_pct:+.2f}%"
+                        + (f" / 次日开盘入场 {next_open_ret:+.2f}%" if next_open_ret is not None else "")
                         + (f" (超额 {excess:+.2f}pp/{bench_sym})" if excess is not None else " (基准缺失)")
                     ),
                 }
@@ -924,6 +1226,8 @@ def _build_cohort_stats(
     avg_ret = round(sum(rets) / len(rets), 2) if rets else None
     exs = [float(e["excess_vs_spy_pct"]) for e in entries if e.get("excess_vs_spy_pct") is not None]
     avg_ex = round(sum(exs) / len(exs), 2) if exs else None
+    next_opens = [float(e["next_open_return_pct"]) for e in entries if e.get("next_open_return_pct") is not None]
+    avg_next_open = round(sum(next_opens) / len(next_opens), 2) if next_opens else None
     return EvolutionCohortStats(
         label=label,
         holding_sessions=holding_sessions,
@@ -936,6 +1240,8 @@ def _build_cohort_stats(
         avg_return_pct=avg_ret,
         avg_excess_pct=avg_ex,
         benchmark_matched_samples=len(exs),
+        avg_next_open_return_pct=avg_next_open,
+        next_open_samples=len(next_opens),
     )
 
 
@@ -1000,11 +1306,14 @@ def _compute_calibrations_and_summary(
     now_utc: datetime,
     live_entries: list[dict[str, Any]],
     replay_entries: list[dict[str, Any]],
+    publish_batch_id: str = "",
 ) -> tuple[EvolutionSummary, dict[str, int]]:
-    """Aggregate live + causal-replay performance with strict cohort separation & zero pseudo-excess (H5, M7, M9, L5)."""
+    """Aggregate live + causal-replay performance with strict cohort separation & zero pseudo-excess (v2.1)."""
     cn_ts = now_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8")
+    trimmed_live = _filter_ledger_entries(live_entries)[-MAX_LEDGER_ENTRIES:]
+    ledger_sha = canonical_ledger_sha256(trimmed_live)
 
-    primary_live = [e for e in live_entries if _is_primary_scored(e)]
+    primary_live = [e for e in trimmed_live if _is_primary_scored(e)]
     live_graded = [e for e in primary_live if e.get("status") == "graded"]
     live_pending = sum(1 for e in primary_live if e.get("status") == "open")
 
@@ -1017,16 +1326,19 @@ def _compute_calibrations_and_summary(
     replay_backtest_stats = _build_cohort_stats("历史因果模拟", replay_long_entries)
     live_win_rate = live_published_stats.win_rate_pct
 
-    all_samples: list[tuple[dict[str, Any], float]] = [
-        *((e, 2.0) for e in live_graded),
-        *((e, 1.0) for e in replay_entries),
+    all_samples: list[tuple[dict[str, Any], float, bool]] = [
+        *((e, 2.0, True) for e in live_graded),
+        *((e, 1.0, False) for e in replay_entries),
     ]
 
     calibrations: list[PlaybookCalibration] = []
     cal_map: dict[str, int] = {}
 
     for pb_key, pb_label in PLAYBOOK_META:
-        bucket = [(e, w) for e, w in all_samples if e.get("playbook_key") == pb_key]
+        bucket_tagged = [(e, w, is_live) for e, w, is_live in all_samples if e.get("playbook_key") == pb_key]
+        bucket = [(e, w) for e, w, _ in bucket_tagged]
+        n_live_pb = sum(1 for _, _, is_live in bucket_tagged if is_live)
+        n_replay_pb = sum(1 for _, _, is_live in bucket_tagged if not is_live)
         n_raw = len(bucket)
         if n_raw == 0:
             calibrations.append(
@@ -1034,6 +1346,8 @@ def _compute_calibrations_and_summary(
                     key=pb_key,
                     label=pb_label,
                     samples=0,
+                    live_samples=0,
+                    replay_samples=0,
                     win_rate_pct=None,
                     avg_return_pct=None,
                     avg_excess_pct=None,
@@ -1058,12 +1372,17 @@ def _compute_calibrations_and_summary(
                 sum(float(e.get("return_pct") or 0.0) * w for e, w in bucket) / sum(w for _, w in bucket), 2
             )
             avoided = round(-avg_ret, 2)
-            note = f"成功排雷率 {save_rate:.0f}% · 否决后标的平均 {avg_ret:+.2f}%（维持一票否决硬门控）"
+            note = (
+                f"成功排雷率 {save_rate:.0f}%（实盘N={n_live_pb}/回放N={n_replay_pb}）· "
+                f"否决后标的平均 {avg_ret:+.2f}%（维持一票否决硬门控）"
+            )
             calibrations.append(
                 PlaybookCalibration(
                     key=pb_key,
                     label=pb_label,
                     samples=n_raw,
+                    live_samples=n_live_pb,
+                    replay_samples=n_replay_pb,
                     win_rate_pct=save_rate,
                     avg_return_pct=avg_ret,
                     avg_excess_pct=avoided,
@@ -1104,18 +1423,21 @@ def _compute_calibrations_and_summary(
             cal_map[pb_key] = adj
 
             bench_clause = "（缺基准，超额项按0计）" if avg_ex is None else ""
+            cohort_clause = f"[实盘N={n_live_pb}/回放N={n_replay_pb}]"
             if adj >= 2:
-                status_note = f"近期正反馈验证，信任度自动 +{adj} 分{bench_clause}"
+                status_note = f"近期正反馈验证{cohort_clause}，信任度自动 +{adj} 分{bench_clause}"
             elif adj <= -2:
-                status_note = f"近期逆风失效偏多，信任度自动 {adj} 分降权{bench_clause}"
+                status_note = f"近期逆风失效偏多{cohort_clause}，信任度自动 {adj} 分降权{bench_clause}"
             else:
-                status_note = f"表现中性，维持标准权重{bench_clause}"
+                status_note = f"表现中性{cohort_clause}，维持标准权重{bench_clause}"
 
             calibrations.append(
                 PlaybookCalibration(
                     key=pb_key,
                     label=pb_label,
                     samples=n_raw,
+                    live_samples=n_live_pb,
+                    replay_samples=n_replay_pb,
                     win_rate_pct=win_rate,
                     avg_return_pct=avg_ret,
                     avg_excess_pct=avg_ex,
@@ -1203,8 +1525,21 @@ def _compute_calibrations_and_summary(
         try:
             recent_items.append(
                 GradedCallItem(
+                    call_id=str(raw["call_id"]) if raw.get("call_id") else None,
                     recorded_date=str(raw["recorded_date"]),
                     evaluated_date=str(raw["evaluated_date"]),
+                    holding_sessions=(
+                        int(raw["actual_hold_sessions"])
+                        if raw.get("actual_hold_sessions") is not None
+                        else (int(raw["holding_sessions"]) if raw.get("holding_sessions") is not None else None)
+                    ),
+                    first_hit_date=raw.get("first_hit_date"),
+                    barrier_outcome=raw.get("barrier_outcome"),
+                    exit_price_rule=str(raw.get("exit_price_rule") or ""),
+                    fixed_horizon_date=raw.get("fixed_horizon_date"),
+                    fixed_horizon_return_pct=raw.get("fixed_horizon_return_pct"),
+                    benchmark_missing_dates=list(raw.get("benchmark_missing_dates") or []),
+                    next_open_return_pct=raw.get("next_open_return_pct"),
                     kind=raw["kind"],
                     symbol=str(raw["symbol"]),
                     label=str(raw.get("label") or raw["symbol"]),
@@ -1231,19 +1566,40 @@ def _compute_calibrations_and_summary(
     alloc_frac = f"{live_allocated_stats.wins}/{live_allocated_stats.decided}"
     rep_frac = f"{replay_backtest_stats.wins}/{replay_backtest_stats.decided}"
     live_part = (
-        f"实盘发布 {pub_frac}（非零建议仓位 {alloc_frac}，在途 {live_pending}）"
+        f"实盘已结 {len(live_graded)} 条（多头 {pub_frac} / 非零仓位 {alloc_frac}，在途 {live_pending}）"
         if (live_graded or live_pending)
         else "实盘账本建档首轮"
     )
     wr_part = f" · 混合A/B胜率 {ab_wr:.0f}%" if ab_wr is not None else ""
     veto_part = f" · 排雷率 {veto_save_rate:.0f}%" if veto_save_rate is not None else ""
+    next_open_part = (
+        f" · 次日开盘均值 {replay_backtest_stats.avg_next_open_return_pct:+.2f}%(N={replay_backtest_stats.next_open_samples})"
+        if replay_backtest_stats.avg_next_open_return_pct is not None
+        else ""
+    )
     headline_summary = (
-        f"[规则v{EVOLUTION_RULES_VERSION}] {live_part} · 3日因果模拟 {rep_frac}(N={len(replay_entries)}){wr_part}{veto_part}"
+        f"[规则v{EVOLUTION_RULES_VERSION}] {live_part} · 历史3日回放 {rep_frac}(N={len(replay_entries)}){next_open_part}{wr_part}{veto_part}"
+    )
+
+    replay_exec_note = (
+        f"历史回放(N={len(replay_entries)})与实盘已结算(N={len(live_graded)})分列统计；"
+        "主口径衡量第t日收盘信号后3日收盘变化，"
+        + (
+            f"次日开盘可执行入场均值 {replay_backtest_stats.avg_next_open_return_pct:+.2f}%（样本 {replay_backtest_stats.next_open_samples}）。"
+            if replay_backtest_stats.avg_next_open_return_pct is not None
+            else "当前行情缺次日开盘价，可执行入场口径待补。"
+        )
     )
 
     summary = EvolutionSummary(
         rules_version=EVOLUTION_RULES_VERSION,
         scoring_basis=SCORING_BASIS,
+        publish_batch_id=publish_batch_id,
+        ledger_sha256=ledger_sha,
+        ledger_entry_count=len(trimmed_live),
+        reconciliation_status="matched",
+        reconciliation_note=f"同批对账一致(batch={publish_batch_id or 'in-memory'}, sha256={ledger_sha[:12]})",
+        replay_execution_note=replay_exec_note,
         updated_at=cn_ts,
         live_total_graded=len(live_graded),
         live_pending_calls=live_pending,
@@ -1266,6 +1622,99 @@ def _compute_calibrations_and_summary(
     return summary, cal_map
 
 
+def reconcile_state_and_ledger(
+    state: StateResponse | dict[str, Any],
+    ledger_raw: dict[str, Any] | list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Deterministically reconcile state.evolution summary counts & hashes against evolution_ledger.json."""
+    st_dict = state.model_dump(mode="json") if isinstance(state, StateResponse) else dict(state)
+    evo = st_dict.get("evolution") or {}
+    if isinstance(ledger_raw, dict):
+        entries = list(ledger_raw.get("entries") or [])
+        ledger_batch = str(ledger_raw.get("publish_batch_id") or "")
+        ledger_rules = str(ledger_raw.get("rules_version") or "")
+        recorded_sha = str(ledger_raw.get("ledger_sha256") or "")
+    elif isinstance(ledger_raw, list):
+        entries = list(ledger_raw)
+        ledger_batch = ""
+        ledger_rules = ""
+        recorded_sha = ""
+    else:
+        entries = []
+        ledger_batch = ""
+        ledger_rules = ""
+        recorded_sha = ""
+
+    filtered_entries = _filter_ledger_entries(entries)
+    computed_sha = canonical_ledger_sha256(filtered_entries)
+    primary = [e for e in filtered_entries if _is_primary_scored(e)]
+    graded_entries = [e for e in primary if e.get("status") == "graded"]
+    open_entries = [e for e in primary if e.get("status") == "open"]
+    long_graded = [e for e in graded_entries if e.get("kind") in ("mainline", "setup_long")]
+    pub_stats = _build_cohort_stats("实盘发布信号", long_graded)
+
+    state_batch = str(evo.get("publish_batch_id") or "")
+    state_rules = str(evo.get("rules_version") or "")
+    state_sha = str(evo.get("ledger_sha256") or "")
+    state_graded = evo.get("live_total_graded")
+    state_pending = evo.get("live_pending_calls")
+    state_wr = evo.get("live_win_rate_pct")
+
+    issues: list[str] = []
+    if state_graded != len(graded_entries):
+        issues.append(f"live_total_graded mismatch: state={state_graded}, ledger={len(graded_entries)}")
+    if state_pending != len(open_entries):
+        issues.append(f"live_pending_calls mismatch: state={state_pending}, ledger={len(open_entries)}")
+    if state_wr != pub_stats.win_rate_pct:
+        issues.append(f"live_win_rate_pct mismatch: state={state_wr}, ledger={pub_stats.win_rate_pct}")
+    if state_batch and ledger_batch and state_batch != ledger_batch:
+        issues.append(f"publish_batch_id mismatch: state={state_batch}, ledger={ledger_batch}")
+    if not state_batch or not ledger_batch:
+        issues.append("missing publish_batch_id on state or ledger")
+    if state_rules and ledger_rules and state_rules != ledger_rules:
+        issues.append(f"rules_version mismatch: state={state_rules}, ledger={ledger_rules}")
+    if state_sha and state_sha != computed_sha:
+        issues.append(f"state ledger_sha256 mismatch: state={state_sha[:12]}, computed={computed_sha[:12]}")
+    if recorded_sha and recorded_sha != computed_sha:
+        issues.append(f"ledger recorded_sha256 mismatch: recorded={recorded_sha[:12]}, computed={computed_sha[:12]}")
+
+    # Surface concrete call_ids for any recent_graded live items missing from ledger or vice versa
+    ledger_ids = {str(e.get("call_id") or _signal_key_for_entry(e)) for e in primary}
+    graded_ids = [str(e.get("call_id") or _signal_key_for_entry(e)) for e in graded_entries]
+    open_ids = [str(e.get("call_id") or _signal_key_for_entry(e)) for e in open_entries]
+    state_recent_live_ids = [
+        str(r.get("call_id") or f"{r.get('recorded_date')}:{r.get('kind')}:{r.get('symbol')}")
+        for r in (evo.get("recent_graded") or [])
+        if r.get("source_mode", "live_ledger") == "live_ledger"
+    ]
+    missing_in_ledger = [cid for cid in state_recent_live_ids if cid not in ledger_ids]
+
+    matched = len(issues) == 0 and len(missing_in_ledger) == 0
+    return {
+        "matched": matched,
+        "status": "matched" if matched else "mismatch",
+        "publish_batch_id": {"state": state_batch, "ledger": ledger_batch},
+        "rules_version": {"state": state_rules, "ledger": ledger_rules},
+        "ledger_sha256": {"state": state_sha, "ledger_recorded": recorded_sha, "computed": computed_sha},
+        "state_counts": {
+            "live_total_graded": state_graded,
+            "live_pending_calls": state_pending,
+            "live_win_rate_pct": state_wr,
+        },
+        "recomputed_counts": {
+            "total_entries": len(filtered_entries),
+            "primary_entries": len(primary),
+            "live_total_graded": len(graded_entries),
+            "live_pending_calls": len(open_entries),
+            "live_win_rate_pct": pub_stats.win_rate_pct,
+        },
+        "graded_call_ids": graded_ids,
+        "open_call_ids": open_ids,
+        "state_recent_missing_in_ledger": missing_in_ledger,
+        "issues": issues,
+    }
+
+
 def evaluate_and_calibrate_evolution(
     market: MarketSnapshot,
     prev_state: StateResponse | None,
@@ -1285,7 +1734,10 @@ def evaluate_and_calibrate_evolution(
             harvested = _extract_entries_from_state(prev_state, market, prev_et_date)
             entries = _merge_cycle_calls(entries, harvested)
 
-    graded_entries = [_grade_single_entry(e, market) for e in entries]
+    graded_entries = enrich_fixed_horizon_returns(
+        [_grade_single_entry(e, market) for e in entries],
+        market,
+    )
     if persist and graded_entries:
         _save_raw_ledger(l_path, graded_entries)
 
@@ -1301,34 +1753,49 @@ def evaluate_and_calibrate_evolution(
     )
 
 
-def record_cycle_predictions(
+def prepare_cycle_predictions(
     state: StateResponse,
     market: MarketSnapshot,
     *,
     state_path: Path,
-    persist: bool = True,
+    prev_state: StateResponse | None = None,
     replay_entries: list[dict[str, Any]] | None = None,
     publish_batch_id: str | None = None,
-) -> EvolutionSummary:
-    """Record current cycle's audited mainlines & ranked setups into durable ledger and refresh summary."""
+) -> tuple[EvolutionSummary, dict[str, Any]]:
+    """Compute final evolution summary and ledger payload in memory WITHOUT writing to disk yet.
+
+    Caller validates the final `StateResponse` first, then atomically commits both `state.json`
+    and `evolution_ledger.json` together via `commit_research_batch`.
+    """
     l_path = ledger_path_for(state_path)
     entries = _load_raw_ledger(l_path)
 
+    # Ensure prior state calls are harvested if not already persisted.
+    if prev_state is not None:
+        prev_et_date = _extract_state_et_date(prev_state)
+        if prev_et_date:
+            harvested = _extract_entries_from_state(prev_state, market, prev_et_date)
+            entries = _merge_cycle_calls(entries, harvested)
+
+    batch_id = publish_batch_id or _make_publish_batch_id(state, market.fetched_at_utc)
     eff_trade_d = get_us_trade_date(market.fetched_at_utc)
     if is_us_trading_day(eff_trade_d):
         new_calls = _extract_entries_from_state(
             state,
             market,
             eff_trade_d.isoformat(),
-            publish_batch_id=publish_batch_id,
+            publish_batch_id=batch_id,
         )
         merged = _merge_cycle_calls(entries, new_calls)
     else:
         # Never pollute prediction ledger with duplicate calls on weekends or NYSE full-day holidays.
         merged = list(entries)
-    graded_entries = [_grade_single_entry(e, market) for e in merged]
-    if persist:
-        _save_raw_ledger(l_path, graded_entries)
+
+    graded_entries = enrich_fixed_horizon_returns(
+        [_grade_single_entry(e, market) for e in merged],
+        market,
+    )
+    ledger_payload = build_ledger_payload(graded_entries, publish_batch_id=batch_id)
 
     resolved_replay = (
         replay_entries
@@ -1339,7 +1806,30 @@ def record_cycle_predictions(
         now_utc=market.fetched_at_utc,
         live_entries=graded_entries,
         replay_entries=resolved_replay,
+        publish_batch_id=batch_id,
     )
+    return summary, ledger_payload
+
+
+def record_cycle_predictions(
+    state: StateResponse,
+    market: MarketSnapshot,
+    *,
+    state_path: Path,
+    persist: bool = True,
+    replay_entries: list[dict[str, Any]] | None = None,
+    publish_batch_id: str | None = None,
+) -> EvolutionSummary:
+    """Record current cycle's audited mainlines & ranked setups into durable ledger and refresh summary."""
+    summary, ledger_payload = prepare_cycle_predictions(
+        state,
+        market,
+        state_path=state_path,
+        replay_entries=replay_entries,
+        publish_batch_id=publish_batch_id,
+    )
+    if persist:
+        atomic_write_json_file(ledger_path_for(state_path), ledger_payload)
     return summary
 
 
