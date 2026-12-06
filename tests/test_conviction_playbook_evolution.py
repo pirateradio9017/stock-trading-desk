@@ -251,13 +251,19 @@ def test_spa_bundle_synced_and_contains_layered_ui_sections() -> None:
     assert cal_js == expected_cal, "worker/src/calendar_data.js is out of sync with src/us_market_calendar.json"
 
     for marker in (
-        "今日主线判断",
         "真金白银信任度",
         "复盘核验与战法自适应进化",
         "researchCalPill",
     ):
         assert marker in html
         assert marker in spa_js
-    for removed in ("btnColorScheme", "盘面风控与选股过滤"):
+    for removed in (
+        "btnColorScheme",
+        "盘面风控与选股过滤",
+        "judgment-kicker",
+        "今日主线判断",
+        "周末复盘判断",
+        "休市复盘判断",
+    ):
         assert removed not in html
         assert removed not in spa_js
