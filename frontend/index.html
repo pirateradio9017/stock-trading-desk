@@ -171,7 +171,11 @@
     .expand-btn:hover { text-decoration: underline; }
 
     /* Hero L1 Judgment-First */
-    .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+    .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; margin-bottom: 7px; }
+    .hero-top > .pill {
+      max-width: 100%; white-space: normal; line-height: 1.42;
+      text-align: left; overflow-wrap: anywhere;
+    }
     .judgment-kicker { font-size: 11px; font-weight: 700; color: var(--muted); letter-spacing: 0.08em; margin-top: 4px; }
     .judgment { margin: 3px 0 5px; font-size: 20.5px; font-weight: 700; line-height: 1.34; letter-spacing: -0.02em; color: #161A18; }
     .stance-line { margin: 0 0 8px; font-size: 13px; font-weight: 600; line-height: 1.5; color: var(--slate); }
@@ -441,7 +445,7 @@
     }
     .m-card.selected { border-color: var(--sage); background: #F8FCFA; box-shadow: 0 0 0 2px rgba(46,111,94,.18); }
     .m-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px 10px; flex-wrap: wrap; }
-    .m-head > .pill { max-width: 100%; white-space: normal; line-height: 1.38; }
+    .m-head > .pill { max-width: 100%; white-space: normal; line-height: 1.38; text-align: left; overflow-wrap: anywhere; }
     .m-title {
       appearance: none; border: 0; background: transparent; padding: 0; text-align: left;
       font: 700 15.5px/1.38 var(--sans); letter-spacing: -0.012em; color: var(--ink); cursor: pointer;
@@ -948,6 +952,8 @@
       .sync-dot { width: 6px; height: 6px; }
       .card { padding: 15px 14px; border-radius: 16px; }
       .grid-4, .grid-3, .grid-2, .grid-cards { grid-template-columns: 1fr; }
+      .hero-top { gap: 6px 8px; margin-bottom: 8px; }
+      .hero-top > .pill { border-radius: 10px; padding: 4.5px 10px; font-size: 11px; line-height: 1.45; }
       .judgment { font-size: 18px; }
       .nav { padding: 4px; gap: 2px; }
       .tab-btn { padding: 7px 2px; font-size: 11px; letter-spacing: -0.02em; }
