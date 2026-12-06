@@ -194,14 +194,26 @@ def test_tsmom_29_and_wilder_adx_27_full_bundle():
     adx, pdi, mdi, lbl = compute_wilder_adx_latest(m.series_map["^GSPC"])
     assert adx is not None and adx >= 25.0
     assert pdi is not None and mdi is not None and pdi > mdi
-    assert lbl in {"趋势确立", "强趋势"}
+    assert lbl in {"上行趋势确立", "强上行趋势"}
+
+    adx_dn, pdi_dn, mdi_dn, lbl_dn = compute_wilder_adx_latest(m.series_map["TLT"])
+    assert adx_dn is not None and adx_dn >= 25.0
+    assert pdi_dn is not None and mdi_dn is not None and mdi_dn > pdi_dn
+    assert lbl_dn in {"下行趋势确立", "强下行趋势"}
+
+    flat_series = _make_series("FLAT", [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(n)], vol_spread=0.002)
+    adx_fl, _, _, lbl_fl = compute_wilder_adx_latest(flat_series)
+    assert adx_fl is not None and adx_fl < 20.0
+    assert lbl_fl == "弱震荡"
 
     bundle = build_macro_regime_signals(m)
     assert bundle.tsmom_total_count == 4
     assert bundle.tsmom_bull_count == 3
     by_sym = {x.sym: x for x in bundle.tsmom}
     assert by_sym["^GSPC"].trend_state == "BULL"
+    assert by_sym["^GSPC"].adx_label in {"上行趋势确立", "强上行趋势"}
     assert by_sym["TLT"].trend_state == "BEAR"
+    assert by_sym["TLT"].adx_label in {"下行趋势确立", "强下行趋势"}
 
 
 def test_wave2_adversarial_nan_tnx_and_gem_horizon_mismatch():

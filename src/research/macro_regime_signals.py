@@ -123,8 +123,17 @@ def compute_wilder_adx_latest(
     if not math.isfinite(adx):
         return None, None, None, ""
     adx_r = round(adx, 1)
-    lbl = "强趋势" if adx_r >= 35.0 else ("趋势确立" if adx_r >= 20.0 else "弱震荡")
-    return adx_r, round(last_pdi, 1), round(last_mdi, 1), lbl
+    pdi_r = round(last_pdi, 1)
+    mdi_r = round(last_mdi, 1)
+    if adx_r < 20.0:
+        lbl = "弱震荡"
+    else:
+        dir_cn = "上行" if pdi_r > mdi_r else ("下行" if mdi_r > pdi_r else "")
+        if adx_r >= 35.0:
+            lbl = f"强{dir_cn}趋势" if dir_cn else "强趋势"
+        else:
+            lbl = f"{dir_cn}趋势确立" if dir_cn else "趋势确立"
+    return adx_r, pdi_r, mdi_r, lbl
 
 
 def evaluate_vix_term_signal(market: MarketSnapshot) -> VixTermSignal:
