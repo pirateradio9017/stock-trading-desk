@@ -71,7 +71,7 @@ import json, sys
 s = json.load(sys.stdin)
 assert isinstance(s.get("serverSyncedAt"), str) and s["serverSyncedAt"].strip(), "missing serverSyncedAt"
 assert isinstance(s.get("mainlines"), list) and len(s["mainlines"]) >= 1, "empty mainlines"
-print(f"[OK] /api/state verified: serverSyncedAt={s[\"serverSyncedAt\"]}, mainlines={len(s[\"mainlines\"])}")
+print("[OK] /api/state verified: serverSyncedAt=%s, mainlines=%d" % (s["serverSyncedAt"], len(s["mainlines"])))
 ' || return 1
   fi
   return 0

@@ -502,6 +502,14 @@ def test_deploy_hardening_non_root_locked_deps_and_rollback_hooks() -> None:
     assert "/api/state" in update_txt
     assert "自动回滚" in update_txt
 
+    # Compile every inline `python -c '...'` snippet in update_vps.sh to catch syntax/escaping bugs pre-deploy.
+    import re as _re
+
+    inline_blocks = _re.findall(r'-c \'\n(.*?)\n\'', update_txt, flags=_re.S)
+    assert len(inline_blocks) >= 2
+    for idx, block in enumerate(inline_blocks):
+        compile(block, f"update_vps.sh:inline_{idx}", "exec")
+
     lock_path = PROJECT_ROOT / "requirements.lock.txt"
     assert lock_path.is_file()
     pinned = [ln for ln in lock_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
