@@ -1683,7 +1683,10 @@
       function splitNextGate(raw) {
         const src = stripSystemBoilerplate(raw || "").trim();
         if (!src) return [];
-        const parts = src.split(/\s*(?:→|->|；|;|\r?\n)\s*/).map(s => s.trim()).filter(Boolean);
+        const parts = src
+          .split(/\s*(?:→|->|；|;|\r?\n)\s*|[，,]\s*(?=(?:20\d{2}[-/年])?\d{1,2}[-/月]\d{1,2}日?\s+\d{1,2}:\d{2}(?:\s*(?:UTC\+8|ET|EST|EDT))?(?![^（(]*[）)]))/)
+          .map(s => s.trim())
+          .filter(Boolean);
         const pad2 = n => String(Number(n)).padStart(2, "0");
         const normTz = (tz, rest = "") => {
           const u = String(tz || "").toUpperCase();
@@ -1691,13 +1694,17 @@
           if (!u && /^\s*美东/.test(String(rest || ""))) return "ET";
           return "CN";
         };
+        const stripLeadingTzParen = s => String(s || "").replace(
+          /^(?:\s*[（(][^）)]*(?:UTC\+8|北京时间|北京|美东|ET|EST|EDT|CST|次日|\d{1,2}:\d{2})[^）)]*[）)][\s：:·\-]*)+/i,
+          ""
+        );
         const out = [];
         for (const p of parts) {
           let time = "";
           let body = p;
           let meta = null;
           let m;
-          if ((m = p.match(/^(?:(20\d{2})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(?:今晨|早间|午后|今晚|晚间|盘前|盘中|盘后)?\s*(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT|北京时间))?)?(?:\s*[（(][^）)]*(?:UTC\+8|ET|次日)[^）)]*[）)])?[\s：:·\-]*(.*)$/i))) {
+          if ((m = p.match(/^(?:(20\d{2})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(?:今晨|早间|午后|今晚|晚间|盘前|盘中|盘后)?\s*(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT|北京时间))?)?[\s：:·\-]*(.*)$/i))) {
             const [, yr, mo, dy, hm, tzRaw, rest] = m;
             const tz = normTz(tzRaw, rest);
             const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
@@ -1711,8 +1718,8 @@
               minute: hmNorm ? Number(hmNorm.slice(3, 5)) : null,
               tz,
             };
-            body = rest;
-          } else if ((m = p.match(/^(?:(20\d{2})[-/])?(\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?)?(?:\s*[（(][^）)]*(?:UTC\+8|ET|次日)[^）)]*[）)])?[\s：:·\-]*(.*)$/i))) {
+            body = stripLeadingTzParen(rest);
+          } else if ((m = p.match(/^(?:(20\d{2})[-/])?(\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?)?[\s：:·\-]*(.*)$/i))) {
             const [, yr, mo, dy, hm, tzRaw, rest] = m;
             const tz = normTz(tzRaw, rest);
             const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
@@ -1726,10 +1733,11 @@
               minute: hmNorm ? Number(hmNorm.slice(3, 5)) : null,
               tz,
             };
-            body = rest;
+            body = stripLeadingTzParen(rest);
           } else if ((m = p.match(/^(今[晚晨日天]|明[晚晨日天]|本?周[一二三四五六日天]|下周[一二三四五六日天]|盘前|盘中|盘后|收盘前)(?:\s*(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?)?[\s：:·\-]*(.*)$/i))) {
             const [, tag, hm, tzRaw, rest] = m;
-            if (rest) {
+            const strippedRest = stripLeadingTzParen(rest);
+            if (strippedRest) {
               const tz = normTz(tzRaw, rest);
               const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
               time = `${tag}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
@@ -1743,11 +1751,12 @@
                   tz,
                 };
               }
-              body = rest;
+              body = strippedRest;
             }
           } else if ((m = p.match(/^(\d{1,2}:\d{2})(?:\s*(UTC\+8|ET|EST|EDT))?[\s：:·\-]*(.*)$/i))) {
             const [, hm, tzRaw, rest] = m;
-            if (rest) {
+            const strippedRest = stripLeadingTzParen(rest);
+            if (strippedRest) {
               const tz = normTz(tzRaw, rest);
               const hmNorm = hm.split(":").map(pad2).join(":");
               time = `${hmNorm}${tz === "ET" ? " ET" : ""}`;
@@ -1758,7 +1767,7 @@
                 minute: Number(hmNorm.slice(3, 5)),
                 tz,
               };
-              body = rest;
+              body = strippedRest;
             }
           }
 
@@ -1772,10 +1781,19 @@
 
           let title = cleaned;
           let detail = "";
-          const colon = cleaned.match(/^([^：:]{2,18})[：:]\s*(.+)$/);
-          if (colon) {
-            title = colon[1].trim();
-            detail = colon[2].trim();
+          const colonRe = /：|:/g;
+          let cm;
+          while ((cm = colonRe.exec(cleaned)) !== null) {
+            const idx = cm.index;
+            if (cm[0] === ":" && idx > 0 && /\d/.test(cleaned[idx - 1]) && /\d/.test(cleaned[idx + 1] || "")) continue;
+            if (idx >= 2 && idx <= 18) {
+              const after = cleaned.slice(idx + 1).trim();
+              if (after) {
+                title = cleaned.slice(0, idx).trim();
+                detail = after;
+              }
+            }
+            break;
           }
           out.push({ time, title, detail, meta });
         }

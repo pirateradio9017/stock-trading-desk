@@ -1430,6 +1430,28 @@ process.on('beforeExit', () => {
     assert.equal(relFirst.text, '2天后');
     assert.equal(fixedSecond.time, '12-09 14:00 ET');
 
+    // Beijing timezone parenthetical after ET timestamp must be stripped cleanly without splitting HH:MM colons
+    const bjGateItems = feDateCtx.splitNextGate(
+      '12-06 18:00 ET（北京周一 07:00）CME 股指与黄金期货先行开盘，看标普期货能否收复 7305；'
+      + '12-06 21:00 ET (北京周一 10:00) 美股 23/5 夜盘恢复：验证 PANW 452；'
+      + '12-07 09:30 ET 常规盘开盘接力，12-09 14:00 ET FOMC 决议与点阵图是本周估值的总闸口。'
+    );
+    assert.equal(bjGateItems.length, 4);
+    assert.equal(bjGateItems[0].time, '12-06 18:00 ET');
+    assert.equal(bjGateItems[0].title, 'CME 股指与黄金期货先行开盘，看标普期货能否收复 7305');
+    assert.equal(bjGateItems[0].detail, '');
+    assert.equal(bjGateItems[1].time, '12-06 21:00 ET');
+    assert.equal(bjGateItems[1].title, '美股 23/5 夜盘恢复');
+    assert.equal(bjGateItems[1].detail, '验证 PANW 452');
+    assert.equal(bjGateItems[2].time, '12-07 09:30 ET');
+    assert.equal(bjGateItems[2].title, '常规盘开盘接力');
+    assert.equal(bjGateItems[3].time, '12-09 14:00 ET');
+    assert.equal(bjGateItems[3].title, 'FOMC 决议与点阵图是本周估值的总闸口');
+    // Inline HH:MM in body must never be split at the clock colon
+    const clockBodyItems = feDateCtx.splitNextGate('12-07 09:30 ET 关注 14:00 决议与点阵图');
+    assert.equal(clockBodyItems[0].title, '关注 14:00 决议与点阵图');
+    assert.equal(clockBodyItems[0].detail, '');
+
     // Date-only ET event during Beijing early morning (01:00 UTC+8 = prior day 12:00 ET) MUST be 今日, NOT 已过
     const cnEarlyMorning = new Date('2026-12-03T17:00:00Z'); // Thu Dec 3 12:00 ET = Fri Dec 4 01:00 UTC+8
     const etDateOnlyRel = feDateCtx.computeGateRel(
