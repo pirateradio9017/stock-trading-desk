@@ -3997,6 +3997,15 @@
         ["compute", "电力与云基建"], ["semi_demand", "半导体动量"],
       ];
 
+      function yieldCurveStateBadge(yc) {
+        if (yc?.recession_steepening_alert) return "衰退牛陡警报";
+        const q = String(yc?.quadrant || "").toLowerCase();
+        if (q === "bear_flattener" || q === "bear_steepener") return "偏紧观察";
+        if (q === "bull_steepener" || q === "bull_flattener") return "顺风宽松";
+        if (q === "neutral") return "曲线平稳";
+        return "待补";
+      }
+
       function gemStateBadge(gm) {
         const st = String(gm?.state || "").toUpperCase();
         if (st === "US_EQUITY") return "美股占优";
@@ -4090,7 +4099,13 @@
           const yc = mReg.yield_curve || {};
           const gm = mReg.gem || {};
           const vtTone = vt.status === "red_crisis" ? "terra" : vt.status === "amber_inverted" ? "ochre" : vt.status === "normal" ? "sage" : "slate";
-          const ycTone = yc.recession_steepening_alert ? "terra" : (yc.quadrant === "bear_steepener" || yc.quadrant === "bear_flattener") ? "ochre" : "sage";
+          const ycTone = yc.recession_steepening_alert
+            ? "terra"
+            : (yc.quadrant === "bear_steepener" || yc.quadrant === "bear_flattener")
+              ? "ochre"
+              : (yc.quadrant === "bull_steepener" || yc.quadrant === "bull_flattener")
+                ? "sage"
+                : "slate";
           const gmTone = (gm.state === "US_EQUITY" || gm.state === "INTL_EQUITY") ? "sage" : gm.state === "CASH_BIL" ? "terra" : gm.state === "DEFENSIVE_BOND_GOLD" ? "ochre" : "slate";
           if (qPill) {
             qPill.textContent = vt.status === "red_crisis" || yc.recession_steepening_alert ? "警戒收紧" : gm.state === "US_EQUITY" ? "顺风配置" : "中性观察";
@@ -4103,7 +4118,7 @@
               <div class="muted" style="font-size:11px;margin-top:2px;">${esc(vt.label || "")}${vt.vix != null ? ` · VIX ${Number(vt.vix).toFixed(1)}` : ""}${vt.vix3m != null ? ` / VIX3M ${Number(vt.vix3m).toFixed(1)}` : ""}</div>
             </div>`,
             `<div class="macro-kpi">
-              <div class="macro-kpi-top"><span>#73* 美债曲线四象限</span><span class="pill tone-${ycTone}" style="padding:1px 6px;font-size:10.5px;">${yc.recession_steepening_alert ? "衰退牛陡警报" : esc(yc.source || "FRED")}</span></div>
+              <div class="macro-kpi-top"><span>#73* 美债曲线四象限</span><span class="pill tone-${ycTone}" style="padding:1px 6px;font-size:10.5px;">${esc(yieldCurveStateBadge(yc))}</span></div>
               <div class="macro-kpi-val" style="font-size:14px;">${esc(yc.quadrant_cn || yc.label || "数据待补")}</div>
               <div class="muted" style="font-size:11px;margin-top:2px;">${esc(yc.summary || "等待利差序列")}</div>
             </div>`,

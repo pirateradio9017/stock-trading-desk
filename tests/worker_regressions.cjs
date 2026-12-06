@@ -1409,6 +1409,7 @@ process.on('beforeExit', () => {
       extractFn('splitNextGate'),
       extractFn('resolveGateItemCalendar'),
       extractFn('computeGateRel'),
+      extractFn('yieldCurveStateBadge'),
       extractFn('gemStateBadge'),
     ].join('\n'), feDateCtx);
 
@@ -1461,6 +1462,15 @@ process.on('beforeExit', () => {
     assert.equal(feDateCtx.gemStateBadge({ state: 'DEFENSIVE_BOND_GOLD' }), '债金防守');
     assert.equal(feDateCtx.gemStateBadge({ state: 'CASH_BIL' }), '现金避险');
     assert.equal(feDateCtx.gemStateBadge({ state: 'PENDING' }), '待补');
+
+    // Yield curve badge must show regime status conclusion rather than raw source tag FRED
+    assert.equal(feDateCtx.yieldCurveStateBadge({ quadrant: 'bear_flattener', recession_steepening_alert: false }), '偏紧观察');
+    assert.equal(feDateCtx.yieldCurveStateBadge({ quadrant: 'bear_steepener', recession_steepening_alert: false }), '偏紧观察');
+    assert.equal(feDateCtx.yieldCurveStateBadge({ quadrant: 'bull_steepener', recession_steepening_alert: false }), '顺风宽松');
+    assert.equal(feDateCtx.yieldCurveStateBadge({ quadrant: 'bull_flattener', recession_steepening_alert: false }), '顺风宽松');
+    assert.equal(feDateCtx.yieldCurveStateBadge({ quadrant: 'neutral', recession_steepening_alert: false }), '曲线平稳');
+    assert.equal(feDateCtx.yieldCurveStateBadge({ quadrant: 'bull_steepener', recession_steepening_alert: true }), '衰退牛陡警报');
+    assert.equal(feDateCtx.yieldCurveStateBadge({ quadrant: 'pending', recession_steepening_alert: false }), '待补');
 
     // Date-only ET event during Beijing early morning (01:00 UTC+8 = prior day 12:00 ET) MUST be 今日, NOT 已过
     const cnEarlyMorning = new Date('2026-12-03T17:00:00Z'); // Thu Dec 3 12:00 ET = Fri Dec 4 01:00 UTC+8
