@@ -163,6 +163,13 @@ QUANT_MACRO_SYMBOLS: tuple[SymbolSpec, ...] = (
     SymbolSpec("^IRX", "13周短端美债收益率", "rates", region="US"),
 )
 
+MACRO_REGIME_EXTRA_SYMBOLS: tuple[SymbolSpec, ...] = (
+    SymbolSpec("^FVX", "5Y 美债收益率", "rates", region="US"),
+    SymbolSpec("VXUS", "全球除美股市 ETF", "intl_etf", region="US"),
+    SymbolSpec("AGG", "美国综合债 ETF", "rates_etf", region="US"),
+    SymbolSpec("BIL", "1-3月短债现金 ETF", "cash_etf", region="US"),
+)
+
 ROTATION_THEMES = {
     "量子计算与加密安全": ("IONQ", "RGTI", "QBTS", "QUBT", "ARQQ"),
     "网络安全与零信任": ("CRWD", "PANW", "NET", "FTNT", "ZS", "S"),
@@ -244,6 +251,7 @@ ALL_SYMBOLS: tuple[SymbolSpec, ...] = (
     + AUXILIARY_BENCHMARK_SYMBOLS
     + ECOSYSTEM_SYMBOLS
     + QUANT_MACRO_SYMBOLS
+    + MACRO_REGIME_EXTRA_SYMBOLS
     + THEMATIC_BASKET_SYMBOLS
 )
 SYMBOL_SPEC_MAP: dict[str, SymbolSpec] = {s.sym: s for s in ALL_SYMBOLS}

@@ -1626,6 +1626,7 @@ def format_quant_briefing_lines(
     fred_metrics: dict[str, tuple[str, float]] | None = None,
     symbols: tuple[str, ...] | None = None,
     sec_fundamentals: dict[str, dict[str, Any]] | None = None,
+    fred_history: dict[str, list[tuple[str, float]]] | None = None,
 ) -> list[str]:
     """Format compact, deterministic quant signals (Macro internals, Breadth, RRG, Institutional signals, SEC quality)."""
     macro_env = evaluate_macro_environment(market, fred_metrics=fred_metrics)
@@ -1641,6 +1642,17 @@ def format_quant_briefing_lines(
         )
     if macro_env.rate_spread_10y_3m is not None:
         lines.append(f"  短长端利差: 10Y-3M (^TNX-^IRX) = {macro_env.rate_spread_10y_3m:+.2f}%")
+
+    try:
+        from src.research.macro_regime_signals import (
+            build_macro_regime_signals,
+            format_macro_regime_prompt_lines,
+        )
+
+        m_reg = build_macro_regime_signals(market, fred_metrics=fred_metrics, fred_history=fred_history)
+        lines.extend(format_macro_regime_prompt_lines(m_reg))
+    except Exception:
+        pass
 
     # Sector RRG relative rotation summary
     rrg_map = compute_theme_rrg_map(market)

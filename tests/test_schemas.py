@@ -282,6 +282,7 @@ def test_state_response_full_round_trip() -> None:
         quant_alerts=[],
         red_team_review=None,
         evolution=None,
+        macro_regime_signals=None,
     )
     payload["candidates"][0].update(as_of=None, excess5=None)
     assert model.model_dump() == payload

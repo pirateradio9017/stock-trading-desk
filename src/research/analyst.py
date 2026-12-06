@@ -686,6 +686,7 @@ def build_research_context(
         format_quant_briefing_lines(
             market,
             fred_metrics=bundle.primary.fred_metrics,
+            fred_history=bundle.primary.fred_history,
             sec_fundamentals=bundle.primary.sec_fundamentals,
         )
     )

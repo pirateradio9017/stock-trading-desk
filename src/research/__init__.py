@@ -27,6 +27,7 @@ from src.research.evolution import (
     evaluate_and_calibrate_evolution,
     record_cycle_predictions,
 )
+from src.research.macro_regime_signals import build_macro_regime_signals
 from src.research.quant_signals import (
     compute_symbol_quant_profile,
     evaluate_macro_environment,
@@ -176,12 +177,18 @@ async def run_research_cycle(
         candidates = evolved.candidates if use_llm_candidates else (prev_state.candidates if prev_state else evolved.candidates)
         note = f"本轮仅 {len(ranks)}/{len(THEMES)} 个主题数据齐全，暂停横向排名。" + ("展示研究候补席位。" if use_llm_candidates else ("展示上期候补。" if prev_state else "展示初始研究候补。"))
     macro_env = evaluate_macro_environment(bundle.market, fred_metrics=bundle.primary.fred_metrics)
+    macro_regime_signals = build_macro_regime_signals(
+        bundle.market,
+        fred_metrics=bundle.primary.fred_metrics,
+        fred_history=bundle.primary.fred_history,
+    )
     sec_funds = bundle.primary.sec_fundamentals
     evolved = evolved.model_copy(
         update={
             "candidates": candidates,
             "rotation_note": note,
             "session_rotation": bundle.market.live.session_rotation,
+            "macro_regime_signals": macro_regime_signals,
             "theme_comparison": [
                 ThemeComparison(
                     name=r["name"],

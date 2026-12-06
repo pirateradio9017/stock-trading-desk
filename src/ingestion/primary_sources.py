@@ -47,7 +47,16 @@ def _http_timeout(timeout_sec: float) -> httpx.Timeout:
     )
 
 _HIGH_SIGNAL_FORMS = {"8-K", "10-Q", "10-K", "S-1", "425", "SC 13D", "SC 13G", "6-K"}
-_FRED_SERIES: tuple[str, ...] = ("BAMLH0A0HYM2", "BAMLH0A0HYM2EY", "DGS10", "MORTGAGE30US")
+_FRED_SERIES: tuple[str, ...] = (
+    "BAMLH0A0HYM2",
+    "BAMLH0A0HYM2EY",
+    "DGS10",
+    "DGS2",
+    "T10Y2Y",
+    "T10Y3M",
+    "MORTGAGE30US",
+)
+_FRED_HISTORY_SERIES = frozenset({"DGS10", "DGS2", "T10Y2Y", "T10Y3M"})
 _SEC_ITEM_START_RE = re.compile(r"\bItem\s+([1-9]\.\d{2})\b", re.IGNORECASE)
 _SEC_ITEM_CAPTION_RE = re.compile(
     r"^Item\s+[1-9]\.\d{2}[\s.\-–—:]+"
@@ -213,6 +222,7 @@ class PrimarySignals:
     calendar_events: list[CalendarEvent] = field(default_factory=list)
     apac_eu_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
     fred_metrics: dict[str, tuple[str, float]] = field(default_factory=dict)
+    fred_history: dict[str, list[tuple[str, float]]] = field(default_factory=dict)
     sec_fundamentals: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -894,17 +904,17 @@ async def _fetch_sec_doc_excerpt(
         return ""
 
 
-async def _fetch_fred_metrics(
+async def _fetch_fred_metrics_with_history(
     client: httpx.AsyncClient,
     *,
     as_of_date: date | None = None,
-) -> dict[str, tuple[str, float]]:
-    """Fetch official latest observations from public FRED CSV endpoints (no API key)."""
+) -> tuple[dict[str, tuple[str, float]], dict[str, list[tuple[str, float]]]]:
+    """Fetch official latest observations + trailing 130d history for yield-curve series from public FRED CSV."""
     sem = asyncio.Semaphore(4)
     fred_timeout = httpx.Timeout(connect=3.0, read=5.0, write=4.0, pool=4.0)
-    cosd = (as_of_date - timedelta(days=90)).isoformat() if as_of_date is not None else None
+    cosd = (as_of_date - timedelta(days=220)).isoformat() if as_of_date is not None else None
 
-    async def _one(series_id: str) -> tuple[str, tuple[str, float] | None]:
+    async def _one(series_id: str) -> tuple[str, tuple[str, float] | None, list[tuple[str, float]]]:
         url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
         if cosd:
             url = f"{url}&cosd={cosd}"
@@ -915,8 +925,9 @@ async def _fetch_fred_metrics(
                     timeout=7.0,
                 )
             if resp.status_code != 200:
-                return series_id, None
-            for line in reversed(resp.text.strip().splitlines()):
+                return series_id, None, []
+            rows: list[tuple[str, float]] = []
+            for line in resp.text.strip().splitlines():
                 parts = line.split(",")
                 if len(parts) != 2 or parts[0] == "observation_date":
                     continue
@@ -925,14 +936,29 @@ async def _fetch_fred_metrics(
                     continue
                 val = float(raw_val)
                 if math.isfinite(val):
-                    return series_id, (obs_date, round(val, 2))
-            return series_id, None
+                    rows.append((obs_date, round(val, 2)))
+            if not rows:
+                return series_id, None, []
+            hist = rows[-130:] if series_id in _FRED_HISTORY_SERIES else []
+            return series_id, rows[-1], hist
         except Exception as exc:
             logger.debug("FRED %s fetch failed: %s", series_id, exc)
-            return series_id, None
+            return series_id, None, []
 
-    pairs = await asyncio.gather(*(_one(sid) for sid in _FRED_SERIES))
-    return {sid: obs for sid, obs in pairs if obs is not None}
+    triples = await asyncio.gather(*(_one(sid) for sid in _FRED_SERIES))
+    latest = {sid: obs for sid, obs, _ in triples if obs is not None}
+    history = {sid: hist for sid, _, hist in triples if hist}
+    return latest, history
+
+
+async def _fetch_fred_metrics(
+    client: httpx.AsyncClient,
+    *,
+    as_of_date: date | None = None,
+) -> dict[str, tuple[str, float]]:
+    """Fetch official latest observations from public FRED CSV endpoints (no API key)."""
+    latest, _ = await _fetch_fred_metrics_with_history(client, as_of_date=as_of_date)
+    return latest
 
 
 async def _fetch_edgar_current_atom(client: httpx.AsyncClient) -> list[dict[str, str]]:
@@ -1546,6 +1572,7 @@ async def fetch_primary_signals(
         sec_filings = list(_PRIMARY_SIGNAL_CACHE.get("sec_filings") or [])
         edgar_stream = list(_PRIMARY_SIGNAL_CACHE.get("edgar_stream") or [])
         fred_metrics = dict(_PRIMARY_SIGNAL_CACHE.get("fred_metrics") or {})
+        fred_history = dict(_PRIMARY_SIGNAL_CACHE.get("fred_history") or {})
         live_macro_events = list(_PRIMARY_SIGNAL_CACHE.get("live_macro_events") or [])
         sec_fundamentals = dict(_PRIMARY_SIGNAL_CACHE.get("sec_fundamentals") or {})
     elif fast_event_mode:
@@ -1553,6 +1580,7 @@ async def fetch_primary_signals(
         sec_filings = []
         edgar_stream = []
         fred_metrics = {}
+        fred_history = {}
         sec_fundamentals = {}
         cpath = load_settings().data_dir / "sec_fundamentals_cache.json"
         if cpath.exists():
@@ -1588,7 +1616,7 @@ async def fetch_primary_signals(
                 for sym, cik in tracked_filing_ciks.items()
             ]
             atom_task = asyncio.create_task(_fetch_edgar_current_atom(client))
-            fred_task = asyncio.create_task(_fetch_fred_metrics(client, as_of_date=today_et))
+            fred_task = asyncio.create_task(_fetch_fred_metrics_with_history(client, as_of_date=today_et))
             cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
             xbrl_task = asyncio.create_task(
                 fetch_sec_quality_fundamentals(
@@ -1605,10 +1633,11 @@ async def fetch_primary_signals(
                 logger.debug("SEC current Atom stream timed out; continuing with CIK filings")
                 edgar_stream = []
             try:
-                fred_metrics = await asyncio.wait_for(fred_task, timeout=10.0)
+                fred_metrics, fred_history = await asyncio.wait_for(fred_task, timeout=10.0)
             except asyncio.TimeoutError:
                 logger.debug("FRED metrics timed out; falling back to market proxies")
                 fred_metrics = {}
+                fred_history = {}
             try:
                 live_macro_events = await asyncio.wait_for(cal_task, timeout=7.0)
             except asyncio.TimeoutError:
@@ -1633,6 +1662,7 @@ async def fetch_primary_signals(
                 "sec_filings": list(sec_filings),
                 "edgar_stream": list(edgar_stream),
                 "fred_metrics": dict(fred_metrics),
+                "fred_history": dict(fred_history),
                 "live_macro_events": list(live_macro_events),
                 "sec_fundamentals": dict(sec_fundamentals),
             }
@@ -1666,5 +1696,6 @@ async def fetch_primary_signals(
         calendar_events=calendar_events,
         apac_eu_summary=apac_eu_summary,
         fred_metrics=fred_metrics,
+        fred_history=fred_history,
         sec_fundamentals=sec_fundamentals,
     )

@@ -774,6 +774,86 @@ class ThemeComparison(_DeskModel):
     rrg_rs_momentum: FiniteFloat | None = None
 
 
+class VixTermSignal(_DeskModel):
+    """#74 VIX/VIX3M Term Structure Signal (Signal-Only; zero short-VIX execution)."""
+
+    vix: FiniteFloat | None = None
+    vix3m: FiniteFloat | None = None
+    ratio: FiniteFloat | None = None
+    status: Literal["normal", "amber_inverted", "red_crisis", "pending"] = "pending"
+    label: str = "波动率期限待补"
+    budget_cap_pct: int = Field(default=100, ge=0, le=100)
+    signal_only_no_short_vix: Literal[True] = True
+
+
+class YieldCurveRegime(_DeskModel):
+    """#73* Treasury Yield Curve Slope & 4-Quadrant State Machine (Signal-Only Strip)."""
+
+    y10: FiniteFloat | None = None
+    y2: FiniteFloat | None = None
+    y3m: FiniteFloat | None = None
+    spread_10y_2y: FiniteFloat | None = None
+    spread_10y_3m: FiniteFloat | None = None
+    delta_spread_20d: FiniteFloat | None = None
+    delta_y10_20d: FiniteFloat | None = None
+    min_spread_120d: FiniteFloat | None = None
+    quadrant: Literal[
+        "bull_steepener",
+        "bear_steepener",
+        "bull_flattener",
+        "bear_flattener",
+        "neutral",
+        "pending",
+    ] = "pending"
+    quadrant_cn: str = "数据待补"
+    recession_steepening_alert: bool = False
+    source: str = "DATA_PENDING"
+    summary: str = ""
+
+
+class GemRotationSignal(_DeskModel):
+    """#46 Dual Momentum GEM (2022 Inflation-Safe with BIL/GLD fallback) & #50 Stock-Bond Corr."""
+
+    state: Literal["US_EQUITY", "INTL_EQUITY", "DEFENSIVE_BOND_GOLD", "CASH_BIL", "PENDING"] = "PENDING"
+    label: str = "GEM 状态待补"
+    horizon_days: int = Field(default=0, ge=0)
+    rf_ann_pct: FiniteFloat | None = None
+    spy_ret_pct: FiniteFloat | None = None
+    vxus_ret_pct: FiniteFloat | None = None
+    agg_ret_pct: FiniteFloat | None = None
+    gld_ret_pct: FiniteFloat | None = None
+    defensive_pick: Literal["AGG", "GLD", "BIL", "NONE"] = "NONE"
+    stock_bond_corr_60d: FiniteFloat | None = None
+    inflation_rate_shock: bool = False
+    summary: str = ""
+
+
+class TsmomAssetSignal(_DeskModel):
+    """#29 Cross-Asset Composite TSMOM (1M/3M/12M excess) + #27 Wilder ADX(14) trend strength."""
+
+    sym: str = Field(min_length=1)
+    name: str = ""
+    ret_1m_pct: FiniteFloat | None = None
+    ret_3m_pct: FiniteFloat | None = None
+    ret_12m_pct: FiniteFloat | None = None
+    composite_score: FiniteFloat = 0.0
+    trend_state: Literal["BULL", "NEUTRAL", "BEAR"] = "NEUTRAL"
+    adx14: FiniteFloat | None = None
+    adx_label: str = ""
+
+
+class MacroRegimeSignals(_DeskModel):
+    """Structured Wave 2 deterministic macro signals persisted into state.json & bridged to Scout Desk."""
+
+    vix_term: VixTermSignal = Field(default_factory=VixTermSignal)
+    yield_curve: YieldCurveRegime = Field(default_factory=YieldCurveRegime)
+    gem: GemRotationSignal = Field(default_factory=GemRotationSignal)
+    tsmom: list[TsmomAssetSignal] = Field(default_factory=list)
+    tsmom_bull_count: int = Field(default=0, ge=0)
+    tsmom_total_count: int = Field(default=0, ge=0)
+    as_of_utc: CleanTimestampStr | None = None
+
+
 class StateResponse(_DeskModel):
     session_rotation: SessionRotation | None = None
     theme_comparison: list[ThemeComparison] = Field(default_factory=list)
@@ -793,6 +873,7 @@ class StateResponse(_DeskModel):
     quant_alerts: list[QuantAlert] = Field(default_factory=list)
     red_team_review: RedTeamReview | None = None
     evolution: EvolutionSummary | None = None
+    macro_regime_signals: MacroRegimeSignals | None = None
 
 
 class NewsItem(_DeskModel):

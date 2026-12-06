@@ -1135,6 +1135,17 @@
           <div class="table-scroll" id="corrMatrixWrap"></div>
         </div>
 
+        <div class="card" id="tsmomStripCard" hidden>
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title">跨资产复合时间序列动量（TSMOM · 1M/3M/12M）与 ADX 趋势强度</h2>
+              <p class="sec-sub" id="tsmomSubtitle">扣除短端 T-Bill 基准后的跨资产动量方向与 Wilder ADX(14) 趋势强弱</p>
+            </div>
+            <span id="tsmomSummaryPill" class="pill tone-slate">--</span>
+          </div>
+          <div id="tsmomGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-top:8px;"></div>
+        </div>
+
         <div class="card">
           <div class="sec-head">
             <h2 class="sec-title">核心联动信号</h2>
@@ -1166,6 +1177,17 @@
           </div>
           <div class="chart-box" id="macroRadarSvg" style="text-align:center;"></div>
           <div id="radarDimensions" class="f-row" style="margin-top:12px;"></div>
+        </div>
+
+        <div id="macroRegimeQuantCard" class="card" hidden>
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title">量化宏观水温灯（VIX 期限 · 美债曲线四象限 · GEM 双动量）</h2>
+              <p class="sec-sub">严格只研不交易信号腿 · 自动同步《筛选台》仓位与防守轨</p>
+            </div>
+            <span id="macroQuantRegimePill" class="pill tone-slate">量化水温</span>
+          </div>
+          <div id="macroRegimeQuantGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:10px;"></div>
         </div>
 
         <div id="macroCardsContainer" style="display:grid;gap:14px;"></div>
@@ -3766,6 +3788,35 @@
           mWrap.innerHTML = '<div class="empty-box">暂无相关性矩阵数据</div>';
         }
 
+        const tsmomCard = document.getElementById("tsmomStripCard");
+        const tsmomGrid = document.getElementById("tsmomGrid");
+        const tsmomPill = document.getElementById("tsmomSummaryPill");
+        const mReg = STORE.state?.macro_regime_signals || null;
+        if (tsmomCard && tsmomGrid && mReg && Array.isArray(mReg.tsmom) && mReg.tsmom.length) {
+          tsmomCard.hidden = false;
+          const bullC = Number(mReg.tsmom_bull_count || 0);
+          const totC = Number(mReg.tsmom_total_count || mReg.tsmom.length);
+          if (tsmomPill) {
+            tsmomPill.textContent = `偏多 ${bullC}/${totC}`;
+            tsmomPill.className = "pill " + (bullC >= Math.ceil(totC * 0.6) ? "tone-sage" : bullC <= Math.floor(totC * 0.35) ? "tone-terra" : "tone-ochre");
+          }
+          tsmomGrid.innerHTML = mReg.tsmom.map(it => {
+            const st = it.trend_state || "NEUTRAL";
+            const tone = st === "BULL" ? "sage" : st === "BEAR" ? "terra" : "slate";
+            const stCn = st === "BULL" ? "多头" : st === "BEAR" ? "空头" : "中性";
+            const r1 = numOrNull(it.ret_1m_pct ?? it.ret_1m);
+            const r3 = numOrNull(it.ret_3m_pct ?? it.ret_3m);
+            const adx = numOrNull(it.adx14);
+            return `<div class="macro-kpi" style="padding:8px 10px;">
+              <div class="macro-kpi-top"><strong>${esc(it.name || it.sym)}</strong><span class="pill tone-${tone}" style="padding:1px 6px;font-size:10.5px;">${stCn}</span></div>
+              <div class="mono muted" style="font-size:11px;margin-top:4px;">1M ${r1 !== null ? (r1 > 0 ? "+" : "") + r1.toFixed(1) + "%" : "--"} · 3M ${r3 !== null ? (r3 > 0 ? "+" : "") + r3.toFixed(1) + "%" : "--"}</div>
+              <div class="faint" style="font-size:10.5px;margin-top:2px;">ADX ${adx !== null ? adx.toFixed(1) : "--"} ${esc(it.adx_label || "")}</div>
+            </div>`;
+          }).join("");
+        } else if (tsmomCard) {
+          tsmomCard.hidden = true;
+        }
+
         const stories = STORE.state?.linkage || [];
         const barEl = document.getElementById("linkageBarSvg");
         const corePairs = [["SPY", "TLT"], ["SPY", "NVDA"], ["SPY", "GLD"], ["NVDA", "BTC"]];
@@ -3996,6 +4047,43 @@
         document.getElementById("radarDimensions").innerHTML = rows.map(r =>
           `<button type="button" class="f-btn" data-macro-jump="${esc(r.id)}">${esc(r.label)} · ${r.score}</button>`
         ).join("");
+
+        const qCard = document.getElementById("macroRegimeQuantCard");
+        const qGrid = document.getElementById("macroRegimeQuantGrid");
+        const qPill = document.getElementById("macroQuantRegimePill");
+        const mReg = STORE.state?.macro_regime_signals || null;
+        if (qCard && qGrid && mReg) {
+          qCard.hidden = false;
+          const vt = mReg.vix_term || {};
+          const yc = mReg.yield_curve || {};
+          const gm = mReg.gem || {};
+          const vtTone = vt.status === "red_crisis" ? "terra" : vt.status === "amber_inverted" ? "ochre" : vt.status === "normal" ? "sage" : "slate";
+          const ycTone = yc.recession_steepening_alert ? "terra" : (yc.quadrant === "bear_steepener" || yc.quadrant === "bear_flattener") ? "ochre" : "sage";
+          const gmTone = (gm.state === "US_EQUITY" || gm.state === "INTL_EQUITY") ? "sage" : gm.state === "CASH_BIL" ? "terra" : "ochre";
+          if (qPill) {
+            qPill.textContent = vt.status === "red_crisis" || yc.recession_steepening_alert ? "警戒收紧" : gm.state === "US_EQUITY" ? "顺风配置" : "中性观察";
+            qPill.className = "pill " + (vtTone === "terra" || ycTone === "terra" ? "tone-terra" : gmTone === "sage" ? "tone-sage" : "tone-ochre");
+          }
+          qGrid.innerHTML = [
+            `<div class="macro-kpi">
+              <div class="macro-kpi-top"><span>#74 VIX 期限结构（仅信号）</span><span class="pill tone-${vtTone}" style="padding:1px 6px;font-size:10.5px;">上限${Number(vt.budget_cap_pct || 100)}%</span></div>
+              <div class="macro-kpi-val">${vt.ratio != null ? "比值 " + Number(vt.ratio).toFixed(2) : "待补"}</div>
+              <div class="muted" style="font-size:11px;margin-top:2px;">${esc(vt.label || "")}${vt.vix != null ? ` · VIX ${Number(vt.vix).toFixed(1)}` : ""}${vt.vix3m != null ? ` / VIX3M ${Number(vt.vix3m).toFixed(1)}` : ""}</div>
+            </div>`,
+            `<div class="macro-kpi">
+              <div class="macro-kpi-top"><span>#73* 美债曲线四象限</span><span class="pill tone-${ycTone}" style="padding:1px 6px;font-size:10.5px;">${yc.recession_steepening_alert ? "衰退牛陡警报" : esc(yc.source || "FRED")}</span></div>
+              <div class="macro-kpi-val" style="font-size:14px;">${esc(yc.quadrant_cn || yc.label || "数据待补")}</div>
+              <div class="muted" style="font-size:11px;margin-top:2px;">${esc(yc.summary || "等待利差序列")}</div>
+            </div>`,
+            `<div class="macro-kpi">
+              <div class="macro-kpi-top"><span>#46 GEM 双动量轮动</span><span class="pill tone-${gmTone}" style="padding:1px 6px;font-size:10.5px;">${esc(gm.state || "PENDING")}</span></div>
+              <div class="macro-kpi-val" style="font-size:14px;">${esc(gm.label || "待补")}</div>
+              <div class="muted" style="font-size:11px;margin-top:2px;">${esc(gm.summary || "")}</div>
+            </div>`
+          ].join("");
+        } else if (qCard) {
+          qCard.hidden = true;
+        }
 
         const macroEl = document.getElementById("macroCardsContainer");
         macroEl.innerHTML = macro.map(m => {
