@@ -75,10 +75,12 @@ from src.research.state_machine import GovernanceDecision
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_GEMINI_ROUTINE_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_REBALANCE_MODEL = "gemini-3.8-flash"
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-2.5-pro",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
+    DEFAULT_GEMINI_ROUTINE_MODEL,
+    "gemini-3.1-flash-lite",
+    DEFAULT_GEMINI_REBALANCE_MODEL,
 )
 DEFAULT_DEEPSEEK_PRIMARY_MODEL = "deepseek-flash"
 DEFAULT_DEEPSEEK_PRO_MODEL = "deepseek-v4-pro"
@@ -1459,8 +1461,8 @@ def _call_deepseek_sync(
             event_thinking = os.getenv("DEEPSEEK_EVENT_THINKING", "disabled").strip().lower()
             req_body["thinking"] = {"type": "enabled" if event_thinking in {"1", "true", "on", "enabled"} else "disabled"}
         else:
-            flash_thinking = os.getenv("DEEPSEEK_FLASH_THINKING", "enabled").strip().lower()
-            req_body["thinking"] = {"type": "disabled" if flash_thinking in {"0", "false", "off", "disabled"} else "enabled"}
+            flash_thinking = os.getenv("DEEPSEEK_FLASH_THINKING", "disabled").strip().lower()
+            req_body["thinking"] = {"type": "enabled" if flash_thinking in {"1", "true", "on", "enabled"} else "disabled"}
 
     deadline = time.monotonic() + timeout_sec
     content_parts: list[str] = []
@@ -1530,15 +1532,25 @@ def _call_gemini_sync(
         api_key=api_key,
         http_options=types.HttpOptions(timeout=max(5_000, int(timeout_sec * 1000))),
     )
+    is_lite = "lite" in model_name.lower()
+    default_out = 12000 if is_lite else 16000
+    max_out = _env_int_clamped("DESK_GEMINI_MAX_OUTPUT_TOKENS", default_out, minimum=6000, maximum=32000)
+    cfg_kwargs: dict[str, Any] = {
+        "system_instruction": _SYSTEM_PROMPT,
+        "response_mime_type": "application/json",
+        "response_schema": ResearchDraft,
+        "temperature": 0.25,
+        "max_output_tokens": max_out,
+    }
+    if model_name.startswith("gemini-3") and not is_lite and hasattr(types, "ThinkingConfig"):
+        try:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+        except Exception:
+            pass
     response = client.models.generate_content(
         model=model_name,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=_SYSTEM_PROMPT,
-            response_mime_type="application/json",
-            response_schema=ResearchDraft,
-            temperature=0.25,
-        ),
+        config=types.GenerateContentConfig(**cfg_kwargs),
     )
 
     parsed = getattr(response, "parsed", None)
@@ -1574,6 +1586,36 @@ def _resolve_gemini_models() -> tuple[str, ...]:
                 out.append(m)
         return tuple(out)
     return DEFAULT_GEMINI_MODELS
+
+
+def _resolve_gemini_attempt_plan(
+    decision: GovernanceDecision,
+    *,
+    models: tuple[str, ...] | None = None,
+    timeout_sec: float = 35.0,
+) -> list[tuple[str, float]]:
+    """Tiered Gemini routing: flash-lite for routine rolling refreshes, single-shot 3.8-flash for rebalance."""
+    if models:
+        return [
+            (m, max(timeout_sec, 75.0 if ("pro" in m.lower() or "3.8" in m.lower()) else timeout_sec))
+            for m in models[:2]
+        ]
+    routine = os.getenv("DESK_GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_ROUTINE_MODEL
+    rebalance = os.getenv("DESK_GEMINI_REBALANCE_MODEL", "").strip() or DEFAULT_GEMINI_REBALANCE_MODEL
+    use_flash_rebal = (
+        os.getenv("DESK_GEMINI_USE_FLASH_FOR_REBALANCE", "1").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+    if use_flash_rebal and decision.allow_structural_rebalance and rebalance != routine:
+        return [
+            (rebalance, max(timeout_sec, 65.0)),
+            (routine, max(timeout_sec, 45.0)),
+        ]
+    chain = list(dict.fromkeys([routine, "gemini-3.1-flash-lite", DEFAULT_GEMINI_ROUTINE_MODEL]))
+    return [
+        (m, max(timeout_sec, 65.0 if ("pro" in m.lower() or "3.8" in m.lower()) else max(timeout_sec, 45.0)))
+        for m in chain[:2]
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -2165,20 +2207,28 @@ async def synthesize_research_state(
     """Synthesize grounded research state via Gemini SDK, with deterministic quantitative fallback."""
     settings = load_settings()
     api_key = settings.gemini_api_key
-    model_chain = models or _resolve_gemini_models()
 
     deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-    provider = os.getenv("DESK_LLM_PROVIDER", "auto").strip().lower()
-    attempts = []
-    if deepseek_key and provider in ("auto", "deepseek"):
+    provider = os.getenv("DESK_LLM_PROVIDER", "auto").strip().lower() or "auto"
+    ds_attempts: list[tuple[str, str, str, Any, float]] = []
+    gm_attempts: list[tuple[str, str, str, Any, float]] = []
+
+    if deepseek_key and provider in ("auto", "deepseek", "gemini_first"):
         for model_name, call_timeout in _resolve_deepseek_attempt_plan(decision):
             eff_timeout = min(call_timeout, 120.0) if (fast_event_mode and "pro" not in model_name.lower()) else call_timeout
-            attempts.append(("deepseek", model_name, deepseek_key, _call_deepseek_sync, eff_timeout))
-    if api_key and provider in ("auto", "gemini"):
-        attempts.extend(
-            ("gemini", m, api_key, _call_gemini_sync, max(timeout_sec, 75.0 if "pro" in m else timeout_sec))
-            for m in model_chain[:2]
-        )
+            ds_attempts.append(("deepseek", model_name, deepseek_key, _call_deepseek_sync, eff_timeout))
+    if api_key and provider in ("auto", "gemini", "gemini_first"):
+        for m, gm_timeout in _resolve_gemini_attempt_plan(decision, models=models, timeout_sec=timeout_sec):
+            gm_attempts.append(("gemini", m, api_key, _call_gemini_sync, gm_timeout))
+
+    if provider == "gemini_first":
+        attempts = gm_attempts + ds_attempts
+    elif provider == "gemini":
+        attempts = gm_attempts
+    elif provider == "deepseek":
+        attempts = ds_attempts
+    else:
+        attempts = ds_attempts + gm_attempts
     if use_llm and attempts:
         briefing = build_research_context(
             bundle,
@@ -2380,21 +2430,24 @@ def _call_gemini_verifier_sync(api_key: str, model_name: str, prompt: str, timeo
 
 def _call_deepseek_verifier_sync(api_key: str, model_name: str, prompt: str, timeout_sec: float = 35.0) -> _DraftRedTeamReview:
     schema = json.dumps(_DraftRedTeamReview.model_json_schema(), ensure_ascii=False)
+    req_body: dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": _VERIFIER_SYSTEM_PROMPT + "\nReturn only JSON matching:\n" + schema},
+            {"role": "user", "content": prompt},
+        ],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.15,
+        "max_tokens": 1200,
+        "stream": False,
+    }
+    if "flash" in model_name.lower():
+        req_body["thinking"] = {"type": "disabled"}
     with httpx.Client(timeout=httpx.Timeout(timeout_sec, connect=10.0)) as client:
         response = client.post(
             "https://api.deepseek.com/chat/completions",
             headers={"Authorization": "Bearer " + api_key},
-            json={
-                "model": model_name,
-                "messages": [
-                    {"role": "system", "content": _VERIFIER_SYSTEM_PROMPT + "\nReturn only JSON matching:\n" + schema},
-                    {"role": "user", "content": prompt},
-                ],
-                "response_format": {"type": "json_object"},
-                "temperature": 0.15,
-                "max_tokens": 1200,
-                "stream": False,
-            },
+            json=req_body,
         )
         response.raise_for_status()
         choice = response.json()["choices"][0]
@@ -2411,6 +2464,8 @@ async def run_red_team_verifier(
     evolution_summary: EvolutionSummary | None = None,
 ) -> RedTeamReview | None:
     """Run a bounded read-only cross-provider red-team review without mutating research state."""
+    if os.getenv("DESK_ENABLE_RED_TEAM_VERIFIER", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
     settings = load_settings()
     gemini_key = settings.gemini_api_key
     deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
@@ -2421,7 +2476,9 @@ async def run_red_team_verifier(
     call_key = ""
 
     if primary_engine == "deepseek" and gemini_key:
-        candidates_chain = [("gemini", m, _call_gemini_verifier_sync, gemini_key) for m in _resolve_gemini_models()]
+        gm_ver = os.getenv("DESK_VERIFIER_GEMINI_MODEL", "").strip()
+        ver_models = list(dict.fromkeys([m for m in (gm_ver, DEFAULT_GEMINI_ROUTINE_MODEL, "gemini-3.1-flash-lite") if m]))
+        candidates_chain = [("gemini", m, _call_gemini_verifier_sync, gemini_key) for m in ver_models]
     elif primary_engine == "gemini" and deepseek_key:
         candidates_chain = [("deepseek", os.getenv("DEEPSEEK_FALLBACK_MODEL", "deepseek-flash"), _call_deepseek_verifier_sync, deepseek_key)]
     else:
