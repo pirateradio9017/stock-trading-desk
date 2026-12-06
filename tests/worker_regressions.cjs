@@ -1409,6 +1409,7 @@ process.on('beforeExit', () => {
       extractFn('splitNextGate'),
       extractFn('resolveGateItemCalendar'),
       extractFn('computeGateRel'),
+      extractFn('gemStateBadge'),
     ].join('\n'), feDateCtx);
 
     // Algorithmic NYSE calendar beyond 2028 + Rule 7.2 (2027-12-31 open!)
@@ -1451,6 +1452,15 @@ process.on('beforeExit', () => {
     const clockBodyItems = feDateCtx.splitNextGate('12-07 09:30 ET 关注 14:00 决议与点阵图');
     assert.equal(clockBodyItems[0].title, '关注 14:00 决议与点阵图');
     assert.equal(clockBodyItems[0].detail, '');
+
+    // GEM dual-momentum badge must render concise Chinese instead of raw enum codes like INTL_EQUITY
+    assert.equal(feDateCtx.gemStateBadge({ state: 'US_EQUITY' }), '美股占优');
+    assert.equal(feDateCtx.gemStateBadge({ state: 'INTL_EQUITY' }), '海外占优');
+    assert.equal(feDateCtx.gemStateBadge({ state: 'DEFENSIVE_BOND_GOLD', defensive_pick: 'GLD' }), '黄金防守');
+    assert.equal(feDateCtx.gemStateBadge({ state: 'DEFENSIVE_BOND_GOLD', defensive_pick: 'AGG' }), '债券防守');
+    assert.equal(feDateCtx.gemStateBadge({ state: 'DEFENSIVE_BOND_GOLD' }), '债金防守');
+    assert.equal(feDateCtx.gemStateBadge({ state: 'CASH_BIL' }), '现金避险');
+    assert.equal(feDateCtx.gemStateBadge({ state: 'PENDING' }), '待补');
 
     // Date-only ET event during Beijing early morning (01:00 UTC+8 = prior day 12:00 ET) MUST be 今日, NOT 已过
     const cnEarlyMorning = new Date('2026-12-03T17:00:00Z'); // Thu Dec 3 12:00 ET = Fri Dec 4 01:00 UTC+8

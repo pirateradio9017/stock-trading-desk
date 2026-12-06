@@ -3997,6 +3997,20 @@
         ["compute", "电力与云基建"], ["semi_demand", "半导体动量"],
       ];
 
+      function gemStateBadge(gm) {
+        const st = String(gm?.state || "").toUpperCase();
+        if (st === "US_EQUITY") return "美股占优";
+        if (st === "INTL_EQUITY") return "海外占优";
+        if (st === "DEFENSIVE_BOND_GOLD") {
+          const pick = String(gm?.defensive_pick || "").toUpperCase();
+          if (pick === "GLD") return "黄金防守";
+          if (pick === "AGG") return "债券防守";
+          return "债金防守";
+        }
+        if (st === "CASH_BIL") return "现金避险";
+        return "待补";
+      }
+
       function renderMacro() {
         renderEvolutionScorecard();
 
@@ -4077,7 +4091,7 @@
           const gm = mReg.gem || {};
           const vtTone = vt.status === "red_crisis" ? "terra" : vt.status === "amber_inverted" ? "ochre" : vt.status === "normal" ? "sage" : "slate";
           const ycTone = yc.recession_steepening_alert ? "terra" : (yc.quadrant === "bear_steepener" || yc.quadrant === "bear_flattener") ? "ochre" : "sage";
-          const gmTone = (gm.state === "US_EQUITY" || gm.state === "INTL_EQUITY") ? "sage" : gm.state === "CASH_BIL" ? "terra" : "ochre";
+          const gmTone = (gm.state === "US_EQUITY" || gm.state === "INTL_EQUITY") ? "sage" : gm.state === "CASH_BIL" ? "terra" : gm.state === "DEFENSIVE_BOND_GOLD" ? "ochre" : "slate";
           if (qPill) {
             qPill.textContent = vt.status === "red_crisis" || yc.recession_steepening_alert ? "警戒收紧" : gm.state === "US_EQUITY" ? "顺风配置" : "中性观察";
             qPill.className = "pill " + (vtTone === "terra" || ycTone === "terra" ? "tone-terra" : gmTone === "sage" ? "tone-sage" : "tone-ochre");
@@ -4094,7 +4108,7 @@
               <div class="muted" style="font-size:11px;margin-top:2px;">${esc(yc.summary || "等待利差序列")}</div>
             </div>`,
             `<div class="macro-kpi">
-              <div class="macro-kpi-top"><span>#46 GEM 双动量轮动</span><span class="pill tone-${gmTone}" style="padding:1px 6px;font-size:10.5px;">${esc(gm.state || "PENDING")}</span></div>
+              <div class="macro-kpi-top"><span>#46 GEM 双动量轮动</span><span class="pill tone-${gmTone}" style="padding:1px 6px;font-size:10.5px;">${esc(gemStateBadge(gm))}</span></div>
               <div class="macro-kpi-val" style="font-size:14px;">${esc(gm.label || "待补")}</div>
               <div class="muted" style="font-size:11px;margin-top:2px;">${esc(gm.summary || "")}</div>
             </div>`
