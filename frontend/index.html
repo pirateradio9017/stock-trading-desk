@@ -58,7 +58,7 @@
     .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
     .muted { color: var(--muted); }
     .faint { color: var(--faint); }
-    .wrap { max-width: 1040px; margin: 0 auto; padding: 18px 16px 56px; }
+    .wrap { width: 100%; max-width: 1040px; margin: 0 auto; padding: 18px 16px 56px; }
 
     /* Header & Dual Honest Timestamps */
     .hdr { margin-bottom: 12px; }
@@ -119,7 +119,7 @@
     /* Cards & Common Elements */
     .card {
       background: var(--card); border: 1px solid rgba(30,35,32,.07);
-      border-radius: 20px; padding: 20px 22px; min-width: 0;
+      border-radius: 20px; padding: 20px 22px; min-width: 0; max-width: 100%;
       box-shadow: 0 2px 12px rgba(30,35,32,.035);
     }
     .card-accent { border: 1.5px solid rgba(46,111,94,.28); }
@@ -184,6 +184,7 @@
     .warm-box {
       background: var(--warm); border: 1px solid var(--warm-bd); border-left: 2.5px solid #CCA052;
       border-radius: 0 10px 10px 0; padding: 10px 13px; font-size: 12.5px; line-height: 1.65; color: #3B403D;
+      min-width: 0; max-width: 100%; overflow-wrap: break-word;
     }
     .warm-box strong { color: var(--ochre); font-weight: 700; }
 
@@ -365,6 +366,7 @@
     .drawer-body {
       background: var(--sub); border: 1px solid var(--border); border-radius: 12px;
       padding: 11px 13px; color: var(--ink); font-size: 12px; line-height: 1.62;
+      min-width: 0; max-width: 100%; overflow-wrap: anywhere;
     }
     .drawer-body p { margin: 0; }
     .drawer-body p + p { margin-top: 7px; padding-top: 7px; border-top: 1px dashed var(--border); }
@@ -404,7 +406,7 @@
     .ticker-item .pct { font-family: var(--mono); font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 6px; }
 
     /* Charts Container */
-    .chart-box { background: var(--sub); border: 1px solid var(--border); border-radius: 14px; padding: 13px 15px; }
+    .chart-box { background: var(--sub); border: 1px solid var(--border); border-radius: 14px; padding: 13px 15px; min-width: 0; max-width: 100%; }
     .chart-box h3 { margin: 0 0 10px; font-size: 13px; font-weight: 700; color: var(--ink); }
     .chart-box svg { display: block; width: 100%; height: auto; }
     .legend-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
@@ -437,10 +439,11 @@
     .mom-val { font-family: var(--mono); font-size: 12px; font-weight: 700; text-align: right; color: var(--ink); white-space: nowrap; }
 
     /* Mainline Cards: Strict L1 -> L2 -> L3 Hierarchy */
-    .ml-stack { display: grid; gap: 14px; margin-top: 14px; }
+    .ml-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 14px; }
     .m-card {
       background: var(--card); border: 1px solid rgba(30,35,32,.08); border-radius: 16px;
-      padding: 16px 18px; box-shadow: 0 1px 4px rgba(30,35,32,.025); scroll-margin-top: 72px;
+      padding: 16px 18px; min-width: 0; max-width: 100%; overflow-wrap: break-word;
+      box-shadow: 0 1px 4px rgba(30,35,32,.025); scroll-margin-top: 72px;
       transition: border-color .15s, box-shadow .15s;
     }
     .m-card.selected { border-color: var(--sage); background: #F8FCFA; box-shadow: 0 0 0 2px rgba(46,111,94,.18); }
@@ -634,13 +637,14 @@
     /* Candidates, Matrix, Macro, Evolution & Continuous History Timeline */
     .cand-card {
       background: var(--card); border: 1px solid rgba(30,35,32,.08); border-radius: 16px;
-      padding: 15px 16px; display: flex; flex-direction: column; gap: 7px; min-width: 0;
+      padding: 15px 16px; display: flex; flex-direction: column; gap: 7px;
+      min-width: 0; max-width: 100%; overflow-wrap: break-word;
     }
     .cand-card.active-card { border-color: var(--sage); box-shadow: 0 0 0 2px rgba(46,111,94,.16); }
     .cand-title { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--ink); }
     .cand-rule { padding-top: 8px; border-top: 1px solid rgba(30,35,32,.06); font-size: 11.5px; color: var(--muted); }
 
-    .table-scroll { overflow-x: auto; }
+    .table-scroll { overflow-x: auto; min-width: 0; max-width: 100%; }
     table.matrix { width: 100%; border-collapse: separate; border-spacing: 5px; font-size: 12px; text-align: center; }
     table.matrix th { font-weight: 700; color: var(--ink); padding: 6px 4px; font-size: 11.5px; }
     table.matrix td { padding: 9px 6px; border-radius: 9px; font-family: var(--mono); font-weight: 700; }
@@ -648,25 +652,36 @@
     .link-card {
       background: var(--card); border: 1px solid rgba(30,35,32,.08); border-radius: 16px;
       padding: 15px 16px; display: flex; flex-direction: column; gap: 7px;
+      min-width: 0; max-width: 100%; overflow-wrap: break-word;
     }
-    .link-signal { font-size: 12.5px; font-weight: 700; color: var(--ink); line-height: 1.5; }
+    .link-card .pill,
+    .macro-card .pill,
+    .cand-card .pill,
+    .sec-head > .pill,
+    .hist-head .pill,
+    .cal-meta > .pill {
+      max-width: 100%; white-space: normal; line-height: 1.42;
+      text-align: left; overflow-wrap: anywhere; border-radius: 11px;
+    }
+    .link-signal { font-size: 12.5px; font-weight: 700; color: var(--ink); line-height: 1.5; min-width: 0; overflow-wrap: anywhere; }
 
     .macro-card {
       background: var(--card); border: 1px solid rgba(30,35,32,.07); border-radius: 20px;
       padding: 18px 20px; box-shadow: 0 2px 10px rgba(30,35,32,.03);
-      display: grid; gap: 10px; scroll-margin-top: 72px;
+      display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; scroll-margin-top: 72px;
+      min-width: 0; max-width: 100%; overflow-wrap: break-word;
     }
     .macro-card.active-card { border-color: var(--sage); box-shadow: 0 0 0 2px rgba(46,111,94,.16); }
     .gauge-labels { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
     .gauge-labels strong { color: var(--ink); font-family: var(--mono); }
-    .macro-kpi { background: var(--sub); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
-    .macro-kpi-top { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+    .macro-kpi { background: var(--sub); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; min-width: 0; max-width: 100%; }
+    .macro-kpi-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 6px; font-size: 11px; color: var(--muted); margin-bottom: 3px; min-width: 0; }
     .macro-kpi-val { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--ink); }
 
     /* Evolution Scorecard & Continuous Chapter Timeline */
     .evo-kpi {
       background: var(--sub); border: 1px solid var(--border); border-radius: 12px;
-      padding: 10px 12px; display: grid; gap: 3px;
+      padding: 10px 12px; display: grid; gap: 3px; min-width: 0; max-width: 100%;
     }
     .evo-kpi span { font-size: 11px; color: var(--muted); font-weight: 600; }
     .evo-kpi strong { font-family: var(--mono); font-size: 16px; color: var(--ink); }
@@ -675,6 +690,7 @@
     .cal-row {
       padding: 8px 11px; border-radius: 10px; background: var(--sub); border: 1px solid var(--border);
       display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      min-width: 0; max-width: 100%;
     }
     .cal-name { font-size: 12.5px; font-weight: 700; color: var(--ink); }
     .cal-sub { font-size: 11px; color: var(--muted); width: 100%; margin-top: -2px; }
@@ -703,11 +719,12 @@
 
     .feed-item {
       background: var(--sub); border: 1px solid var(--border); border-radius: 14px;
-      padding: 14px 16px; display: grid; gap: 6px;
+      padding: 14px 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
+      min-width: 0; max-width: 100%; overflow-wrap: break-word;
     }
     .feed-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
-    .feed-title { font-size: 14px; font-weight: 700; color: var(--ink); line-height: 1.42; }
-    .feed-body { font-size: 12.5px; color: #3B403D; line-height: 1.65; }
+    .feed-title { font-size: 14px; font-weight: 700; color: var(--ink); line-height: 1.42; min-width: 0; overflow-wrap: anywhere; }
+    .feed-body { font-size: 12.5px; color: #3B403D; line-height: 1.65; min-width: 0; overflow-wrap: anywhere; }
     .cal-head {
       display: flex; align-items: flex-start; justify-content: space-between;
       gap: 8px; min-width: 0;
@@ -942,7 +959,7 @@
       }
     }
     @media (max-width: 720px) {
-      .hero-grid, .cal-grid, .ml-pulse-grid { grid-template-columns: 1fr; }
+      .hero-grid, .cal-grid, .ml-pulse-grid { grid-template-columns: minmax(0, 1fr); }
     }
     @media (max-width: 640px) {
       .wrap { padding: 14px 12px 44px; }
@@ -951,9 +968,12 @@
       .sync-pill { padding: 3.5px 8px; font-size: 10.5px; gap: 4px; }
       .sync-dot { width: 6px; height: 6px; }
       .card { padding: 15px 14px; border-radius: 16px; }
-      .grid-4, .grid-3, .grid-2, .grid-cards { grid-template-columns: 1fr; }
+      .grid-4, .grid-3, .grid-2, .grid-cards { grid-template-columns: minmax(0, 1fr); }
       .hero-top { gap: 6px 8px; margin-bottom: 8px; }
-      .hero-top > .pill { border-radius: 10px; padding: 4.5px 10px; font-size: 11px; line-height: 1.45; }
+      .hero-top > .pill,
+      .link-card .pill,
+      .macro-card .pill,
+      .cand-card .cand-live-pill { border-radius: 10px; padding: 4.5px 10px; font-size: 11px; line-height: 1.45; }
       .judgment { font-size: 18px; }
       .nav { padding: 4px; gap: 2px; }
       .tab-btn { padding: 7px 2px; font-size: 11px; letter-spacing: -0.02em; }
@@ -1149,7 +1169,7 @@
             </div>
             <span id="tsmomSummaryPill" class="pill tone-slate">--</span>
           </div>
-          <div id="tsmomGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-top:8px;"></div>
+          <div id="tsmomGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(min(150px,100%),1fr));gap:8px;margin-top:8px;"></div>
         </div>
 
         <div class="card">
@@ -1193,14 +1213,14 @@
             </div>
             <span id="macroQuantRegimePill" class="pill tone-slate">量化水温</span>
           </div>
-          <div id="macroRegimeQuantGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:10px;"></div>
+          <div id="macroRegimeQuantGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px;margin-top:10px;"></div>
         </div>
 
-        <div id="macroCardsContainer" style="display:grid;gap:14px;"></div>
+        <div id="macroCardsContainer" style="display:grid;grid-template-columns:minmax(0,1fr);gap:14px;"></div>
 
         <div class="card">
           <div class="sec-head"><h2 class="sec-title">关键交易日程与宏观闸口</h2></div>
-          <div id="calendarContainer" style="display:grid;gap:10px;"></div>
+          <div id="calendarContainer" style="display:grid;grid-template-columns:minmax(0,1fr);gap:10px;"></div>
         </div>
       </section>
 
@@ -1212,7 +1232,7 @@
             <button type="button" class="btn" id="btnRefreshNews">刷新快讯</button>
             <p class="sec-sub">去重聚类中文快讯与跨市场异动线索</p>
           </div>
-          <div id="newsContainer" style="display:grid;gap:10px;">
+          <div id="newsContainer" style="display:grid;grid-template-columns:minmax(0,1fr);gap:10px;">
             <div class="empty-box">点击或等待加载最新快讯...</div>
           </div>
         </div>
@@ -3750,7 +3770,7 @@
             : "";
           return `
             <article class="cand-card" data-cand-id="${esc(c.id)}" data-cand-name="${esc(c.name)}">
-              <div class="kpi-row">
+              <div class="kpi-row" style="flex-wrap:wrap;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <span class="mini-tag">${esc(c.id)}</span>
                   <span class="pill ${toneCls(c.tone)}">${esc(c.tier_label)}</span>
