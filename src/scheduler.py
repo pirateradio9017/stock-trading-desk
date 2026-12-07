@@ -135,6 +135,7 @@ class SchedulerConfig:
     research_night_min: int = 90
     research_weekday_idle_min: int = 120
     research_idle_min: int = 360
+    research_quiet_max_age_min: int = 720
     research_shock_min: int = 20
     research_cooldown_min: int = 15
     research_event_cooldown_min: int = 4
@@ -163,6 +164,7 @@ class SchedulerConfig:
             research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 90, minimum=10),
             research_weekday_idle_min=_env_int("DESK_RESEARCH_WEEKDAY_IDLE_MIN", 120, minimum=15),
             research_idle_min=_env_int("DESK_RESEARCH_IDLE_MIN", 360, minimum=30),
+            research_quiet_max_age_min=_env_int("DESK_RESEARCH_QUIET_MAX_AGE_MIN", 720, minimum=120),
             research_shock_min=_env_int("DESK_RESEARCH_SHOCK_MIN", 20, minimum=10),
             research_cooldown_min=_env_int("DESK_RESEARCH_COOLDOWN_MIN", 15, minimum=1),
             research_event_cooldown_min=_env_int("DESK_RESEARCH_EVENT_COOLDOWN_MIN", 4, minimum=2),
@@ -492,6 +494,61 @@ def _detect_cross_asset_delta_shock(
     return True, "跨资产瞬时异动: " + ", ".join(alerts[:3])
 
 
+def _has_material_quiet_delta(
+    live: LiveResponse | None,
+    news: NewsResponse | None,
+    prev_benchmarks: dict[str, float] | None,
+    synced_utc: datetime | None,
+) -> tuple[bool, bool]:
+    """Check whether market benchmarks or important news changed materially since last synthesis.
+
+    Returns `(can_evaluate, has_material_change)`. When live/prev_benchmarks are absent (e.g. cold
+    start or unit tests without live snapshot), returns `(False, True)` so routine cadence runs normally.
+    """
+    if live is None or not live.quotes or not prev_benchmarks:
+        return False, True
+
+    qmap = {q.sym: q for q in live.quotes if q.price is not None and q.price > 0}
+    compared = 0
+    # Tighter quiet-skip thresholds than shock triggers: skip LLM ONLY when truly flat
+    quiet_rules: tuple[tuple[str, str, float], ...] = (
+        ("NQ=F", "pct", 0.35),
+        ("ES=F", "pct", 0.30),
+        ("^TNX", "abs", 0.03),
+        ("^VIX", "abs", 0.45),
+        ("GC=F", "pct", 0.50),
+        ("BTC-USD", "pct", 1.20),
+    )
+    for sym, mode, thresh in quiet_rules:
+        prev_px = prev_benchmarks.get(sym)
+        q = qmap.get(sym)
+        if prev_px is None or prev_px <= 0 or q is None or q.price is None:
+            continue
+        compared += 1
+        diff = q.price - prev_px
+        if mode == "abs":
+            if abs(diff) >= thresh:
+                return True, True
+        else:
+            pct = (diff / prev_px) * 100.0
+            if abs(pct) >= thresh:
+                return True, True
+
+    if compared == 0:
+        return False, True
+
+    # Also check whether any high-importance news item (importance >= 2) arrived after last sync
+    if news is not None and news.items and synced_utc is not None:
+        for item in news.items[:40]:
+            if int(getattr(item, "importance", 1) or 1) < 2:
+                continue
+            pub_dt = parse_cn_timestamp_utc(getattr(item, "pubDate", None))
+            if pub_dt is not None and pub_dt > synced_utc + timedelta(seconds=30):
+                return True, True
+
+    return True, False
+
+
 def _has_material_live_shock(live: LiveResponse | None, session: str) -> bool:
     """Detect acute cross-market or overnight benchmark dislocations worthy of early research acceleration."""
     if live is None or not live.quotes:
@@ -641,6 +698,14 @@ def evaluate_research_due(
         )
     )
     if age_sec is None or age_sec < 0 or age_sec >= max_age_min * 60:
+        # Zero-delta cost-saving gate for flat NIGHT_SESSION / OFF_HOURS / HOLIDAY periods:
+        # If all major cross-asset benchmarks barely moved and no new important news arrived,
+        # skip redundant LLM spend up to `research_quiet_max_age_min` (default 12h heartbeat).
+        if not active and age_sec is not None and 0 <= age_sec < cfg.research_quiet_max_age_min * 60:
+            can_eval, has_delta = _has_material_quiet_delta(live, news, eff_benchmarks, synced_utc)
+            if can_eval and not has_delta:
+                return ResearchScheduleDecision(False, "idle_no_material_delta", state_age_min=state_age_min)
+
         reason = (
             f"active_{cfg.research_active_min}m_due"
             if active

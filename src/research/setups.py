@@ -745,6 +745,55 @@ def _build_setup_action_plan(
     return entry_zone, plan
 
 
+def _validate_setup_llm_copy_against_valuation(
+    text: str,
+    valuation: ValuationContext | None,
+) -> tuple[bool, str]:
+    """Reject LLM setup copy (valuation_tag / catalyst_thesis) that fabricates P/E or inverts discount/premium."""
+    s = (text or "").strip()
+    if not s or valuation is None:
+        return True, ""
+    pe = valuation.forward_pe
+    disc = valuation.forward_pe_discount_pct
+
+    # 1) Direction inversion check: actual premium (disc <= -5%) must NOT be described as discounted/undervalued
+    if disc is not None and disc <= -5.0:
+        if any(k in s for k in ("折价", "低估安全垫", "深度低估", "估值折价")):
+            return False, f"valuation_direction_inverted(disc={disc:+.1f}%)"
+    # Conversely, actual deep discount (disc >= 12%) should not be labeled as historical valuation premium
+    if disc is not None and disc >= 12.0:
+        if any(k in s for k in ("较中位溢价", "较历史溢价", "估值溢价")):
+            return False, f"valuation_direction_inverted(disc={disc:+.1f}%)"
+
+    # 2) Numeric P/E grounding check: any explicit 'XX.Xx PE / 远期PE' claim must match measured forward_pe within ±25%
+    import re
+
+    pe_matches = re.findall(
+        r"(\d+(?:\.\d+)?)\s*(?:x|X|倍)\s*(?:远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)",
+        s,
+        flags=re.IGNORECASE,
+    )
+    pe_matches += re.findall(
+        r"(?:远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)\s*(?:约|为|仅|达|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:x|X|倍)?",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if pe_matches:
+        if pe is None or pe <= 0:
+            return False, "fabricated_pe_when_missing"
+        for raw_m in pe_matches:
+            try:
+                claimed = float(raw_m)
+            except ValueError:
+                continue
+            if claimed <= 0:
+                continue
+            rel_err = abs(claimed - pe) / max(pe, 1.0)
+            if rel_err > 0.25 and abs(claimed - pe) > 2.0:
+                return False, f"pe_mismatch(claimed={claimed:.1f}x,actual={pe:.1f}x)"
+    return True, ""
+
+
 def _build_valuation_tag_and_score(
     series: SymbolSeries,
     valuation: SetupValuation,
@@ -825,7 +874,9 @@ def _build_valuation_tag_and_score(
     score = max(35, min(95, score))
 
     if llm_val_tag:
-        return llm_val_tag, score
+        ok_tag, _ = _validate_setup_llm_copy_against_valuation(llm_val_tag, valuation)
+        if ok_tag:
+            return llm_val_tag, score
 
     bits: list[str] = []
     if pe is not None:
@@ -1253,7 +1304,12 @@ def _setup(
         ah_session=ah_session,
     )
 
-    catalyst_note = hint_thesis or summary
+    safe_hint_thesis = hint_thesis
+    if safe_hint_thesis:
+        ok_th, _ = _validate_setup_llm_copy_against_valuation(safe_hint_thesis, valuation)
+        if not ok_th:
+            safe_hint_thesis = ""
+    catalyst_note = safe_hint_thesis or summary
     if live_stop_breach_alert and live_stop_breach_alert not in catalyst_note and "跌破" not in catalyst_note:
         catalyst_note = f"{live_stop_breach_alert} {catalyst_note}".strip()
     elif (

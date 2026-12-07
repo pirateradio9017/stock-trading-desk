@@ -142,6 +142,7 @@ if [[ -f "${APP_DIR}/.env" ]]; then
   grep -qE '^DESK_NEWS_EVENT_SEC=' "${APP_DIR}/.env" || echo 'DESK_NEWS_EVENT_SEC=12' >> "${APP_DIR}/.env"
   grep -qE '^DESK_LIVE_EVENT_SEC=' "${APP_DIR}/.env" || echo 'DESK_LIVE_EVENT_SEC=6' >> "${APP_DIR}/.env"
   grep -qE '^DESK_RESEARCH_CHECK_SEC=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_CHECK_SEC=15' >> "${APP_DIR}/.env"
+  grep -qE '^DESK_RESEARCH_QUIET_MAX_AGE_MIN=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_QUIET_MAX_AGE_MIN=720' >> "${APP_DIR}/.env"
   chown "root:${SERVICE_USER}" "${APP_DIR}/.env"
   chmod 640 "${APP_DIR}/.env"
 fi
