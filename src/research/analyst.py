@@ -1635,10 +1635,15 @@ def _detect_sharp_market_regime_shift(
 
     live_obj = getattr(market, "live", None)
     sig = getattr(live_obj, "session_rotation", None) if live_obj is not None else None
-    if sig and sig.active and sig.themes:
-        for theme in sig.themes:
-            if theme.member_count >= 2 and (abs(theme.change) >= 3.5 or abs(theme.excess) >= 2.5):
-                reasons.append(f"主题{theme.name}({theme.change:+.1f}%/超额{theme.excess:+.1f}pp)")
+    sig_themes = getattr(sig, "themes", None) if sig is not None else None
+    if sig_themes:
+        for theme in sig_themes:
+            members = getattr(theme, "members", None) or ()
+            member_cnt = getattr(theme, "member_count", len(members))
+            t_chg = float(getattr(theme, "change", 0.0) or 0.0)
+            t_exc = float(getattr(theme, "excess", 0.0) or 0.0)
+            if member_cnt >= 2 and (abs(t_chg) >= 3.5 or abs(t_exc) >= 2.5):
+                reasons.append(f"主题{getattr(theme, 'name', '')}({t_chg:+.1f}%/超额{t_exc:+.1f}pp)")
                 break
 
     if prev_state is not None:

@@ -268,6 +268,33 @@ def test_sharp_shift_upgrades_model_routing_even_during_intraday_lock() -> None:
     assert gm_calm[0][0] == "gemini-3.5-flash-lite"
     assert ds_calm[0][0] == "deepseek-flash"
 
+    # Also verify real Pydantic SessionRotation / SessionTheme schema (no .active / .member_count attrs)
+    from src.models.schemas import SessionPrint, SessionRotation, SessionTheme
+
+    spy_flat = _make_series("SPY", "S&P 500", closes=[720.0] * 30, chg_1d=-0.2, r5=0.1, r20=1.0, category="index_etf")
+    b_rot = _make_bundle([spy_flat])
+    b_rot.market.live.session_rotation = SessionRotation(
+        session="INTRADAY",
+        sampled_utc="2026-12-07T16:35:00Z",
+        benchmark=SessionPrint(sym="SPY", change=-0.2, trade_utc="2026-12-07T16:35:00Z", price=720.0),
+        themes=[
+            SessionTheme(
+                name="网络安全与零信任",
+                members=[
+                    SessionPrint(sym="PANW", change=-3.5, trade_utc="2026-12-07T16:35:00Z", price=450.0),
+                    SessionPrint(sym="FTNT", change=-4.8, trade_utc="2026-12-07T16:35:00Z", price=169.6),
+                ],
+                change=-4.15,
+                excess=-3.95,
+                outperformers=0,
+            )
+        ],
+        universe=19,
+    )
+    rot_shifted, rot_reason = _detect_sharp_market_regime_shift(b_rot, None, decision)
+    assert rot_shifted is True
+    assert "网络安全与零信任" in rot_reason
+
 
 def test_setups_sharp_drop_chase_gates_and_no_llm_score_inflation() -> None:
     ftnt = _make_series(
