@@ -238,6 +238,23 @@ def select_aligned_members(base, candidates, min_required=2, max_spread=MAX_ALIG
     return [p for p, _ in best_subset]
 
 
+def _robust_theme_change(changes: list[float]) -> float:
+    """Guard theme equal-weight return against a single buyout/earnings outlier (>=15pp from median)."""
+    if not changes:
+        return 0.0
+    if len(changes) >= 3:
+        ordered = sorted(changes)
+        med = ordered[len(ordered) // 2] if len(ordered) % 2 == 1 else (ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / 2.0
+        deviations = [abs(x - med) for x in changes]
+        max_dev = max(deviations)
+        if max_dev >= 15.0:
+            drop_idx = deviations.index(max_dev)
+            trimmed = [x for i, x in enumerate(changes) if i != drop_idx]
+            if trimmed:
+                return round(mean(trimmed), 2) or 0.0
+    return round(mean(changes), 2) or 0.0
+
+
 def compare_prints(prints, now, session):
     base = prints.get("SPY")
     rows = []
@@ -247,7 +264,7 @@ def compare_prints(prints, now, session):
         members = select_aligned_members(base, candidates, min_required=min_req)
         if len(members) < min_req:
             continue
-        change = round(mean(p.change for p in members), 2) or 0.0
+        change = _robust_theme_change([p.change for p in members])
         excess = round(change - base.change, 2) or 0.0
         rows.append(SessionTheme(name=name, members=members, change=change,
                                  excess=excess,

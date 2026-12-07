@@ -38,6 +38,204 @@ from src.research.quant_signals import (
 _GOOGLE_DATE_RE = re.compile(r"Date\s*\(", re.IGNORECASE)
 _PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME|LOREM\s+IPSUM)\b", re.IGNORECASE)
 _CHAIN_SPLIT_RE = re.compile(r"\s*(?:\||->|→)\s*")
+_COUNTER_TREND_STRONG_RE = r"(?:逆市扛|逆势扛|逆市领跑|逆势领跑|逆市走强|逆势走强|逆市抗跌|逆势抗跌|逆市|逆势|抗跌|领涨|强承接)"
+_MA_BUYOUT_CAND_RE = re.compile(
+    r"并购标的|被收购方|换股并购|并购套利|收购套利|并购折价|洽购|收购.{0,18}(?:引爆|暴涨|溢价)",
+    re.IGNORECASE,
+)
+
+
+def _split_chain_steps(chain: str) -> list[str]:
+    """Split mainline causal chain into steps without tearing inline 'A → B' phrases when '|' is used."""
+    raw = (chain or "").strip()
+    if not raw:
+        return []
+    if "|" in raw:
+        return [p.strip() for p in raw.split("|") if p.strip()]
+    return [p.strip() for p in _CHAIN_SPLIT_RE.split(raw) if p.strip()]
+
+
+def _normalize_stocks_separators(stocks: str) -> str:
+    """Normalize top-level stock separators (' · ', '、', ';') outside parentheses into canonical ', '."""
+    raw = (stocks or "").strip()
+    if not raw:
+        return ""
+    depth = 0
+    buf: list[str] = []
+    parts: list[str] = []
+    for ch in raw:
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）") and depth > 0:
+            depth -= 1
+        if ch in (",", "，", "、", "·", ";", "；", "|") and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    if len(parts) >= 2 and all(":" in p for p in parts):
+        return ", ".join(parts)
+    return raw
+
+
+def _extract_syms_any_sep(stocks: str) -> list[str]:
+    """Extract ticker symbols from stocks string across all outer separators."""
+    norm = _normalize_stocks_separators(stocks)
+    out: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    parts: list[str] = []
+    for ch in norm:
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）") and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+    for p in parts:
+        if ":" in p:
+            sym = p.split(":", 1)[0].strip().upper()
+            if sym and re.fullmatch(r"[A-Z0-9^.=_-]{1,12}", sym):
+                out.append(sym)
+    return out
+
+
+def _audit_mainline_price_and_bbi_facts(
+    m: MainlineItem,
+    bundle: IngestionBundle,
+    updates: dict[str, Any],
+    idx: int,
+) -> list[str]:
+    """Verify & auto-repair 1D direction, BBI position, and aggressive tone contradictions on a mainline."""
+    local_repairs: list[str] = []
+    market = bundle.market
+    members = list(dict.fromkeys([m.anchor_sym.upper(), *_extract_syms_any_sep(updates.get("stocks", m.stocks))]))
+
+    # 1) Measure BBI truth & live 1D returns for all mainline members
+    bbi_truth: dict[str, tuple[bool, float | None]] = {}
+    chg_truth: dict[str, float] = {}
+    for sym in members:
+        q = market.get_quote(sym)
+        if q and q.chg is not None and math.isfinite(q.chg):
+            chg_truth[sym] = float(q.chg)
+        if sym == m.anchor_sym.upper() and m.technicals and m.technicals.above_bbi is not None:
+            bbi_truth[sym] = (bool(m.technicals.above_bbi), m.technicals.bbi)
+        else:
+            ser = market.series_map.get(sym)
+            if ser is not None and len(ser.closes) >= 24:
+                prof = compute_symbol_quant_profile(ser, now_utc=market.fetched_at_utc)
+                if prof.above_bbi is not None:
+                    bbi_truth[sym] = (bool(prof.above_bbi), prof.bbi)
+
+    # 2) Repair BBI上方/下方 inversions across narrative fields
+    for field_name in ("plain", "chain", "summary", "watch_points"):
+        txt = str(updates.get(field_name, getattr(m, field_name, "")) or "")
+        if not txt or "BBI" not in txt.upper():
+            continue
+        new_txt = txt
+        for sym, (is_above, bbi_val) in bbi_truth.items():
+            wrong_dir = "下方" if is_above else "上方"
+            right_dir = "上方" if is_above else "下方"
+            bbi_hint = f"(实测BBI ${bbi_val:.2f}{right_dir})" if bbi_val is not None else f"(实测BBI{right_dir})"
+            pat = re.compile(
+                rf"((?<![A-Za-z0-9]){re.escape(sym)}(?![A-Za-z0-9])[^|。；;\n]{{0,36}}?BBI\s*){wrong_dir}",
+                flags=re.IGNORECASE,
+            )
+            if pat.search(new_txt):
+                new_txt = pat.sub(rf"\g<1>{right_dir}", new_txt)
+                local_repairs.append(f"M{idx}.{field_name}: 修正 {sym} BBI 位置误判（{wrong_dir} -> {right_dir} {bbi_hint}）")
+        if new_txt != txt:
+            updates[field_name] = new_txt
+
+    # 3) Repair false counter-trend strength claims ('逆市扛/抗跌/领涨') on stocks actually down <= -2.0% today
+    weak_syms = {sym: chg for sym, chg in chg_truth.items() if chg <= -2.0}
+    if weak_syms:
+        for field_name in ("plain", "chain"):
+            txt = str(updates.get(field_name, getattr(m, field_name, "")) or "")
+            if not txt:
+                continue
+            new_txt = txt
+            for sym, chg in weak_syms.items():
+                # Case A: paired claim like "S 和 FTNT 逆市扛" where partner is green/stronger and sym is down <= -2%
+                pair_re = re.compile(
+                    rf"((?<![A-Za-z0-9])[A-Z]{{1,5}}(?![A-Za-z0-9]))\s*(?:和|与|及|、)\s*{re.escape(sym)}(?![A-Za-z0-9])\s*({_COUNTER_TREND_STRONG_RE})"
+                )
+                if pair_re.search(new_txt):
+                    new_txt = pair_re.sub(
+                        rf"\g<1>\g<2>（{sym}当日{chg:+.2f}%未抗跌）",
+                        new_txt,
+                    )
+                    local_repairs.append(
+                        f"M{idx}.{field_name}: 拦截对当日下跌股 {sym}({chg:+.2f}%) 的「逆市/抗跌」误判"
+                    )
+                    continue
+                # Case B: standalone claim like "FTNT 逆市扛" / "FTNT 当日领涨" (ignore explicit 5日/20日 horizon)
+                solo_re = re.compile(
+                    rf"(?<![A-Za-z0-9]){re.escape(sym)}(?![A-Za-z0-9])(?![^，,。；;|]{{0,12}}(?:5日|5D|20日|20D|盘初))([^，,。；;|]{{0,14}}?)({_COUNTER_TREND_STRONG_RE})"
+                )
+                if solo_re.search(new_txt):
+                    new_txt = solo_re.sub(
+                        rf"{sym}当日回落({chg:+.2f}%)",
+                        new_txt,
+                    )
+                    local_repairs.append(
+                        f"M{idx}.{field_name}: 拦截对当日下跌股 {sym}({chg:+.2f}%) 的「逆市/抗跌」误判"
+                    )
+            if new_txt != txt:
+                updates[field_name] = new_txt
+
+    # 4) Prevent aggressive 'sage' (核心主攻) tone when mainline basket or anchor is sharply selling off intraday
+    cur_tone = updates.get("action_tone", m.action_tone)
+    cur_action = str(updates.get("action", m.action) or "")
+    anchor_chg = chg_truth.get(m.anchor_sym.upper())
+    basket_avg_1d = (sum(chg_truth.values()) / len(chg_truth)) if chg_truth else None
+    severe_selloff = bool(
+        (anchor_chg is not None and anchor_chg <= -3.5)
+        or (basket_avg_1d is not None and basket_avg_1d <= -2.5)
+    )
+    if cur_tone == "sage" and severe_selloff:
+        updates["action_tone"] = "ochre"
+        if re.search(r"(?:核心|重仓|全线|积极|防守).{0,2}主攻|积极进攻", cur_action):
+            updates["action"] = re.sub(r"(?:核心|重仓|全线|积极|防守).{0,2}主攻|积极进攻", "高位回撤防守", cur_action)
+        else:
+            updates["action"] = f"高位回撤防守 · {cur_action}" if cur_action else "高位回撤防守 · 严禁急跌追多"
+        local_repairs.append(
+            f"M{idx}({m.anchor_sym}): 当日显著回撤(锚点={anchor_chg if anchor_chg is not None else 'N/A'}%/篮子均={basket_avg_1d if basket_avg_1d is not None else 'N/A'}%)，降级 action_tone sage -> ochre"
+        )
+
+    # 4b) Catch stale macro-rate title contradictions (e.g. '利率缓和' while 10Y yield >= 4.5% and rising over 5D)
+    q_tnx = market.get_quote("^TNX")
+    if (
+        q_tnx is not None
+        and q_tnx.price is not None
+        and q_tnx.price >= 4.5
+        and q_tnx.r5 is not None
+        and q_tnx.r5 >= 1.0
+    ):
+        cur_title = str(updates.get("title", m.title) or "")
+        if re.search(r"利率缓和|利率下行|降息共振", cur_title):
+            updates["title"] = re.sub(r"利率缓和|利率下行|降息共振", "高利率博弈", cur_title)
+            local_repairs.append(
+                f"M{idx}.title: 10Y美债实测 {q_tnx.price:.2f}%(5D {q_tnx.r5:+.2f}%)，修正过时标题「利率缓和/下行」"
+            )
+
+    # 5) Keep inline '→' inside '|'-delimited chain from being misread as bullet separators by legacy splitters
+    chain_now = str(updates.get("chain", m.chain) or "")
+    if "|" in chain_now and "→" in chain_now:
+        updates["chain"] = chain_now.replace(" → ", " 切向 ").replace("→", "切向")
+        local_repairs.append(f"M{idx}.chain: 规范化步骤内箭头避免前端误断行")
+
+    return local_repairs
 
 _TRUSTED_SOURCE_DOMAINS: tuple[str, ...] = (
     "sec.gov",
@@ -842,14 +1040,18 @@ def audit_and_repair_state(
             updates["id"] = f"M{idx}"
 
         # Chain >= 3 steps
-        steps = [p.strip() for p in _CHAIN_SPLIT_RE.split(m.chain) if p.strip()]
+        steps = _split_chain_steps(m.chain)
         if len(steps) < 3:
             updates["chain"] = f"{m.title}催化 | 核心标的 {m.anchor_sym} 量价验证 | 跨资产风险偏好传导"
             chain_repaired = True
             repairs.append(f"M{idx}: 补全因果链至3步")
 
-        # Stocks >= 2 SYM:Name pairs
-        pairs = [p.strip() for p in m.stocks.split(",") if ":" in p]
+        # Normalize stocks separators & require >= 2 SYM:Name pairs
+        norm_stocks = _normalize_stocks_separators(m.stocks)
+        if norm_stocks != m.stocks:
+            updates["stocks"] = norm_stocks
+            repairs.append(f"M{idx}: 规范化 stocks 外层分隔符")
+        pairs = [p.strip() for p in norm_stocks.split(",") if ":" in p]
         if len(pairs) < 2:
             q_anchor = bundle.market.get_quote(m.anchor_sym)
             anchor_name = q_anchor.name if q_anchor and q_anchor.name else m.anchor_sym
@@ -1033,6 +1235,10 @@ def audit_and_repair_state(
                         updates[f_name] = fixed
                         repairs.append(f"M{idx}.{f_name}: 修正盘中时段仍残留的「今晚开盘/未开盘」措辞")
 
+        fact_repairs = _audit_mainline_price_and_bbi_facts(m, bundle, updates, idx)
+        if fact_repairs:
+            repairs.extend(fact_repairs)
+
         repaired_mainlines.append(m.model_copy(update=updates) if updates else m)
 
     # --- Candidate consistency, quote-binding & epistemic lint ---
@@ -1072,26 +1278,53 @@ def audit_and_repair_state(
                 plain_txt,
             )
             repairs.append(f"C{idx}.plain: 将不可观测资金抽血断言改写为客观相对强弱")
-        # Bind candidate extended quote consistency against latest bundle.market quote
+        # Normalize candidate stocks outer separators before quote calibration
+        norm_c_stocks = _normalize_stocks_separators(updates.get("stocks", c.stocks))
+        if norm_c_stocks and norm_c_stocks != (updates.get("stocks") or c.stocks):
+            updates["stocks"] = norm_c_stocks
+            repairs.append(f"C{idx}: 规范化候选股票分隔符为英文逗号")
+
+        # Hard M&A buyout cap guard: buyout/merger-arb targets NEVER hold 'upgrade' or '事件主攻'
+        cand_blob = f"{c.name} {updates.get('stocks', c.stocks)} {updates.get('plain', c.plain)}"
+        if _MA_BUYOUT_CAND_RE.search(cand_blob):
+            if c.tier == "upgrade" or re.search(r"晋升|主攻", str(c.tier_label or "")):
+                updates["tier"] = "watch"
+                updates["tier_label"] = "并购套利观察"
+                updates["tone"] = "ochre"
+                repairs.append(f"C{idx}({c.name[:16]}): 并购/洽购封顶标的禁止晋升主攻，已降级为并购套利观察(watch)")
+
+        # Bind candidate quote consistency against latest bundle.market quote (both intraday regular & extended sessions)
         stocks_txt = str(updates.get("stocks") or c.stocks or "")
-        for tok in stocks_txt.split(","):
-            sym_c = tok.partition(":")[0].strip().upper()
-            q_live = bundle.market.get_quote(sym_c) if sym_c else None
-            if q_live and q_live.ahPrice and q_live.ahPrice > 0 and q_live.ahChg is not None:
-                m_px = re.search(rf"{re.escape(sym_c)}[^,]*?\$([0-9]+(?:\.[0-9]+)?)", stocks_txt)
-                if m_px:
-                    claimed_px = float(m_px.group(1))
-                    if abs(claimed_px - float(q_live.ahPrice)) / max(float(q_live.ahPrice), 0.01) > 0.025:
-                        repairs.append(
-                            f"C{idx}: 候选 {sym_c} 文案报价 ${claimed_px:.2f} 与最新扩展报价 ${q_live.ahPrice:.2f} 冲突，已校准"
-                        )
-                        stocks_txt = re.sub(
-                            rf"({re.escape(sym_c)}[^,]*?\$)([0-9]+(?:\.[0-9]+)?)",
-                            rf"\g<1>{q_live.ahPrice:.2f}",
-                            stocks_txt,
-                            count=1,
-                        )
-                        updates["stocks"] = stocks_txt
+        is_intraday = bundle.market.live.marketSession == "INTRADAY"
+        for sym_c in _extract_syms_any_sep(stocks_txt):
+            q_live = bundle.market.get_quote(sym_c)
+            if q_live is None:
+                continue
+            ref_px = (
+                float(q_live.price)
+                if (is_intraday and q_live.price is not None and q_live.price > 0)
+                else (
+                    float(q_live.ahPrice)
+                    if (q_live.ahPrice is not None and q_live.ahPrice > 0)
+                    else (float(q_live.price) if (q_live.price is not None and q_live.price > 0) else None)
+                )
+            )
+            if ref_px is None or ref_px <= 0:
+                continue
+            m_px = re.search(rf"{re.escape(sym_c)}[^,]*?\$([0-9]+(?:\.[0-9]+)?)", stocks_txt)
+            if m_px:
+                claimed_px = float(m_px.group(1))
+                if abs(claimed_px - ref_px) / max(ref_px, 0.01) > 0.025:
+                    repairs.append(
+                        f"C{idx}: 候选 {sym_c} 文案报价 ${claimed_px:.2f} 与最新实测报价 ${ref_px:.2f} 冲突，已校准"
+                    )
+                    stocks_txt = re.sub(
+                        rf"({re.escape(sym_c)}[^,]*?\$)([0-9]+(?:\.[0-9]+)?)",
+                        rf"\g<1>{ref_px:.2f}",
+                        stocks_txt,
+                        count=1,
+                    )
+                    updates["stocks"] = stocks_txt
         repaired_candidates.append(c.model_copy(update=updates) if updates else c)
 
     # --- Macro URL & non-empty field check ---

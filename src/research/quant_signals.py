@@ -1679,6 +1679,16 @@ def format_quant_briefing_lines(
             continue
         p = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc, bench_series=bench_series)
         parts: list[str] = []
+        if s.quote.chg is not None and math.isfinite(s.quote.chg):
+            chg_v = float(s.quote.chg)
+            chg_tag = ""
+            if chg_v <= -3.5:
+                chg_tag = "[单日急跌·禁写逆市/抗跌]"
+            elif chg_v <= -2.0:
+                chg_tag = "[当日走弱·禁写逆市]"
+            elif chg_v >= 6.5:
+                chg_tag = "[单日急涨·防追高]"
+            parts.append(f"1D={chg_v:+.2f}%{chg_tag}")
         if p.bbi is not None and p.above_bbi is not None:
             parts.append(f"BBI={p.bbi}({'上方' if p.above_bbi else '下方'})")
         if p.macd_state is not None:

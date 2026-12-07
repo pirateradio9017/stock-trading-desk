@@ -650,6 +650,11 @@ def build_research_context(
         for m in (prev_state.mainlines if prev_state else [])
         for sym in [m.anchor_sym, *_extract_syms(m.stocks)]
     ]
+    prev_cand_syms = [
+        sym
+        for c in (prev_state.candidates if prev_state else [])
+        for sym in _extract_syms(c.stocks)
+    ]
     top_rank_syms = [
         sym
         for row in (ranks[:6] if ranks else [])
@@ -657,7 +662,7 @@ def build_research_context(
     ]
     extra_dyn_syms = [cq.sym for cq in cat_quotes]
     all_eq_syms = list(
-        dict.fromkeys((*base_sector_syms, *prev_ml_syms, *material_session_syms, *top_rank_syms, *extra_dyn_syms))
+        dict.fromkeys((*base_sector_syms, *prev_ml_syms, *prev_cand_syms, *material_session_syms, *top_rank_syms, *extra_dyn_syms))
     )
     sector_quotes = [market.get_quote(s) for s in all_eq_syms]
     sector_quotes_valid = [q for q in sector_quotes if q is not None and q.price is not None]
@@ -684,10 +689,24 @@ def build_research_context(
             f"  {q.sym:6s} ({q.name}): 现价={_fmt_num(q.price)} | 日={_fmt_pct(q.chg)} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}{dd_note}{ah_note}{val_info} | {fresh_tag}"
         )
 
+    quant_priority_syms = tuple(
+        dict.fromkeys((
+            *prev_ml_syms,
+            *prev_cand_syms,
+            *material_session_syms,
+            *top_rank_syms,
+            *extra_dyn_syms,
+            "SPY", "QQQ", "TLT", "ITB", "XLP", "XLE", "XLU",
+            "NVDA", "AVGO", "TSM", "ASML", "AMD", "LITE", "SOXX", "SMH",
+            "CRWD", "PANW", "FTNT", "NET", "ZS", "S",
+            "IREN", "NBIS", "CRWV", "LMT", "COIN", "MSTR",
+        ))
+    )[:48]
     lines.extend(
         format_quant_briefing_lines(
             market,
             fred_metrics=bundle.primary.fred_metrics,
+            symbols=quant_priority_syms,
             fred_history=bundle.primary.fred_history,
             sec_fundamentals=bundle.primary.sec_fundamentals,
         )
@@ -1592,13 +1611,61 @@ def _resolve_gemini_models() -> tuple[str, ...]:
     return DEFAULT_GEMINI_MODELS
 
 
+def _detect_sharp_market_regime_shift(
+    bundle: IngestionBundle,
+    prev_state: StateResponse | None,
+    decision: GovernanceDecision,
+    *,
+    fast_event_mode: bool = False,
+) -> tuple[bool, str]:
+    """Detect sharp intraday/cross-market shocks that warrant upgrading to the strong reasoning model."""
+    if fast_event_mode:
+        return True, "fast_event_mode"
+    market = getattr(bundle, "market", None)
+    get_quote = getattr(market, "get_quote", None)
+    if market is None or not callable(get_quote):
+        return False, ""
+    reasons: list[str] = []
+
+    for sym, thresh in (("SPY", 1.2), ("QQQ", 1.5), ("NQ=F", 1.5), ("ES=F", 1.2)):
+        q = get_quote(sym)
+        if q and getattr(q, "chg", None) is not None and math.isfinite(q.chg) and abs(float(q.chg)) >= thresh:
+            reasons.append(f"{sym} {float(q.chg):+.1f}%")
+            break
+
+    live_obj = getattr(market, "live", None)
+    sig = getattr(live_obj, "session_rotation", None) if live_obj is not None else None
+    if sig and sig.active and sig.themes:
+        for theme in sig.themes:
+            if theme.member_count >= 2 and (abs(theme.change) >= 3.5 or abs(theme.excess) >= 2.5):
+                reasons.append(f"主题{theme.name}({theme.change:+.1f}%/超额{theme.excess:+.1f}pp)")
+                break
+
+    if prev_state is not None:
+        for m in prev_state.mainlines[:5]:
+            q = get_quote(m.anchor_sym)
+            if q is None or getattr(q, "price", None) is None:
+                continue
+            if getattr(q, "chg", None) is not None and math.isfinite(q.chg) and abs(float(q.chg)) >= 3.5:
+                reasons.append(f"{m.id}:{m.anchor_sym} 日内{float(q.chg):+.1f}%")
+                break
+            if m.flip is not None and q.price < m.flip:
+                reasons.append(f"{m.id}:{m.anchor_sym} 破证伪位{m.flip}")
+                break
+
+    if reasons:
+        return True, " / ".join(reasons[:2])
+    return False, ""
+
+
 def _resolve_gemini_attempt_plan(
     decision: GovernanceDecision,
     *,
     models: tuple[str, ...] | None = None,
     timeout_sec: float = 35.0,
+    sharp_shift: bool = False,
 ) -> list[tuple[str, float]]:
-    """Tiered Gemini routing: flash-lite for routine rolling refreshes, single-shot 3.8-flash for rebalance."""
+    """Tiered Gemini routing: flash-lite for calm refreshes, 3.8-flash for rebalance or sharp market shifts."""
     if models:
         return [
             (m, max(timeout_sec, 75.0 if ("pro" in m.lower() or "3.8" in m.lower()) else timeout_sec))
@@ -1610,7 +1677,12 @@ def _resolve_gemini_attempt_plan(
         os.getenv("DESK_GEMINI_USE_FLASH_FOR_REBALANCE", "1").strip().lower()
         not in {"0", "false", "no", "off"}
     )
-    if use_flash_rebal and decision.allow_structural_rebalance and rebalance != routine:
+    use_strong_on_shift = (
+        os.getenv("DESK_STRONG_MODEL_ON_SHARP_SHIFT", "1").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+    upgrade_strong = (use_flash_rebal and decision.allow_structural_rebalance) or (use_strong_on_shift and sharp_shift)
+    if upgrade_strong and rebalance != routine:
         return [
             (rebalance, max(timeout_sec, 65.0)),
             (routine, max(timeout_sec, 45.0)),
@@ -1663,14 +1735,21 @@ def _extract_syms(stocks: str) -> list[str]:
             depth += 1
         elif ch in (")", "）") and depth > 0:
             depth -= 1
-        if ch == "," and depth == 0:
+        if ch in (",", "，", "、", "·", ";", "；", "|") and depth == 0:
             parts.append("".join(buf))
             buf = []
         else:
             buf.append(ch)
     if buf:
         parts.append("".join(buf))
-    return [p.split(":", 1)[0].strip() for p in parts if ":" in p]
+    out: list[str] = []
+    for p in parts:
+        p = p.strip()
+        if ":" in p:
+            sym = p.split(":", 1)[0].strip()
+            if sym and re.fullmatch(r"[A-Za-z0-9^.=_-]{1,12}", sym):
+                out.append(sym)
+    return out
 
 
 _AMBIGUOUS_TICKERS = frozenset({
@@ -2172,8 +2251,10 @@ def draft_to_state_response(
 
 def _resolve_deepseek_attempt_plan(
     decision: GovernanceDecision,
+    *,
+    sharp_shift: bool = False,
 ) -> list[tuple[str, float]]:
-    """Tiered DeepSeek routing: flash for routine rolling refreshes, single-shot pro for structural rebalance."""
+    """Tiered DeepSeek routing: flash for calm refreshes, single-shot pro for rebalance or sharp market shifts."""
     ds_routine = os.getenv("DEEPSEEK_MODEL", "").strip() or DEFAULT_DEEPSEEK_PRIMARY_MODEL
     ds_pro = os.getenv("DEEPSEEK_PRO_MODEL", "").strip() or DEFAULT_DEEPSEEK_PRO_MODEL
     ds_fallback = os.getenv("DEEPSEEK_FALLBACK_MODEL", "").strip() or DEFAULT_DEEPSEEK_FALLBACK_MODEL
@@ -2181,7 +2262,12 @@ def _resolve_deepseek_attempt_plan(
         os.getenv("DEEPSEEK_USE_PRO_FOR_REBALANCE", "1").strip().lower()
         not in {"0", "false", "no", "off"}
     )
-    ds_primary = ds_pro if (use_pro_on_rebalance and decision.allow_structural_rebalance) else ds_routine
+    use_strong_on_shift = (
+        os.getenv("DESK_STRONG_MODEL_ON_SHARP_SHIFT", "1").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+    upgrade_strong = (use_pro_on_rebalance and decision.allow_structural_rebalance) or (use_strong_on_shift and sharp_shift)
+    ds_primary = ds_pro if upgrade_strong else ds_routine
     is_primary_pro = "pro" in ds_primary.lower() or "reasoner" in ds_primary.lower()
     if is_primary_pro:
         # Never retry the expensive Pro tier twice in the same cycle; fall back directly to flash.
@@ -2217,12 +2303,23 @@ async def synthesize_research_state(
     ds_attempts: list[tuple[str, str, str, Any, float]] = []
     gm_attempts: list[tuple[str, str, str, Any, float]] = []
 
+    sharp_shift, shift_reason = _detect_sharp_market_regime_shift(
+        bundle,
+        prev_state,
+        decision,
+        fast_event_mode=fast_event_mode,
+    )
+    if sharp_shift:
+        logger.info("Sharp market shift detected (%s); upgrading synthesis model tier", shift_reason)
+
     if deepseek_key and provider in ("auto", "deepseek", "gemini_first"):
-        for model_name, call_timeout in _resolve_deepseek_attempt_plan(decision):
+        for model_name, call_timeout in _resolve_deepseek_attempt_plan(decision, sharp_shift=sharp_shift):
             eff_timeout = min(call_timeout, 120.0) if (fast_event_mode and "pro" not in model_name.lower()) else call_timeout
             ds_attempts.append(("deepseek", model_name, deepseek_key, _call_deepseek_sync, eff_timeout))
     if api_key and provider in ("auto", "gemini", "gemini_first"):
-        for m, gm_timeout in _resolve_gemini_attempt_plan(decision, models=models, timeout_sec=timeout_sec):
+        for m, gm_timeout in _resolve_gemini_attempt_plan(
+            decision, models=models, timeout_sec=timeout_sec, sharp_shift=sharp_shift
+        ):
             gm_attempts.append(("gemini", m, api_key, _call_gemini_sync, gm_timeout))
 
     if provider == "gemini_first":

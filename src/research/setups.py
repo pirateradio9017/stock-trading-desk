@@ -209,6 +209,34 @@ def _infer_mainline_for_symbol(
     return "INDEPENDENT"
 
 
+def _is_sharp_drop_gated(series: SymbolSeries, quote: QuoteItem | None) -> bool:
+    """Block sharp single-day plunging candles (e.g. -3.5%+ without strong bullish close) from A/B active buys."""
+    if quote is None or quote.chg is None or not math.isfinite(quote.chg):
+        return False
+    r1 = float(quote.chg)
+    if r1 > -3.5:
+        return False
+    if series.highs and series.lows and series.closes:
+        hi = float(series.highs[-1])
+        lo = float(series.lows[-1])
+        px = float(quote.price) if (quote.price is not None and math.isfinite(quote.price)) else float(series.closes[-1])
+        if hi > lo > 0:
+            clv = (px - lo) / (hi - lo)
+            if clv >= 0.35:
+                return False
+    return True
+
+
+def _is_single_day_chase_gated(series: SymbolSeries, quote: QuoteItem | None) -> bool:
+    """Block already-extended single-day surges (US equity >= +6.5%, ETF >= +4.0%) from A/B chase entries."""
+    if quote is None or quote.chg is None or not math.isfinite(quote.chg):
+        return False
+    r1 = float(quote.chg)
+    is_etf = "etf" in (series.spec.category or "").lower()
+    cap = 4.0 if is_etf else 6.5
+    return r1 >= cap
+
+
 def _watch_category(
     series: SymbolSeries,
     drawdown: float | None,
@@ -220,6 +248,8 @@ def _watch_category(
     reward_risk: float | None = None,
     tnx_yield: float | None = None,
     quant_profile: SymbolQuantProfile | None = None,
+    sharp_drop: bool = False,
+    single_day_chase: bool = False,
 ) -> tuple[str, str]:
     sym = series.spec.sym
     is_high_risk = series.spec.category in _HIGH_RISK_CATEGORIES
@@ -279,6 +309,10 @@ def _watch_category(
         return "hedge", "作为防御或行业对照，跟踪它在大盘走弱时的相对表现。"
 
     # Right-side trend & institutional alpha leader classification (not merely deep drawdowns!)
+    if sharp_drop:
+        return "watch", "当日单日急跌未止跌（触发防接刀硬门控），暂不归入强势领跑，等待放量企稳确认。"
+    if single_day_chase:
+        return "watch", "单日急涨偏离过大（触发防追高硬门控），严禁追高站岗，等待回踩均线或缩量换手确认。"
     if quant_profile and not ice_veto and quant_profile.above_bbi is True:
         leader_signals: list[str] = []
         if quant_profile.vcp_squeeze:
@@ -578,7 +612,9 @@ def _compute_conviction(
         disc = valuation.forward_pe_discount_pct
         pe = valuation.forward_pe
         if disc is not None and pe is not None and 4.0 <= pe <= 45.0:
-            if disc >= 25.0:
+            if disc >= 35.0 and pe <= 35.0:
+                val_pts = 13
+            elif disc >= 25.0:
                 val_pts = 10
             elif disc >= 12.0:
                 val_pts = 8
@@ -598,7 +634,9 @@ def _compute_conviction(
     # Pillar 5: Net Reward/Risk & Volume-Profile Supply Structure (0..20)
     rr_pts = 1
     if net_rr is not None:
-        if net_rr >= 2.2:
+        if net_rr >= 3.0:
+            rr_pts = 15
+        elif net_rr >= 2.2:
             rr_pts = 12
         elif net_rr >= 1.6:
             rr_pts = 10
@@ -758,13 +796,24 @@ def _validate_setup_llm_copy_against_valuation(
     valuation: SetupValuation | None,
     *,
     is_equity: bool = True,
+    ret_1d_pct: float | None = None,
+    above_bbi: bool | None = None,
 ) -> tuple[bool, str]:
-    """Reject LLM setup copy (valuation_tag / catalyst_thesis) that fabricates P/E or inverts discount/premium."""
+    """Reject LLM setup copy (valuation_tag / catalyst_thesis) that fabricates P/E, inverts discount, 1D move, or BBI."""
     s = (text or "").strip()
     if not s:
         return True, ""
     pe = valuation.forward_pe if valuation is not None else None
     disc = valuation.forward_pe_discount_pct if valuation is not None else None
+
+    # 0) Live 1D price action & BBI factual consistency checks
+    if ret_1d_pct is not None and math.isfinite(ret_1d_pct) and ret_1d_pct <= -2.0:
+        if re.search(r"逆市扛|逆势扛|逆市抗跌|逆势抗跌|逆市领跑|逆势领跑|逆市走强|逆势走强|强势领涨|逆市", s):
+            return False, f"price_direction_inverted(1d={ret_1d_pct:+.1f}%)"
+    if above_bbi is True and re.search(r"BBI\s*下方|跌破\s*BBI|失守\s*BBI|位于\s*BBI\s*之下", s, flags=re.IGNORECASE):
+        return False, "bbi_position_inverted(actual=above)"
+    if above_bbi is False and re.search(r"BBI\s*上方|站稳\s*BBI|站上\s*BBI|位于\s*BBI\s*之上", s, flags=re.IGNORECASE):
+        return False, "bbi_position_inverted(actual=below)"
 
     # 1) Direction / historical discount grounding check (zero-tolerance: ANY disc < 0.0 bans 低估/折价/安全垫)
     discount_terms = ("折价", "低估安全垫", "低估价值", "低估", "估值安全垫", "深度低估", "估值折价", "便宜")
@@ -1131,6 +1180,8 @@ def _setup(
 
     tnx_q = market.get_quote("^TNX")
     tnx_yield = tnx_q.price if (tnx_q and tnx_q.price is not None) else None
+    sharp_drop_gated = _is_sharp_drop_gated(series, q) if has_price else False
+    single_day_chase_gated = _is_single_day_chase_gated(series, q) if has_price else False
     category, summary = _watch_category(
         series,
         drawdown,
@@ -1141,6 +1192,8 @@ def _setup(
         reward_risk=prelim_ratio,
         tnx_yield=tnx_yield,
         quant_profile=quant_profile,
+        sharp_drop=sharp_drop_gated,
+        single_day_chase=single_day_chase_gated,
     )
 
     # Hard extended-hours crash gate: ONLY matching-session valid quotes can trigger session-accurate veto (M6)
@@ -1274,31 +1327,30 @@ def _setup(
         calibration_map=calibration_map,
     )
 
-    # Blend bounded LLM tactical priority boost (+0..+12) ONLY when hard quant safety gates pass
+    # Non-overridable single-day sharp-drop / chase hard gates (mirrors Stock Scout Desk safety rules)
+    if has_price and (sharp_drop_gated or single_day_chase_gated) and conv_tier in ("A", "B"):
+        conv_score = min(conv_score, 58)
+        conv_tier = "C"
+        conv_label = _CONVICTION_TIER_LABELS["C"]
+        if risk_guide is not None and risk_guide.eligible:
+            risk_guide = risk_guide.model_copy(
+                update={
+                    "eligible": False,
+                    "risk_cap_notional_pct": 0.0,
+                    "allocated_notional_pct": 0.0,
+                    "suggested_notional_pct": 0.0,
+                    "implied_risk_pct": 0.0,
+                }
+            )
+
+    # Anti-contamination rule: LLM hints may VETO risk downward (0% 规避/淘汰), NEVER inflate quant conviction upward.
     hint = llm_hint or {}
     hint_alloc = float(hint.get("alloc_pct") or 0.0)
     hint_role = str(hint.get("role_label") or "").strip()
     hint_val_tag = str(hint.get("valuation_tag") or "").strip()
     hint_thesis = str(hint.get("catalyst_thesis") or "").strip()
 
-    if (
-        has_price
-        and conv_tier != "D"
-        and bool(risk_guide and risk_guide.eligible)
-        and category != "avoid"
-        and not live_stop_breach_alert
-        and not (quant_profile and (quant_profile.ice_veto or quant_profile.fly_overheat or quant_profile.fly_cmf_div))
-        and hint_alloc >= 4.0
-    ):
-        boost = min(12, max(4, int(round(hint_alloc * 0.8))))
-        conv_score = min(96, conv_score + boost)
-        if conv_score >= 75 and (net_rr is None or net_rr >= 1.35):
-            conv_tier = "A"
-            conv_label = _CONVICTION_TIER_LABELS["A"]
-        elif conv_score >= 62:
-            conv_tier = "B"
-            conv_label = _CONVICTION_TIER_LABELS["B"]
-    elif has_price and hint_alloc == 0.0 and ("规避" in hint_role or "淘汰" in hint_role or "禁" in hint_role):
+    if has_price and hint_alloc == 0.0 and ("规避" in hint_role or "淘汰" in hint_role or "禁" in hint_role):
         category = "avoid"
         conv_tier = "D"
         conv_score = min(conv_score, 35)
@@ -1341,14 +1393,22 @@ def _setup(
 
     safe_hint_thesis = hint_thesis
     if safe_hint_thesis:
-        ok_th, _ = _validate_setup_llm_copy_against_valuation(
+        if (conv_tier == "D" or category == "avoid") and re.search(
+            r"维持卫星仓|可加仓|继续持有|相对抗跌|逆市|领跑|赔率最佳|低吸布局",
             safe_hint_thesis,
-            valuation,
-            is_equity=series.spec.category.startswith("equity_")
-            and not is_crypto_observation_only(sym, series.spec.category),
-        )
-        if not ok_th:
+        ):
             safe_hint_thesis = ""
+        else:
+            ok_th, _ = _validate_setup_llm_copy_against_valuation(
+                safe_hint_thesis,
+                valuation,
+                is_equity=series.spec.category.startswith("equity_")
+                and not is_crypto_observation_only(sym, series.spec.category),
+                ret_1d_pct=q.chg if (has_price and q is not None) else None,
+                above_bbi=quant_profile.above_bbi if quant_profile is not None else None,
+            )
+            if not ok_th:
+                safe_hint_thesis = ""
     catalyst_note = safe_hint_thesis or summary
     if live_stop_breach_alert and live_stop_breach_alert not in catalyst_note and "跌破" not in catalyst_note:
         catalyst_note = f"{live_stop_breach_alert} {catalyst_note}".strip()
@@ -1570,11 +1630,12 @@ def _allocate_portfolio_positions(
         ):
             h = hints.get(it.symbol.upper()) or {}
             h_pct = float(h.get("alloc_pct") or 0.0)
-            base_w = (
-                h_pct
-                if h_pct >= 1.0
-                else (14.0 if it.conviction_tier == "A" else (6.0 if it.category == "hedge" else 9.0))
-            )
+            quant_w = 14.0 if it.conviction_tier == "A" else (6.0 if it.category == "hedge" else 9.0)
+            if h_pct >= 1.0:
+                # Bound LLM sizing nudge within ±25% of deterministic tier weight to prevent narrative over-concentration
+                base_w = max(quant_w * 0.75, min(quant_w * 1.25, h_pct))
+            else:
+                base_w = quant_w
             if it.technicals and (it.technicals.fly_overheat or it.technicals.fly_cmf_div):
                 base_w *= 0.6
             eligible_indices.append(idx)
@@ -1667,7 +1728,8 @@ def _allocate_portfolio_positions(
                 role = raw_role if ("止损" in raw_role or "回踩" in raw_role or "减" in raw_role) else "顺势上移止损"
                 tone: Tone = "ochre"
             elif it.category == "hedge":
-                role = raw_role or "底仓对冲"
+                # Hedge ETFs / defensive ballast NEVER wear offensive labels like '晋升主攻'
+                role = raw_role if (raw_role and not re.search(r"主攻|进攻|重仓", raw_role)) else "底仓对冲"
                 tone = "ochre"
             elif pct >= 13:
                 role = raw_role or "核心重仓"
@@ -1675,11 +1737,12 @@ def _allocate_portfolio_positions(
             elif pct >= 10:
                 role = raw_role or ("重仓首选" if it.category == "dip" else "晋升主攻")
                 tone = "sage"
-            elif pct >= 7:
-                role = raw_role or "顺势持有"
-                tone = "sage"
+            elif pct >= 5:
+                role = raw_role if (raw_role and not re.search(r"核心重仓|重仓首选", raw_role)) else "顺势持有"
+                tone = "sage" if pct >= 7 else "ochre"
             else:
-                role = raw_role or "卫星博弈"
+                # Small tactical weight (1%..4%) NEVER wears '核心重仓' or '晋升主攻'
+                role = raw_role if (raw_role and not re.search(r"核心重仓|重仓首选|晋升主攻|核心主攻", raw_role)) else "轻仓试探"
                 tone = "ochre"
             pos_label = f"{role} ({pct}%)"
         else:

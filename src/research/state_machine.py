@@ -250,8 +250,15 @@ def save_state(state: StateResponse, state_path: Path | None = None) -> Path:
     return atomic_write_json_file(path, payload)
 
 
-def _extract_syms(stocks_str: str) -> list[str]:
-    syms: list[str] = []
+_MA_BUYOUT_TARGET_TOKEN_RE = re.compile(r"并购标的|被收购方|收购标的|洽购标的|并购目标", re.IGNORECASE)
+_MA_BUYOUT_CAND_RE = re.compile(
+    r"并购标的|被收购方|换股并购|并购套利|收购套利|并购折价|洽购|收购.{0,18}(?:引爆|暴涨|溢价)",
+    re.IGNORECASE,
+)
+
+
+def _split_stock_entries(stocks_str: str) -> list[str]:
+    """Split top-level stock entries outside parentheses across comma / middle-dot / Chinese pause separators."""
     cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", stocks_str or "")
     depth = 0
     buf: list[str] = []
@@ -261,20 +268,57 @@ def _extract_syms(stocks_str: str) -> list[str]:
             depth += 1
         elif ch in (")", "）") and depth > 0:
             depth -= 1
-        if ch == "," and depth == 0:
-            parts.append("".join(buf))
+        if ch in (",", "，", "、", "·", ";", "；", "|") and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
             buf = []
         else:
             buf.append(ch)
-    if buf:
-        parts.append("".join(buf))
-    for part in parts:
-        part = part.strip()
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_syms(stocks_str: str) -> list[str]:
+    syms: list[str] = []
+    for part in _split_stock_entries(stocks_str):
         if ":" in part:
             sym = part.split(":", 1)[0].strip()
-            if sym:
+            if sym and re.fullmatch(r"[A-Za-z0-9^.=_-]{1,12}", sym):
                 syms.append(sym)
     return syms
+
+
+def _extract_tradable_syms_for_returns(stocks_str: str) -> list[str]:
+    """Extract basket symbols while excluding capped M&A buyout targets whenever tradable peers exist."""
+    all_syms: list[str] = []
+    non_buyout: list[str] = []
+    for part in _split_stock_entries(stocks_str):
+        if ":" not in part:
+            continue
+        sym, desc = part.split(":", 1)
+        sym = sym.strip()
+        if not sym or not re.fullmatch(r"[A-Za-z0-9^.=_-]{1,12}", sym):
+            continue
+        all_syms.append(sym)
+        if not _MA_BUYOUT_TARGET_TOKEN_RE.search(desc):
+            non_buyout.append(sym)
+    return non_buyout if non_buyout else all_syms
+
+
+def _is_ma_buyout_candidate(name: str, stocks: str, plain: str = "") -> bool:
+    return bool(_MA_BUYOUT_CAND_RE.search(f"{name} {stocks} {plain}"))
+
+
+def _compute_basket_1d_avg(stocks_str: str, market: MarketSnapshot) -> float | None:
+    vals: list[float] = []
+    for sym in _extract_tradable_syms_for_returns(stocks_str):
+        q = market.get_quote(sym)
+        if q and q.chg is not None and math.isfinite(q.chg):
+            vals.append(float(q.chg))
+    return round(sum(vals) / len(vals), 2) if vals else None
 
 
 def _strip_status_prefix(status: str) -> str:
@@ -309,7 +353,7 @@ def _compute_basket_returns(
 ) -> tuple[float, float]:
     r5_vals: list[float] = []
     r20_vals: list[float] = []
-    for sym in _extract_syms(stocks_str):
+    for sym in _extract_tradable_syms_for_returns(stocks_str):
         q = market.get_quote(sym)
         if q:
             if q.r5 is not None and math.isfinite(q.r5):
@@ -587,10 +631,92 @@ def _match_mainline(target: MainlineItem, pool: list[MainlineItem]) -> MainlineI
     return None
 
 
+def _name_bigrams(text: str) -> set[str]:
+    cleaned = (text or "").strip().lower()
+    toks: set[str] = set(re.findall(r"[a-z][a-z0-9_-]{1,}", cleaned))
+    for seq in re.findall(r"[\u4e00-\u9fff]{2,}", cleaned):
+        for i in range(len(seq) - 1):
+            toks.add(seq[i : i + 2])
+    return toks
+
+
 def _match_candidate(target: CandidateItem, pool: list[CandidateItem]) -> CandidateItem | None:
-    # Slots and overlapping tickers are not stable research identities.
-    return next((item for item in pool if item.name == target.name
-                 and set(_extract_syms(item.stocks)) == set(_extract_syms(target.stocks))), None)
+    target_syms = {s.upper() for s in _extract_syms(target.stocks)}
+    exact = next(
+        (
+            item
+            for item in pool
+            if item.name == target.name and {s.upper() for s in _extract_syms(item.stocks)} == target_syms
+        ),
+        None,
+    )
+    if exact is not None:
+        return exact
+    if not target_syms:
+        return None
+    # Soft identity match: overlapping ticker set + meaningful name similarity prevents stale commentary freeze
+    target_toks = _name_bigrams(target.name)
+    best: CandidateItem | None = None
+    best_score = 0.0
+    for item in pool:
+        item_syms = {s.upper() for s in _extract_syms(item.stocks)}
+        if not (target_syms & item_syms):
+            continue
+        overlap = len(target_syms & item_syms) / max(1, len(target_syms | item_syms))
+        name_sim = _dice_similarity(target_toks, _name_bigrams(item.name))
+        if overlap >= 0.5 and (name_sim >= 0.25 or item.id == target.id):
+            sc = overlap + name_sim
+            if sc > best_score:
+                best_score = sc
+                best = item
+    return best
+
+
+def _candidate_copy_is_stale(cand: CandidateItem, market: MarketSnapshot, market_session: str) -> bool:
+    """Detect frozen extended-hours candidate copy whose quoted prices diverge materially from live tape."""
+    blob = f"{cand.stocks} {cand.plain}"
+    if market_session == "INTRADAY" and re.search(r"盘后\s*\$|盘前\s*\$", blob):
+        return True
+    for sym in _extract_syms(cand.stocks):
+        q = market.get_quote(sym)
+        if not q or q.price is None or q.price <= 0:
+            continue
+        m_px = re.search(rf"{re.escape(sym)}[^,]*?\$([0-9]+(?:\.[0-9]+)?)", cand.stocks)
+        if m_px:
+            claimed = float(m_px.group(1))
+            if abs(claimed - float(q.price)) / max(float(q.price), 0.01) >= 0.06:
+                return True
+    return False
+
+
+def _refresh_stale_candidate_copy(
+    cand: CandidateItem,
+    market: MarketSnapshot,
+    et_today_iso: str,
+) -> tuple[str, str]:
+    """Rebuild factual live quote annotations for a candidate whose locked-window copy went stale."""
+    entries = _split_stock_entries(cand.stocks)
+    rebuilt_parts: list[str] = []
+    summary_bits: list[str] = []
+    for part in entries:
+        if ":" not in part:
+            continue
+        sym, desc = part.split(":", 1)
+        sym_u = sym.strip().upper()
+        base_role = re.sub(r"[（(][^）)]*[）)]", "", desc).strip() or sym_u
+        q = market.get_quote(sym_u)
+        if q and q.price is not None:
+            chg_txt = f" {q.chg:+.2f}%" if (q.chg is not None and math.isfinite(q.chg)) else ""
+            rebuilt_parts.append(f"{sym_u}:{base_role}(最新${q.price:.2f}{chg_txt})")
+            summary_bits.append(f"{sym_u} 现价 ${q.price:.2f}({chg_txt.strip() or '平盘'})")
+        else:
+            rebuilt_parts.append(f"{sym_u}:{base_role}")
+    new_stocks = ", ".join(rebuilt_parts) if rebuilt_parts else cand.stocks
+    if summary_bits:
+        new_plain = f"{et_today_iso} 实盘跟踪更新：{'、'.join(summary_bits)}；此前旧时段文案已过期，以当下现价承接与 5日/20日结构为准。"
+    else:
+        new_plain = cand.plain
+    return new_stocks, new_plain
 
 
 
@@ -811,11 +937,11 @@ def evolve_state(
         for idx, prev_c in enumerate(prev_state.candidates[:6], start=1):
             matched_c = _match_candidate(prev_c, draft_state.candidates)
             if matched_c is None:
-                prev_syms = set(_extract_syms(prev_c.stocks))
+                prev_syms = {s.upper() for s in _extract_syms(prev_c.stocks)}
                 matched_c = next(
                     (
                         item for item in draft_state.candidates
-                        if item.id == prev_c.id and prev_syms and (prev_syms & set(_extract_syms(item.stocks)))
+                        if item.id == prev_c.id and prev_syms and (prev_syms & {s.upper() for s in _extract_syms(item.stocks)})
                     ),
                     None,
                 )
@@ -824,25 +950,47 @@ def evolve_state(
                 if (matched_c and _extract_syms(matched_c.stocks))
                 else prev_c.stocks
             )
+            new_plain = matched_c.plain if matched_c and matched_c.plain.strip() else prev_c.plain
+            new_rule = matched_c.rule if matched_c and matched_c.rule.strip() else prev_c.rule
+            if matched_c is None and _candidate_copy_is_stale(prev_c, market, decision.market_session):
+                eff_stocks, new_plain = _refresh_stale_candidate_copy(prev_c, market, et_today_iso)
+
             r5, r20 = _compute_basket_returns(eff_stocks, market, prev_c.r5, prev_c.r20)
+            avg_1d = _compute_basket_1d_avg(eff_stocks, market)
             stale = prev_c.stale_days
             if day_advanced:
                 stale = stale + 1 if abs(r5) < 1.5 else 0
             tier = prev_c.tier
-            # Structural demotion is deferred until the rebalance window, while commentary refreshes when matched.
+            # Guardrails that apply even during locked window: buyout-capped targets or negative-momentum baskets
+            # cannot retain a green 'upgrade / 已晋升主攻' badge.
+            is_buyout = _is_ma_buyout_candidate(prev_c.name, eff_stocks, new_plain)
+            if is_buyout and tier == "upgrade":
+                tier = "watch"
+            elif tier == "upgrade" and (r5 < 0.0 or (avg_1d is not None and avg_1d <= -3.0)):
+                tier = "watch"
+
             tier_label, default_tone = _TIER_LABELS[tier]
-            final_c_label = (
-                matched_c.tier_label.strip()
-                if (matched_c and matched_c.tier == tier and matched_c.tier_label.strip())
-                else (prev_c.tier_label or tier_label)
-            )
-            final_c_tone = (
-                matched_c.tone
-                if (matched_c and matched_c.tier == tier)
-                else (default_tone if tier != prev_c.tier else prev_c.tone)
-            )
-            new_plain = matched_c.plain if matched_c and matched_c.plain.strip() else prev_c.plain
-            new_rule = matched_c.rule if matched_c and matched_c.rule.strip() else prev_c.rule
+            if is_buyout and tier == "watch":
+                final_c_label = "并购套利观察"
+                final_c_tone: Literal["sage", "ochre", "terra", "slate"] = "ochre"
+            elif tier != prev_c.tier:
+                final_c_label = tier_label
+                final_c_tone = default_tone
+            else:
+                final_c_label = (
+                    matched_c.tier_label.strip()
+                    if (matched_c and matched_c.tier == tier and matched_c.tier_label.strip())
+                    else (prev_c.tier_label or tier_label)
+                )
+                final_c_tone = (
+                    matched_c.tone
+                    if (matched_c and matched_c.tier == tier)
+                    else prev_c.tone
+                )
+                if is_buyout and re.search(r"晋升|主攻", final_c_label):
+                    final_c_label = "并购套利观察"
+                    final_c_tone = "ochre"
+
             log_text = (
                 matched_c.history_log.strip()
                 if (matched_c and matched_c.history_log.strip() and prev_c.tier == matched_c.tier)
@@ -860,6 +1008,7 @@ def evolve_state(
                         "stocks": eff_stocks,
                         "r5": r5,
                         "r20": r20,
+                        "as_of": et_today_iso,
                         "plain": new_plain,
                         "rule": new_rule,
                         "stale_days": stale,
@@ -1041,17 +1190,36 @@ def evolve_state(
             first_seen = et_today_iso
             stale = 0
 
+        tradable_syms = _extract_tradable_syms_for_returns(c.stocks)
+        is_buyout = _is_ma_buyout_candidate(c.name, c.stocks, c.plain)
+        avg_1d = _compute_basket_1d_avg(c.stocks, market)
+
         tier = c.tier
         if stale >= 5 or (r5 <= -6.0 and r20 <= -12.0):
             tier = "demote"
             demoted_cands.append(c.name)
-        elif r5 >= 2.5 and r20 >= 6.0 and stale == 0:
+        elif is_buyout:
+            # M&A buyout/merger-arb targets NEVER promote to 'upgrade'
+            if tier == "upgrade":
+                tier = "watch"
+        elif tier == "upgrade":
+            # Bidirectional pullback: revoke 'upgrade' when single-stock only, momentum fades, or basket sells off
+            if len(tradable_syms) < 2 or r5 < 1.5 or r20 < 2.0 or stale >= 2 or (avg_1d is not None and avg_1d <= -3.0):
+                tier = "watch"
+        elif r5 >= 2.5 and r20 >= 6.0 and stale == 0 and len(tradable_syms) >= 2 and (avg_1d is None or avg_1d > -2.5):
             tier = "upgrade"
 
         tier_label, default_tone = _TIER_LABELS[tier]
         keep_rebal_custom = (tier == c.tier and bool(c.tier_label.strip()))
-        final_rebal_label = c.tier_label.strip() if keep_rebal_custom else tier_label
-        final_rebal_tone = c.tone if keep_rebal_custom else ("terra" if tier == "demote" else default_tone)
+        if is_buyout and tier == "watch":
+            final_rebal_label = "并购套利观察"
+            final_rebal_tone: Literal["sage", "ochre", "terra", "slate"] = "ochre"
+        else:
+            final_rebal_label = c.tier_label.strip() if keep_rebal_custom else tier_label
+            final_rebal_tone = c.tone if keep_rebal_custom else ("terra" if tier == "demote" else default_tone)
+            if is_buyout and re.search(r"晋升|主攻", final_rebal_label):
+                final_rebal_label = "并购套利观察"
+                final_rebal_tone = "ochre"
         prev_log = (matched_prev_c.history_log if matched_prev_c else "").strip()
         step_note = f"{et_today_iso}:{final_rebal_label}(5D {r5:+.1f}%)"
         combined_log = f"{prev_log} -> {step_note}" if prev_log and step_note not in prev_log else (c.history_log.strip() or step_note)
