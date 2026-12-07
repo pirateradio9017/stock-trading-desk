@@ -3515,7 +3515,35 @@
         const ord = { upgrade: 0, watch: 1, demote: 2 };
         return (STORE.state?.candidates || [])
           .filter(c => STORE.candFilter === "all" || c.tier === STORE.candFilter)
-          .sort((a, b) => a.as_of && b.as_of ? 0 : (ord[a.tier] ?? 3) - (ord[b.tier] ?? 3));
+          .sort((a, b) => {
+            const td = (ord[a.tier] ?? 3) - (ord[b.tier] ?? 3);
+            if (td !== 0) return td;
+            return (numOrNull(b.r5) ?? -999) - (numOrNull(a.r5) ?? -999);
+          });
+      }
+
+      function matchCandidateTheme(cand, themeList) {
+        if (!cand || !Array.isArray(themeList) || !themeList.length) return null;
+        const exact = themeList.find(t => t && t.name === cand.name);
+        if (exact) return exact;
+        const parsed = parseStocks(cand.stocks || "");
+        const nonBuyout = parsed.filter(x => !/并购标的|被收购方|收购标的|洽购标的/.test(x.name || ""));
+        const candSyms = new Set((nonBuyout.length ? nonBuyout : parsed).map(x => String(x.sym || "").toUpperCase()).filter(Boolean));
+        if (!candSyms.size) return null;
+        let best = null, bestScore = 0;
+        for (const t of themeList) {
+          if (!t || !Array.isArray(t.members) || !t.members.length) continue;
+          const mems = t.members.map(m => String(typeof m === "string" ? m : (m?.sym || "")).toUpperCase()).filter(Boolean);
+          let hit = 0;
+          for (const sym of mems) if (candSyms.has(sym)) hit++;
+          if (!hit) continue;
+          const ratio = hit / candSyms.size;
+          if (hit >= 2 || (hit >= 1 && ratio >= 0.5)) {
+            const score = hit * 10 + ratio;
+            if (score > bestScore) { bestScore = score; best = t; }
+          }
+        }
+        return best;
       }
 
       function renderCandidateCharts() {
@@ -3528,10 +3556,12 @@
 
         if (pts.length) {
           const W = 440, H = 224, P = 30;
-          const xMax = Math.max(8, ...pts.map(p => Math.abs(p.x))) * 1.25;
-          const yMax = Math.max(4, ...pts.map(p => Math.abs(p.y))) * 1.25;
-          const gx = v => P + (v + xMax) / (2 * xMax) * (W - 2 * P);
-          const gy = v => H - P - (v + yMax) / (2 * yMax) * (H - 2 * P);
+          const X_CAP = 55, Y_CAP = 32;
+          const clampV = (v, cap) => Math.max(-cap, Math.min(cap, v));
+          const xMax = Math.max(8, ...pts.map(p => Math.abs(clampV(p.x, X_CAP)))) * 1.2;
+          const yMax = Math.max(4, ...pts.map(p => Math.abs(clampV(p.y, Y_CAP)))) * 1.2;
+          const gx = v => P + (clampV(v, xMax * 0.96) + xMax) / (2 * xMax) * (W - 2 * P);
+          const gy = v => H - P - (clampV(v, yMax * 0.96) + yMax) / (2 * yMax) * (H - 2 * P);
           const axes = `
             <line x1="${P}" y1="${gy(0).toFixed(1)}" x2="${W - P}" y2="${gy(0).toFixed(1)}" stroke="#D6D1C6" stroke-dasharray="4 4"/>
             <line x1="${gx(0).toFixed(1)}" y1="${P - 10}" x2="${gx(0).toFixed(1)}" y2="${H - P}" stroke="#D6D1C6" stroke-dasharray="4 4"/>
@@ -3544,7 +3574,9 @@
           const placed = [];
           const dots = pts.map(p => {
             const cx = gx(p.x), cy = gy(p.y);
-            const lblW = Math.max(20, String(p.id || "").length * 7.6);
+            const isClipped = Math.abs(p.x) > xMax * 0.96 || Math.abs(p.y) > yMax * 0.96;
+            const tagTxt = isClipped ? `${p.id}*` : p.id;
+            const lblW = Math.max(20, String(tagTxt || "").length * 7.6);
             const cands = [
               [cx + 10, cy + 4],
               [cx - lblW - 9, cy + 4],
@@ -3580,11 +3612,13 @@
             const leader = leadDist > 22
               ? `<line x1="${cx.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${(lx + lblW / 2).toFixed(1)}" y2="${(ly - 4).toFixed(1)}" stroke="#C8C2B5" stroke-width="1" stroke-dasharray="2 2"/>`
               : "";
+            const ring = isClipped ? `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="10" fill="none" stroke="${p.color}" stroke-width="1.2" stroke-dasharray="2 2"/>` : "";
             return `<g data-cand-focus="${esc(p.id)}" style="cursor:pointer;">
-              <title>${esc(`${p.id} ${p.name} · 5日 ${fmtChg(p.y)} / 20日 ${fmtChg(p.x)}`)}</title>
+              <title>${esc(`${p.id} ${p.name} · 5日 ${fmtChg(p.y)} / 20日 ${fmtChg(p.x)}${isClipped ? "（极值已按轴界截断显示）" : ""}`)}</title>
               ${leader}
+              ${ring}
               <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7" fill="${p.color}" stroke="#FFF" stroke-width="2"/>
-              <text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" fill="#1E2320" font-size="11.5" font-weight="700" font-family="var(--mono)">${esc(p.id)}</text>
+              <text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" fill="#1E2320" font-size="11.5" font-weight="700" font-family="var(--mono)">${esc(tagTxt)}</text>
             </g>`;
           }).join("");
           quadEl.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${axes}${dots}</svg>`;
@@ -3594,7 +3628,8 @@
 
         if (rows.length) {
           const W = 440, H = 224, T = 18, B = 28, L = 18, R = 18;
-          const maxV = Math.max(5, ...rows.flatMap(r => [Math.abs(r.r5 || 0), Math.abs(r.r20 || 0)])) * 1.15;
+          const BAR_CAP = 45;
+          const maxV = Math.max(5, ...rows.flatMap(r => [Math.min(BAR_CAP, Math.abs(r.r5 || 0)), Math.min(BAR_CAP, Math.abs(r.r20 || 0))])) * 1.15;
           const zeroY = T + (H - T - B) * 0.5;
           const scale = (H - T - B) * 0.48 / maxV;
           const up = cssVar("--up") || "#C43E32";
@@ -3605,9 +3640,12 @@
             const cx = L + slot * (i + 0.5);
             const drawBar = (val, dx, op) => {
               const n = numOrNull(val) ?? 0;
-              const h = Math.max(2, Math.abs(n) * scale);
-              const y = n >= 0 ? zeroY - h : zeroY;
-              return `<rect x="${(cx + dx).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${n >= 0 ? up : dn}" opacity="${op}"/>`;
+              const clipped = Math.abs(n) > maxV;
+              const eff = Math.max(-maxV, Math.min(maxV, n));
+              const h = Math.max(2, Math.abs(eff) * scale);
+              const y = eff >= 0 ? zeroY - h : zeroY;
+              const capMark = clipped ? `<circle cx="${(cx + dx + bw / 2).toFixed(1)}" cy="${(eff >= 0 ? y - 3 : y + h + 3).toFixed(1)}" r="2.2" fill="${eff >= 0 ? up : dn}"/>` : "";
+              return `<rect x="${(cx + dx).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${n >= 0 ? up : dn}" opacity="${op}"/>${capMark}`;
             };
             return `<g data-cand-focus="${esc(r.id)}" style="cursor:pointer;">
               <title>${esc(`${r.id} ${r.name} · 5日 ${fmtChg(r.r5)} / 20日 ${fmtChg(r.r20)}`)}</title>
@@ -3638,7 +3676,7 @@
         const box = document.getElementById("sessionRotation");
         const lead = document.getElementById("rotationLead");
         const noteEl = document.getElementById("rotationNote");
-        const historic = STORE.state?.candidates?.[0];
+        const historic = (STORE.state?.theme_comparison || [])[0] || STORE.state?.candidates?.[0];
         if (lead && historic?.name) lead.textContent = "多日动量领跑 · " + historic.name;
         const { active, session, sig } = getActiveSessionRotation();
         if (!sig) {
@@ -3655,7 +3693,7 @@
         }
         const label = top.excess > 0 && top.change > 0 ? stage + "领涨" : stage + "相对最强";
         if (lead) lead.textContent = `${label} · ${top.name}（${fmtChg(top.change)}）`;
-        if (noteEl && historic?.name && historic.as_of && top.name !== historic.name) {
+        if (noteEl && historic?.name && top.name !== historic.name) {
           noteEl.textContent = `当下${stage}实时领涨为「${top.name}」（${fmtChg(top.change)}）；多日收盘动量榜首为「${historic.name}」（5日 ${fmtChg(historic.r5)}）。`;
         }
         const renderThemeRow = (t, idx) => {
@@ -3691,20 +3729,37 @@
       function patchCandidatesLive() {
         const { session, sig } = getActiveSessionRotation();
         const stage = sessionStageLabel(session);
-        const themeMap = Object.create(null);
-        for (const t of (sig?.themes || [])) if (t?.name) themeMap[t.name] = t;
-        document.querySelectorAll(".cand-card[data-cand-name]").forEach(card => {
+        const sigThemes = sig?.themes || [];
+        const candById = new Map((STORE.state?.candidates || []).map(c => [c.id, c]));
+        const qm = quoteMap();
+        document.querySelectorAll(".cand-card[data-cand-id]").forEach(card => {
           const pill = card.querySelector(".cand-live-pill");
-          const liveT = themeMap[card.getAttribute("data-cand-name")];
-          if (pill) {
-            if (liveT) {
+          if (!pill) return;
+          const cand = candById.get(card.getAttribute("data-cand-id"));
+          const liveT = matchCandidateTheme(cand, sigThemes);
+          if (liveT) {
+            pill.hidden = false;
+            pill.className = `pill cand-live-pill ${chgCls(liveT.change)}`;
+            pill.title = `关联实时轮动主题：${liveT.name}`;
+            pill.textContent = `${stage} ${fmtChg(liveT.change)} · 超SPY ${liveT.excess > 0 ? "+" : ""}${Number(liveT.excess).toFixed(2)}pp`;
+          } else if (cand && sig) {
+            const parsed = parseStocks(cand.stocks || "");
+            const nonBuyout = parsed.filter(x => !/并购标的|被收购方|收购标的|洽购标的/.test(x.name || ""));
+            const syms = (nonBuyout.length ? nonBuyout : parsed).map(x => x.sym);
+            const chgs = syms.map(s => numOrNull(effectiveQuoteDisplay(qm[s])?.chg)).filter(v => v !== null);
+            if (chgs.length) {
+              const avg = chgs.reduce((a, b) => a + b, 0) / chgs.length;
               pill.hidden = false;
-              pill.className = `pill cand-live-pill ${chgCls(liveT.change)}`;
-              pill.textContent = `${stage} ${fmtChg(liveT.change)} · 超SPY ${liveT.excess > 0 ? "+" : ""}${Number(liveT.excess).toFixed(2)}pp`;
+              pill.className = `pill cand-live-pill ${chgCls(avg)}`;
+              pill.title = `按可交易成分实盘均涨跌计算（${syms.join("/")}）`;
+              pill.textContent = `${stage} 成分均 ${fmtChg(avg)}`;
             } else {
               pill.hidden = true;
               pill.textContent = "";
             }
+          } else {
+            pill.hidden = true;
+            pill.textContent = "";
           }
         });
       }
@@ -3758,9 +3813,9 @@
             const pxTxt = (!hasInlinePx && eff && numOrNull(eff.price) !== null) ? ` ${fmtPrice(sym, eff.price)}` : "";
             return `${sym}:${name}${pxTxt}`;
           }).join(" · ");
-          const tRrg = rrgByTheme.get(c.name);
+          const tRrg = matchCandidateTheme(c, themes.filter(t => t.rrg_quadrant));
           const rrgPill = tRrg && RRG_BADGE[tRrg.rrg_quadrant]
-            ? `<span class="q-chip ${RRG_BADGE[tRrg.rrg_quadrant][0]}">RRG ${esc(RRG_BADGE[tRrg.rrg_quadrant][1])}</span>`
+            ? `<span class="q-chip ${RRG_BADGE[tRrg.rrg_quadrant][0]}" title="${esc(`关联标准主题：${tRrg.name}`)}">RRG ${esc(RRG_BADGE[tRrg.rrg_quadrant][1])}</span>`
             : "";
           return `
             <article class="cand-card" data-cand-id="${esc(c.id)}" data-cand-name="${esc(c.name)}">

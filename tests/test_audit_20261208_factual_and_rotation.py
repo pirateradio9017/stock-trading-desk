@@ -520,3 +520,125 @@ def test_forensic_fixes_role_label_cap_d_tier_copy_stale_rate_title_and_outlier_
     assert rep_maj.mainlines[0].action_tone == "ochre"
     assert "高位回撤防守" in rep_maj.mainlines[0].action
 
+
+def test_c_series_rotation_hardening_oversold_bounce_dedup_vrt_and_frontend_bindings() -> None:
+    from pathlib import Path
+    from src.config import ROTATION_THEMES, SYMBOL_SPEC_MAP
+
+    # 1) VRT is in live spec & power rotation theme so C1 never runs quote-blind
+    assert "VRT" in SYMBOL_SPEC_MAP
+    assert "VRT" in ROTATION_THEMES["公用事业与发电"]
+
+    # 2) Oversold bounce (r5=+19.2%, r20=-7.7%) cannot stay green 'upgrade' in locked or rebalance windows
+    ionq = _make_series("IONQ", "IonQ", closes=[33.0] * 24 + [26.0, 27.0, 28.0, 29.0, 30.0, 31.0], chg_1d=0.34, r5=18.41, r20=-4.68)
+    rgti = _make_series("RGTI", "Rigetti", closes=[11.8] * 24 + [8.9, 9.2, 9.6, 10.0, 10.4, 10.76], chg_1d=0.75, r5=20.71, r20=-8.47)
+    spy = _make_series("SPY", "SPY", closes=[720.0] * 30, chg_1d=-1.0, r5=-1.5, r20=1.0, category="index_etf")
+    xle = _make_series("XLE", "Energy ETF", closes=[90.0 + i * 0.2 for i in range(30)], chg_1d=0.3, r5=2.8, r20=7.5, category="sector_etf")
+    xom = _make_series("XOM", "Exxon", closes=[115.0 + i * 0.3 for i in range(30)], chg_1d=0.4, r5=3.1, r20=8.2)
+    cvx = _make_series("CVX", "Chevron", closes=[155.0 + i * 0.3 for i in range(30)], chg_1d=0.3, r5=2.9, r20=6.8)
+    oxy = _make_series("OXY", "Occidental", closes=[55.0 + i * 0.15 for i in range(30)], chg_1d=0.5, r5=3.4, r20=7.1)
+    panw = _make_series("PANW", "Palo Alto", closes=[400.0 + i * 1.5 for i in range(30)], chg_1d=-3.0, r5=12.0, r20=18.0)
+    ftnt = _make_series("FTNT", "Fortinet", closes=[145.0 + i * 0.8 for i in range(30)], chg_1d=-4.0, r5=10.0, r20=15.0)
+    bundle = _make_bundle([ionq, rgti, spy, xle, xom, cvx, oxy, panw, ftnt])
+
+    c_quantum = CandidateItem(
+        id="C1",
+        tier="upgrade",
+        tier_label="高赔率备选",
+        tone="sage",
+        name="量子计算高波事件博弈",
+        linked_to="M1",
+        stocks="IONQ:IonQ(31.0), RGTI:Rigetti(10.76)",
+        r5=19.22,
+        r20=-7.68,
+        first_seen="2026-12-04",
+        plain="短线抗跌。",
+        rule="防冲高回落。",
+    )
+    # Buyout with missing live quotes must not carry +101% stale fallback_r20
+    c_blind_buyout = CandidateItem(
+        id="C2",
+        tier="watch",
+        tier_label="并购套利观察",
+        tone="ochre",
+        name="某收购并购事件",
+        linked_to="M5",
+        stocks="ZZZ1:并购标的($200), ZZZ2:同业龙头",
+        r5=35.87,
+        r20=101.33,
+        first_seen="2026-12-04",
+        plain="并购跟踪。",
+        rule="不追高。",
+    )
+    prev_state = _minimal_state(candidates=[c_quantum, c_blind_buyout])
+    lock_dec = GovernanceDecision(
+        window="INTRADAY_LOCK",
+        market_session="INTRADAY",
+        allow_structural_rebalance=False,
+        is_holiday=False,
+        holiday_name=None,
+        reason="盘中锁定",
+        badge_suffix="盘中防抖",
+    )
+    ev_lock = evolve_state(prev_state, prev_state, lock_dec, bundle.fetched_at_utc, bundle.market)
+    assert ev_lock.candidates[0].tier == "watch"
+    assert ev_lock.candidates[0].tier_label == "超跌反抽观察"
+    assert ev_lock.candidates[1].r5 == 0.0
+    assert ev_lock.candidates[1].r20 == 0.0
+
+    # 3) Rebalance window replaces duplicate mainline overlap & 2nd buyout with fresh canonical rotation theme (能源与油气生产)
+    c_dup_ml = CandidateItem(
+        id="C3",
+        tier="watch",
+        tier_label="重复主线",
+        tone="ochre",
+        name="网安重复替补",
+        linked_to="M1",
+        stocks="PANW:派拓, FTNT:飞塔",
+        r5=11.0,
+        r20=16.5,
+        first_seen="2026-12-04",
+        plain="与主线M1重合。",
+        rule="观察。",
+    )
+    c_buyout_2 = CandidateItem(
+        id="C4",
+        tier="watch",
+        tier_label="并购套利观察",
+        tone="ochre",
+        name="第二起换股并购套利",
+        linked_to="M4",
+        stocks="ZZZ3:被收购方, ZZZ4:同业",
+        r5=1.0,
+        r20=2.0,
+        first_seen="2026-12-04",
+        plain="第二起并购。",
+        rule="等闭合。",
+    )
+    rebal_dec = GovernanceDecision(
+        window="REBALANCE_WINDOW",
+        market_session="AFTER_HOURS",
+        allow_structural_rebalance=True,
+        is_holiday=False,
+        holiday_name=None,
+        reason="收盘调仓",
+        badge_suffix="盘后调仓",
+    )
+    m_cyber = _minimal_state().mainlines[0].model_copy(
+        update={"anchor_sym": "PANW", "stocks": "PANW:派拓, FTNT:飞塔"}
+    )
+    draft_rebal = _minimal_state(mainlines=[m_cyber], candidates=[c_quantum, c_blind_buyout, c_dup_ml, c_buyout_2])
+    ev_rebal = evolve_state(draft_rebal, prev_state, rebal_dec, bundle.fetched_at_utc, bundle.market)
+    assert ev_rebal.candidates[0].tier == "watch"
+    assert ev_rebal.candidates[0].tier_label == "超跌反抽观察"
+    names = [c.name for c in ev_rebal.candidates]
+    assert "能源与油气生产" in names
+    assert "网安重复替补" not in names
+
+    # 4) Frontend SPA fixes: ticker-based theme matching, real sort order, theme_comparison[0] lead, outlier clamp
+    html = (Path(__file__).resolve().parents[1] / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert "function matchCandidateTheme(" in html
+    assert "a.as_of && b.as_of ? 0" not in html
+    assert "(STORE.state?.theme_comparison || [])[0]" in html
+    assert "const X_CAP = 55" in html
+

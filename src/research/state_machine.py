@@ -9,7 +9,7 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -350,6 +350,8 @@ def _compute_basket_returns(
     market: MarketSnapshot,
     fallback_r5: float,
     fallback_r20: float,
+    *,
+    is_buyout: bool = False,
 ) -> tuple[float, float]:
     r5_vals: list[float] = []
     r20_vals: list[float] = []
@@ -360,9 +362,119 @@ def _compute_basket_returns(
                 r5_vals.append(float(q.r5))
             if q.r20 is not None and math.isfinite(q.r20):
                 r20_vals.append(float(q.r20))
-    r5 = round(sum(r5_vals) / len(r5_vals), 2) if r5_vals else round(float(fallback_r5), 2)
-    r20 = round(sum(r20_vals) / len(r20_vals), 2) if r20_vals else round(float(fallback_r20), 2)
+    if r5_vals:
+        r5 = round(sum(r5_vals) / len(r5_vals), 2)
+    elif is_buyout and abs(float(fallback_r5)) > 25.0:
+        r5 = 0.0
+    else:
+        r5 = round(float(fallback_r5), 2)
+    if r20_vals:
+        r20 = round(sum(r20_vals) / len(r20_vals), 2)
+    elif is_buyout and abs(float(fallback_r20)) > 50.0:
+        r20 = 0.0
+    else:
+        r20 = round(float(fallback_r20), 2)
     return r5, r20
+
+
+def _count_trading_days_between(start_iso: str, end_date: date) -> int:
+    try:
+        cur = date.fromisoformat(str(start_iso or "")[:10])
+    except ValueError:
+        return 0
+    if cur >= end_date:
+        return 0
+    days = 0
+    while cur < end_date:
+        cur += timedelta(days=1)
+        if cur.weekday() < 5 and not is_us_market_holiday(cur):
+            days += 1
+    return days
+
+
+def _build_rotation_replacement_pool(
+    market: MarketSnapshot,
+    mainlines: list[MainlineItem],
+    existing_syms: set[str],
+    existing_names: set[str],
+    et_today_iso: str,
+) -> list[CandidateItem]:
+    """Build fresh non-overlapping rotation candidates from canonical 19 themes when rebalance slots go stale/duplicate."""
+    from src.config import ROTATION_THEMES, SYMBOL_NAME_MAP
+    from src.research.rotation import ranked_baskets, rotation_candidates
+
+    ml_syms = {
+        s.upper()
+        for m in mainlines
+        for s in (m.anchor_sym, *_extract_syms(m.stocks))
+        if s
+    }
+    rows = ranked_baskets(market)
+    filtered_rows = []
+    for row in rows:
+        name = str(row.get("name") or "")
+        members = {str(s).upper() for s in (row.get("members") or ())}
+        if not name or not members or name in existing_names:
+            continue
+        if len(members & ml_syms) / max(1, len(members)) >= 0.5:
+            continue
+        if len(members & existing_syms) / max(1, len(members)) >= 0.5:
+            continue
+        filtered_rows.append(row)
+    if filtered_rows:
+        return rotation_candidates(filtered_rows, mainlines, [], et_today_iso, market=market)
+
+    # Quote-based fallback when aligned daily series are partial
+    spy_q = market.get_quote("SPY")
+    spy_r5 = float(spy_q.r5) if (spy_q and spy_q.r5 is not None and math.isfinite(spy_q.r5)) else 0.0
+    fallback_items: list[tuple[float, CandidateItem]] = []
+    for name, syms in ROTATION_THEMES.items():
+        if name in existing_names:
+            continue
+        mem_set = {s.upper() for s in syms}
+        if len(mem_set & ml_syms) / max(1, len(mem_set)) >= 0.5:
+            continue
+        if len(mem_set & existing_syms) / max(1, len(mem_set)) >= 0.5:
+            continue
+        valid = []
+        for s in syms:
+            q = market.get_quote(s)
+            if q and q.price is not None and q.r5 is not None and q.r20 is not None:
+                valid.append((s, float(q.r5), float(q.r20)))
+        if len(valid) < min(2, len(syms)):
+            continue
+        r5 = round(sum(x[1] for x in valid) / len(valid), 2)
+        r20 = round(sum(x[2] for x in valid) / len(valid), 2)
+        ex5 = round(r5 - spy_r5, 2)
+        tier: Literal["upgrade", "watch", "demote"] = (
+            "upgrade" if (r5 >= 2.5 and r20 >= 6.0 and ex5 > 0) else ("demote" if (r5 <= -6.0 and r20 <= -12.0) else "watch")
+        )
+        lbl, tone = _TIER_LABELS[tier]
+        stocks = ", ".join(f"{s}:{SYMBOL_NAME_MAP.get(s, s)}" for s, _, _ in valid)
+        fallback_items.append(
+            (
+                r5 + 0.3 * r20,
+                CandidateItem(
+                    id="C1",
+                    tier=tier,
+                    tier_label=lbl,
+                    tone=tone,
+                    name=name,
+                    linked_to="独立轮动观察",
+                    stocks=stocks,
+                    r5=r5,
+                    r20=r20,
+                    as_of=et_today_iso,
+                    excess5=ex5,
+                    first_seen=et_today_iso,
+                    plain=f"5日等权 {r5:+.2f}%（相对标普 {ex5:+.2f}pp），20日 {r20:+.2f}%，由 19 大标准主题自动补位跟踪。",
+                    rule="关注板块内领涨标的放量承接与 BBI 防守位，站稳放量再提升跟踪级别。",
+                    history_log=f"{et_today_iso} 自动轮动补位（5D {r5:+.1f}%）",
+                ),
+            )
+        )
+    fallback_items.sort(key=lambda x: -x[0])
+    return [item for _, item in fallback_items]
 
 
 def _refresh_technicals(anchor_sym: str, market: MarketSnapshot) -> QuantTechnicals | None:
@@ -777,16 +889,32 @@ def evolve_state(
 
         evolved_candidates: list[CandidateItem] = []
         for idx, c in enumerate(draft_state.candidates[:6], start=1):
-            r5, r20 = _compute_basket_returns(c.stocks, market, c.r5, c.r20)
+            is_buyout = _is_ma_buyout_candidate(c.name, c.stocks, c.plain)
+            r5, r20 = _compute_basket_returns(c.stocks, market, c.r5, c.r20, is_buyout=is_buyout)
             tier = c.tier
+            oversold_bounce = False
             if r5 <= -6.0 and r20 <= -12.0:
                 tier = "demote"
-            elif tier == "upgrade" and r5 < 0.0 and r20 < 0.0:
+            elif is_buyout and tier == "upgrade":
+                tier = "watch"
+            elif tier == "upgrade" and r20 < 0.0:
+                tier = "watch"
+                oversold_bounce = r5 >= 5.0
+            elif tier == "upgrade" and r5 < 0.0:
                 tier = "watch"
             tier_label, default_tone = _TIER_LABELS[tier]
             keep_custom = (tier == c.tier and bool(c.tier_label.strip()))
-            final_label = c.tier_label.strip() if keep_custom else tier_label
-            final_tone = c.tone if keep_custom else ("terra" if tier == "demote" else default_tone)
+            if is_buyout and tier == "watch" and (
+                tier != c.tier or not c.tier_label.strip() or re.search(r"晋升|主攻", c.tier_label)
+            ):
+                final_label = "并购套利观察"
+                final_tone = "ochre"
+            elif oversold_bounce:
+                final_label = "超跌反抽观察"
+                final_tone = "ochre"
+            else:
+                final_label = c.tier_label.strip() if keep_custom else tier_label
+                final_tone = c.tone if keep_custom else ("terra" if tier == "demote" else default_tone)
             log_text = c.history_log.strip() or f"{et_today_iso} 初始纳入候补观察（5D {r5:+.2f}% / 20D {r20:+.2f}%）"
             if tier != c.tier:
                 log_text = re.sub(r"纳入升级候选", "转入降级/防守观察", log_text)
@@ -955,24 +1083,37 @@ def evolve_state(
             if matched_c is None and _candidate_copy_is_stale(prev_c, market, decision.market_session):
                 eff_stocks, new_plain = _refresh_stale_candidate_copy(prev_c, market, et_today_iso)
 
-            r5, r20 = _compute_basket_returns(eff_stocks, market, prev_c.r5, prev_c.r20)
+            is_buyout = _is_ma_buyout_candidate(prev_c.name, eff_stocks, new_plain)
+            r5, r20 = _compute_basket_returns(eff_stocks, market, prev_c.r5, prev_c.r20, is_buyout=is_buyout)
             avg_1d = _compute_basket_1d_avg(eff_stocks, market)
+            tradable_syms = _extract_tradable_syms_for_returns(eff_stocks)
             stale = prev_c.stale_days
             if day_advanced:
                 stale = stale + 1 if abs(r5) < 1.5 else 0
             tier = prev_c.tier
-            # Guardrails that apply even during locked window: buyout-capped targets or negative-momentum baskets
-            # cannot retain a green 'upgrade / 已晋升主攻' badge.
-            is_buyout = _is_ma_buyout_candidate(prev_c.name, eff_stocks, new_plain)
+            oversold_bounce = False
+            # Guardrails that apply even during locked window: buyout-capped targets, oversold bounces (r20 < 0),
+            # sub-threshold baskets, or negative-momentum baskets cannot retain a green 'upgrade' badge.
             if is_buyout and tier == "upgrade":
                 tier = "watch"
-            elif tier == "upgrade" and (r5 < 0.0 or (avg_1d is not None and avg_1d <= -3.0)):
+            elif tier == "upgrade" and r20 < 0.0:
+                tier = "watch"
+                oversold_bounce = r5 >= 5.0
+            elif tier == "upgrade" and (
+                len(tradable_syms) < 2
+                or r5 < 1.5
+                or r20 < 2.0
+                or (avg_1d is not None and avg_1d <= -3.0)
+            ):
                 tier = "watch"
 
             tier_label, default_tone = _TIER_LABELS[tier]
             if is_buyout and tier == "watch":
                 final_c_label = "并购套利观察"
                 final_c_tone: Literal["sage", "ochre", "terra", "slate"] = "ochre"
+            elif oversold_bounce:
+                final_c_label = "超跌反抽观察"
+                final_c_tone = "ochre"
             elif tier != prev_c.tier:
                 final_c_label = tier_label
                 final_c_tone = default_tone
@@ -1173,11 +1314,64 @@ def evolve_state(
         if anchor not in new_anchors
     ]
 
+    ml_core_syms = {
+        s.upper()
+        for m in rebalanced_mainlines
+        for s in (m.anchor_sym, *_extract_syms(m.stocks))
+        if s
+    }
+    draft_cands = list(draft_state.candidates[:6])
+    used_syms: set[str] = {
+        s.upper() for c in draft_cands for s in _extract_syms(c.stocks)
+    }
+    used_names: set[str] = {c.name for c in draft_cands}
+    replacement_pool = _build_rotation_replacement_pool(
+        market, rebalanced_mainlines, used_syms, used_names, et_today_iso
+    )
+    rep_cursor = 0
+    buyout_seen = 0
+    demote_seen = 0
+
     rebalanced_candidates: list[CandidateItem] = []
     demoted_cands: list[str] = []
-    for idx, c in enumerate(draft_state.candidates[:6], start=1):
+    for idx, c in enumerate(draft_cands, start=1):
         matched_prev_c = _match_candidate(c, prev_state.candidates)
-        r5, r20 = _compute_basket_returns(c.stocks, market, c.r5, c.r20)
+        is_buyout = _is_ma_buyout_candidate(c.name, c.stocks, c.plain)
+        tradable_syms = _extract_tradable_syms_for_returns(c.stocks)
+        tradable_set = {s.upper() for s in tradable_syms}
+        has_live_quote = any(
+            (q := market.get_quote(sym)) is not None and q.price is not None and q.price > 0
+            for sym in tradable_syms
+        )
+        overlap_with_ml = (
+            len(tradable_set & ml_core_syms) / max(1, len(tradable_set))
+            if tradable_set
+            else 0.0
+        )
+        prev_demote_age = (
+            _count_trading_days_between(matched_prev_c.first_seen, et_today)
+            if (matched_prev_c is not None and matched_prev_c.tier == "demote")
+            else 0
+        )
+        should_replace = False
+        if replacement_pool and rep_cursor < len(replacement_pool):
+            if is_buyout and buyout_seen >= 1:
+                should_replace = True
+            elif not is_buyout and tradable_syms and not has_live_quote:
+                should_replace = True
+            elif c.tier != "demote" and overlap_with_ml >= 0.5 and len(tradable_set) >= 1:
+                should_replace = True
+            elif c.tier == "demote" and (prev_demote_age >= 3 or demote_seen >= 2):
+                should_replace = True
+
+        if should_replace:
+            c = replacement_pool[rep_cursor]
+            rep_cursor += 1
+            matched_prev_c = _match_candidate(c, prev_state.candidates)
+            is_buyout = _is_ma_buyout_candidate(c.name, c.stocks, c.plain)
+            tradable_syms = _extract_tradable_syms_for_returns(c.stocks)
+
+        r5, r20 = _compute_basket_returns(c.stocks, market, c.r5, c.r20, is_buyout=is_buyout)
         if matched_prev_c is not None:
             first_seen = matched_prev_c.first_seen
             stale = matched_prev_c.stale_days
@@ -1190,9 +1384,8 @@ def evolve_state(
             first_seen = et_today_iso
             stale = 0
 
-        tradable_syms = _extract_tradable_syms_for_returns(c.stocks)
-        is_buyout = _is_ma_buyout_candidate(c.name, c.stocks, c.plain)
         avg_1d = _compute_basket_1d_avg(c.stocks, market)
+        oversold_bounce = False
 
         tier = c.tier
         if stale >= 5 or (r5 <= -6.0 and r20 <= -12.0):
@@ -1203,17 +1396,29 @@ def evolve_state(
             if tier == "upgrade":
                 tier = "watch"
         elif tier == "upgrade":
-            # Bidirectional pullback: revoke 'upgrade' when single-stock only, momentum fades, or basket sells off
-            if len(tradable_syms) < 2 or r5 < 1.5 or r20 < 2.0 or stale >= 2 or (avg_1d is not None and avg_1d <= -3.0):
+            # Bidirectional pullback: revoke 'upgrade' when r20<0 (oversold bounce), single-stock only,
+            # momentum fades, or basket sells off
+            if r20 < 0.0:
+                tier = "watch"
+                oversold_bounce = r5 >= 5.0
+            elif len(tradable_syms) < 2 or r5 < 1.5 or r20 < 2.0 or stale >= 2 or (avg_1d is not None and avg_1d <= -3.0):
                 tier = "watch"
         elif r5 >= 2.5 and r20 >= 6.0 and stale == 0 and len(tradable_syms) >= 2 and (avg_1d is None or avg_1d > -2.5):
             tier = "upgrade"
+
+        if is_buyout:
+            buyout_seen += 1
+        if tier == "demote":
+            demote_seen += 1
 
         tier_label, default_tone = _TIER_LABELS[tier]
         keep_rebal_custom = (tier == c.tier and bool(c.tier_label.strip()))
         if is_buyout and tier == "watch":
             final_rebal_label = "并购套利观察"
             final_rebal_tone: Literal["sage", "ochre", "terra", "slate"] = "ochre"
+        elif oversold_bounce:
+            final_rebal_label = "超跌反抽观察"
+            final_rebal_tone = "ochre"
         else:
             final_rebal_label = c.tier_label.strip() if keep_rebal_custom else tier_label
             final_rebal_tone = c.tone if keep_rebal_custom else ("terra" if tier == "demote" else default_tone)

@@ -77,7 +77,7 @@ const ROTATION_THEMES_EDGE = [
   ["企业软件与AI应用", ["PLTR", "SNOW", "CRM", "NOW", "DDOG"]],
   ["大型科技平台", ["AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA"]],
   ["核电与先进核能", ["CEG", "OKLO", "SMR", "CCJ"]],
-  ["公用事业与发电", ["XLU", "VST", "GEV"]],
+  ["公用事业与发电", ["XLU", "VST", "GEV", "VRT"]],
   ["商业航天与国防军工", ["LMT", "RTX", "RKLB", "ASTS", "KTOS"]],
   ["黄金与贵金属矿企", ["GLD", "GDX", "NEM"]],
   ["工业金属与战略矿产", ["FCX", "MP"]],
