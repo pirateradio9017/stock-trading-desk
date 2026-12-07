@@ -193,6 +193,7 @@ class ResearchRuntimeStatus:
     next_retry_after: datetime | None = None
     fast_event_active: bool = False
     last_benchmarks: dict[str, float] = field(default_factory=dict)
+    benchmarks_seeded_only: bool = False
     handled_breaking_ids: list[str] = field(default_factory=list)
 
 
@@ -448,11 +449,14 @@ def _detect_breaking_wire_trigger(
     return True, "；".join(hits)
 
 
+_QUIET_EXTRA_BENCHMARKS: frozenset[str] = frozenset({"BTC-USD"})
+
+
 def extract_benchmark_prices(live: LiveResponse | None) -> dict[str, float]:
-    """Snapshot key cross-asset benchmark prices for incremental shock delta detection."""
+    """Snapshot key cross-asset benchmark prices for shock delta and quiet-skip detection."""
     if live is None or not live.quotes:
         return {}
-    tracked = {sym for sym, _, _, _ in _BENCHMARK_DELTA_RULES}
+    tracked = {sym for sym, _, _, _ in _BENCHMARK_DELTA_RULES} | _QUIET_EXTRA_BENCHMARKS
     out: dict[str, float] = {}
     for q in live.quotes:
         if q.sym in tracked and q.price is not None and q.price > 0:
@@ -701,7 +705,12 @@ def evaluate_research_due(
         # Zero-delta cost-saving gate for flat NIGHT_SESSION / OFF_HOURS / HOLIDAY periods:
         # If all major cross-asset benchmarks barely moved and no new important news arrived,
         # skip redundant LLM spend up to `research_quiet_max_age_min` (default 12h heartbeat).
-        if not active and age_sec is not None and 0 <= age_sec < cfg.research_quiet_max_age_min * 60:
+        # Never apply zero-delta skip when benchmarks were only seeded from current live.json on
+        # process startup (would fabricate 0% delta and suppress stale state for up to 12h).
+        quiet_benchmarks_valid = (
+            prev_benchmarks is not None or not status.benchmarks_seeded_only
+        )
+        if not active and quiet_benchmarks_valid and age_sec is not None and 0 <= age_sec < cfg.research_quiet_max_age_min * 60:
             can_eval, has_delta = _has_material_quiet_delta(live, news, eff_benchmarks, synced_utc)
             if can_eval and not has_delta:
                 return ResearchScheduleDecision(False, "idle_no_material_delta", state_age_min=state_age_min)
@@ -758,6 +767,7 @@ class DeskScheduler:
             snap = extract_benchmark_prices(live)
             if snap:
                 self.status.last_benchmarks = snap
+                self.status.benchmarks_seeded_only = True
 
     def _record_handled_breaking(self) -> None:
         if self._load_news_cb is None:
@@ -971,6 +981,7 @@ class DeskScheduler:
                     snap = extract_benchmark_prices(self._load_live_cb())
                     if snap:
                         self.status.last_benchmarks = snap
+                        self.status.benchmarks_seeded_only = False
                 self._record_handled_breaking()
                 logger.info(
                     "Background research succeeded (reason=%s, fast_event=%s, mode=%s, model=%s, audit=%s/%s)",

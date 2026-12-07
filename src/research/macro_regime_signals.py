@@ -186,19 +186,34 @@ def evaluate_yield_curve_regime(
 
     q_tnx = market.get_quote("^TNX")
     q_irx = market.get_quote("^IRX")
-    y10 = _finite(fred["DGS10"][1]) if "DGS10" in fred else (_finite(q_tnx.price) if q_tnx else None)
-    y2 = _finite(fred["DGS2"][1]) if "DGS2" in fred else None
-    y3m = _finite(q_irx.price) if q_irx else None
+    y10_fred = _finite(fred["DGS10"][1]) if "DGS10" in fred else None
+    y2_fred = _finite(fred["DGS2"][1]) if "DGS2" in fred else None
+    y3m_fred = _finite(fred["DGS3MO"][1]) if "DGS3MO" in fred else None
+    t10y2y_fred = _finite(fred["T10Y2Y"][1]) if "T10Y2Y" in fred else None
+    t10y3m_fred = _finite(fred["T10Y3M"][1]) if "T10Y3M" in fred else None
+
+    y10 = y10_fred if y10_fred is not None else (_finite(q_tnx.price) if q_tnx else None)
+    y2 = y2_fred
+
+    # Keep y10, y3m, and spread_10_3m strictly source-consistent (avoid mixing FRED DGS10 with Yahoo ^IRX).
+    if y10_fred is not None and t10y3m_fred is not None:
+        spread_10_3m = round(t10y3m_fred, 2)
+        y3m = round(y3m_fred, 2) if (y3m_fred is not None and abs((y10_fred - y3m_fred) - t10y3m_fred) <= 0.03) else round(y10_fred - t10y3m_fred, 2)
+    elif y10_fred is not None and y3m_fred is not None:
+        y3m = round(y3m_fred, 2)
+        spread_10_3m = round(y10_fred - y3m_fred, 2)
+    else:
+        y3m = _finite(q_irx.price) if q_irx else None
+        if t10y3m_fred is not None and y10_fred is None and y3m is None:
+            spread_10_3m = round(t10y3m_fred, 2)
+        else:
+            y10_yahoo = _finite(q_tnx.price) if q_tnx else y10
+            spread_10_3m = round(y10_yahoo - y3m, 2) if (y10_yahoo is not None and y3m is not None) else (round(t10y3m_fred, 2) if t10y3m_fred is not None else None)
 
     spread_10_2 = (
-        _finite(fred["T10Y2Y"][1])
-        if "T10Y2Y" in fred
+        round(t10y2y_fred, 2)
+        if t10y2y_fred is not None
         else (round(y10 - y2, 2) if (y10 is not None and y2 is not None) else None)
-    )
-    spread_10_3m = (
-        _finite(fred["T10Y3M"][1])
-        if "T10Y3M" in fred
-        else (round(y10 - y3m, 2) if (y10 is not None and y3m is not None) else None)
     )
 
     # Determine 20D spread & 10Y yield deltas + 120D min spread

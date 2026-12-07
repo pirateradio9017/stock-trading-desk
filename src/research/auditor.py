@@ -1304,10 +1304,16 @@ def audit_and_repair_state(
     )
 
     # --- Dimension 5: Three-Tier Citation Grounding (syntax / traceability / claim support) ---
+    cal_cleared_cnt = sum(
+        1 for c in repaired_state.calendar if c.url_audit_status == "invalid_cleared"
+    )
     all_urls_valid = (
         all(_is_valid_http_url(m.source_url) for m in repaired_state.mainlines)
         and all(_is_valid_http_url(m.source_url) for m in repaired_state.macro)
-        and all(_is_valid_http_url(c.source_url) for c in repaired_state.calendar)
+        and all(
+            _is_valid_http_url(c.source_url) or c.url_audit_status == "invalid_cleared"
+            for c in repaired_state.calendar
+        )
     )
     trace_current = sum(
         1 for m in repaired_state.mainlines
@@ -1335,7 +1341,7 @@ def audit_and_repair_state(
             dim="来源地址与证据分级检查",
             passed=all_urls_valid,
             detail=(
-                f"链接语法合法 · 本轮可追溯 {trace_current}/{total_mls}"
+                f"链接语法合法{'（含日历非法链接置空 ' + str(cal_cleared_cnt) + ' 条）' if cal_cleared_cnt else ''} · 本轮可追溯 {trace_current}/{total_mls}"
                 f"（上轮延续 {trace_prior}、通用行情页 {trace_generic}）"
                 f" · 正文支持论点 {claim_direct}、宏观推断 {claim_macro}、行情/待核验 {claim_unverified}"
                 if all_urls_valid

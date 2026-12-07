@@ -307,6 +307,11 @@ def _live_entry_fresh(entry: _HotEntry, ttl_sec: float) -> bool:
 
 
 def _news_entry_fresh(entry: _HotEntry, path: Path, ttl_sec: float) -> bool:
+    # Prefer embedded payload timestamp (like _live_entry_fresh) so reloading a stale
+    # news.json on process restart does not fabricate a brand-new freshness window.
+    ts_utc = parse_cn_timestamp_utc(getattr(entry.model, "updatedAt", None))
+    if ts_utc is not None:
+        return 0 <= (datetime.now(timezone.utc) - ts_utc).total_seconds() <= ttl_sec
     mem_age = time.monotonic() - entry.updated_mono
     if entry.file_sig is None:
         return mem_age <= ttl_sec
@@ -516,13 +521,27 @@ app.add_middleware(
 )
 
 
+_FORWARDED_HEADERS: tuple[str, ...] = (
+    "x-forwarded-for",
+    "cf-connecting-ip",
+    "forwarded",
+    "x-real-ip",
+)
+
+
+def _is_direct_loopback_request(request: Request) -> bool:
+    """True only for direct local loopback calls that did NOT arrive via a reverse proxy (e.g. Caddy/CF)."""
+    client_host = request.client.host if request.client else ""
+    if client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        return False
+    return not any(request.headers.get(h) for h in _FORWARDED_HEADERS)
+
+
 @app.middleware("http")
 async def origin_secret_and_security_headers(request: Request, call_next: Any) -> Response:
     settings = load_settings()
     if settings.origin_secret and request.method.upper() != "OPTIONS":
-        client_host = request.client.host if request.client else ""
-        is_local = client_host in {"127.0.0.1", "::1", "localhost", "testclient"}
-        if not is_local:
+        if not _is_direct_loopback_request(request):
             provided = request.headers.get("x-desk-origin-secret", "")
             if not provided or not hmac.compare_digest(provided, settings.origin_secret):
                 return JSONResponse(

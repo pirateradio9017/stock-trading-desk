@@ -747,39 +747,44 @@ def _build_setup_action_plan(
 
 def _validate_setup_llm_copy_against_valuation(
     text: str,
-    valuation: ValuationContext | None,
+    valuation: SetupValuation | None,
+    *,
+    is_equity: bool = True,
 ) -> tuple[bool, str]:
     """Reject LLM setup copy (valuation_tag / catalyst_thesis) that fabricates P/E or inverts discount/premium."""
     s = (text or "").strip()
-    if not s or valuation is None:
+    if not s:
         return True, ""
-    pe = valuation.forward_pe
-    disc = valuation.forward_pe_discount_pct
+    pe = valuation.forward_pe if valuation is not None else None
+    disc = valuation.forward_pe_discount_pct if valuation is not None else None
 
-    # 1) Direction inversion check: actual premium (disc <= -5%) must NOT be described as discounted/undervalued
-    if disc is not None and disc <= -5.0:
-        if any(k in s for k in ("折价", "低估安全垫", "深度低估", "估值折价")):
+    # 1) Direction / historical discount grounding check
+    discount_terms = ("折价", "低估安全垫", "深度低估", "估值折价")
+    premium_terms = ("较中位溢价", "较历史溢价", "估值溢价")
+    if disc is None:
+        # Without historical forward-P/E discount reference, disallow fabricated historical discount/premium claims
+        if any(k in s for k in ("较中位折价", "较历史折价", "历史折价", "估值折价", *premium_terms)):
+            return False, "fabricated_historical_discount_when_missing"
+    elif disc <= -5.0:
+        if any(k in s for k in discount_terms):
             return False, f"valuation_direction_inverted(disc={disc:+.1f}%)"
-    # Conversely, actual deep discount (disc >= 12%) should not be labeled as historical valuation premium
-    if disc is not None and disc >= 12.0:
-        if any(k in s for k in ("较中位溢价", "较历史溢价", "估值溢价")):
+    elif disc >= 12.0:
+        if any(k in s for k in premium_terms):
             return False, f"valuation_direction_inverted(disc={disc:+.1f}%)"
 
-    # 2) Numeric P/E grounding check: any explicit 'XX.Xx PE / 远期PE' claim must match measured forward_pe within ±25%
-    import re
-
+    # 2) Numeric P/E grounding check: any explicit 'XX.Xx PE / PE=XX.X / 远期PE' claim must match measured forward_pe within ±25%
     pe_matches = re.findall(
         r"(\d+(?:\.\d+)?)\s*(?:x|X|倍)\s*(?:远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)",
         s,
         flags=re.IGNORECASE,
     )
     pe_matches += re.findall(
-        r"(?:远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)\s*(?:约|为|仅|达|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:x|X|倍)?",
+        r"(?:远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)\s*(?:约|为|仅|达|:|：|=|≈|~)?\s*(\d+(?:\.\d+)?)\s*(?:x|X|倍)?",
         s,
         flags=re.IGNORECASE,
     )
     if pe_matches:
-        if pe is None or pe <= 0:
+        if not is_equity or pe is None or pe <= 0:
             return False, "fabricated_pe_when_missing"
         for raw_m in pe_matches:
             try:
@@ -807,7 +812,8 @@ def _build_valuation_tag_and_score(
 ) -> tuple[str, int]:
     """Build grounded institutional valuation tag + 0-96 valuation/quality cushion score."""
     sym = series.spec.sym
-    is_equity = series.spec.category.startswith("equity_")
+    is_crypto = is_crypto_observation_only(sym, series.spec.category)
+    is_equity = series.spec.category.startswith("equity_") and not is_crypto
     pe = valuation.forward_pe
     disc = valuation.forward_pe_discount_pct
     q_grade = valuation.quality_grade
@@ -815,32 +821,41 @@ def _build_valuation_tag_and_score(
     rev = valuation.rev_yoy_pct
     ice_veto = bool(quant_profile and quant_profile.ice_veto)
 
+    # Gate LLM valuation_tag BEFORE all early-return branches (AH crash, crypto, avoid, ETFs, equities)
+    safe_llm_val_tag = (llm_val_tag or "").strip()
+    if safe_llm_val_tag:
+        ok_tag, _ = _validate_setup_llm_copy_against_valuation(
+            safe_llm_val_tag, valuation, is_equity=is_equity
+        )
+        if not ok_tag:
+            safe_llm_val_tag = ""
+
     if ah_chg is not None and ah_chg <= -5.5 and ah_session in ("AFTER_HOURS", "PRE_MARKET"):
         pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
         sess_cn = "盘前" if ah_session == "PRE_MARKET" else "盘后"
-        return llm_val_tag or f"财报/{sess_cn}破位警示 ({pe_bit}{sess_cn}跌{abs(ah_chg):.1f}%)", 28
+        return safe_llm_val_tag or f"财报/{sess_cn}破位警示 ({pe_bit}{sess_cn}跌{abs(ah_chg):.1f}%)", 28
     if ah_chg is not None and ah_chg <= -6.0 and ah_session == "NIGHT_SESSION":
         pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
-        return llm_val_tag or f"23H夜盘重挫警示 ({pe_bit}夜盘跌{abs(ah_chg):.1f}% · 待盘前量能确认)", 30
+        return safe_llm_val_tag or f"23H夜盘重挫警示 ({pe_bit}夜盘跌{abs(ah_chg):.1f}% · 待盘前量能确认)", 30
 
-    if is_crypto_observation_only(sym, series.spec.category):
-        return llm_val_tag or "加密高波观察锚 (美元流动性映射 · 不配股票仓位)", 26
+    if is_crypto:
+        return safe_llm_val_tag or "加密高波观察锚 (美元流动性映射 · 不配股票仓位)", 26
 
     if category == "avoid" or ice_veto:
         if sym in {"ITB", "XHB", "DHI"} and tnx_yield is not None and tnx_yield >= 4.5:
-            return llm_val_tag or f"高利率周期陷阱 (10Y美债{tnx_yield:.2f}%锁死需求)", 31
+            return safe_llm_val_tag or f"高利率周期陷阱 (10Y美债{tnx_yield:.2f}%锁死需求)", 31
         reason = quant_profile.ice_veto_reasons[0] if (quant_profile and quant_profile.ice_veto_reasons) else "量价结构走弱"
-        return llm_val_tag or f"风险回避警示 ({reason})", 32
+        return safe_llm_val_tag or f"风险回避警示 ({reason})", 32
 
     if not is_equity:
         score = 78 if category == "hedge" else 72
         if sym == "XLE":
-            return llm_val_tag or "抗通胀现金流对冲 (能源大宗配置锚 · 低估值高分红)", 79
+            return safe_llm_val_tag or "抗通胀现金流对冲 (能源大宗配置锚 · 低估值高分红)", 79
         if sym == "XLU":
-            return llm_val_tag or "北美电力公用底仓 (数据中心用电防御锚)", 77
+            return safe_llm_val_tag or "北美电力公用底仓 (数据中心用电防御锚)", 77
         if sym == "TLT":
-            return llm_val_tag or "长久期利率对冲锚 (20Y+美债波动工具)", 70
-        return llm_val_tag or f"行业趋势配置工具 ({series.spec.name})", score
+            return safe_llm_val_tag or "长久期利率对冲锚 (20Y+美债波动工具)", 70
+        return safe_llm_val_tag or f"行业趋势配置工具 ({series.spec.name})", score
 
     score = 68
     if pe is not None:
@@ -873,10 +888,8 @@ def _build_valuation_tag_and_score(
         score += 3
     score = max(35, min(95, score))
 
-    if llm_val_tag:
-        ok_tag, _ = _validate_setup_llm_copy_against_valuation(llm_val_tag, valuation)
-        if ok_tag:
-            return llm_val_tag, score
+    if safe_llm_val_tag:
+        return safe_llm_val_tag, score
 
     bits: list[str] = []
     if pe is not None:
@@ -1306,7 +1319,12 @@ def _setup(
 
     safe_hint_thesis = hint_thesis
     if safe_hint_thesis:
-        ok_th, _ = _validate_setup_llm_copy_against_valuation(safe_hint_thesis, valuation)
+        ok_th, _ = _validate_setup_llm_copy_against_valuation(
+            safe_hint_thesis,
+            valuation,
+            is_equity=series.spec.category.startswith("equity_")
+            and not is_crypto_observation_only(sym, series.spec.category),
+        )
         if not ok_th:
             safe_hint_thesis = ""
     catalyst_note = safe_hint_thesis or summary

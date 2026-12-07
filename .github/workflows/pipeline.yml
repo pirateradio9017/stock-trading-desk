@@ -84,7 +84,7 @@ jobs:
       - name: Install dependencies
         if: steps.research-slot.outputs.run == 'true' || inputs.deploy_worker == true
         run: |
-          pip install --disable-pip-version-check -r requirements.txt
+          pip install --disable-pip-version-check -r requirements.lock.txt
 
       - name: Run research pipeline and publish KV (DESK_STATE)
         if: steps.research-slot.outputs.run == 'true'
@@ -93,7 +93,8 @@ jobs:
           DESK_LLM_PROVIDER: auto
           DEEPSEEK_MODEL: deepseek-flash
           DEEPSEEK_PRO_MODEL: deepseek-v4-pro
-          DEEPSEEK_USE_PRO_FOR_REBALANCE: "1"
+          DEEPSEEK_USE_PRO_FOR_REBALANCE: "0"
+          DESK_ENABLE_RED_TEAM_VERIFIER: "0"
           DEEPSEEK_REASONING_EFFORT: low
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

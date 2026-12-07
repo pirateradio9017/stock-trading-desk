@@ -235,7 +235,12 @@ async def run_research_cycle(
         raise ValueError("Research audit rejected publication: " + audit_report.summary)
 
     # P3: Optional read-only cross-provider Verifier Lite during post-close rebalance (never blocks publish).
-    env_verifier = os.getenv("DESK_ENABLE_VERIFIER", "auto").strip().lower()
+    # Unify DESK_ENABLE_RED_TEAM_VERIFIER (primary) with legacy alias DESK_ENABLE_VERIFIER so disabling via
+    # env cleanly carries forward prior red_team_review instead of invoking verifier and clearing it to None.
+    env_verifier_raw = os.getenv("DESK_ENABLE_RED_TEAM_VERIFIER")
+    if env_verifier_raw is None or not env_verifier_raw.strip():
+        env_verifier_raw = os.getenv("DESK_ENABLE_VERIFIER", "auto")
+    env_verifier = env_verifier_raw.strip().lower()
     should_verify = (
         use_llm
         and synthesis.engine_mode in ("deepseek", "gemini")
@@ -243,7 +248,7 @@ async def run_research_cycle(
             enable_verifier is True
             or (
                 enable_verifier is None
-                and env_verifier not in {"0", "false", "off"}
+                and env_verifier not in {"0", "false", "no", "off"}
                 and prev_state is not None
                 and (governance.window == "REBALANCE_WINDOW" or force_rebalance)
             )
@@ -259,6 +264,7 @@ async def run_research_cycle(
             primary_engine=synthesis.engine_mode,
             timeout_sec=min(25.0, timeout_sec),
             evolution_summary=pre_evolution,
+            force_enable=(enable_verifier is True),
         )
     else:
         red_team_review = _carry_forward_red_team_review(prev_state, now_utc)

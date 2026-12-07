@@ -52,6 +52,7 @@ _FRED_SERIES: tuple[str, ...] = (
     "BAMLH0A0HYM2EY",
     "DGS10",
     "DGS2",
+    "DGS3MO",
     "T10Y2Y",
     "T10Y3M",
     "MORTGAGE30US",
