@@ -638,6 +638,7 @@ def test_c_series_rotation_hardening_oversold_bounce_dedup_vrt_and_frontend_bind
     # 4) Frontend SPA fixes: ticker-based theme matching, real sort order, theme_comparison[0] lead, outlier clamp
     html = (Path(__file__).resolve().parents[1] / "frontend" / "index.html").read_text(encoding="utf-8")
     assert "function matchCandidateTheme(" in html
+    assert "hit >= 2 || (hit === 1 && candSyms.size === 1)" in html
     assert "a.as_of && b.as_of ? 0" not in html
     assert "(STORE.state?.theme_comparison || [])[0]" in html
     assert "const X_CAP = 55" in html

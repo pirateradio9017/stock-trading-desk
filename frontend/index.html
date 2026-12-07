@@ -3538,7 +3538,7 @@
           for (const sym of mems) if (candSyms.has(sym)) hit++;
           if (!hit) continue;
           const ratio = hit / candSyms.size;
-          if (hit >= 2 || (hit >= 1 && ratio >= 0.5)) {
+          if (hit >= 2 || (hit === 1 && candSyms.size === 1)) {
             const score = hit * 10 + ratio;
             if (score > bestScore) { bestScore = score; best = t; }
           }
