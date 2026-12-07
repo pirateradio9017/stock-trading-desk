@@ -185,20 +185,28 @@ def _infer_mainline_for_symbol(
             if any(p in _roster(ml) for p in peer_syms):
                 return ml.id
 
+    # Domain-coherent keyword mapping: NEVER merge unrelated sectors (e.g., quantum!=cyber, staples!=rates, defense!=gold)
     kw_map: list[tuple[tuple[str, ...], bool]] = [
-        (("量子", "网安", "安全", "软件", "算力", "半导体", "芯片", "光", "存储"), spec_category in {"equity_ai", "equity_semi", "equity_optical", "equity_tech", "equity_quantum", "equity_cyber", "equity_storage", "equity_software"} or sym_u in {"SOXX", "SMH", "QQQ"}),
-        (("电力", "新云", "基建", "公用", "电网", "核电", "能源"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST"}),
-        (("利率", "防御", "消费", "债", "美债", "地产", "住房", "建筑", "银行", "金融", "医药", "生科"), spec_category in {"equity_housing", "equity_financial", "equity_biotech"} or sym_u in {"TLT", "ITB", "XHB", "XLP", "XLF", "KBE", "XBI", "IBB"}),
-        (("能源", "油", "原油", "油气", "大宗", "黄金", "贵金属", "矿", "稀土", "通胀", "地缘", "军工", "国防", "航天"), spec_category in {"equity_defense", "equity_space_defense", "equity_materials", "equity_energy"} or sym_u in {"XLE", "XOP", "GLD", "GDX", "LMT", "RTX"}),
-        (("电力", "公用", "基建"), sym_u in {"XLE", "XOP"}),
-        (("加密", "流动性", "Beta", "比特币"), spec_category == "equity_crypto"),
+        (("量子",), spec_category == "equity_quantum" or sym_u in {"IONQ", "RGTI", "QBTS", "QUBT", "ARQQ"}),
+        (("网安", "网络安全", "零信任"), spec_category == "equity_cyber" or sym_u in {"PANW", "CRWD", "FTNT", "NET", "ZS", "S"}),
+        (("算力", "半导体", "芯片", "光模块", "光通信", "存储", "HBM"), spec_category in {"equity_ai", "equity_semi", "equity_optical", "equity_storage"} or sym_u in {"SOXX", "SMH", "NVDA", "TSM", "MU", "AVGO", "AMD", "ASML", "COHR", "LITE"}),
+        (("软件", "云计算", "SaaS"), spec_category in {"equity_software", "equity_tech"} or sym_u in {"SNOW", "CRM", "NOW", "DDOG", "PLTR", "QQQ"}),
+        (("电力", "新云", "电网", "核电", "公用事业", "基建"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST", "CEG", "GEV", "VRT", "OKLO", "SMR", "CCJ"}),
+        (("消费", "必需消费", "零售"), sym_u in {"XLP", "WMT", "COST", "PG", "KO"}),
+        (("医药", "生物医药", "创新药", "生科", "医疗"), spec_category == "equity_biotech" or sym_u in {"LLY", "IBB", "XBI", "MRNA", "UNH", "JNJ", "EW"}),
+        (("利率", "美债", "长债", "地产", "住房", "建筑", "银行", "金融"), spec_category in {"equity_housing", "equity_financial"} or sym_u in {"TLT", "ITB", "XHB", "XLF", "KBE"}),
+        (("黄金", "贵金属", "金矿", "稀土", "铜", "矿"), spec_category == "equity_materials" or sym_u in {"GLD", "GDX", "NEM", "SLV", "FCX", "MP"}),
+        (("能源", "原油", "油气", "石油", "油价", "油股"), spec_category == "equity_energy" or sym_u in {"XLE", "XOP", "XOM", "CVX"}),
+        (("军工", "国防", "防务", "航天", "航空"), spec_category in {"equity_defense", "equity_space_defense"} or sym_u in {"LMT", "RTX", "NOC", "GD", "ITA"}),
+        (("加密", "比特币", "数字资产"), spec_category == "equity_crypto" or sym_u in {"COIN", "MSTR", "BTC-USD"}),
     ]
     for kws, matched in kw_map:
         if matched:
             for ml in mainlines:
                 if any(k in ml.title for k in kws):
                     return ml.id
-    return mainlines[0].id if mainlines else "M1"
+    # Never force-attach an unrelated stock to M1; mark as standalone independent setup
+    return "INDEPENDENT"
 
 
 def _watch_category(
@@ -758,19 +766,30 @@ def _validate_setup_llm_copy_against_valuation(
     pe = valuation.forward_pe if valuation is not None else None
     disc = valuation.forward_pe_discount_pct if valuation is not None else None
 
-    # 1) Direction / historical discount grounding check
-    discount_terms = ("折价", "低估安全垫", "深度低估", "估值折价")
+    # 1) Direction / historical discount grounding check (zero-tolerance: ANY disc < 0.0 bans 低估/折价/安全垫)
+    discount_terms = ("折价", "低估安全垫", "低估价值", "低估", "估值安全垫", "深度低估", "估值折价", "便宜")
     premium_terms = ("较中位溢价", "较历史溢价", "估值溢价")
+    stripped_neg = re.sub(
+        r"(?:并?非|未|无|不|并不|没有|不是)\s*(?:明显|显著|深度|严重|相对|估值)?\s*(?:估值)?(?:折价|低估安全垫|低估价值腿?|低估|安全垫|偏低|便宜)",
+        "",
+        s,
+    )
     if disc is None:
         # Without historical forward-P/E discount reference, disallow fabricated historical discount/premium claims
         if any(k in s for k in ("较中位折价", "较历史折价", "历史折价", "估值折价", *premium_terms)):
             return False, "fabricated_historical_discount_when_missing"
-    elif disc <= -5.0:
-        if any(k in s for k in discount_terms):
+    elif disc < 0.0:
+        if any(k in stripped_neg for k in discount_terms):
             return False, f"valuation_direction_inverted(disc={disc:+.1f}%)"
     elif disc >= 12.0:
         if any(k in s for k in premium_terms):
             return False, f"valuation_direction_inverted(disc={disc:+.1f}%)"
+
+    # 1b) Epistemic guard: reject unobservable capital extraction & unconfirmed M&A pricing claims
+    if re.search(r"从\s*[A-Za-z0-9\u4e00-\u9fa5]{1,12}\s*(?:[\d.]+倍)?\s*抽血(?:后)?\s*往|资金从\s*[A-Za-z0-9\u4e00-\u9fa5]{1,12}\s*抽血", s):
+        return False, "unobservable_capital_extraction_claim"
+    if re.search(r"产业资本给的报价|并购封顶价|确定收购对价", s):
+        return False, "unconfirmed_ma_pricing_claim"
 
     # 2) Numeric P/E grounding check: any explicit 'XX.Xx PE / PE=XX.X / 远期PE' claim must match measured forward_pe within ±25%
     pe_matches = re.findall(
@@ -905,15 +924,18 @@ def _build_valuation_tag_and_score(
     elif drawdown is not None and drawdown >= 25.0:
         bits.append(f"距高点-{drawdown:.0f}%")
 
-    head = (
-        "深度低估安全垫"
-        if (pe is not None and pe <= 18.0 and (disc or 0) >= 15.0)
-        else "低估安全垫"
-        if (pe is not None and pe <= 26.0)
-        else "高景气成长溢价"
-        if (rev is not None and rev >= 25.0)
-        else "合理估值区间"
-    )
+    if pe is not None and pe <= 18.0 and disc is not None and disc >= 15.0:
+        head = "深度低估安全垫"
+    elif pe is not None and pe <= 26.0 and (disc is None or disc >= 0.0):
+        head = "低估安全垫"
+    elif disc is not None and disc <= -8.0:
+        head = "高景气成长溢价" if (rev is not None and rev >= 25.0) else "估值中枢偏上"
+    elif disc is not None and disc < 0.0:
+        head = "接近历史中位"
+    elif rev is not None and rev >= 25.0:
+        head = "高景气成长溢价"
+    else:
+        head = "合理估值区间"
     detail = " / ".join(bits[:2]) if bits else series.spec.name
     return f"{head} ({detail})", score
 
@@ -1341,11 +1363,46 @@ def _setup(
         prec_n = 4 if ah_price < 10 else 2
         catalyst_note = f"【23H夜盘实时 ${ah_price:.{prec_n}f} ({ah_chg:+.2f}%)】{catalyst_note}".strip()
 
+    # Compute explicit execution status & extended-hours chase risk preview when AH/Pre-market price deviates from regular zone
+    execution_status: str | None = None
+    ext_risk_preview: dict[str, Any] | None = None
+    if has_price and price is not None and ah_price is not None and ah_price > 0:
+        if low is not None and ah_price <= low:
+            execution_status = "STOP_BREACHED_INVALIDATED"
+            ext_risk_preview = {
+                "price": round(ah_price, 4),
+                "session": ah_session,
+                "status": execution_status,
+                "stop_loss": low,
+                "note": f"扩展盘现价 ${ah_price:.2f} 已跌破失效止损位 ${low:.2f}，原多头计划失效。",
+            }
+        elif low is not None and upper is not None and ah_price > price * 1.005:
+            execution_status = "ABOVE_ENTRY_ZONE_WAIT"
+            chase_stop_pct = round(((ah_price - low) / ah_price) * 100.0, 2)
+            chase_rr = round((upper - ah_price) / (ah_price - low), 2) if (upper > ah_price and ah_price > low) else 0.0
+            eff_r = float(risk_guide.effective_risk_pct) if (risk_guide and risk_guide.effective_risk_pct) else None
+            max_safe_pos = round(eff_r / (chase_stop_pct / 100.0), 2) if (eff_r and chase_stop_pct > 0) else None
+            ext_risk_preview = {
+                "price": round(ah_price, 4),
+                "session": ah_session,
+                "status": execution_status,
+                "chase_stop_distance_pct": chase_stop_pct,
+                "chase_gross_rr": chase_rr,
+                "max_safe_position_pct_at_ext_price": max_safe_pos,
+                "note": f"扩展盘现价 ${ah_price:.2f} 高于常规参考价 ${price:.2f}，追价止损距扩大至 {chase_stop_pct:.2f}%，切勿直接沿用常规价仓位。",
+            }
+        else:
+            execution_status = "IN_ENTRY_ZONE"
+
+    is_independent = mainline_id == "INDEPENDENT"
+    resolved_ml_title = mainline_title if not is_independent else "独立相对强弱/防御标的（非M1–M5主线归属）"
+
     return ResearchSetup(
         symbol=sym,
         name=series.spec.name,
         mainline=mainline_id,
-        mainline_title=mainline_title,
+        mainline_binding_status="UNBOUND_STANDALONE" if is_independent else "BOUND",
+        mainline_title=resolved_ml_title,
         category=category,
         category_label=_CATEGORY_LABELS[category],
         summary=summary if has_price else "缺少可用于本轮的近期报价，等待更新。",
@@ -1386,6 +1443,8 @@ def _setup(
         ah_trade_date=ah_trade_date,
         ah_source=ah_source,
         catalyst_note=catalyst_note if has_price else "",
+        execution_status=execution_status,
+        extended_price_risk_preview=ext_risk_preview,
     )
 
 

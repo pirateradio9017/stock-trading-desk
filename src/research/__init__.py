@@ -256,6 +256,12 @@ async def run_research_cycle(
     )
     red_team_review: RedTeamReview | None = None
     carried_review = False
+    red_team_status: dict[str, Any] = {
+        "status": "NOT_SCHEDULED",
+        "reason": f"window={governance.window}",
+        "basis_batch_id": "",
+        "stale": False,
+    }
     if should_verify:
         red_team_review = await run_red_team_verifier(
             audited_state,
@@ -266,9 +272,39 @@ async def run_research_cycle(
             evolution_summary=pre_evolution,
             force_enable=(enable_verifier is True),
         )
+        if red_team_review is not None:
+            red_team_status = {
+                "status": "COMPLETED",
+                "reason": "verified_current_cycle",
+                "basis_batch_id": "",
+                "stale": False,
+            }
+        else:
+            red_team_review = None
+            carried_review = False
+            red_team_status = {
+                "status": "RUN_FAILED",
+                "reason": "verifier_unavailable_or_failed",
+                "basis_batch_id": "",
+                "stale": True,
+            }
     else:
         red_team_review = _carry_forward_red_team_review(prev_state, now_utc)
         carried_review = red_team_review is not None
+        if env_verifier in {"0", "false", "no", "off"}:
+            red_team_status = {
+                "status": "CARRIED_FORWARD" if carried_review else "DISABLED_BY_CONFIG",
+                "reason": "disabled_by_env",
+                "basis_batch_id": str((prev_state.evolution.publish_batch_id if (prev_state and prev_state.evolution) else "") or ""),
+                "stale": not carried_review,
+            }
+        else:
+            red_team_status = {
+                "status": "CARRIED_FORWARD" if carried_review else "NOT_SCHEDULED",
+                "reason": f"window={governance.window}",
+                "basis_batch_id": str((prev_state.evolution.publish_batch_id if (prev_state and prev_state.evolution) else "") or ""),
+                "stale": False,
+            }
 
     meta_final = audited_state.meta
     if red_team_review is not None:
@@ -298,9 +334,18 @@ async def run_research_cycle(
             "setups": final_setups,
             "anchor_reviews": build_anchor_reviews(audited_state.mainlines, bundle.market, governance),
             "red_team_review": red_team_review,
+            "red_team_status": red_team_status,
         }
     )
     publish_batch_id = _make_publish_batch_id(pre_evo_state, now_utc)
+    if red_team_status["status"] == "COMPLETED":
+        red_team_status["basis_batch_id"] = publish_batch_id
+    build_meta = {
+        "data_batch_id": publish_batch_id,
+        "generated_at_utc": now_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "build_sha": os.getenv("DESK_BUILD_SHA", "").strip() or "local",
+        "rules_version": EVOLUTION_RULES_VERSION,
+    }
     final_evolution, ledger_payload = prepare_cycle_predictions(
         pre_evo_state,
         bundle.market,
@@ -315,6 +360,8 @@ async def run_research_cycle(
         pre_evo_state.model_copy(
             update={
                 "evolution": final_evolution,
+                "red_team_status": red_team_status,
+                "build_meta": build_meta,
             }
         ).model_dump(mode="json")
     )

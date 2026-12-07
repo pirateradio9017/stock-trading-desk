@@ -1035,11 +1035,12 @@ def audit_and_repair_state(
 
         repaired_mainlines.append(m.model_copy(update=updates) if updates else m)
 
-    # --- Candidate consistency & non-empty fields ---
+    # --- Candidate consistency, quote-binding & epistemic lint ---
     repaired_candidates: list[CandidateItem] = []
     quant_repaired = False
+    cand_as_of_iso = bundle.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
     for idx, c in enumerate(state.candidates[:6], start=1):
-        updates = {}
+        updates: dict[str, Any] = {}
         if c.id != f"C{idx}":
             updates["id"] = f"C{idx}"
         if not c.stocks.strip() or ":" not in c.stocks:
@@ -1053,6 +1054,44 @@ def audit_and_repair_state(
             updates["r5"] = 0.0
             updates["r20"] = 0.0
             quant_repaired = True
+        # Ensure candidate as_of is explicitly populated with current batch quote date
+        if not c.as_of:
+            updates["as_of"] = cand_as_of_iso
+        # Epistemic lint: strip unverified M&A deal-price certainty & unobservable capital-extraction claims
+        plain_txt = str(c.plain or "")
+        if re.search(r"产业资本给的报价|并购封顶价|确定收购对价", plain_txt):
+            cleaned_plain = re.sub(r"产业资本给的报价", "盘后事件波动成交价（并购条款尚未敲定）", plain_txt)
+            cleaned_plain = re.sub(r"并购封顶价", "事件博弈高点（未获协议对价确认）", cleaned_plain)
+            cleaned_plain = re.sub(r"确定收购对价", "未证实传闻价格", cleaned_plain)
+            updates["plain"] = cleaned_plain
+            repairs.append(f"C{idx}.plain: 拦截未证实并购对价断言并降级为事件观察口径")
+        elif re.search(r"从\s*[A-Za-z0-9\u4e00-\u9fa5]{1,12}\s*(?:[\d.]+倍)?\s*抽血(?:后)?\s*往", plain_txt):
+            updates["plain"] = re.sub(
+                r"资金从\s*([A-Za-z0-9\u4e00-\u9fa5]{1,12})\s*(?:[\d.]+倍)?\s*抽血(?:后)?\s*往\s*([A-Za-z0-9\u4e00-\u9fa5]{1,12})\s*挪",
+                r"\1 回调期间 \2 相对抗跌",
+                plain_txt,
+            )
+            repairs.append(f"C{idx}.plain: 将不可观测资金抽血断言改写为客观相对强弱")
+        # Bind candidate extended quote consistency against latest bundle.market quote
+        stocks_txt = str(updates.get("stocks") or c.stocks or "")
+        for tok in stocks_txt.split(","):
+            sym_c = tok.partition(":")[0].strip().upper()
+            q_live = bundle.market.get_quote(sym_c) if sym_c else None
+            if q_live and q_live.ahPrice and q_live.ahPrice > 0 and q_live.ahChg is not None:
+                m_px = re.search(rf"{re.escape(sym_c)}[^,]*?\$([0-9]+(?:\.[0-9]+)?)", stocks_txt)
+                if m_px:
+                    claimed_px = float(m_px.group(1))
+                    if abs(claimed_px - float(q_live.ahPrice)) / max(float(q_live.ahPrice), 0.01) > 0.025:
+                        repairs.append(
+                            f"C{idx}: 候选 {sym_c} 文案报价 ${claimed_px:.2f} 与最新扩展报价 ${q_live.ahPrice:.2f} 冲突，已校准"
+                        )
+                        stocks_txt = re.sub(
+                            rf"({re.escape(sym_c)}[^,]*?\$)([0-9]+(?:\.[0-9]+)?)",
+                            rf"\g<1>{q_live.ahPrice:.2f}",
+                            stocks_txt,
+                            count=1,
+                        )
+                        updates["stocks"] = stocks_txt
         repaired_candidates.append(c.model_copy(update=updates) if updates else c)
 
     # --- Macro URL & non-empty field check ---

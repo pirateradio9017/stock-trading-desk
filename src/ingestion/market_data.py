@@ -163,6 +163,7 @@ class SymbolSeries:
     highs: list[float] = field(default_factory=list)
     lows: list[float] = field(default_factory=list)
     volumes: list[float] = field(default_factory=list)
+    adj_closes: list[float] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -271,20 +272,24 @@ def _parse_yahoo_chart(
     meta = result.get("meta") or {}
     timestamps = result.get("timestamp") or []
     quote_block = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+    adj_block = ((result.get("indicators") or {}).get("adjclose") or [{}])[0]
     raw_opens = quote_block.get("open") or []
     raw_highs = quote_block.get("high") or []
     raw_lows = quote_block.get("low") or []
     raw_closes = quote_block.get("close") or []
     raw_volumes = quote_block.get("volume") or []
+    raw_adj_closes = adj_block.get("adjclose") or []
 
     dates: list[str] = []
     opens: list[float] = []
     highs: list[float] = []
     lows: list[float] = []
     closes: list[float] = []
+    adj_closes: list[float] = []
     volumes: list[float] = []
-    seen_bars: dict[str, tuple[float, float, float, float, float]] = {}
+    seen_bars: dict[str, tuple[float, float, float, float, float, float | None]] = {}
     has_ohlv = bool(raw_opens or raw_highs or raw_lows or raw_volumes)
+    has_adj = bool(raw_adj_closes)
     for idx, (ts, close_val) in enumerate(zip(timestamps, raw_closes)):
         c = _finite_or_none(close_val)
         if c is None or c <= 0:
@@ -293,18 +298,23 @@ def _parse_yahoo_chart(
         h = _finite_or_none(raw_highs[idx]) if idx < len(raw_highs) else None
         lo = _finite_or_none(raw_lows[idx]) if idx < len(raw_lows) else None
         v = _finite_or_none(raw_volumes[idx]) if idx < len(raw_volumes) else None
+        ac = _finite_or_none(raw_adj_closes[idx]) if idx < len(raw_adj_closes) else None
+        ac_eff = ac if (ac is not None and ac > 0) else None
         o_eff = o if (o is not None and o > 0) else c
         h_eff = max(h if (h is not None and h > 0) else c, o_eff, c)
         l_eff = min(lo if (lo is not None and lo > 0) else c, o_eff, c)
         v_eff = v if (v is not None and v >= 0) else 0.0
         dt_et = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(TZ_ET)
         d_str = dt_et.strftime("%Y-%m-%d")
-        seen_bars[d_str] = (o_eff, h_eff, l_eff, c, v_eff)
+        seen_bars[d_str] = (o_eff, h_eff, l_eff, c, v_eff, ac_eff)
 
+    all_adj_valid = has_adj and all(v[5] is not None for v in seen_bars.values())
     for d_str in sorted(seen_bars):
-        o_eff, h_eff, l_eff, c, v_eff = seen_bars[d_str]
+        o_eff, h_eff, l_eff, c, v_eff, ac_eff = seen_bars[d_str]
         dates.append(d_str)
         closes.append(c)
+        if all_adj_valid and ac_eff is not None:
+            adj_closes.append(ac_eff)
         if has_ohlv:
             opens.append(o_eff)
             highs.append(h_eff)
@@ -426,6 +436,7 @@ def _parse_yahoo_chart(
         highs=highs,
         lows=lows,
         volumes=volumes,
+        adj_closes=adj_closes,
     )
 
 
@@ -443,14 +454,20 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
     highs: list[float] = []
     lows: list[float] = []
     closes: list[float] = []
+    adj_closes: list[float] = []
     volumes: list[float] = []
     has_ohlv = any(col in hist for col in ("Open", "High", "Low", "Volume"))
+    has_adj_col = "Adj Close" in hist
     for idx, row in hist.iterrows():
         c = _finite_or_none(row.get("Close"))
         if c is None or c <= 0:
             continue
         dates.append(pd.Timestamp(idx).strftime("%Y-%m-%d"))
         closes.append(c)
+        if has_adj_col:
+            ac = _finite_or_none(row.get("Adj Close"))
+            if ac is not None and ac > 0:
+                adj_closes.append(ac)
         if has_ohlv:
             o = _finite_or_none(row.get("Open"))
             h = _finite_or_none(row.get("High"))
@@ -499,6 +516,7 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
         highs=highs,
         lows=lows,
         volumes=volumes,
+        adj_closes=adj_closes,
     )
 
 

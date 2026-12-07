@@ -210,15 +210,27 @@ else
     DESK_DOMAIN="${PUBLIC_IP//./-}.sslip.io"
   fi
   if [[ -n "${DESK_DOMAIN}" ]]; then
-    cat > /etc/caddy/Caddyfile <<EOF
+    mkdir -p /etc/caddy/sites.d
+    if [[ ! -f /etc/caddy/Caddyfile ]] || ! grep -Fq "import /etc/caddy/sites.d/*.caddy" /etc/caddy/Caddyfile; then
+      if [[ -f /etc/caddy/Caddyfile ]]; then
+        cp -a /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.bak.$(date +%Y%m%d%H%M%S)"
+      fi
+      printf "\nimport /etc/caddy/sites.d/*.caddy\n" >> /etc/caddy/Caddyfile
+    fi
+    cat > /etc/caddy/sites.d/stock-trading-desk.caddy <<EOF
 ${DESK_DOMAIN} {
     encode zstd gzip
     reverse_proxy 127.0.0.1:8787
 }
 EOF
-    systemctl enable caddy >/dev/null
-    systemctl restart caddy
-    ACCESS_URL="https://${DESK_DOMAIN}"
+    if caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
+      systemctl enable caddy >/dev/null
+      systemctl reload caddy || systemctl restart caddy
+      ACCESS_URL="https://${DESK_DOMAIN}"
+    else
+      echo "[ERROR] Caddy 配置校验失败，请检查 /etc/caddy/Caddyfile 与 /etc/caddy/sites.d/" >&2
+      exit 1
+    fi
   else
     echo "    [WARN] 未检测到公网 IP 且未传 DESK_DOMAIN，暂未配置 Caddy。"
   fi

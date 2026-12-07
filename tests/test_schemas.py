@@ -285,8 +285,10 @@ def test_state_response_full_round_trip() -> None:
         theme_comparison=[],
         quant_alerts=[],
         red_team_review=None,
+        red_team_status=None,
         evolution=None,
         macro_regime_signals=None,
+        build_meta=None,
     )
     payload["candidates"][0].update(as_of=None, excess5=None)
     payload["calendar"][0].update(url_audit_status="verified", url_audit_note="")

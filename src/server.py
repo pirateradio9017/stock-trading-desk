@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -540,8 +541,9 @@ def _is_direct_loopback_request(request: Request) -> bool:
 @app.middleware("http")
 async def origin_secret_and_security_headers(request: Request, call_next: Any) -> Response:
     settings = load_settings()
-    if settings.origin_secret and request.method.upper() != "OPTIONS":
-        if not _is_direct_loopback_request(request):
+    require_origin_secret = os.getenv("DESK_REQUIRE_ORIGIN_SECRET", "").strip().lower() in {"1", "true", "yes", "on"}
+    if request.method.upper() != "OPTIONS" and not _is_direct_loopback_request(request):
+        if settings.origin_secret:
             provided = request.headers.get("x-desk-origin-secret", "")
             if not provided or not hmac.compare_digest(provided, settings.origin_secret):
                 return JSONResponse(
@@ -549,6 +551,12 @@ async def origin_secret_and_security_headers(request: Request, call_next: Any) -
                     content={"ok": False, "detail": "Forbidden origin"},
                     headers={"Cache-Control": "no-store"},
                 )
+        elif require_origin_secret:
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "detail": "Origin secret required but not configured"},
+                headers={"Cache-Control": "no-store"},
+            )
 
     resp = await call_next(request)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")

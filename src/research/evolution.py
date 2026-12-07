@@ -44,7 +44,8 @@ logger = logging.getLogger(__name__)
 
 EVOLUTION_RULES_VERSION = "2.1"
 SCORING_BASIS = "first_published_per_day"
-MAX_LEDGER_ENTRIES = 260
+MAX_LEDGER_ENTRIES = 260  # Legacy alias; display pagination cap only (NEVER truncates durable ledger)
+MAX_DISPLAY_LEDGER_ENTRIES = 260
 EVAL_HORIZON_SESSIONS = 3
 MAX_HOLD_SESSIONS = EVAL_HORIZON_SESSIONS  # Fixed horizon ensures schedule-invariant grading (H4)
 
@@ -148,17 +149,17 @@ def build_ledger_payload(
     *,
     publish_batch_id: str = "",
 ) -> dict[str, Any]:
-    """Build canonical serialized ledger payload with batch ID, rules version, and entry digest."""
-    trimmed = _filter_ledger_entries(entries)[-MAX_LEDGER_ENTRIES:]
-    digest = canonical_ledger_sha256(trimmed)
+    """Build canonical serialized durable ledger payload WITHOUT truncating primary/revision history."""
+    durable = _filter_ledger_entries(entries)
+    digest = canonical_ledger_sha256(durable)
     return {
         "version": 2,
         "rules_version": EVOLUTION_RULES_VERSION,
         "scoring_basis": SCORING_BASIS,
         "publish_batch_id": publish_batch_id,
         "ledger_sha256": digest,
-        "entry_count": len(trimmed),
-        "entries": trimmed,
+        "entry_count": len(durable),
+        "entries": durable,
     }
 
 
@@ -466,6 +467,12 @@ def _extract_entries_from_state(
         if s.conviction_tier in ("A", "B") and s.risk_guide and s.risk_guide.eligible:
             pb_key = _classify_setup_playbook_key(s.category, False, spring, vcp_piv)
             signal_key = f"{recorded_date}:setup:{sym}"
+            pub_utc_dt = market.fetched_at_utc.astimezone(timezone.utc)
+            pub_et_dt = pub_utc_dt.astimezone(TZ_ET)
+            is_premarket_pub = (
+                pub_et_dt.date().isoformat() == recorded_date
+                and (pub_et_dt.hour * 60 + pub_et_dt.minute) < (9 * 60 + 30)
+            )
             out.append(
                 {
                     "call_id": f"{recorded_date}:setup_long:{sym}",
@@ -475,6 +482,9 @@ def _extract_entries_from_state(
                     "scoring_role": "primary_first_call",
                     "rules_version": EVOLUTION_RULES_VERSION,
                     "recorded_date": recorded_date,
+                    "published_at_utc": pub_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "signal_session": "PRE_MARKET" if is_premarket_pub else str(getattr(market.live, "marketSession", "") or "REGULAR"),
+                    "first_tradable_date": recorded_date if is_premarket_pub else None,
                     "kind": "setup_long",
                     "playbook_key": pb_key,
                     "symbol": sym,
@@ -765,11 +775,13 @@ def _grade_single_entry(
 
     has_hl = len(ser.highs) == len(ser.closes) and len(ser.lows) == len(ser.closes)
     has_op = len(ser.opens) == len(ser.closes)
-    # Only include finalized/completed daily bars strictly after recorded_date (H4)
+    # For pre-market signals (first_tradable_date == recorded_date), include that day's completed bar (d >= first_tradable_date)
+    # so intraday stop/target hits on signal day are never skipped; otherwise strictly after recorded_date (H4).
+    first_tradable = str(entry.get("first_tradable_date") or "").strip()
     completed_future_indices = [
         i
         for i, d in enumerate(ser.dates)
-        if d > rec_date
+        if ((d >= first_tradable) if first_tradable else (d > rec_date))
         and ser.closes[i] is not None
         and math.isfinite(ser.closes[i])
         and ser.closes[i] > 0
@@ -1310,10 +1322,11 @@ def _compute_calibrations_and_summary(
 ) -> tuple[EvolutionSummary, dict[str, int]]:
     """Aggregate live + causal-replay performance with strict cohort separation & zero pseudo-excess (v2.1)."""
     cn_ts = now_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8")
-    trimmed_live = _filter_ledger_entries(live_entries)[-MAX_LEDGER_ENTRIES:]
-    ledger_sha = canonical_ledger_sha256(trimmed_live)
+    # Never truncate durable ledger for scoring/reconciliation; denominators must stay invariant to refresh count
+    durable_live = _filter_ledger_entries(live_entries)
+    ledger_sha = canonical_ledger_sha256(durable_live)
 
-    primary_live = [e for e in trimmed_live if _is_primary_scored(e)]
+    primary_live = [e for e in durable_live if _is_primary_scored(e)]
     live_graded = [e for e in primary_live if e.get("status") == "graded"]
     live_pending = sum(1 for e in primary_live if e.get("status") == "open")
 
@@ -1596,7 +1609,7 @@ def _compute_calibrations_and_summary(
         scoring_basis=SCORING_BASIS,
         publish_batch_id=publish_batch_id,
         ledger_sha256=ledger_sha,
-        ledger_entry_count=len(trimmed_live),
+        ledger_entry_count=len(durable_live),
         reconciliation_status="matched",
         reconciliation_note=f"同批对账一致(batch={publish_batch_id or 'in-memory'}, sha256={ledger_sha[:12]})",
         replay_execution_note=replay_exec_note,
@@ -1727,12 +1740,17 @@ def evaluate_and_calibrate_evolution(
     l_path = ledger_path_for(state_path)
     entries = _load_raw_ledger(l_path)
 
-    # Harvest prev_state into ledger via immutable revision-chain merger (M9)
+    # Harvest prev_state into ledger via immutable revision-chain merger ONLY when prev_et_date is an actual US trading day
     if prev_state is not None:
         prev_et_date = _extract_state_et_date(prev_state)
         if prev_et_date:
-            harvested = _extract_entries_from_state(prev_state, market, prev_et_date)
-            entries = _merge_cycle_calls(entries, harvested)
+            try:
+                prev_d_ok = is_us_trading_day(date.fromisoformat(prev_et_date))
+            except ValueError:
+                prev_d_ok = False
+            if prev_d_ok:
+                harvested = _extract_entries_from_state(prev_state, market, prev_et_date)
+                entries = _merge_cycle_calls(entries, harvested)
 
     graded_entries = enrich_fixed_horizon_returns(
         [_grade_single_entry(e, market) for e in entries],
@@ -1770,12 +1788,17 @@ def prepare_cycle_predictions(
     l_path = ledger_path_for(state_path)
     entries = _load_raw_ledger(l_path)
 
-    # Ensure prior state calls are harvested if not already persisted.
+    # Ensure prior state calls are harvested if not already persisted (ONLY on valid US trading days; zero weekend calls).
     if prev_state is not None:
         prev_et_date = _extract_state_et_date(prev_state)
         if prev_et_date:
-            harvested = _extract_entries_from_state(prev_state, market, prev_et_date)
-            entries = _merge_cycle_calls(entries, harvested)
+            try:
+                prev_d_ok = is_us_trading_day(date.fromisoformat(prev_et_date))
+            except ValueError:
+                prev_d_ok = False
+            if prev_d_ok:
+                harvested = _extract_entries_from_state(prev_state, market, prev_et_date)
+                entries = _merge_cycle_calls(entries, harvested)
 
     batch_id = publish_batch_id or _make_publish_batch_id(state, market.fetched_at_utc)
     eff_trade_d = get_us_trade_date(market.fetched_at_utc)

@@ -186,41 +186,144 @@ def evaluate_yield_curve_regime(
 
     q_tnx = market.get_quote("^TNX")
     q_irx = market.get_quote("^IRX")
-    y10_fred = _finite(fred["DGS10"][1]) if "DGS10" in fred else None
-    y2_fred = _finite(fred["DGS2"][1]) if "DGS2" in fred else None
-    y3m_fred = _finite(fred["DGS3MO"][1]) if "DGS3MO" in fred else None
-    t10y2y_fred = _finite(fred["T10Y2Y"][1]) if "T10Y2Y" in fred else None
-    t10y3m_fred = _finite(fred["T10Y3M"][1]) if "T10Y3M" in fred else None
 
-    y10 = y10_fred if y10_fred is not None else (_finite(q_tnx.price) if q_tnx else None)
-    y2 = y2_fred
+    def _fred_pair(key: str) -> tuple[str | None, float | None]:
+        raw = fred.get(key)
+        if not raw:
+            return None, None
+        dt_s = str(raw[0])[:10] if raw[0] else None
+        return dt_s, _finite(raw[1])
 
-    # Keep y10, y3m, and spread_10_3m strictly source-consistent (avoid mixing FRED DGS10 with Yahoo ^IRX).
-    if y10_fred is not None and t10y3m_fred is not None:
-        spread_10_3m = round(t10y3m_fred, 2)
-        y3m = round(y3m_fred, 2) if (y3m_fred is not None and abs((y10_fred - y3m_fred) - t10y3m_fred) <= 0.03) else round(y10_fred - t10y3m_fred, 2)
-    elif y10_fred is not None and y3m_fred is not None:
-        y3m = round(y3m_fred, 2)
-        spread_10_3m = round(y10_fred - y3m_fred, 2)
+    y10_fdt, y10_fred = _fred_pair("DGS10")
+    y2_fdt, y2_fred = _fred_pair("DGS2")
+    y3m_fdt, y3m_fred = _fred_pair("DGS3MO")
+    t10y2y_fdt, t10y2y_fred = _fred_pair("T10Y2Y")
+    t10y3m_fdt, t10y3m_fred = _fred_pair("T10Y3M")
+
+    q_tnx_dt = (q_tnx.tsUtc or "")[:10] if (q_tnx and q_tnx.tsUtc) else ""
+    q_irx_dt = (q_irx.tsUtc or "")[:10] if (q_irx and q_irx.tsUtc) else ""
+
+    leg_dates: dict[str, str] = {}
+    leg_sources: dict[str, str] = {}
+    spread_derivation = ""
+    consistency_status: str = "CLOSED"
+
+    if y10_fred is not None:
+        y10 = y10_fred
+        leg_sources["y10"] = "FRED:DGS10"
+        if y10_fdt:
+            leg_dates["y10"] = y10_fdt
+    elif q_tnx and _finite(q_tnx.price) is not None:
+        y10 = _finite(q_tnx.price)
+        leg_sources["y10"] = "Yahoo:^TNX"
+        if q_tnx_dt:
+            leg_dates["y10"] = q_tnx_dt
     else:
-        y3m = _finite(q_irx.price) if q_irx else None
-        if t10y3m_fred is not None and y10_fred is None and y3m is None:
-            spread_10_3m = round(t10y3m_fred, 2)
-        else:
-            y10_yahoo = _finite(q_tnx.price) if q_tnx else y10
-            spread_10_3m = round(y10_yahoo - y3m, 2) if (y10_yahoo is not None and y3m is not None) else (round(t10y3m_fred, 2) if t10y3m_fred is not None else None)
+        y10 = None
 
-    spread_10_2 = (
-        round(t10y2y_fred, 2)
-        if t10y2y_fred is not None
-        else (round(y10 - y2, 2) if (y10 is not None and y2 is not None) else None)
-    )
+    y2 = y2_fred
+    if y2_fred is not None:
+        leg_sources["y2"] = "FRED:DGS2"
+        if y2_fdt:
+            leg_dates["y2"] = y2_fdt
+
+    # Enforce strict date + arithmetic identity closure for (y10, y3m, spread_10_3m)
+    y3m: float | None = None
+    spread_10_3m: float | None = None
+    if y10_fred is not None and y3m_fred is not None and (not y10_fdt or not y3m_fdt or y10_fdt == y3m_fdt):
+        y3m = round(y3m_fred, 2)
+        leg_sources["y3m"] = "FRED:DGS3MO"
+        if y3m_fdt:
+            leg_dates["y3m"] = y3m_fdt
+        derived = round(y10_fred - y3m_fred, 2)
+        if t10y3m_fred is not None and (not t10y3m_fdt or not y10_fdt or t10y3m_fdt == y10_fdt):
+            if abs(derived - t10y3m_fred) <= 0.03:
+                spread_10_3m = round(t10y3m_fred, 2)
+                leg_sources["spread_10y_3m"] = "FRED:T10Y3M"
+                if t10y3m_fdt:
+                    leg_dates["spread_10y_3m"] = t10y3m_fdt
+                spread_derivation = "FRED_DIRECT_CLOSED"
+            else:
+                # Reported FRED spread disagrees with DGS10-DGS3MO by > 3bps -> degrade cleanly
+                consistency_status = "DEGRADED_UNCLOSED"
+                spread_10_3m = None
+                spread_derivation = f"MISMATCH_UNCLOSED(dgs_diff={derived:+.2f},t10y3m={t10y3m_fred:+.2f})"
+        else:
+            spread_10_3m = derived
+            leg_sources["spread_10y_3m"] = "DERIVED:FRED(DGS10-DGS3MO)"
+            if y10_fdt:
+                leg_dates["spread_10y_3m"] = y10_fdt
+            spread_derivation = "DERIVED_FROM_MATCHED_FRED_LEGS"
+    elif y10_fred is not None and t10y3m_fred is not None and (not y10_fdt or not t10y3m_fdt or y10_fdt == t10y3m_fdt):
+        spread_10_3m = round(t10y3m_fred, 2)
+        y3m = round(y10_fred - t10y3m_fred, 2)
+        leg_sources["y3m"] = "DERIVED:FRED(DGS10-T10Y3M)"
+        leg_sources["spread_10y_3m"] = "FRED:T10Y3M"
+        if y10_fdt:
+            leg_dates["y3m"] = y10_fdt
+            leg_dates["spread_10y_3m"] = t10y3m_fdt or y10_fdt
+        spread_derivation = "IMPLIED_Y3M_FROM_MATCHED_FRED"
+    elif y10_fred is not None and (y3m_fred is not None or t10y3m_fred is not None):
+        # FRED legs present on mismatched observation dates -> never publish unclosed cross-date spread
+        consistency_status = "DEGRADED_UNCLOSED"
+        if y3m_fred is not None:
+            y3m = round(y3m_fred, 2)
+            leg_sources["y3m"] = "FRED:DGS3MO"
+            if y3m_fdt:
+                leg_dates["y3m"] = y3m_fdt
+        spread_10_3m = None
+        spread_derivation = "DATE_MISMATCH_UNCLOSED"
+    else:
+        y10_yahoo = _finite(q_tnx.price) if q_tnx else None
+        y3m_yahoo = _finite(q_irx.price) if q_irx else None
+        if y10_yahoo is not None and y3m_yahoo is not None:
+            y10 = y10_yahoo
+            y3m = round(y3m_yahoo, 2)
+            spread_10_3m = round(y10_yahoo - y3m_yahoo, 2)
+            leg_sources["y10"] = "Yahoo:^TNX"
+            leg_sources["y3m"] = "Yahoo:^IRX"
+            leg_sources["spread_10y_3m"] = "DERIVED:Yahoo(^TNX-^IRX)"
+            if q_tnx_dt:
+                leg_dates["y10"] = q_tnx_dt
+            if q_irx_dt:
+                leg_dates["y3m"] = q_irx_dt
+            spread_derivation = "DERIVED_FROM_YAHOO_LEGS"
+        elif t10y3m_fred is not None and y10 is None and y3m_yahoo is None:
+            spread_10_3m = round(t10y3m_fred, 2)
+            leg_sources["spread_10y_3m"] = "FRED:T10Y3M"
+            if t10y3m_fdt:
+                leg_dates["spread_10y_3m"] = t10y3m_fdt
+            spread_derivation = "FRED_SPREAD_ONLY"
+        else:
+            y3m = round(y3m_yahoo, 2) if y3m_yahoo is not None else None
+            spread_10_3m = None
+            consistency_status = "PENDING"
+
+    if t10y2y_fred is not None:
+        spread_10_2 = round(t10y2y_fred, 2)
+        leg_sources["spread_10y_2y"] = "FRED:T10Y2Y"
+        if t10y2y_fdt:
+            leg_dates["spread_10y_2y"] = t10y2y_fdt
+    elif y10_fred is not None and y2_fred is not None and (not y10_fdt or not y2_fdt or y10_fdt == y2_fdt):
+        spread_10_2 = round(y10_fred - y2_fred, 2)
+        leg_sources["spread_10y_2y"] = "DERIVED:FRED(DGS10-DGS2)"
+    else:
+        spread_10_2 = None
 
     # Determine 20D spread & 10Y yield deltas + 120D min spread
     delta_spread_20d: float | None = None
     delta_y10_20d: float | None = None
     min_spread_120d: float | None = None
-    source = "FRED" if ("T10Y2Y" in fred or "DGS2" in fred) else "Yahoo(^TNX/^IRX)"
+    used_fred = any("FRED" in s for s in leg_sources.values()) or ("T10Y2Y" in fred or "DGS2" in fred)
+    used_yahoo = any("Yahoo" in s for s in leg_sources.values())
+    if used_fred and not used_yahoo:
+        source = "FRED"
+    elif used_yahoo and not used_fred:
+        source = "Yahoo(^TNX/^IRX)"
+    elif used_fred and used_yahoo:
+        source = "FRED+Yahoo"
+    else:
+        source = "DATA_PENDING"
 
     # Clean & sort FRED history strictly ascending with finite values only
     def _clean_hist(raw: list[tuple[str, float]]) -> list[float]:
@@ -259,6 +362,26 @@ def evaluate_yield_curve_regime(
                         min_spread_120d = round(float(sp_s.iloc[-min(120, len(sp_s)) :].min()), 2)
 
     active_spread = spread_10_2 if spread_10_2 is not None else spread_10_3m
+    if consistency_status == "DEGRADED_UNCLOSED":
+        return YieldCurveRegime(
+            y10=round(y10, 2) if y10 is not None else None,
+            y2=round(y2, 2) if y2 is not None else None,
+            y3m=round(y3m, 2) if y3m is not None else None,
+            spread_10y_2y=round(spread_10_2, 2) if spread_10_2 is not None else None,
+            spread_10y_3m=None,
+            delta_spread_20d=delta_spread_20d,
+            delta_y10_20d=delta_y10_20d,
+            min_spread_120d=min_spread_120d,
+            quadrant="pending",
+            quadrant_cn="曲线数据未闭合(已降级)",
+            recession_steepening_alert=False,
+            source=source,
+            consistency_status="DEGRADED_UNCLOSED",
+            leg_dates=leg_dates,
+            leg_sources=leg_sources,
+            spread_derivation=spread_derivation,
+            summary=f"收益率曲线利差未闭合，已降级展示（{spread_derivation}）",
+        )
     if active_spread is None:
         return YieldCurveRegime(source="DATA_PENDING", summary="收益率曲线数据暂缺（DATA_PENDING）")
 
@@ -293,6 +416,12 @@ def evaluate_yield_curve_regime(
     if recession_alert:
         bits.append("触发【深度倒挂后急速牛陡】衰退先导警报")
 
+    if consistency_status == "DEGRADED_UNCLOSED":
+        quadrant = "pending"
+        bits.append(f"利差未闭合降级({spread_derivation})")
+    elif spread_10_3m is None and spread_10_2 is None:
+        consistency_status = "PENDING"
+
     return YieldCurveRegime(
         y10=round(y10, 2) if y10 is not None else None,
         y2=round(y2, 2) if y2 is not None else None,
@@ -303,9 +432,13 @@ def evaluate_yield_curve_regime(
         delta_y10_20d=delta_y10_20d,
         min_spread_120d=min_spread_120d,
         quadrant=quadrant,  # type: ignore[arg-type]
-        quadrant_cn=QUADRANT_LABELS_CN.get(quadrant, "曲线平稳"),
-        recession_steepening_alert=recession_alert,
+        quadrant_cn="曲线数据未闭合(已降级)" if consistency_status == "DEGRADED_UNCLOSED" else QUADRANT_LABELS_CN.get(quadrant, "曲线平稳"),
+        recession_steepening_alert=recession_alert if consistency_status == "CLOSED" else False,
         source=source,
+        consistency_status=consistency_status,  # type: ignore[arg-type]
+        leg_dates=leg_dates,
+        leg_sources=leg_sources,
+        spread_derivation=spread_derivation,
         summary=" · ".join(bits),
     )
 
@@ -356,8 +489,37 @@ def _compute_stock_bond_corr_60d(market: MarketSnapshot) -> tuple[float | None, 
     return corr_r, shock
 
 
+def _series_total_return_map(series: SymbolSeries | None, *, require_adj: bool = False) -> tuple[dict[str, float], bool]:
+    """Return ({date: price}, used_adj_close) preferring total-return adjusted close (with distributions)."""
+    if series is None or not series.dates:
+        return {}, False
+    adj = getattr(series, "adj_closes", None) or []
+    if len(adj) == len(series.dates) and len(adj) >= 22:
+        mp = {d: float(v) for d, v in zip(series.dates, adj) if v is not None and math.isfinite(v) and v > 0}
+        if len(mp) >= 22:
+            return mp, True
+    if require_adj:
+        return {}, False
+    if len(series.closes) == len(series.dates):
+        mp = {d: float(v) for d, v in zip(series.dates, series.closes) if v is not None and math.isfinite(v) and v > 0}
+        return mp, False
+    return {}, False
+
+
+def _aligned_window_return_pct(
+    price_map: dict[str, float],
+    start_date: str,
+    end_date: str,
+) -> float | None:
+    p0 = price_map.get(start_date)
+    p1 = price_map.get(end_date)
+    if p0 is None or p1 is None or p0 <= 0 or p1 <= 0:
+        return None
+    return round(((p1 / p0) - 1.0) * 100.0, 2)
+
+
 def evaluate_dual_momentum_gem(market: MarketSnapshot) -> GemRotationSignal:
-    """#46 Dual Momentum GEM (2022 Inflation-Safe: BIL/GLD fallback when both stocks & bonds lag cash)."""
+    """#46 Dual Momentum GEM (2022 Inflation-Safe: aligned total-return window incl. distributions)."""
     s_spy = market.series_map.get("SPY") or market.series_map.get("^GSPC")
     s_intl = market.series_map.get("VXUS") or market.series_map.get("EFA")
     s_agg = market.series_map.get("AGG") or market.series_map.get("TLT")
@@ -367,13 +529,33 @@ def evaluate_dual_momentum_gem(market: MarketSnapshot) -> GemRotationSignal:
     q_irx = market.get_quote("^IRX")
     rf_ann = _finite(q_irx.price) if q_irx else None  # percentage e.g. 4.15
 
-    spy_r, spy_lb = _trailing_return_pct(s_spy, 252)
-    intl_r, intl_lb = _trailing_return_pct(s_intl, 252)
-    agg_r, agg_lb = _trailing_return_pct(s_agg, 252)
-    gld_r, gld_lb = _trailing_return_pct(s_gld, 252)
-    bil_r, bil_lb = _trailing_return_pct(s_bil, 252)
+    spy_mp, spy_adj = _series_total_return_map(s_spy, require_adj=False)
+    intl_mp, intl_adj = _series_total_return_map(s_intl, require_adj=False)
+    agg_mp, agg_adj = _series_total_return_map(s_agg, require_adj=False)
+    gld_mp, gld_adj = _series_total_return_map(s_gld, require_adj=False)
+    # CRITICAL: BIL distributes monthly T-bill income; NEVER use unadjusted BIL close as cash hurdle!
+    bil_mp, bil_adj = _series_total_return_map(s_bil, require_adj=True)
 
     sb_corr, inf_shock = _compute_stock_bond_corr_60d(market)
+
+    if len(spy_mp) < 22:
+        return GemRotationSignal(
+            stock_bond_corr_60d=sb_corr,
+            inflation_rate_shock=inf_shock,
+            summary="SPY 序列不足，GEM 待补",
+        )
+
+    # Align common window dates starting from SPY dates (and intersection with available core legs)
+    spy_dates = sorted(spy_mp.keys())
+    end_date = spy_dates[-1]
+    horizon = min(252, len(spy_dates) - 1)
+    start_date = spy_dates[-1 - horizon]
+
+    spy_r = _aligned_window_return_pct(spy_mp, start_date, end_date)
+    intl_r = _aligned_window_return_pct(intl_mp, start_date, end_date)
+    agg_r = _aligned_window_return_pct(agg_mp, start_date, end_date)
+    gld_r = _aligned_window_return_pct(gld_mp, start_date, end_date)
+    bil_r = _aligned_window_return_pct(bil_mp, start_date, end_date) if bil_adj else None
 
     if spy_r is None:
         return GemRotationSignal(
@@ -382,22 +564,17 @@ def evaluate_dual_momentum_gem(market: MarketSnapshot) -> GemRotationSignal:
             summary="SPY 序列不足，GEM 待补",
         )
 
-    horizon = spy_lb
-    min_matched_lb = max(21, int(horizon * 0.80))
-    # Enforce matched lookback horizon across all GEM legs (never compare 25D vs 252D!)
-    if intl_lb < min_matched_lb:
-        intl_r = None
-    if agg_lb < min_matched_lb:
-        agg_r = None
-    if gld_lb < min_matched_lb:
-        gld_r = None
-    # Risk-free return over matched horizon
-    if bil_r is not None and bil_lb >= min_matched_lb:
+    # Risk-free cash hurdle over exact matched horizon:
+    # Prefer total-return (distribution-adjusted) BIL; otherwise compound ^IRX annual yield over horizon.
+    if bil_r is not None:
         rf_horizon_pct = bil_r
+        price_basis = "TOTAL_RETURN_ADJ_CLOSE" if spy_adj else "PRICE_WITH_ADJ_BIL_TOTAL_RETURN"
     elif rf_ann is not None:
-        rf_horizon_pct = round(rf_ann * (horizon / 252.0), 2)
+        rf_horizon_pct = round((((1.0 + rf_ann / 100.0) ** (horizon / 252.0)) - 1.0) * 100.0, 2)
+        price_basis = "TOTAL_RETURN_WITH_IRX_CASH_FALLBACK" if spy_adj else "CLOSE_WITH_IRX_CASH_FALLBACK"
     else:
         rf_horizon_pct = 0.0
+        price_basis = "UNAVAILABLE_CASH_HURDLE"
 
     best_eq_ret = spy_r if (intl_r is None or spy_r >= intl_r) else intl_r
     if best_eq_ret > rf_horizon_pct:
@@ -440,7 +617,12 @@ def evaluate_dual_momentum_gem(market: MarketSnapshot) -> GemRotationSignal:
         state=state,  # type: ignore[arg-type]
         label=label,
         horizon_days=horizon,
+        window_start_date=start_date,
+        window_end_date=end_date,
+        price_basis=price_basis,
         rf_ann_pct=round(rf_ann, 2) if rf_ann is not None else None,
+        bil_ret_pct=bil_r,
+        cash_hurdle_pct=rf_horizon_pct,
         spy_ret_pct=spy_r,
         vxus_ret_pct=intl_r,
         agg_ret_pct=agg_r,

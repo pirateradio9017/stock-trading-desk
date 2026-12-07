@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import date, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -721,7 +721,8 @@ class SetupValuation(_DeskModel):
 class ResearchSetup(_DeskModel):
     symbol: str = Field(min_length=1)
     name: str = Field(min_length=1)
-    mainline: str = Field(pattern=r"^M[1-5]$")
+    mainline: str = Field(pattern=r"^(M[1-5]|INDEPENDENT)$")
+    mainline_binding_status: Literal["BOUND", "UNBOUND_STANDALONE"] = "BOUND"
     category: Literal["leader", "dip", "hedge", "spec", "avoid", "watch"]
     category_label: str
     summary: str
@@ -759,6 +760,8 @@ class ResearchSetup(_DeskModel):
     ah_trade_date: IsoDateStr | None = None
     ah_source: str | None = None
     catalyst_note: str = ""
+    execution_status: str | None = None
+    extended_price_risk_preview: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _check_scenario(self) -> ResearchSetup:
@@ -833,6 +836,10 @@ class YieldCurveRegime(_DeskModel):
     quadrant_cn: str = "数据待补"
     recession_steepening_alert: bool = False
     source: str = "DATA_PENDING"
+    consistency_status: Literal["CLOSED", "DEGRADED_UNCLOSED", "PENDING"] = "PENDING"
+    leg_dates: dict[str, str] = Field(default_factory=dict)
+    leg_sources: dict[str, str] = Field(default_factory=dict)
+    spread_derivation: str = ""
     summary: str = ""
 
 
@@ -842,7 +849,12 @@ class GemRotationSignal(_DeskModel):
     state: Literal["US_EQUITY", "INTL_EQUITY", "DEFENSIVE_BOND_GOLD", "CASH_BIL", "PENDING"] = "PENDING"
     label: str = "GEM 状态待补"
     horizon_days: int = Field(default=0, ge=0)
+    window_start_date: str | None = None
+    window_end_date: str | None = None
+    price_basis: str = ""
     rf_ann_pct: FiniteFloat | None = None
+    bil_ret_pct: FiniteFloat | None = None
+    cash_hurdle_pct: FiniteFloat | None = None
     spy_ret_pct: FiniteFloat | None = None
     vxus_ret_pct: FiniteFloat | None = None
     agg_ret_pct: FiniteFloat | None = None
@@ -897,8 +909,10 @@ class StateResponse(_DeskModel):
     anchor_reviews: list[AnchorReview] = Field(default_factory=list, max_length=5)
     quant_alerts: list[QuantAlert] = Field(default_factory=list)
     red_team_review: RedTeamReview | None = None
+    red_team_status: dict[str, Any] | None = None
     evolution: EvolutionSummary | None = None
     macro_regime_signals: MacroRegimeSignals | None = None
+    build_meta: dict[str, Any] | None = None
 
 
 class NewsItem(_DeskModel):

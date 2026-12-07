@@ -843,7 +843,8 @@ def test_crypto_proxy_coin_mstr_setup_plan_ledger_and_evolution_copy():
     ]
     ownership = {ml.anchor_sym.upper(): ml.id for ml in reversed(custom_mls)}
     assert _infer_mainline_for_symbol("XOP", "sector_etf", custom_mls, ownership) == "M5"
-    assert _infer_mainline_for_symbol("LMT", "equity_defense", custom_mls, ownership) == "M5"
+    # V3 audit: defense (LMT) must NOT be force-attached to an oil/gold mainline without defense/geopolitics keywords
+    assert _infer_mainline_for_symbol("LMT", "equity_defense", custom_mls, ownership) == "INDEPENDENT"
     assert _infer_mainline_for_symbol("COHR", "equity_optical", custom_mls, ownership) == "M2"
     assert _infer_mainline_for_symbol("XHB", "sector_etf", custom_mls, ownership) == "M4"
 
