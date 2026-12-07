@@ -199,9 +199,12 @@ def _audit_mainline_price_and_bbi_facts(
     cur_action = str(updates.get("action", m.action) or "")
     anchor_chg = chg_truth.get(m.anchor_sym.upper())
     basket_avg_1d = (sum(chg_truth.values()) / len(chg_truth)) if chg_truth else None
+    down_cnt = sum(1 for v in chg_truth.values() if v <= -0.5)
+    majority_down = len(chg_truth) >= 3 and (down_cnt * 3 >= len(chg_truth) * 2)
     severe_selloff = bool(
         (anchor_chg is not None and anchor_chg <= -3.5)
         or (basket_avg_1d is not None and basket_avg_1d <= -2.5)
+        or (anchor_chg is not None and anchor_chg <= -2.5 and majority_down)
     )
     if cur_tone == "sage" and severe_selloff:
         updates["action_tone"] = "ochre"

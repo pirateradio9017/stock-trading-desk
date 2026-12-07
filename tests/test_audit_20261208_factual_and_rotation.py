@@ -499,3 +499,24 @@ def test_forensic_fixes_role_label_cap_d_tier_copy_stale_rate_title_and_outlier_
     assert "主攻" not in by_sym["XLP"].position_label
     assert "核心重仓" not in by_sym["PANW"].position_label
 
+    # 4) Majority-down guard: 3/4 cyber names red + anchor <= -2.5% downgrades sage -> ochre even if 1 green outlier lifts avg > -2.5%
+    b_maj = _make_bundle([
+        _make_series("PANW", "Palo Alto", closes=[395.0 + i * 2.0 for i in range(29)] + [452.0], chg_1d=-2.95, r5=12.0, r20=15.0),
+        _make_series("FTNT", "Fortinet", closes=[142.0 + i * 1.1 for i in range(29)] + [170.0], chg_1d=-4.37, r5=17.0, r20=20.0),
+        _make_series("NET", "Cloudflare", closes=[325.0 + i * 1.6 for i in range(29)] + [366.0], chg_1d=-4.74, r5=10.0, r20=18.0),
+        _make_series("S", "SentinelOne", closes=[25.0 + i * 0.25 for i in range(29)] + [32.8], chg_1d=3.04, r5=25.0, r20=30.0),
+        _make_series("SPY", "S&P 500", closes=spy_closes, chg_1d=-1.04, r5=0.5, r20=2.0, category="index_etf"),
+    ])
+    m_maj = _minimal_state().mainlines[0].model_copy(
+        update={
+            "action": "核心主攻 · FOMC前高估值硬预算遭杀估值",
+            "action_tone": "sage",
+            "plain": "S 逆势涨 3%，高估值网安回落。",
+            "chain": "步骤一 | 步骤二 | 步骤三",
+            "summary": "PANW 在 BBI 上方。",
+        }
+    )
+    rep_maj, _ = audit_and_repair_state(_minimal_state(mainlines=[m_maj]), b_maj)
+    assert rep_maj.mainlines[0].action_tone == "ochre"
+    assert "高位回撤防守" in rep_maj.mainlines[0].action
+
