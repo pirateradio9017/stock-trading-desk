@@ -1820,7 +1820,11 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
   const maxYahooCalls = Number.isFinite(maxYahooOverride) && maxYahooOverride >= 0
     ? maxYahooOverride
     : WORKER_CONFIG.MAX_YAHOO_FALLBACK_CALLS;
-  const missingOrder = LIVE_FETCH_ORDER.filter((idx) => !fetched[idx]).slice(0, maxYahooCalls);
+  const nightSparkCalls = isNight
+    ? Math.ceil(Array.from(new Set(CNBC_SESSION_SYMBOLS)).filter(isUsCashOvernightSymbol).length / 30)
+    : 0;
+  const fallbackBudget = Math.max(0, maxYahooCalls - nightSparkCalls);
+  const missingOrder = LIVE_FETCH_ORDER.filter((idx) => !fetched[idx]).slice(0, fallbackBudget);
   if (missingOrder.length > 0 && Date.now() < deadlineMs) {
     const yfResults = await mapWithConcurrency(
       missingOrder,

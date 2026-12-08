@@ -1,0 +1,36 @@
+name: CI Lint & Regression Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python dependencies
+        run: |
+          pip install --disable-pip-version-check -r requirements.lock.txt
+          pip install --disable-pip-version-check pytest>=8.3
+
+      - name: Run Python guardrails, contract & unit tests
+        run: python -m pytest tests -q
+
+      - name: Run Worker & SPA regression tests
+        run: node tests/worker_regressions.cjs
