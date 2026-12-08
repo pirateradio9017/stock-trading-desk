@@ -92,8 +92,10 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DESK_LLM_PROVIDER: auto
           DEEPSEEK_MODEL: deepseek-flash
+          DEEPSEEK_FLASH_THINKING: disabled
           DEEPSEEK_PRO_MODEL: deepseek-v4-pro
           DEEPSEEK_USE_PRO_FOR_REBALANCE: "0"
+          DESK_STRONG_MODEL_ON_SHARP_SHIFT: "0"
           DESK_ENABLE_RED_TEAM_VERIFIER: "0"
           DEEPSEEK_REASONING_EFFORT: low
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
