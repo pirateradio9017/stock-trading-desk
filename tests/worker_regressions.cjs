@@ -1524,8 +1524,100 @@ process.on('beforeExit', () => {
     assert.deepEqual(sparkChunkSizes, [20, 20, 5], `Expected <=20 symbol spark chunks, got ${JSON.stringify(sparkChunkSizes)}`);
   }
 
+  // Pkg-C Regressions: X-Spa-Etag, non-/api/ 404, VPS fail-closed 503, VPS 502 KV fallback, outlier-trimmed theme agg, KOSPI preservation, spa_html sync
+  {
+    // 1. Root & 304 expose X-Spa-Etag + X-Worker-Build-Sha
+    const rRoot = await ctx.worker.fetch(new Request('https://desk.example.com/'), { WORKER_BUILD_SHA: 'sha-test-1' }, null);
+    assert.equal(rRoot.status, 200);
+    const spaEtag = rRoot.headers.get('etag');
+    assert.equal(rRoot.headers.get('x-spa-etag'), spaEtag);
+    assert.equal(rRoot.headers.get('x-worker-build-sha'), 'sha-test-1');
+
+    // 2. Non-/api/ paths return 404 at edge even when VPS_ORIGIN_URL is set (must not hit VPS)
+    let hitVpsForNonApi = false;
+    ctx.fetch = async () => { hitVpsForNonApi = true; return new Response('ok'); };
+    const rNonApi = await ctx.worker.fetch(
+      new Request('https://desk.example.com/robots.txt'),
+      { VPS_ORIGIN_URL: 'https://vps.example.com', VPS_ORIGIN_SECRET: 'sec-123' },
+      null
+    );
+    assert.equal(rNonApi.status, 404);
+    assert.equal(hitVpsForNonApi, false, 'Non-/api/ path must never be proxied to VPS');
+    const j404 = await rNonApi.json();
+    assert.equal(j404.error, j404.detail);
+
+    // 3. Fail-closed 503 when VPS_ORIGIN_URL set without VPS_ORIGIN_SECRET
+    const rNoSec = await ctx.worker.fetch(
+      new Request('https://desk.example.com/api/state'),
+      { VPS_ORIGIN_URL: 'https://vps.example.com' },
+      null
+    );
+    assert.equal(rNoSec.status, 503);
+    const jNoSec = await rNoSec.json();
+    assert.ok(jNoSec.error && jNoSec.detail);
+
+    // 4. VPS 502 falls back to DESK_STATE KV when bound (200 + X-Desk-Proxy: vps-fallback-edge); non-200 without KV forces Cache-Control: no-store
+    ctx.fetch = async () => new Response(JSON.stringify({ ok: false, error: 'bad gateway' }), {
+      status: 502,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+    });
+    const rNoKv502 = await ctx.worker.fetch(
+      new Request('https://desk.example.com/api/state'),
+      { VPS_ORIGIN_URL: 'https://vps.example.com', VPS_ORIGIN_SECRET: 'sec-123' },
+      null
+    );
+    assert.equal(rNoKv502.status, 502);
+    assert.equal(rNoKv502.headers.get('cache-control'), 'no-store');
+    assert.equal(rNoKv502.headers.get('x-spa-etag'), spaEtag);
+
+    const fallbackState = { meta: { updated_at_short: '12-08 09:00' }, mainlines: [], serverSyncedAt: '2026/12/08 09:00:00' };
+    const kvEnv = {
+      VPS_ORIGIN_URL: 'https://vps.example.com',
+      VPS_ORIGIN_SECRET: 'sec-123',
+      DESK_STATE: {
+        async get(k) {
+          if (k === 'state') return fallbackState;
+          return null;
+        },
+        async put() {},
+      },
+    };
+    vm.runInContext('resetWorkerCaches()', ctx);
+    const rFallback = await ctx.worker.fetch(new Request('https://desk.example.com/api/state'), kvEnv, null);
+    assert.equal(rFallback.status, 200);
+    assert.equal(rFallback.headers.get('x-desk-proxy'), 'vps-fallback-edge');
+    assert.equal(rFallback.headers.get('x-spa-etag'), spaEtag);
+    assert.deepEqual((await rFallback.json()).meta.updated_at_short, '12-08 09:00');
+
+    // 5. Contract C-07: robustThemeChange trims >=15pp single-stock outliers when >=3 members
+    const robustFn = vm.runInContext('robustThemeChange', ctx);
+    assert.equal(Number(robustFn([1.0, 2.0, 45.0]).toFixed(2)), 1.5);
+    assert.equal(Number(robustFn([1.0, 2.0, 3.0]).toFixed(2)), 2.0);
+    assert.equal(Number(robustFn([2.0, 10.0]).toFixed(2)), 6.0);
+
+    // 6. Frontend KOSPI preservation + V8 syntax + spa_html.js byte sync
+    const tdHtml = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'index.html'), 'utf8');
+    const tdScripts = [...tdHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.ok(tdScripts.length > 0, 'Expected inline <script> in automation/frontend/index.html');
+    for (let i = 0; i < tdScripts.length; i++) {
+      new vm.Script(tdScripts[i][1], { filename: `td-frontend-script-${i}.js` });
+    }
+    const mCopy = tdHtml.match(/const RAW_CODE_REPL = \[[\s\S]*?function humanizeCopy\(val\) \{[\s\S]*?\n      \}/);
+    assert.ok(mCopy, 'Expected humanizeCopy in automation/frontend/index.html');
+    const copyCtx = vm.createContext({});
+    vm.runInContext(mCopy[0], copyCtx);
+    assert.ok(copyCtx.humanizeCopy('韩国KOSPI大涨2%').includes('KOSPI'), '韩国KOSPI must not lose KOSPI');
+    assert.ok(copyCtx.humanizeCopy('KOSPI大涨2%').includes('韩股'), 'Bare KOSPI should translate to 韩股');
+
+    const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');
+    const tdSpaJsMatch = tdSpaJsRaw.match(/const\s+INDEX_HTML\s*=\s*("[\s\S]*");\s*\nexport\s+default\s+INDEX_HTML;\s*$/)
+      || tdSpaJsRaw.match(/export\s+default\s+("[\s\S]*");\s*$/);
+    assert.ok(tdSpaJsMatch, 'Expected INDEX_HTML JSON string in automation/worker/src/spa_html.js');
+    assert.equal(JSON.parse(tdSpaJsMatch[1]), tdHtml, 'automation/worker/src/spa_html.js must match frontend/index.html byte-for-byte');
+  }
+
   testsCompleted = true;
-  console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode + rollover/news fixes + H1/M4/M5/M6/M8 + 23H Night Session checks)');
+  console.log('PASS: Worker assertions (all baseline + KV write throttle + zero-KV VPS origin proxy mode + rollover/news fixes + H1/M4/M5/M6/M8 + 23H Night Session + Pkg-C checks)');
 })().catch((e) => {
   testsCompleted = true;
   console.error(e);

@@ -591,13 +591,9 @@ async def fetch_sec_quality_fundamentals(
 
     if dirty:
         try:
-            cpath.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cpath.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps({"updated_ts": now_ts, "items": cached_entries}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(cpath)
+            from src.storage import atomic_write_json_file
+
+            atomic_write_json_file(cpath, {"updated_ts": now_ts, "items": cached_entries})
         except Exception as exc:
             logger.debug("SEC fundamentals cache write failed: %s", exc)
 

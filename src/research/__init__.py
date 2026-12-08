@@ -10,7 +10,7 @@ import re
 from typing import Literal
 
 from src.ingestion import IngestionBundle
-from src.models.schemas import RedTeamReview, StateResponse, ThemeComparison
+from src.models.schemas import MainlineItem, RedTeamReview, StateResponse, ThemeComparison, WatchGate
 from src.research.analyst import (
     ResearchDraft,
     SynthesisOutput,
@@ -89,6 +89,46 @@ def _carry_forward_red_team_review(
     except ValueError:
         return None
     return None
+
+
+def _build_meta_watch_gates(
+    mainlines: list[MainlineItem],
+    market: Any,
+) -> list[WatchGate]:
+    """Extract structured M1-M5 live price gates for co-located Stock Scout Desk bridge (Contract C-05)."""
+    gates: list[WatchGate] = []
+    seen: set[tuple[str, str]] = set()
+    for m in mainlines[:5]:
+        if m.ruler_status != "anchored" or m.flip is None or m.accel is None:
+            continue
+        sym = (m.anchor_sym or "").strip().upper()
+        if not sym:
+            continue
+        q = market.get_quote(sym) if hasattr(market, "get_quote") else None
+        px = float(q.price) if (q and q.price is not None and q.price > 0) else None
+        if px is not None and not (0 < m.flip < px < m.accel):
+            continue
+        if not (0 < m.flip < m.accel):
+            continue
+        if (sym, "hold_above") not in seen:
+            gates.append(WatchGate(symbol=sym, op="hold_above", level=round(float(m.flip), 4)))
+            seen.add((sym, "hold_above"))
+        if (sym, "break_above") not in seen:
+            gates.append(WatchGate(symbol=sym, op="break_above", level=round(float(m.accel), 4)))
+            seen.add((sym, "break_above"))
+        if len(gates) >= 10:
+            break
+    return gates[:10]
+
+
+def _sync_stance_with_setups(meta: Any, setups: list[Any], *, engine_mode: str, portfolio_pct: int | None) -> Any:
+    if engine_mode not in ("deepseek", "gemini"):
+        return meta
+    total_alloc = int(round(sum(s.position_pct for s in setups if s.position_pct > 0)))
+    if total_alloc > 0 or portfolio_pct == 0:
+        clean_stance = re.sub(r"^\d+%\s*(?:研究)?仓位\s*[·|｜:：-]\s*", "", meta.stance.strip()).strip()
+        return meta.model_copy(update={"stance": f"{total_alloc}% 仓位 · {clean_stance}"})
+    return meta
 
 
 async def run_research_cycle(
@@ -188,8 +228,30 @@ async def run_research_cycle(
         fred_history=bundle.primary.fred_history,
     )
     sec_funds = bundle.primary.sec_fundamentals
+    initial_setups = build_setups(
+        evolved.mainlines,
+        bundle.market,
+        macro_budget_pct=macro_env.risk_budget_pct,
+        sec_fundamentals=sec_funds,
+        calibration_map=cal_map,
+        candidates=candidates,
+        llm_setup_hints=synthesis.setup_hints,
+        target_portfolio_pct=synthesis.portfolio_pct,
+    )
+    meta_pre_audit = _sync_stance_with_setups(
+        evolved.meta.model_copy(
+            update={
+                "brief_session": bundle.market.live.marketSession,
+                "watch_gates": _build_meta_watch_gates(evolved.mainlines, bundle.market),
+            }
+        ),
+        initial_setups,
+        engine_mode=synthesis.engine_mode,
+        portfolio_pct=synthesis.portfolio_pct,
+    )
     evolved = evolved.model_copy(
         update={
+            "meta": meta_pre_audit,
             "candidates": candidates,
             "rotation_note": note,
             "session_rotation": bundle.market.live.session_rotation,
@@ -209,16 +271,7 @@ async def run_research_cycle(
                 for r in ranks
             ],
             "overseas_watch": overseas_watch(bundle.market),
-            "setups": build_setups(
-                evolved.mainlines,
-                bundle.market,
-                macro_budget_pct=macro_env.risk_budget_pct,
-                sec_fundamentals=sec_funds,
-                calibration_map=cal_map,
-                candidates=candidates,
-                llm_setup_hints=synthesis.setup_hints,
-                target_portfolio_pct=synthesis.portfolio_pct,
-            ),
+            "setups": initial_setups,
             "anchor_reviews": build_anchor_reviews(evolved.mainlines, bundle.market, governance),
         }
     )
@@ -233,6 +286,51 @@ async def run_research_cycle(
 
     if not audit_report.passed:
         raise ValueError("Research audit rejected publication: " + audit_report.summary)
+
+    # P1-1: Only rebuild setups if audit repaired mainlines or candidates, and ALWAYS re-audit after any rebuild
+    # so final setups and meta.stance never bypass audit_and_repair_state.
+    need_setup_rebuild = (
+        audited_state.mainlines != evolved.mainlines
+        or audited_state.candidates != evolved.candidates
+    )
+    if need_setup_rebuild:
+        rebuilt_setups = build_setups(
+            audited_state.mainlines,
+            bundle.market,
+            macro_budget_pct=macro_env.risk_budget_pct,
+            sec_fundamentals=sec_funds,
+            calibration_map=cal_map,
+            candidates=audited_state.candidates,
+            llm_setup_hints=synthesis.setup_hints,
+            target_portfolio_pct=synthesis.portfolio_pct,
+        )
+        rebuilt_meta = _sync_stance_with_setups(
+            audited_state.meta.model_copy(
+                update={
+                    "brief_session": bundle.market.live.marketSession,
+                    "watch_gates": _build_meta_watch_gates(audited_state.mainlines, bundle.market),
+                }
+            ),
+            rebuilt_setups,
+            engine_mode=synthesis.engine_mode,
+            portfolio_pct=synthesis.portfolio_pct,
+        )
+        audited_state = audited_state.model_copy(
+            update={
+                "meta": rebuilt_meta,
+                "setups": rebuilt_setups,
+                "anchor_reviews": build_anchor_reviews(audited_state.mainlines, bundle.market, governance),
+            }
+        )
+        audited_state, audit_report = audit_and_repair_state(
+            audited_state,
+            bundle,
+            engine_mode=synthesis.engine_mode,
+            model_used=synthesis.model_used,
+            prev_state=prev_state,
+        )
+        if not audit_report.passed:
+            raise ValueError("Research audit rejected post-rebuild publication: " + audit_report.summary)
 
     # P3: Optional read-only cross-provider Verifier Lite during post-close rebalance (never blocks publish).
     # Unify DESK_ENABLE_RED_TEAM_VERIFIER (primary) with legacy alias DESK_ENABLE_VERIFIER so disabling via
@@ -306,33 +404,21 @@ async def run_research_cycle(
                 "stale": False,
             }
 
-    meta_final = audited_state.meta
+    meta_final = audited_state.meta.model_copy(
+        update={
+            "brief_session": bundle.market.live.marketSession,
+            "watch_gates": _build_meta_watch_gates(audited_state.mainlines, bundle.market),
+        }
+    )
     if red_team_review is not None:
         tag = "红队冷审(延续)" if carried_review else "红队冷审"
         meta_final = meta_final.model_copy(
             update={"self_review": f"{meta_final.self_review} | {tag}: {red_team_review.verdict}"}
         )
 
-    final_setups = build_setups(
-        audited_state.mainlines,
-        bundle.market,
-        macro_budget_pct=macro_env.risk_budget_pct,
-        sec_fundamentals=sec_funds,
-        calibration_map=cal_map,
-        candidates=audited_state.candidates,
-        llm_setup_hints=synthesis.setup_hints,
-        target_portfolio_pct=synthesis.portfolio_pct,
-    )
-    if synthesis.engine_mode in ("deepseek", "gemini"):
-        total_alloc = int(round(sum(s.position_pct for s in final_setups if s.position_pct > 0)))
-        if total_alloc > 0 or synthesis.portfolio_pct == 0:
-            clean_stance = re.sub(r"^\d+%\s*(?:研究)?仓位\s*[·|｜:：-]\s*", "", meta_final.stance.strip()).strip()
-            meta_final = meta_final.model_copy(update={"stance": f"{total_alloc}% 仓位 · {clean_stance}"})
     pre_evo_state = audited_state.model_copy(
         update={
             "meta": meta_final,
-            "setups": final_setups,
-            "anchor_reviews": build_anchor_reviews(audited_state.mainlines, bundle.market, governance),
             "red_team_review": red_team_review,
             "red_team_status": red_team_status,
         }

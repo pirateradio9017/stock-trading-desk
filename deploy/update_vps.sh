@@ -56,8 +56,16 @@ verify_service_health() {
 import json, sys
 d = json.load(sys.stdin)
 assert d.get("ok") is True, f"health ok != True: {d}"
+expected_sha = sys.argv[1]
+got_sha = d.get("build_sha")
+if expected_sha and got_sha and got_sha != "dev":
+    assert got_sha.startswith(expected_sha[:7]) or expected_sha.startswith(got_sha[:7]), (
+        f"build_sha mismatch: expected {expected_sha}, got {got_sha}"
+    )
+if "spa_sha256" in d:
+    assert isinstance(d["spa_sha256"], str) and len(d["spa_sha256"]) >= 12, f"invalid spa_sha256: {d}"
 print(json.dumps(d, ensure_ascii=False, indent=2))
-' || return 1
+' "${EXPECTED_SHA:-}" || return 1
 
   # 若已存在状态文件，进一步验证 /api/state 可读、有有效同步时间与主线
   if [[ -s "${DATA_DIR}/state.json" || -s "${DATA_DIR}/current_batch.json" ]]; then
@@ -145,6 +153,17 @@ if [[ -f "${APP_DIR}/.env" ]]; then
   grep -qE '^DESK_RESEARCH_QUIET_MAX_AGE_MIN=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_QUIET_MAX_AGE_MIN=720' >> "${APP_DIR}/.env"
   chown "root:${SERVICE_USER}" "${APP_DIR}/.env"
   chmod 640 "${APP_DIR}/.env"
+  ORIGIN_SEC_VAL="$(grep -E '^DESK_ORIGIN_SECRET=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ' || true)"
+  if [[ -z "${ORIGIN_SEC_VAL}" ]]; then
+    echo "[WARN] ${APP_DIR}/.env 中 DESK_ORIGIN_SECRET 为空！Caddy 公网源站可被直连绕过 Cloudflare Worker。" >&2
+    echo "       请参考 vps-ops-runbook.md 同步配置 DESK_ORIGIN_SECRET 与 DESK_REQUIRE_ORIGIN_SECRET=1。" >&2
+  fi
+fi
+
+# 保持 state.json 对同组（stockdesk，含 stockscout）只读可读，避免跨台桥接权限中断
+if [[ -f "${DATA_DIR}/state.json" ]]; then
+  chown "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}/state.json"
+  chmod 644 "${DATA_DIR}/state.json"
 fi
 
 PORT="$(grep -E '^DESK_PORT=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ' || true)"
@@ -158,6 +177,7 @@ systemctl daemon-reload
 systemctl restart stock-trading-desk.service
 
 echo "==> 执行健康与状态可读性检查..."
+EXPECTED_SHA="${SHORT_SHA}"
 if ! verify_service_health "${PORT}" "${CURRENT_LINK}/.venv/bin/python"; then
   echo "[ERROR] 新版本 ${RELEASE_NAME} 健康检查失败！" >&2
   if [[ -n "${PREV_RELEASE}" && -d "${PREV_RELEASE}" ]]; then

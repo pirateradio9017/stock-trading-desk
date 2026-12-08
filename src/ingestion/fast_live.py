@@ -664,7 +664,9 @@ async def fetch_fast_live(
     has_fresh_rotation = built_rotation is not None and bool(built_rotation.themes)
     if fresh_count == 0 and not has_fresh_rotation and not edge_prints:
         if cached is not None and cached.quotes:
-            return cached
+            from src.ingestion import annotate_live_quote_freshness
+
+            return annotate_live_quote_freshness(cached, ts_now)
         raise RuntimeError("Fast live upstream returned 0 quotes")
 
     reusable_rotation: SessionRotation | None = None

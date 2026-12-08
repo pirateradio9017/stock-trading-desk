@@ -61,6 +61,9 @@ class ServerHealthResponse(HealthResponse):
     lastPipelineStatus: str | None = None
     lastPipelineReason: str | None = None
     lastPipelineError: str | None = None
+    quietSkipsCount: int = 0
+    build_sha: str = "dev"
+    spa_sha256: str = ""
 
 FRONTEND_PATH = PROJECT_ROOT / "frontend" / "index.html"
 CACHE_TTL_SEC = 25.0
@@ -93,9 +96,62 @@ class _HtmlCache:
 
 _HOT_CACHE: dict[str, _HotEntry] = {}
 _HTML_CACHE: _HtmlCache | None = None
+_BUILD_SHA_CACHE: str | None = None
+_SPA_SHA_CACHE: tuple[tuple[int, int] | None, str] = (None, "")
 _live_lock = asyncio.Lock()
 _news_lock = asyncio.Lock()
 _scheduler: DeskScheduler | None = None
+
+
+def _resolve_build_sha() -> str:
+    global _BUILD_SHA_CACHE
+    if _BUILD_SHA_CACHE is not None:
+        return _BUILD_SHA_CACHE
+    for candidate in (PROJECT_ROOT / ".release_commit",):
+        try:
+            if candidate.is_file():
+                val = candidate.read_text(encoding="utf-8").strip()[:16]
+                if val:
+                    _BUILD_SHA_CACHE = val
+                    return val
+        except OSError:
+            pass
+    env_sha = os.getenv("DESK_BUILD_SHA", "").strip()[:16]
+    if env_sha:
+        _BUILD_SHA_CACHE = env_sha
+        return env_sha
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            ["git", "-C", str(PROJECT_ROOT), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            _BUILD_SHA_CACHE = proc.stdout.strip()[:16]
+            return _BUILD_SHA_CACHE
+    except Exception:
+        pass
+    _BUILD_SHA_CACHE = "dev"
+    return _BUILD_SHA_CACHE
+
+
+def _resolve_spa_sha256() -> str:
+    global _SPA_SHA_CACHE
+    sig = _file_sig(FRONTEND_PATH)
+    if sig is not None and _SPA_SHA_CACHE[0] == sig and _SPA_SHA_CACHE[1]:
+        return _SPA_SHA_CACHE[1]
+    try:
+        if FRONTEND_PATH.is_file():
+            digest = hashlib.sha256(FRONTEND_PATH.read_bytes()).hexdigest()[:16]
+            _SPA_SHA_CACHE = (sig, digest)
+            return digest
+    except OSError:
+        pass
+    return ""
 
 
 def reset_server_caches() -> None:
@@ -362,7 +418,22 @@ async def _get_or_refresh_live(
         cached_model: LiveResponse | None = entry.model if entry is not None else None
         try:
             fresh_live = await _fetch_live_upstream(cached_model)
-            if entry is not None and fresh_live is cached_model:
+            is_unchanged_fallback = (
+                entry is not None
+                and cached_model is not None
+                and (
+                    fresh_live is cached_model
+                    or (
+                        fresh_live.updatedAt == cached_model.updatedAt
+                        and fresh_live.batchUpdatedAt == cached_model.batchUpdatedAt
+                        and fresh_live.rotationUpdatedAt == cached_model.rotationUpdatedAt
+                    )
+                )
+            )
+            if is_unchanged_fallback and entry is not None:
+                if fresh_live is not cached_model:
+                    updated_fb = _store_hot("live", data_dir, fresh_live, file_sig=entry.file_sig)
+                    return updated_fb, "MEM-FALLBACK"
                 return entry, "MEM-FALLBACK"
             sig = entry.file_sig if entry is not None else _file_sig(live_path)
             if persist_disk:
@@ -457,9 +528,9 @@ async def _scheduler_run_research(
         fast_event_mode=fast_event_mode,
         event_context=event_context,
     )
-    # Immediately hydrate hot RAM caches from freshly persisted files.
+    # Immediately hydrate hot RAM caches from freshly persisted files without regressing newer live RAM cache.
     _get_hot_or_disk("state", _state_file_path(data_dir), StateResponse)
-    _get_hot_or_disk("live", data_dir / "live.json", LiveResponse)
+    _get_hot_or_disk("live", data_dir / "live.json", LiveResponse, allow_mem_newer_than_disk=True)
     _get_hot_or_disk("news", data_dir / "news.json", NewsResponse)
     return summary
 
@@ -707,6 +778,9 @@ async def api_health(
         lastPipelineStatus=tele["lastPipelineStatus"],  # type: ignore[arg-type]
         lastPipelineReason=tele["lastPipelineReason"],  # type: ignore[arg-type]
         lastPipelineError=tele["lastPipelineError"],  # type: ignore[arg-type]
+        quietSkipsCount=int(tele.get("quietSkipsCount", 0) or 0),
+        build_sha=_resolve_build_sha(),
+        spa_sha256=_resolve_spa_sha256(),
     )
     return _json_response(health, request=request, cache_control="no-store")
 
@@ -729,8 +803,13 @@ async def api_live(
             session_rotation=live.session_rotation,
             updatedAt=live.updatedAt,
             updatedAtEt=live.updatedAtEt,
+            batchUpdatedAt=live.batchUpdatedAt,
+            batchUpdatedAtEt=live.batchUpdatedAtEt,
+            rotationUpdatedAt=live.rotationUpdatedAt,
+            rotationUpdatedAtEt=live.rotationUpdatedAtEt,
             marketSession=live.marketSession,
             count=len(filtered),
+            staleCount=sum(1 for q in filtered if q.isStale),
             quotes=filtered,
         )
         return _json_response(

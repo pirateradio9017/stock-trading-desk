@@ -290,6 +290,35 @@ def _parse_yahoo_chart(
     seen_bars: dict[str, tuple[float, float, float, float, float, float | None]] = {}
     has_ohlv = bool(raw_opens or raw_highs or raw_lows or raw_volumes)
     has_adj = bool(raw_adj_closes)
+    # Use exchange-local timezone for non-US daily bars so APAC 09:00 local opens never shift backward 1 day in ET.
+    bar_tz: Any = TZ_ET
+    if spec.region != "US":
+        ex_tz_name = str(meta.get("exchangeTimezoneName") or "").strip()
+        if ex_tz_name:
+            try:
+                from zoneinfo import ZoneInfo
+
+                bar_tz = ZoneInfo(ex_tz_name)
+            except Exception:
+                bar_tz = None
+        if bar_tz is None or bar_tz is TZ_ET:
+            from zoneinfo import ZoneInfo
+
+            up_sym = spec.sym.upper()
+            if up_sym.endswith(".TW") or up_sym == "^TWII":
+                bar_tz = ZoneInfo("Asia/Taipei")
+            elif up_sym.endswith(".KS") or up_sym == "^KS11":
+                bar_tz = ZoneInfo("Asia/Seoul")
+            elif up_sym == "^N225" or up_sym.endswith(".T"):
+                bar_tz = ZoneInfo("Asia/Tokyo")
+            elif up_sym == "^HSI" or up_sym.endswith(".HK"):
+                bar_tz = ZoneInfo("Asia/Hong_Kong")
+            elif up_sym.endswith(".SS") or up_sym.endswith(".SZ"):
+                bar_tz = ZoneInfo("Asia/Shanghai")
+            elif up_sym.endswith((".AS", ".DE", ".PA")) or up_sym in ("^GDAXI", "^STOXX50E"):
+                bar_tz = ZoneInfo("Europe/Berlin")
+            else:
+                bar_tz = timezone.utc
     for idx, (ts, close_val) in enumerate(zip(timestamps, raw_closes)):
         c = _finite_or_none(close_val)
         if c is None or c <= 0:
@@ -304,8 +333,8 @@ def _parse_yahoo_chart(
         h_eff = max(h if (h is not None and h > 0) else c, o_eff, c)
         l_eff = min(lo if (lo is not None and lo > 0) else c, o_eff, c)
         v_eff = v if (v is not None and v >= 0) else 0.0
-        dt_et = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(TZ_ET)
-        d_str = dt_et.strftime("%Y-%m-%d")
+        dt_local = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(bar_tz)
+        d_str = dt_local.strftime("%Y-%m-%d")
         seen_bars[d_str] = (o_eff, h_eff, l_eff, c, v_eff, ac_eff)
 
     all_adj_valid = has_adj and all(v[5] is not None for v in seen_bars.values())
@@ -1002,6 +1031,7 @@ async def fetch_market_snapshot(
                     highs=s.highs,
                     lows=s.lows,
                     volumes=s.volumes,
+                    adj_closes=s.adj_closes,
                 )
     elif market_session == "NIGHT_SESSION":
         night_prints: dict[str, SessionPrint] = dict(session_prints or {})
@@ -1039,6 +1069,7 @@ async def fetch_market_snapshot(
                     highs=s.highs,
                     lows=s.lows,
                     volumes=s.volumes,
+                    adj_closes=s.adj_closes,
                 )
         if night_prints:
             synthesized = compare_prints(night_prints, ts_now, "NIGHT_SESSION")
@@ -1428,16 +1459,34 @@ async def _enrich_intraday_15m_paths(
                     if path_note:
                         ov_paths[sym] = path_note
                     if ah_px is not None and s.quote.ahPrice is None and market_session != "NIGHT_SESSION":
+                        inferred_sess: Literal["PRE_MARKET", "AFTER_HOURS"] = (
+                            "PRE_MARKET" if market_session == "PRE_MARKET" else "AFTER_HOURS"
+                        )
+                        inferred_trade_date = (
+                            now_utc.astimezone(TZ_ET).date().isoformat()
+                            if inferred_sess == "PRE_MARKET"
+                            else (s.dates[-1] if s.dates else now_utc.astimezone(TZ_ET).date().isoformat())
+                        )
                         series_map[sym] = SymbolSeries(
                             spec=s.spec,
                             dates=s.dates,
                             closes=s.closes,
-                            quote=s.quote.model_copy(update={"ahPrice": ah_px, "ahChg": ah_chg}),
+                            quote=s.quote.model_copy(
+                                update={
+                                    "ahPrice": ah_px,
+                                    "ahChg": ah_chg,
+                                    "ahSession": inferred_sess,
+                                    "ahTradeDate": inferred_trade_date,
+                                    "ahSource": "yahoo_15m",
+                                    "ahTsUtc": format_utc_iso(now_utc),
+                                }
+                            ),
                             high_52w=s.high_52w,
                             opens=s.opens,
                             highs=s.highs,
                             lows=s.lows,
                             volumes=s.volumes,
+                            adj_closes=s.adj_closes,
                         )
                 except Exception as exc:
                     logger.debug("15m extended path fetch skipped for %s: %s", sym, exc)
@@ -1574,8 +1623,13 @@ async def enrich_snapshot_with_catalysts(
         session_rotation=market.live.session_rotation,
         updatedAt=market.live.updatedAt,
         updatedAtEt=market.live.updatedAtEt,
+        batchUpdatedAt=market.live.batchUpdatedAt,
+        batchUpdatedAtEt=market.live.batchUpdatedAtEt,
+        rotationUpdatedAt=market.live.rotationUpdatedAt,
+        rotationUpdatedAtEt=market.live.rotationUpdatedAtEt,
         marketSession=market.live.marketSession,
         count=len(new_quotes),
+        staleCount=market.live.staleCount,
         quotes=new_quotes,
     )
     return market

@@ -1327,7 +1327,7 @@
         ["HYG", "高收益债", ["高收益债"]], ["LQD", "投资级债", ["投资级债"]],
         ["LMT", "洛克希德马丁", ["洛克希德"]], ["AAPL", "苹果", ["苹果"]],
         ["MSTR", "微策略", ["微策略", "Strategy"]], ["COIN", "Coinbase", ["Coinbase"]],
-        ["KOSPI", "韩股", ["韩股", "韩国"]], ["DXY", "美元指数", ["美元指数", "美元"]],
+        ["KOSPI", "韩股", ["韩股"]], ["DXY", "美元指数", ["美元指数", "美元"]],
         ["MOVE", "债市波动率", ["波动率"]],
       ];
 
@@ -1421,6 +1421,7 @@
             const nextCh = full[tokPos + tok.length] || "";
             if (prevCh === "(" || prevCh === "（" || (prevCh === "/" && (nextCh === ")" || nextCh === "）" || nextCh === "/"))) return match;
             const before = full.slice(Math.max(0, tokPos - 10), tokPos).replace(/\s+/g, "");
+            if (sym === "KOSPI" && before.endsWith("韩国")) return match;
             if (aliases.some(a => before.includes(a))) return pre === " " ? "" : pre;
             return pre + cn;
           });
@@ -2279,9 +2280,10 @@
         const redTeam = STORE.state.red_team_review;
 
         const warnAlertCnt = alerts.filter(a => a.severity === "high" || a.severity === "warn").length;
+        const rtVerdictCn = v => ({ PASS: "通过", WARN: "警示", CHALLENGE: "质疑" }[String(v || "").toUpperCase()] || v || "--");
         const auditBadges = [];
         if (warnAlertCnt) auditBadges.push(`<span class="q-chip warn" style="margin-left:6px;">风控提醒 ${warnAlertCnt}</span>`);
-        if (redTeam) auditBadges.push(`<span class="q-chip ${redTeam.verdict === "PASS" ? "ok" : redTeam.verdict === "CHALLENGE" ? "warn" : "mid"}" style="margin-left:6px;">红队 ${esc(redTeam.verdict)}</span>`);
+        if (redTeam) auditBadges.push(`<span class="q-chip ${redTeam.verdict === "PASS" ? "ok" : redTeam.verdict === "CHALLENGE" ? "warn" : "mid"}" style="margin-left:6px;">红队 ${esc(rtVerdictCn(redTeam.verdict))}</span>`);
 
         const alertsHtml = alerts.length ? `
           <div>
@@ -2295,10 +2297,16 @@
 
         const redTeamHtml = redTeam ? `
           <div class="redteam-box">
-            <strong>异构红队冷审（${esc(redTeam.reviewer_engine)} / ${esc(redTeam.reviewer_model)} · ${esc(redTeam.verdict)}）：</strong>
+            <strong>异构红队冷审（${esc(redTeam.reviewer_engine)} / ${esc(redTeam.reviewer_model)} · ${esc(rtVerdictCn(redTeam.verdict))}）：</strong>
             <span>${fmtHtml(redTeam.summary)}</span>
             ${Array.isArray(redTeam.challenges) && redTeam.challenges.length ? `<ul>${redTeam.challenges.map(c => `<li>${fmtHtml(c)}</li>`).join("")}</ul>` : ""}
           </div>` : "";
+
+        const vixNoteRaw = meta.vix_note || "波动率监控";
+        const vixNoteNumM = String(vixNoteRaw).match(/VIX[^0-9]{0,6}(\d+(?:\.\d+)?)/i);
+        const vixNoteDisplay = (vixP !== null && vixNoteNumM && Math.abs(Number(vixNoteNumM[1]) - vixP) >= 1.5)
+          ? `快照点评：${vixNoteRaw}`
+          : vixNoteRaw;
 
         const stanceClean = humanizeCopy(meta.stance || "").replace(/[（(][^）)]*风险预算[^）)]*[）)]/g, "").trim();
 
@@ -2323,7 +2331,7 @@
                   </div>
                 </div>
                 <div class="bar-bg"><div class="bar-fill" style="width:${vixPct.toFixed(1)}%;background:${vixColor};"></div></div>
-                <div class="kpi-note">${fmtHtml(meta.vix_note || "波动率监控")}</div>
+                <div class="kpi-note">${fmtHtml(vixNoteDisplay)}</div>
               </div>
               <div class="kpi-mini" data-kpi="^TNX" title="${fmtHtml(meta.tnx_note || "")}">
                 <div class="kpi-row">
@@ -3262,11 +3270,11 @@
           if (row.pillars) {
             const p = row.pillars;
             const segs = [
-              ["宏观", p.macro_regime, 15],
-              ["趋势", p.trend_alpha, 25],
-              ["量价", p.volume_pattern, 20],
-              ["质量", p.valuation_quality, 20],
-              ["盈亏", p.rr_structure, 20],
+              ["宏观", numOrNull(p.macro_regime) ?? 0, 15],
+              ["趋势", numOrNull(p.trend_alpha) ?? 0, 25],
+              ["量价", numOrNull(p.volume_pattern) ?? 0, 20],
+              ["质量", numOrNull(p.valuation_quality) ?? 0, 20],
+              ["盈亏", numOrNull(p.rr_structure) ?? 0, 20],
             ];
             if (p.evolution_adj) {
               fundBits.unshift(`<span style="color:${p.evolution_adj > 0 ? "var(--sage)" : "var(--terra)"};font-weight:700;">战法校准 ${p.evolution_adj > 0 ? "+" : ""}${p.evolution_adj}分</span>`);
@@ -3696,6 +3704,7 @@
         const box = document.getElementById("sessionRotation");
         const lead = document.getElementById("rotationLead");
         const noteEl = document.getElementById("rotationNote");
+        if (noteEl) noteEl.textContent = STORE.state?.rotation_note || "";
         const historic = (STORE.state?.theme_comparison || [])[0] || STORE.state?.candidates?.[0];
         if (lead && historic?.name) lead.textContent = "多日动量领跑 · " + historic.name;
         const { active, session, sig } = getActiveSessionRotation();
@@ -3971,6 +3980,11 @@
           renderSvgLineChart("linkageTrendSvg", lt.labels || [], lt.series.map((s, i) => ({
             label: humanizeCopy(s.label || s.sym), values: s.values || [], color: PALETTE[i % PALETTE.length],
           })), "linkageTrendLegend", "%", 0, "linkage");
+        } else {
+          const svgEl = document.getElementById("linkageTrendSvg");
+          const legEl = document.getElementById("linkageTrendLegend");
+          if (svgEl) svgEl.innerHTML = "";
+          if (legEl) legEl.innerHTML = '<span class="muted">暂无跨资产走势样本</span>';
         }
       }
 
@@ -4000,8 +4014,8 @@
             VETO_MISSED: ["mid", "防守踏空"],
             NEUTRAL: ["", "区间震荡"],
           };
-          const [cls, txt] = map[o] || ["", o];
-          return `<span class="q-chip ${cls}">${txt}</span>`;
+          const [cls, txt] = map[o] || ["", o || "--"];
+          return `<span class="q-chip ${cls}">${esc(txt)}</span>`;
         };
 
         const pubC = evo.live_published_stats || null;
@@ -4071,15 +4085,19 @@
                   </tr>
                 </thead>
                 <tbody>
-                  ${recent.map(it => `
+                  ${recent.map(it => {
+                    const recDt = typeof it.recorded_date === "string" && it.recorded_date.length >= 5 ? it.recorded_date.slice(5) : "--";
+                    const evalDt = typeof it.evaluated_date === "string" && it.evaluated_date.length >= 5 ? it.evaluated_date.slice(5) : "--";
+                    const retNum = numOrNull(it.return_pct);
+                    return `
                     <tr style="border-bottom:1px solid rgba(30,35,32,.05);">
                       <td style="padding:5px 4px;"><strong>${esc(it.symbol)}</strong> <span class="muted">${esc(it.stance)}</span></td>
                       <td style="padding:5px 4px;"><span class="mini-tag">${it.source_mode === "live_ledger" ? "实盘账本" : "因果回放"}</span></td>
-                      <td class="mono" style="text-align:right;padding:5px 4px;">${esc(it.recorded_date.slice(5))}→${esc(it.evaluated_date.slice(5))}</td>
-                      <td class="mono" style="text-align:right;padding:5px 4px;color:${it.return_pct >= 0 ? "var(--up)" : "var(--down)"};">${it.return_pct >= 0 ? "+" : ""}${it.return_pct.toFixed(2)}%</td>
+                      <td class="mono" style="text-align:right;padding:5px 4px;">${esc(recDt)}→${esc(evalDt)}</td>
+                      <td class="mono" style="text-align:right;padding:5px 4px;color:${retNum === null ? "var(--muted)" : retNum >= 0 ? "var(--up)" : "var(--down)"};">${retNum !== null ? `${retNum >= 0 ? "+" : ""}${retNum.toFixed(2)}%` : "--"}</td>
                       <td style="text-align:right;padding:5px 4px;">${outcomeBadge(it.outcome)}</td>
-                    </tr>
-                  `).join("")}
+                    </tr>`;
+                  }).join("")}
                 </tbody>
               </table>
             </div>
@@ -4359,10 +4377,10 @@
         } catch (_) {}
       }
 
-      async function fetchJson(key, path, force = false, timeoutMs = 9500) {
+      async function fetchJson(key, path, force = false, timeoutMs = 14500) {
         const now = Date.now();
         if (inFlight[key]) {
-          const stuck = now - (inFlightStarted[key] || 0) > 12000;
+          const stuck = now - (inFlightStarted[key] || 0) > Math.max(timeoutMs + 2500, 17000);
           if (!force && !stuck) return { skip: true };
           try { inFlight[key].abort(); } catch (_) {}
           inFlight[key] = null;
@@ -4371,7 +4389,8 @@
         const ctrl = new AbortController();
         inFlight[key] = ctrl;
         inFlightStarted[key] = now;
-        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        let timedOut = false;
+        const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
         try {
           const sep = path.includes("?") ? "&" : "?";
           const url = force ? `${path}${sep}force=1` : path;
@@ -4380,6 +4399,10 @@
           const cacheStatus = resp.headers.get("X-Desk-Cache") || "";
           const data = await resp.json();
           return ver === reqVer[key] ? { data, cacheStatus } : { skip: true };
+        } catch (err) {
+          if (timedOut) throw new Error("请求超时");
+          if (ver !== reqVer[key] || (err && err.name === "AbortError")) return { skip: true };
+          throw err;
         } finally {
           clearTimeout(timer);
           if (inFlight[key] === ctrl) { inFlight[key] = null; inFlightStarted[key] = 0; }
@@ -4397,7 +4420,7 @@
       async function fetchState(force = false) {
         STORE.stateBusy = true; updateSyncPill();
         try {
-          const r = await fetchJson("state", "/api/state", force);
+          const r = await fetchJson("state", "/api/state", force, 14500);
           if (r.skip) return;
           if (!r.data?.meta || !Array.isArray(r.data.mainlines)) throw new Error("数据格式异常");
           STORE.state = r.data; STORE.stateSource = "network"; STORE.stateErr = "";
@@ -4405,15 +4428,16 @@
           saveCache(); applyState();
           if (/STALE|FALLBACK/i.test(r.cacheStatus || "")) scheduleStaleFollowup("state", fetchState);
         } catch (e) {
+          if (inFlight.state) return;
           STORE.stateErr = `研究同步失败 (${e.message || "超时"})`;
           if (!STORE.state) renderHero();
-        } finally { STORE.stateBusy = false; updateSyncPill(); }
+        } finally { STORE.stateBusy = Boolean(inFlight.state); updateSyncPill(); }
       }
 
       async function fetchLive(force = false) {
         STORE.liveBusy = true; updateSyncPill();
         try {
-          const r = await fetchJson("live", "/api/live", force, force ? 11000 : 9500);
+          const r = await fetchJson("live", "/api/live", force, force ? 15000 : 14500);
           if (r.skip) return;
           if (!Array.isArray(r.data?.quotes)) throw new Error("行情格式异常");
           STORE.live = r.data; STORE.liveSource = "network"; STORE.liveErr = "";
@@ -4422,30 +4446,32 @@
           if (STORE.state) { patchHeroKpis(); patchMainlinesLive(); patchSetupsLive(); renderSessionRotation(); patchCandidatesLive(); }
           if (/STALE|FALLBACK/i.test(r.cacheStatus || "")) scheduleStaleFollowup("live", fetchLive);
         } catch (e) {
+          if (inFlight.live) return;
           STORE.liveErr = "行情同步失败";
           renderQuoteRibbon();
-        } finally { STORE.liveBusy = false; updateSyncPill(); }
+        } finally { STORE.liveBusy = Boolean(inFlight.live); updateSyncPill(); }
       }
 
       async function fetchNews(force = false) {
         STORE.newsBusy = true; renderNews();
         try {
-          const r = await fetchJson("news", "/api/news?limit=25", force);
+          const r = await fetchJson("news", "/api/news?limit=25", force, 14500);
           if (r.skip) return;
           if (Array.isArray(r.data?.items)) {
             STORE.news = r.data; STORE.newsErr = ""; lastOkAt.news = Date.now(); saveCache();
             if (STORE.state) renderMacro();
           }
         } catch (e) {
+          if (inFlight.news) return;
           STORE.newsErr = "快讯同步失败";
-        } finally { STORE.newsBusy = false; renderNews(); }
+        } finally { STORE.newsBusy = Boolean(inFlight.news); renderNews(); }
       }
 
       async function fetchHealth() {
         try {
           const prevRunning = Boolean(STORE.health?.pipelineRunning);
           const prevStateAt = STORE.health?.stateUpdatedAt || "";
-          const r = await fetchJson("health", "/api/health", false, 5000);
+          const r = await fetchJson("health", "/api/health", false, 8000);
           if (r.skip || !r.data) return;
           STORE.health = r.data;
           lastOkAt.health = Date.now();
@@ -4483,7 +4509,9 @@
         const nav = document.getElementById("mainNav");
         const style = getComputedStyle(nav);
         const offset = parseFloat(style.top) + nav.offsetHeight + parseFloat(style.marginBottom);
-        window.scrollTo({ top: window.scrollY + panel.getBoundingClientRect().top - offset, behavior: "instant" });
+        if (window.scrollY > 0 && panel.getBoundingClientRect().top < offset) {
+          window.scrollTo({ top: Math.max(0, window.scrollY + panel.getBoundingClientRect().top - offset), behavior: "instant" });
+        }
         if (tab === "news" && !STORE.news && !STORE.newsBusy) fetchNews(false);
         requestAnimationFrame(() => refreshClamps(panel));
       }
@@ -4584,7 +4612,7 @@
         const candDot = ev.target.closest("[data-cand-focus]");
         if (candDot) {
           document.querySelectorAll(".cand-card.active-card").forEach(n => n.classList.remove("active-card"));
-          const card = document.querySelector(`[data-cand-id="${candDot.dataset.candFocus}"]`);
+          const card = document.querySelector(`[data-cand-id="${CSS.escape(candDot.dataset.candFocus || "")}"]`);
           if (card) { card.classList.add("active-card"); card.scrollIntoView({ behavior: "smooth", block: "center" }); }
           return;
         }
@@ -4604,7 +4632,7 @@
         const macJump = ev.target.closest("[data-macro-jump]");
         if (macJump) {
           document.querySelectorAll(".macro-card.active-card").forEach(n => n.classList.remove("active-card"));
-          const card = document.querySelector(`[data-macro-card="${macJump.dataset.macroJump}"]`);
+          const card = document.querySelector(`[data-macro-card="${CSS.escape(macJump.dataset.macroJump || "")}"]`);
           if (card) { card.classList.add("active-card"); card.focus({ preventScroll: true }); card.scrollIntoView({ behavior: "smooth", block: "center" }); }
         }
       });
@@ -4625,7 +4653,15 @@
         STORE.historyExpanded = !STORE.historyExpanded; renderMacro();
       };
       document.getElementById("btnRefreshAll").onclick = () => refreshAll(true);
-      document.getElementById("btnRefreshNews").onclick = () => fetchNews(true);
+      document.getElementById("btnRefreshNews").onclick = async () => {
+        const btn = document.getElementById("btnRefreshNews");
+        if (btn) { btn.disabled = true; btn.textContent = "刷新中..."; }
+        try {
+          await fetchNews(true);
+        } finally {
+          if (btn) { btn.disabled = false; btn.textContent = "刷新快讯"; }
+        }
+      };
 
       /* Boot */
       let plotWidth = 0;

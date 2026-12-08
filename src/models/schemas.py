@@ -276,6 +276,14 @@ class LiveResponse(_DeskModel):
         return self
 
 
+class WatchGate(_DeskModel):
+    """Structured live price gate exported to co-located Stock Scout Desk bridge (Contract C-05)."""
+
+    symbol: str = Field(min_length=1, max_length=20)
+    op: Literal["hold_above", "break_above", "hold_below"] = "hold_above"
+    level: FiniteFloat = Field(gt=0)
+
+
 class MetaInfo(_DeskModel):
     updated_at: EtTimestampStr = Field(min_length=1, max_length=120)
     updated_at_short: EtTimestampStr = Field(min_length=1, max_length=40)
@@ -290,6 +298,8 @@ class MetaInfo(_DeskModel):
     btc_note: str = ""
     self_review: str = ""
     market_brief: str = ""
+    brief_session: MarketSession | None = None
+    watch_gates: list[WatchGate] = Field(default_factory=list, max_length=12)
 
 
 EvidenceTraceability = Literal["current_cycle", "prior_cycle", "generic_quote_page", "unmatched"]

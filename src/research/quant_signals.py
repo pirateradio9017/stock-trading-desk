@@ -1550,13 +1550,14 @@ def evaluate_quant_guard(
             and not prof.liquidity_sweep_bull
             and m.action_tone == "sage"
         ):
+            smc_zh = "向下破位结构" if prof.smc_structure == "BEAR_BOS" else "空头低低结构"
             alerts.append(
                 QuantAlert(
                     kind="structure_conflict",
                     severity="warn",
-                    title=f"SMC空头结构冲突：{m.id}({sym}) {prof.smc_structure}",
+                    title=f"SMC空头结构冲突：{m.id}({sym}) {smc_zh}",
                     detail=(
-                        f"{m.id} 定调偏进攻，但 {sym} 日线结构仍为 {prof.smc_structure}（未现 Spring 扫损反转），"
+                        f"{m.id} 定调偏进攻，但 {sym} 日线结构仍为{smc_zh}（未现扫损反转信号），"
                         "谨防下跌中继反抽诱多。"
                     ),
                     symbols=[sym],

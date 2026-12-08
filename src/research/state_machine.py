@@ -511,11 +511,11 @@ def _resolve_ruler_levels(
         fb_a, fb_f = compute_atr_ruler(price, atr14=atr14, r5=q.r5 if q else None)
         if fb_a is None or fb_f is None:
             return None, None, "unverifiable", None, "本轮缺失现价，价位不可验证"
-        if a <= 0 or a < price * 0.6 or a > price * 1.4:
+        if a <= price or a > price * 1.4:
             a = fb_a
-        if f <= 0 or f < price * 0.6 or f > price * 1.4:
+        if f <= 0 or f >= price or f < price * 0.6:
             f = fb_f
-        if abs(a - f) < max(0.01, price * 0.005):
+        if a <= f or (a - f) < max(0.01, price * 0.005):
             a, f = fb_a, fb_f
         return (
             round(a, 2),
@@ -526,7 +526,7 @@ def _resolve_ruler_levels(
         )
 
     if price is not None and not is_fresh:
-        if a > 0 and f > 0 and a != f:
+        if a > 0 and f > 0 and a > f:
             return (
                 round(a, 2),
                 round(f, 2),
@@ -541,7 +541,7 @@ def _resolve_ruler_levels(
             and prev_mainline.flip is not None
             and prev_mainline.accel > 0
             and prev_mainline.flip > 0
-            and prev_mainline.accel != prev_mainline.flip
+            and prev_mainline.accel > prev_mainline.flip
         ):
             return (
                 round(float(prev_mainline.accel), 2),
@@ -559,7 +559,7 @@ def _resolve_ruler_levels(
         and prev_mainline.flip is not None
         and prev_mainline.accel > 0
         and prev_mainline.flip > 0
-        and prev_mainline.accel != prev_mainline.flip
+        and prev_mainline.accel > prev_mainline.flip
     ):
         orig_as_of = prev_mainline.ruler_as_of or prev_synced_at or prev_mainline.first_seen
         orig_source = prev_mainline.ruler_source or f"上期主线快照({prev_mainline.first_seen})"
@@ -998,8 +998,17 @@ def evolve_state(
                     )
                     else prev_m.stocks
                 )
+                _win_zh = {
+                    "HOLIDAY_LOCK": "休市锁定",
+                    "INTRADAY_LOCK": "盘中锁定",
+                    "POST_CLOSE_SETTLE": "盘后结算",
+                    "REBALANCE_WINDOW": "盘后调仓窗口",
+                    "PRE_MARKET": "盘前",
+                    "NIGHT_SESSION": "夜盘",
+                    "OFF_HOURS": "闭市",
+                }.get(decision.window, "锁定期")
                 matched_status = _strip_status_prefix(anchor_cand.status)
-                status_body = matched_status if matched_status else f"防抖锁定保持骨架（{decision.window}）"
+                status_body = matched_status if matched_status else f"防抖锁定保持骨架（{_win_zh}）"
             else:
                 # Either anchor not present OR same anchor proposed a materially different thesis during lock:
                 # preserve prior thesis completely without silent replacement.
@@ -1015,7 +1024,16 @@ def evolve_state(
                 cand_accel = prev_m.accel
                 cand_flip = prev_m.flip
                 new_stocks = prev_m.stocks
-                base_body = _strip_status_prefix(prev_m.status) or f"防抖锁定保持骨架（{decision.window}）"
+                _win_zh = {
+                    "HOLIDAY_LOCK": "休市锁定",
+                    "INTRADAY_LOCK": "盘中锁定",
+                    "POST_CLOSE_SETTLE": "盘后结算",
+                    "REBALANCE_WINDOW": "盘后调仓窗口",
+                    "PRE_MARKET": "盘前",
+                    "NIGHT_SESSION": "夜盘",
+                    "OFF_HOURS": "闭市",
+                }.get(decision.window, "锁定期")
+                base_body = _strip_status_prefix(prev_m.status) or f"防抖锁定保持骨架（{_win_zh}）"
                 if anchor_cand is not None and not same_thesis:
                     blocked_thesis_swaps.append(f"{prev_m.anchor_sym}({anchor_cand.title})")
                     lock_tag = "锁定期拦截同锚点新论点切换（待调仓窗口评估）"

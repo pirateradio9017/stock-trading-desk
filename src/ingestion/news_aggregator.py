@@ -83,6 +83,11 @@ _TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 _COMPILED_TAG_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (tag, _compile_kw_regex(kws)) for tag, kws in _TAG_RULES
 )
+ALL_NEWS_TAGS: frozenset[str] = frozenset({tag for tag, _ in _TAG_RULES} | {"美股快讯"})
+# Canonical US-material tags shared with scheduler quiet-skip wake filter (must stay a strict subset of ALL_NEWS_TAGS).
+US_MATERIAL_WAKE_TAGS: frozenset[str] = frozenset(
+    {"宏观利率", "M1 算力", "电力基建", "能源大宗", "并购监管", "全市场宏观"}
+)
 _BOILERPLATE_TITLE_RE = re.compile(
     r"(^提醒[：:]\s*日内请重点关注|^华尔街见闻早餐|"
     r"^[【\[]?(?:早间|午间|晚间|盘前|盘后|隔夜)?(?:要闻|财经|市场)?(?:汇总|早报|晚报|速览)[】\]]?$|"
@@ -181,9 +186,10 @@ def _parse_dt_utc(raw_dt: Any, now_utc: datetime) -> datetime | None:
                 parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
             except ValueError:
                 return None
-    if parsed is None or parsed.utcoffset() is None or parsed > now_utc:
+    if parsed is None or parsed.utcoffset() is None or parsed > now_utc + timedelta(seconds=30):
         return None
-    return parsed.astimezone(timezone.utc)
+    parsed_utc = parsed.astimezone(timezone.utc)
+    return min(parsed_utc, now_utc)
 
 
 def _format_pubdate_cn(dt_utc: datetime | None) -> str:

@@ -674,7 +674,7 @@ def build_research_context(
         )
     elif decision.market_session == "INTRADAY":
         cross_tz_note = (
-            "美股当前已正式开盘进入盘中实时交易（INTRADAY），严禁写「今晚开盘看」「待今晚开盘」「美股尚未开盘」等盘前措辞，"
+            "美股当前已正式开盘进入盘中实时交易，严禁写「今晚开盘看」「待今晚开盘」「美股尚未开盘」等盘前措辞，"
             "须写「盘中承接/收盘确认」；盘中量比已按美股 U 型成交节奏推算，标有「(推算)」时切勿把半日累积成交误判为全天严重缩量。"
         )
     else:
@@ -1055,28 +1055,20 @@ def build_research_context(
     return "\n".join(lines)
 
 
-_SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（pirateradio）的买方宏观对冲与科技产业链首席策略官（PM 视角）。
-基于 Briefing 实测行情（含 23/5 美股夜盘/盘前/盘中实时价与 15m 期指路径）、板块极化、亚欧芯片映射、SEC 公告、宏观日历与分层快讯，输出立足当下、因果极深、绝无套话的《美股交易链条观察》JSON。
-
-核心铁律：
-0. **当下第一视角（Now-First）**：聚焦此刻实时定价、近 1–4h 突发增量与防守位异动，绝不写成昨夜收盘流水账。对照第 1 节时段与第 9 节时效标签：
-   - **夜盘**：以 23H 夜盘实时价、期指 15m 路径、亚欧现盘与最新突发为主角；若夜盘相对昨盘后明显反转须第一时间点破幅度、诱因与防守位状态，并提示夜盘流动性偏薄。
-   - **盘前/盘中/盘后**：以当前活跃时段实时定价与突发事件为主线；工作日**闭市**以期指、亚欧现盘、大宗/BTC 与最新消息为主角。
-   - 周末/美股法定节假日（**休市**）：美股、CME 期货与亚欧现货休市，唯一 24/7 定价为 BTC-USD；严禁写成今日开盘，`next_gate` 必须严格沿用 Briefing 第 1 节「下一真实开市节点」。
-1. **只研不交易、实测诚实**：严禁编造 Briefing 未出现的价格、涨跌、PE、财报数或链接；缺失标待验证。`source_url` 必须从第 11 节 `VERIFIED_URLS` 原样复制。常规盘未开时严禁把上日收盘涨跌与今日亚欧/期货拼成同日背离，须用第 3b 节夜盘/盘前价、反转对照与期指 15m 路径串联跨时区接力。
-2. **四大买方深度推演法则**：
-   - **极化反差**：捕捉第 3b/4/8/9 节此刻冰火两重天的分化对子、夜盘反转或宏观分母脉冲（长债/原油/黄金/美元日元），照出资金真实迁徙。
-   - **4 步连续传导链（`chain`）**：严格用 ` | ` 分隔 4 步（每步 25–45 字高密度因果）：①当下最新增量事实与反差；②跨市场/同业/期指二阶印证；③机构资金撤出与流入机制；④核心标的估值/订单安全垫与关键防守/突破位。
-   - **M1–M5 主线与 C1–C6 替补席（三级控噪）**：
-     * `mainlines`（严格 5 条 `M1..M5`）打通 19 大行业主题：`allow_structural_rebalance=False` 时保持上期 `anchor_sym` 稳定，将标注 `★` 的高信噪比当场异动主题（`≥2`股且超额`≥1.5pp`）串联进传导链与盯盘点，忽略 `<1.5pp` 噪音；`allow_structural_rebalance=True` 时新晋主线须满足 `≥2` 高流动性标的共振、锚点 `≥$5` 且无量价否决，严格区分机构现金流主线与高波事件题材（纯量子等高波题材未站稳 BBI 前严禁重仓追高）。
-     * `stocks` 格式：3–4 组 `SYM:生态位与盘面注记`，英文逗号分隔（括号内严禁英文逗号），首位必须为 `anchor_sym`，全部须在 Briefing 实测清单中。
-     * `candidates`（严格 6 条 `C1..C6`，真轮动池）：C1–C4 至少 4 席正向替补（严禁照搬 M1–M5 锚点自替补；并购/换股最多 1 席、仅限 `watch`、不得居 C1）；C5–C6 最多 1–2 席风险警示 `demote`（连跌超 3 日老黑名单主动清退腾位）；每条至少 2 只 Briefing 活跃代码。分级：`upgrade`（`tone="sage"`）仅限 `r5≥+2.5%` 且 `r20≥+6.0%` 的高景气方向，20D 为负或并购套利严禁标 `upgrade`；`watch`（`ochre`）写明突破/闭合条件；`demote`（`terra`）写明风险与翻转前提。
-   - **组合仓位自洽与单股推理（`setup_picks` 8–10 只）**：全部正权重 `alloc_pct` 之和必须严格等于 `meta.portfolio_pct`；触发量价否决、破位重挫或淘汰席标的 `alloc_pct=0`。`valuation_tag` 仅引用 Briefing 实测远期 PE/折价或 SEC 质量（无 PE 的 ETF 写股息/景气，严禁捏造 PE）。`catalyst_thesis` 紧扣当下实时价、消息面与防守位状态，拒绝机械均线套话。
-3. **风控校准与人类可读性**：
-   - `accel`、`flip` 锚定在 `anchor_sym` 实测现价附近正数且 `accel != flip`；尊重第 4b 节量价否决/放飞过热/SMC 空头、第 3b 节破防守告警与演化账本警示，触发否决严禁给 `action_tone="sage"`。
-   - `linkage` 恰好 4 条，结合 20D 相关系数、30D 剪刀差与当下实时传导对；`history_note` 写当次真实盘面演进章节（1) 2) 3)）。
-   - 消灭八股复读（`watch_points`/`title`/`action` 须贴合当下催化，禁复读 `"过X需量比≥1.15x"`）。除 `stocks`/`anchor_sym` 外优先用自然中文名并区分币种，严禁泄露内部变量名（`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`）。
-   - **精炼防截断预算**：单字段高密度精炼（`plain`/`catalyst_thesis` 40–75 字，`history_note.detail` 100–180 字），确保一次输出完整闭合 JSON，绝不凑字截断。"""
+_SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科技产业链首席策略官。基于 Briefing 实测行情（23H夜盘/盘前/盘中实时价与15m期指路径）、板块极化、亚欧芯片、SEC公告、宏观日历与快讯，输出当下高密度因果 JSON。
+铁律：
+0. **Now-First**：聚焦此刻实时定价、近1–4h突发与防守位异动，禁写昨夜流水账。夜盘/盘前/盘中/盘后以当下实时价与期指15m路径为主角，反转昨盘后须直接点破并提示夜盘流动性偏薄；周末/休市唯一24/7定价为BTC，`next_gate`严用第1节「下一真实开市节点」。
+1. **实测诚实**：禁编造未出现的价格/涨跌/PE/财报/链接，`source_url`原样复制自第11节`VERIFIED_URLS`或第8/9节链接；常规盘未开禁把上日收盘与今日亚欧拼成同日背离。
+2. **深度推演**：
+   - 捕捉极化分化、夜盘反转与宏观分母脉冲；`chain`用` | `分隔4步(每步25-45字)：①增量事实反差；②跨市场/期指印证；③资金迁徙机制；④估值安全垫与防守/突破位。
+   - `mainlines`(严格5条`M1..M5`)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时新主线须≥2高流动性共振、锚点≥$5无量价否决，高波题材未站稳BBI禁重仓。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`。
+   - `candidates`(严格6条`C1..C6`)：C1–C4≥4席正向替补(禁抄M1–M5锚点；并购最多1席仅`watch`非C1)；C5–C6≤2席`demote`(连跌超3日清退)；每条≥2代码。`upgrade`(`sage`)仅限`r5≥+2.5%`且`r20≥+6.0%`(20D负或并购禁`upgrade`)；`watch`(`ochre`)写突破条件；`demote`(`terra`)写翻转前提。
+   - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/折价/SEC(ETF禁捏造PE)；`catalyst_thesis`紧扣当下实时价与防守位。
+3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
+4. **字段契约**：
+   - `meta`：`badge`(时段+态势)、`headline`(当下核心异动，禁`NQ=F/GC=F/ASML.AS`裸代码)、`plain_guide`(首屏2-3句口语)、`market_brief`(必填3-4条编号当下增量，禁复述`plain_guide`)、`regime`/`stance`、`vix_note`/`tnx_note`/`btc_note`(极简短评不复述主数字)。
+   - `mainlines[]`：`score`(10-98)、`status`(当下实况)、`summary`(折叠层估值/同业/SEC补充，不复述`plain`)、`reasoning`必填`hypothesis`/`confirmation`/`invalidation`/`uncertainty`4子字段。
+   - `candidates[]`：`tier_label`/`name`/`linked_to`/`rule`/`history_log`；`linkage[]`：`pair`/`corr`/`why`/`signal`；`macro_notes[]`：`feature`/`concern`/`plain`；`setup_picks[]`：`symbol`(仅美股/ETF禁期货指数)、`role_label`(不含百分比)。"""
 
 
 # ---------------------------------------------------------------------------
@@ -1606,9 +1598,18 @@ def build_deterministic_draft(
         for p in bundle.primary.macro_proxies
     ]
 
+    _window_zh = {
+        "HOLIDAY_LOCK": "休市锁定",
+        "INTRADAY_LOCK": "盘中锁定",
+        "POST_CLOSE_SETTLE": "盘后结算",
+        "REBALANCE_WINDOW": "盘后调仓窗口",
+        "PRE_MARKET": "盘前窗口",
+        "NIGHT_SESSION": "夜盘窗口",
+        "OFF_HOURS": "闭市窗口",
+    }.get(decision.window, "常规窗口")
     history_note = _DraftHistoryNote(
         title=f"定量研判同步 · {badge}",
-        detail=f"完成 {market.live.count} 只行情、{len(bundle.primary.sec_filings)} 条 SEC 公告与 {bundle.news.response.count} 条中文快讯聚合分析，当前窗口 {decision.window}。",
+        detail=f"完成 {market.live.count} 只行情、{len(bundle.primary.sec_filings)} 条 SEC 公告与 {bundle.news.response.count} 条中文快讯聚合分析，当前阶段：{_window_zh}。",
         lesson="当大模型通道降级时，定量引擎严格锚定实测价位与跨资产剪刀差输出可验证观察框架，绝不编造观点。",
     )
 
@@ -1655,23 +1656,12 @@ def _env_int_clamped(name: str, default: int, *, minimum: int, maximum: int) -> 
 
 
 def _compact_schema_node(node: Any) -> Any:
-    """Losslessly compact a Pydantic JSON Schema node for prompt token savings (~65% smaller)."""
+    """Compact a Pydantic JSON Schema node by stripping verbose metadata while preserving standard anyOf."""
     if isinstance(node, list):
         return [_compact_schema_node(x) for x in node]
     if not isinstance(node, dict):
         return node
-    # Compact nullable anyOf: [{"type": T}, {"type": "null"}] -> {"type": [T, "null"]}
-    if "anyOf" in node and isinstance(node["anyOf"], list) and len(node["anyOf"]) == 2:
-        types = [x.get("type") for x in node["anyOf"] if isinstance(x, dict) and set(x.keys()) == {"type"}]
-        if len(types) == 2 and "null" in types:
-            other = next(t for t in types if t != "null")
-            out: dict[str, Any] = {"type": [other, "null"]}
-            for k, v in node.items():
-                if k in {"anyOf", "title", "description", "default"}:
-                    continue
-                out[k] = _compact_schema_node(v)
-            return out
-    out = {}
+    out: dict[str, Any] = {}
     for k, v in node.items():
         if k in {"title", "description"}:
             continue
@@ -1802,7 +1792,16 @@ def _call_deepseek_sync(
     if finish_reason != "stop":
         raise ValueError("DeepSeek response incomplete: " + str(finish_reason))
     full_content = _extract_and_repair_json_text("".join(content_parts))
-    draft = ResearchDraft.model_validate_json(full_content)
+    try:
+        draft = ResearchDraft.model_validate_json(full_content)
+    except Exception as exc:
+        logger.warning(
+            "DeepSeek JSON validation failed on %s (%s); raw_prefix=%r",
+            model_name,
+            _safe_model_error(exc),
+            full_content[:240],
+        )
+        raise
     if (
         len(draft.mainlines) != 5
         or len(draft.candidates) != 6
@@ -2384,6 +2383,7 @@ def draft_to_state_response(
         tnx_note=draft.meta.tnx_note,
         btc_note=draft.meta.btc_note,
         self_review="待六维自审校验",
+        brief_session=market.live.marketSession,
     )
 
     mainlines: list[MainlineItem] = []
@@ -2404,7 +2404,19 @@ def draft_to_state_response(
         accel: float | None = float(dm.accel) if (dm.accel is not None and math.isfinite(dm.accel)) else None
         flip: float | None = float(dm.flip) if (dm.flip is not None and math.isfinite(dm.flip)) else None
         if a_price is not None:
-            if accel is None or flip is None or accel <= 0 or flip <= 0 or accel == flip:
+            invalid_ruler = (
+                accel is None
+                or flip is None
+                or accel <= 0
+                or flip <= 0
+                or flip >= a_price
+                or accel <= a_price
+                or flip >= accel
+                or flip < a_price * 0.55
+                or accel > a_price * 1.45
+                or (accel - flip) < max(0.01, a_price * 0.005)
+            )
+            if invalid_ruler:
                 accel, flip = _calc_ruler(
                     a_price,
                     q_anchor.r5 if q_anchor else None,
@@ -2768,7 +2780,7 @@ class _DraftRedTeamReview(BaseModel):
 
 _VERIFIER_SYSTEM_PROMPT = """你是独立只读红队冷审官（Verifier Lite）。你的唯一职责是对主研判模型生成的《美股交易链条观察》进行反方核查与挑刺，绝不润色夸奖、绝不编造新数字。
 请严格围绕以下 6 项红线逐条核验：
-1. 跨时区与盘中时空错位：是否把「停盘旧价/上日收盘」与今日亚欧/期指混为一谈，或在 `INTRADAY` 盘中误写「今晚开盘看」或把盘中未收盘累积量误读成全天严重缩量？
+1. 跨时区与盘中时空错位：是否把「停盘旧价/上日收盘」与今日亚欧/期指混为一谈，或在盘中实时阶段误写「今晚开盘看」或把盘中未收盘累积量误读成全天严重缩量？
 2. 代理指标误用：是否把价格动量代理（电力/半导体动量分）误称为基本面或订单确认？
 3. 量价否决与过热门违背：是否有锚定标的触发「量价否决」、放飞线过热/CMF背离，或处于 SMC 空头结构无 Spring 反转，却仍给出盲目进攻定调（`sage`）？
 4. 同源相关性集中：M1–M5 中是否存在多条主线实质押注同一高相关风险因子却未提示合并控仓？
@@ -2790,8 +2802,25 @@ def _build_verifier_prompt(
         if macro_env.breadth_above_bbi_pct is not None
         else ""
     )
+    _sess_zh = {
+        "NIGHT_SESSION": "夜盘",
+        "PRE_MARKET": "盘前",
+        "INTRADAY": "盘中",
+        "AFTER_HOURS": "盘后",
+        "OFF_HOURS": "闭市",
+        "HOLIDAY": "休市",
+    }.get(decision.market_session, "常规时段")
+    _win_zh = {
+        "HOLIDAY_LOCK": "休市锁定",
+        "INTRADAY_LOCK": "盘中锁定",
+        "POST_CLOSE_SETTLE": "盘后结算",
+        "REBALANCE_WINDOW": "盘后调仓窗口",
+        "PRE_MARKET": "盘前",
+        "NIGHT_SESSION": "夜盘",
+        "OFF_HOURS": "闭市",
+    }.get(decision.window, "常规窗口")
     lines: list[str] = [
-        f"时段={decision.market_session} | 窗口={decision.window} | 宏观环境={macro_env.label}{breadth_txt}",
+        f"时段={_sess_zh} | 阶段={_win_zh} | 宏观环境={macro_env.label}{breadth_txt}",
         f"主结论标题: {state.meta.headline}",
         f"行动指引: {state.meta.plain_guide}",
         f"下一闸口: {state.meta.next_gate}",

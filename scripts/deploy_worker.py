@@ -61,7 +61,7 @@ def deploy_worker_rest(
     api_token: str,
     worker_name: str = DEFAULT_WORKER_NAME,
     kv_namespace_id: str = DEFAULT_KV_NAMESPACE_ID,
-    publish_data: bool = True,
+    publish_data: bool = False,
 ) -> dict[str, object]:
     """Upload ES module Worker + KV bindings and optionally push local data/*.json to KV."""
     if not account_id or not api_token:
@@ -169,7 +169,16 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Deploy Stock Trading Desk Worker & KV")
     parser.add_argument("--sync-only", action="store_true", help="Only regenerate worker/src/spa_html.js")
-    parser.add_argument("--no-data", action="store_true", help="Skip pushing local data/*.json to KV")
+    parser.add_argument(
+        "--publish-local-data",
+        action="store_true",
+        help="Explicitly push local data/*.json to Cloudflare KV (OFF by default to prevent overwriting prod KV with stale local snapshots)",
+    )
+    parser.add_argument(
+        "--no-data",
+        action="store_true",
+        help="Legacy no-op flag (KV data publish is now disabled by default unless --publish-local-data is passed)",
+    )
     args = parser.parse_args(argv)
 
     spa_path, cal_path = sync_worker_assets()
@@ -185,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         account_id=account_id,
         api_token=api_token,
         kv_namespace_id=kv_id,
-        publish_data=not args.no_data,
+        publish_data=bool(args.publish_local_data and not args.no_data),
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

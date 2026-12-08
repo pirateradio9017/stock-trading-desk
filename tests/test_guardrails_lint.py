@@ -182,3 +182,21 @@ def test_is_valid_positive_price_rejects_bool_and_non_finite() -> None:
     for bad in (True, False, None, 0, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), "abc"):
         assert is_valid_positive_price(bad) is False, f"Expected False for {bad!r}"
     assert math.isfinite(123.45)
+
+
+def test_quiet_wake_tags_are_subset_of_canonical_news_tags() -> None:
+    """Contract guard: scheduler quiet-skip wake tags must never drift into ghost tags."""
+    from src.ingestion.news_aggregator import ALL_NEWS_TAGS, US_MATERIAL_WAKE_TAGS
+
+    assert US_MATERIAL_WAKE_TAGS, "US_MATERIAL_WAKE_TAGS must not be empty"
+    assert US_MATERIAL_WAKE_TAGS.issubset(ALL_NEWS_TAGS), (
+        f"Ghost wake tags detected: {US_MATERIAL_WAKE_TAGS - ALL_NEWS_TAGS}"
+    )
+
+
+def test_deploy_worker_defaults_to_not_overwriting_prod_kv_data() -> None:
+    """Contract guard: deploy_worker_rest must default publish_data=False to prevent stale local KV overwrites."""
+    import inspect
+    from scripts.deploy_worker import deploy_worker_rest
+
+    assert inspect.signature(deploy_worker_rest).parameters["publish_data"].default is False

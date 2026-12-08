@@ -280,7 +280,7 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, If-None-Match",
-  "Access-Control-Expose-Headers": "ETag, X-Desk-Cache",
+  "Access-Control-Expose-Headers": "ETag, X-Desk-Cache, X-Spa-Etag, X-Worker-Build-Sha",
 };
 
 const SECURITY_HEADERS = {
@@ -501,17 +501,25 @@ function jsonResponse(data, statusOrOpts = 200) {
   const cacheControl = opts.cacheControl || "no-store";
   const request = opts.request || null;
   const method = opts.method || (request ? request.method : "GET");
-  const body = opts.preSerializedBody !== undefined ? opts.preSerializedBody : JSON.stringify(data);
+  let payloadData = data;
+  if (status >= 400 && opts.preSerializedBody === undefined && data && typeof data === "object" && !Array.isArray(data)) {
+    if (data.detail && !data.error) payloadData = { ...data, error: data.detail };
+    else if (data.error && !data.detail) payloadData = { ...data, detail: data.error };
+  }
+  const body = opts.preSerializedBody !== undefined ? opts.preSerializedBody : JSON.stringify(payloadData);
   const etag = opts.etag || (status === 200 && cacheControl !== "no-store" ? makeWeakEtag(opts.etagPrefix || "json", body) : null);
 
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": cacheControl,
+    "X-Spa-Etag": getHtmlEtag(),
+    "X-Worker-Build-Sha": String(opts.workerBuildSha || APP_VERSION),
     ...SECURITY_HEADERS,
     ...CORS_HEADERS,
   };
   if (etag) headers["ETag"] = etag;
   if (opts.cacheStatus) headers["X-Desk-Cache"] = opts.cacheStatus;
+  if (opts.proxyStatus) headers["X-Desk-Proxy"] = opts.proxyStatus;
 
   if (
     status === 200 &&
@@ -1149,6 +1157,21 @@ function selectEdgeAlignedMembers(base, candidates, minRequired = 2, maxSpreadMs
   return bestSubset.map(([p]) => p);
 }
 
+function robustThemeChange(changes) {
+  const nums = (changes || []).filter((v) => typeof v === "number" && Number.isFinite(v));
+  if (!nums.length) return 0;
+  if (nums.length >= 3) {
+    const sorted = [...nums].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    const trimmed = nums.filter((v) => Math.abs(v - median) < 15.0);
+    if (trimmed.length >= 2) {
+      return trimmed.reduce((acc, v) => acc + v, 0) / trimmed.length;
+    }
+  }
+  return nums.reduce((acc, v) => acc + v, 0) / nums.length;
+}
+
 function compareEdgeSessionPrints(printsMap, nowDate, session) {
   const base = printsMap.get("SPY") || null;
   const themes = [];
@@ -1157,7 +1180,7 @@ function compareEdgeSessionPrints(printsMap, nowDate, session) {
     const candidates = syms.map((s) => printsMap.get(s) || null);
     const members = selectEdgeAlignedMembers(base, candidates, minReq);
     if (members.length < minReq) continue;
-    const rawChange = members.reduce((acc, p) => acc + p.change, 0) / members.length;
+    const rawChange = robustThemeChange(members.map((p) => p.change));
     const change = roundOrNull(rawChange, 2) || 0;
     const excess = roundOrNull(rawChange - base.change, 2) || 0;
     const outperformers = members.filter((p) => p.change > base.change).length;
@@ -2813,8 +2836,22 @@ async function runScheduledMaintenance(env, ctx, now = new Date()) {
 
 async function proxyToVpsOrigin(request, env) {
   const originRaw = String(env?.VPS_ORIGIN_URL || "").trim().replace(/\/+$/, "");
+  const buildSha = String(env?.WORKER_BUILD_SHA || APP_VERSION);
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return jsonResponse({ ok: false, detail: "Method Not Allowed" }, 405);
+    return {
+      fallbackEligible: false,
+      response: jsonResponse({ ok: false, error: "Method Not Allowed", detail: "Method Not Allowed" }, { status: 405, workerBuildSha: buildSha }),
+    };
+  }
+  const originSecret = String(env?.VPS_ORIGIN_SECRET || "").trim();
+  if (!originSecret && String(env?.ALLOW_INSECURE_NO_ORIGIN_SECRET || "") !== "1") {
+    return {
+      fallbackEligible: false,
+      response: jsonResponse(
+        { ok: false, error: "VPS_ORIGIN_SECRET 未配置，边缘代理拒绝匿名转发至源站。", detail: "VPS_ORIGIN_SECRET not configured" },
+        { status: 503, cacheControl: "no-store", request, workerBuildSha: buildSha }
+      ),
+    };
   }
   const reqUrl = new URL(request.url);
   const targetUrl = `${originRaw}${reqUrl.pathname}${reqUrl.search}`;
@@ -2823,7 +2860,9 @@ async function proxyToVpsOrigin(request, env) {
   if (inm) fwdHeaders.set("If-None-Match", inm);
   const accept = request.headers.get("Accept");
   if (accept) fwdHeaders.set("Accept", accept);
-  const originSecret = String(env?.VPS_ORIGIN_SECRET || "").trim();
+  const clientIp = request.headers.get("CF-Connecting-IP");
+  if (clientIp) fwdHeaders.set("CF-Connecting-IP", clientIp);
+  fwdHeaders.set("X-Forwarded-Proto", "https");
   if (originSecret) fwdHeaders.set("X-Desk-Origin-Secret", originSecret);
 
   try {
@@ -2840,16 +2879,27 @@ async function proxyToVpsOrigin(request, env) {
     if (reqUrl.pathname.startsWith("/api/")) {
       for (const [k, v] of Object.entries(CORS_HEADERS)) outHeaders.set(k, v);
     }
+    if (upstream.status !== 200 && upstream.status !== 304) {
+      outHeaders.set("Cache-Control", "no-store");
+    }
     outHeaders.set("X-Desk-Proxy", "vps-origin");
-    return new Response(request.method === "HEAD" || upstream.status === 304 ? null : upstream.body, {
+    outHeaders.set("X-Spa-Etag", getHtmlEtag());
+    outHeaders.set("X-Worker-Build-Sha", buildSha);
+    const resp = new Response(request.method === "HEAD" || upstream.status === 304 ? null : upstream.body, {
       status: upstream.status,
       headers: outHeaders,
     });
+    const isTransient5xx = upstream.status === 502 || upstream.status === 503 || upstream.status === 504;
+    return { fallbackEligible: isTransient5xx, response: resp };
   } catch (err) {
-    return jsonResponse(
-      { ok: false, detail: `VPS origin unreachable: ${err?.name || "error"}` },
-      { status: 502, cacheControl: "no-store", request }
-    );
+    const msg = `VPS origin unreachable: ${err?.name || "error"}`;
+    return {
+      fallbackEligible: true,
+      response: jsonResponse(
+        { ok: false, error: msg, detail: msg },
+        { status: 502, cacheControl: "no-store", request, workerBuildSha: buildSha }
+      ),
+    };
   }
 }
 
@@ -2884,6 +2934,8 @@ export default {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": CACHE_CONTROL_HTML,
           "ETag": htmlEtag,
+          "X-Spa-Etag": htmlEtag,
+          "X-Worker-Build-Sha": String(env?.WORKER_BUILD_SHA || APP_VERSION),
           "X-Frame-Options": "SAMEORIGIN",
           "X-Desk-Cache": "MEM-HIT",
           ...SECURITY_HEADERS,
@@ -2902,16 +2954,23 @@ export default {
         return new Response(null, { status: 204, headers: SECURITY_HEADERS });
       }
 
-      if (String(env?.VPS_ORIGIN_URL || "").trim()) {
-        return await proxyToVpsOrigin(request, env);
-      }
-
       if (path.startsWith("/api/")) {
+        let proxyFallbackTag = "";
+        if (String(env?.VPS_ORIGIN_URL || "").trim()) {
+          const proxied = await proxyToVpsOrigin(request, env);
+          if (!proxied.fallbackEligible || !env?.DESK_STATE) {
+            return proxied.response;
+          }
+          // VPS origin returned 502/503/504 or timed out while DESK_STATE KV is bound:
+          // transparently fall back to Edge KV handlers below for read-only availability.
+          proxyFallbackTag = "vps-fallback-edge";
+        }
         if (request.method !== "GET" && request.method !== "HEAD") {
           return jsonResponse({ ok: false, detail: "Method Not Allowed" }, 405);
         }
 
         const force = isForce(url);
+        const buildSha = String(env?.WORKER_BUILD_SHA || APP_VERSION);
 
         if (path === "/api/health") {
           const [stateRes, liveHit, newsHit, dispatchMeta] = await Promise.all([
@@ -2963,7 +3022,7 @@ export default {
               lastDispatchReason: dispatchMeta?.reason || null,
               lastDispatchErrorAt: dispatchMeta?.lastErrorAt || null,
             },
-            { status: 200, cacheControl: "no-store", request }
+            { status: 200, cacheControl: "no-store", request, proxyStatus: proxyFallbackTag, workerBuildSha: buildSha }
           );
         }
 
@@ -2979,6 +3038,8 @@ export default {
               cacheControl: force ? "no-store" : CACHE_CONTROL_LIVE,
               etagPrefix: "live",
               cacheStatus: liveRes.cacheStatus,
+              proxyStatus: proxyFallbackTag,
+              workerBuildSha: buildSha,
               request,
             });
           }
@@ -2989,6 +3050,8 @@ export default {
             etagPrefix: "live",
             preSerializedBody: liveRes.body,
             cacheStatus: liveRes.cacheStatus,
+            proxyStatus: proxyFallbackTag,
+            workerBuildSha: buildSha,
             request,
           });
         }
@@ -2998,7 +3061,7 @@ export default {
           if (!stateRes.payload) {
             return jsonResponse(
               { ok: false, error: "Research state not initialized in KV" },
-              { status: 503, cacheControl: "no-store", request }
+              { status: 503, cacheControl: "no-store", request, proxyStatus: proxyFallbackTag, workerBuildSha: buildSha }
             );
           }
           return jsonResponse(stateRes.payload, {
@@ -3007,6 +3070,8 @@ export default {
             etag: stateRes.etag,
             preSerializedBody: stateRes.body,
             cacheStatus: stateRes.cacheStatus,
+            proxyStatus: proxyFallbackTag,
+            workerBuildSha: buildSha,
             request,
           });
         }
@@ -3026,6 +3091,8 @@ export default {
                 cacheControl: force ? "no-store" : CACHE_CONTROL_NEWS,
                 etagPrefix: "news",
                 cacheStatus: newsRes.cacheStatus,
+                proxyStatus: proxyFallbackTag,
+                workerBuildSha: buildSha,
                 request,
               });
             }
@@ -3037,6 +3104,8 @@ export default {
             etagPrefix: "news",
             preSerializedBody: newsRes.body,
             cacheStatus: newsRes.cacheStatus,
+            proxyStatus: proxyFallbackTag,
+            workerBuildSha: buildSha,
             request,
           });
         }

@@ -265,6 +265,8 @@ def test_state_response_full_round_trip() -> None:
     model = StateResponse.model_validate(payload)
     assert model.meta.market_brief == ""
     payload["meta"]["market_brief"] = ""
+    payload["meta"]["brief_session"] = None
+    payload["meta"]["watch_gates"] = []
     payload["mainlines"][0]["reasoning"] = None
     payload["mainlines"][0]["technicals"] = None
     payload["mainlines"][0]["ruler_status"] = "anchored"

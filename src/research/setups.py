@@ -749,10 +749,17 @@ def _build_setup_action_plan(
     if tier == "C" or stop is None or target is None:
         anchor_refs: list[str] = []
         if quant_profile and quant_profile.bbi:
-            anchor_refs.append(f"BBI {fmt_p(quant_profile.bbi)}")
+            if stop is None or quant_profile.bbi > stop * 1.005:
+                anchor_refs.append(f"BBI {fmt_p(quant_profile.bbi)}")
         if quant_profile and quant_profile.avwap_low60:
-            anchor_refs.append(f"AVWAP {fmt_p(quant_profile.avwap_low60)}")
-        ref_str = " / ".join(anchor_refs) if anchor_refs else "近20日关键中枢"
+            if stop is None or quant_profile.avwap_low60 > stop * 1.005:
+                anchor_refs.append(f"AVWAP {fmt_p(quant_profile.avwap_low60)}")
+        if anchor_refs:
+            ref_str = " / ".join(anchor_refs)
+        elif stop is not None:
+            ref_str = f"防守位 {fmt_p(stop)} 上方关键支撑"
+        else:
+            ref_str = "近20日关键中枢"
         return (
             f"耐心等待 · 盯 {ref_str}",
             f"待回踩 {ref_str} 缩量企稳，或放量突破（量比≥1.15x）再关注。",
@@ -1429,13 +1436,34 @@ def _setup(
     if has_price and price is not None and ah_price is not None and ah_price > 0:
         if low is not None and ah_price <= low:
             execution_status = "STOP_BREACHED_INVALIDATED"
+            prec_s = 4 if price < 10 else 2
             ext_risk_preview = {
                 "price": round(ah_price, 4),
                 "session": ah_session,
                 "status": execution_status,
                 "stop_loss": low,
-                "note": f"扩展盘现价 ${ah_price:.2f} 已跌破失效止损位 ${low:.2f}，原多头计划失效。",
+                "note": f"扩展盘现价 ${ah_price:.{prec_s}f} 已跌破失效止损位 ${low:.{prec_s}f}，原多头计划失效。",
             }
+            # P0-1: An invalidated setup MUST NEVER retain A/B conviction or receive positive portfolio weight.
+            if conv_tier in ("A", "B"):
+                conv_tier = "C"
+                conv_score = min(conv_score, 48)
+                conv_label = _CONVICTION_TIER_LABELS["C"]
+            if risk_guide is not None and risk_guide.eligible:
+                risk_guide = risk_guide.model_copy(
+                    update={
+                        "eligible": False,
+                        "risk_cap_notional_pct": 0.0,
+                        "allocated_notional_pct": 0.0,
+                        "suggested_notional_pct": 0.0,
+                        "implied_risk_pct": 0.0,
+                    }
+                )
+            entry_zone = f"已破防守位 ${low:.{prec_s}f} · 计划失效暂停"
+            action_plan = (
+                f"扩展盘现价 ${ah_price:.{prec_s}f} 已跌破失效止损位 ${low:.{prec_s}f}，原多头计划失效；"
+                f"严禁盲目接刀，须待常规盘重新站回 ${low:.{prec_s}f} 上方并缩量企稳后再重评。"
+            )
         elif low is not None and upper is not None and ah_price > price * 1.005:
             execution_status = "ABOVE_ENTRY_ZONE_WAIT"
             chase_stop_pct = round(((ah_price - low) / ah_price) * 100.0, 2)
@@ -1621,6 +1649,7 @@ def _allocate_portfolio_positions(
         if (
             it.conviction_tier in ("A", "B")
             and it.category != "avoid"
+            and it.execution_status != "STOP_BREACHED_INVALIDATED"
             and not vetoed
             and not is_cryp
             and rg_ok
@@ -1749,6 +1778,9 @@ def _allocate_portfolio_positions(
             if is_crypto_observation_only(it.symbol):
                 pos_label = "0% 观察风向标"
                 tone = "slate"
+            elif it.execution_status == "STOP_BREACHED_INVALIDATED":
+                pos_label = "0% 破位失效"
+                tone = "terra"
             elif it.category == "avoid" or it.conviction_tier == "D":
                 clean_avoid = raw_role if (raw_role and ("0%" in raw_role or "规避" in raw_role)) else "0% 规避 / 严禁接刀"
                 pos_label = clean_avoid if clean_avoid.startswith("0%") else f"0% {clean_avoid}"

@@ -506,8 +506,12 @@ def _is_transition_window_imminent(now_utc: datetime, lead_min: int = 20) -> str
     """Return upcoming US session-open transition window if one starts within `lead_min` minutes (prevents 21:00+21:05 collision)."""
     et = now_utc.astimezone(TZ_ET)
     et_min = et.hour * 60 + et.minute
-    # Before 21:05 ET night_session_open (Sun-Thu evening ET)
-    if et.weekday() in (0, 1, 2, 3, 6) and (21 * 60 + 5 - lead_min) <= et_min < (21 * 60 + 5):
+    # Before 21:05 ET night_session_open (only when the next calendar day is an actual US trading day)
+    if (
+        et.weekday() in (0, 1, 2, 3, 6)
+        and is_us_trading_day(et.date() + timedelta(days=1))
+        and (21 * 60 + 5 - lead_min) <= et_min < (21 * 60 + 5)
+    ):
         return "night_session_open"
     # Before 04:05 ET premarket_open (US trading days)
     if is_us_trading_day(et.date()) and (4 * 60 + 5 - lead_min) <= et_min < (4 * 60 + 5):
@@ -558,8 +562,10 @@ def _has_material_quiet_delta(
     if compared == 0:
         return False, True
 
-    # Only wake on truly US-relevant high-importance wires (avoid waking on routine A-share/HK/reminder importance=2 noise)
-    _QUIET_WAKE_TAGS = frozenset({"宏观利率", "地缘政策", "美股财报", "算力芯片"})
+    # Only wake on truly US-relevant high-importance wires (canonical tags imported from news_aggregator)
+    from src.ingestion.news_aggregator import US_MATERIAL_WAKE_TAGS
+
+    _QUIET_WAKE_TAGS = US_MATERIAL_WAKE_TAGS
     if news is not None and news.items and synced_utc is not None:
         for item in news.items[:40]:
             imp = int(getattr(item, "importance", 1) or 1)

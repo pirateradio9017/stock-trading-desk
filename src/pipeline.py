@@ -495,7 +495,15 @@ def _write_snapshot(
             else None
         ),
     }
-    return atomic_write_json(snap_dir / snap_name, snapshot_payload)
+    written = atomic_write_json(snap_dir / snap_name, snapshot_payload)
+    # P2-1: Rolling retention for point-in-time snapshots (keep latest 60 files to prevent unbounded VPS disk growth)
+    try:
+        snaps = sorted(snap_dir.glob("*_et.json"), key=lambda p: p.name, reverse=True)
+        for stale_snap in snaps[60:]:
+            stale_snap.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("Snapshot pruning skipped: %s", exc)
+    return written
 
 
 async def run_pipeline(
@@ -574,8 +582,30 @@ async def run_pipeline(
         include_screener=include_screener,
         fast_event_mode=fast_event_mode,
     )
-    live_path = atomic_write_json(target_dir / "live.json", bundle.live_response)
-    news_path = atomic_write_json(target_dir / "news.json", bundle.news_response)
+    from src.scheduler import parse_cn_timestamp_utc
+    from src.storage import cross_process_write_lock
+
+    live_path = target_dir / "live.json"
+    news_path = target_dir / "news.json"
+    with cross_process_write_lock(target_dir):
+        # P1-5: Never regress fresher high-frequency fast_live disk quotes with a slower Yahoo snapshot.
+        should_write_live = True
+        if live_path.is_file():
+            try:
+                existing_live = json.loads(live_path.read_text(encoding="utf-8"))
+                existing_dt = parse_cn_timestamp_utc(
+                    existing_live.get("batchUpdatedAt") or existing_live.get("updatedAt")
+                )
+                incoming_dt = parse_cn_timestamp_utc(
+                    bundle.live_response.batchUpdatedAt or bundle.live_response.updatedAt
+                )
+                if existing_dt is not None and incoming_dt is not None and existing_dt > incoming_dt:
+                    should_write_live = False
+            except Exception:
+                should_write_live = True
+        if should_write_live:
+            live_path = atomic_write_json(live_path, bundle.live_response)
+        news_path = atomic_write_json(news_path, bundle.news_response)
 
     try:
         research = await run_research_cycle(

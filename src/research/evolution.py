@@ -414,6 +414,12 @@ def _extract_entries_from_state(
             else ("defensive_hedge" if sym in _DEFENSIVE_SYMS else "leader_momentum")
         )
         signal_key = f"{recorded_date}:mainline:{sym}"
+        ml_pub_utc = market.fetched_at_utc.astimezone(timezone.utc)
+        ml_pub_et = ml_pub_utc.astimezone(TZ_ET)
+        ml_is_premarket = (
+            ml_pub_et.date().isoformat() == recorded_date
+            and (ml_pub_et.hour * 60 + ml_pub_et.minute) < (9 * 60 + 30)
+        )
         out.append(
             {
                 "call_id": signal_key,
@@ -423,6 +429,9 @@ def _extract_entries_from_state(
                 "scoring_role": "primary_first_call",
                 "rules_version": EVOLUTION_RULES_VERSION,
                 "recorded_date": recorded_date,
+                "published_at_utc": ml_pub_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "signal_session": "PRE_MARKET" if ml_is_premarket else str(getattr(market.live, "marketSession", "") or "REGULAR"),
+                "first_tradable_date": recorded_date if ml_is_premarket else None,
                 "kind": "setup_veto" if is_veto else "mainline",
                 "playbook_key": pb_key,
                 "symbol": sym,
@@ -733,10 +742,11 @@ def enrich_fixed_horizon_returns(
         if ser is None or not ser.dates or not isinstance(entry_px, (int, float)) or entry_px <= 0:
             out.append(item)
             continue
+        first_tradable = str(item.get("first_tradable_date") or "").strip()
         completed = [
             i
             for i, d in enumerate(ser.dates)
-            if d > rec_date
+            if ((d >= first_tradable) if first_tradable else (d > rec_date))
             and ser.closes[i] is not None
             and math.isfinite(ser.closes[i])
             and ser.closes[i] > 0
@@ -1339,8 +1349,21 @@ def _compute_calibrations_and_summary(
     replay_backtest_stats = _build_cohort_stats("历史因果模拟", replay_long_entries)
     live_win_rate = live_published_stats.win_rate_pct
 
+    # P1-4: Align playbook calibration weighting strictly with BLENDED_RULE_NOTE:
+    # - Long playbooks accept ONLY A/B conviction setups (excluding non-selected mainlines & 0% non-allocated setups).
+    # - ice_veto_guard accepts live setup_veto entries.
+    def _eligible_for_playbook_calibration(entry: dict[str, Any]) -> bool:
+        if entry.get("kind") == "setup_veto":
+            return True
+        if not _is_conviction_ab_live(entry):
+            return False
+        pos = entry.get("position_pct")
+        if pos is not None and float(pos) <= 0:
+            return False
+        return True
+
     all_samples: list[tuple[dict[str, Any], float, bool]] = [
-        *((e, 2.0, True) for e in live_graded),
+        *((e, 2.0, True) for e in live_graded if _eligible_for_playbook_calibration(e)),
         *((e, 1.0, False) for e in replay_entries),
     ]
 

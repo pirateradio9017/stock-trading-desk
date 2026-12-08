@@ -1091,7 +1091,10 @@ def audit_and_repair_state(
                 or raw_flip is None
                 or raw_accel <= 0
                 or raw_flip <= 0
-                or abs(raw_accel - raw_flip) < max(0.01, price * 0.004)
+                or raw_flip >= price
+                or raw_accel <= price
+                or raw_flip >= raw_accel
+                or (raw_accel - raw_flip) < max(0.01, price * 0.004)
                 or raw_accel < price * 0.55
                 or raw_accel > price * 1.45
                 or raw_flip < price * 0.55
@@ -1116,7 +1119,7 @@ def audit_and_repair_state(
             updates["ruler_source"] = f"{q.source} 实测现价 {price:.2f}"
         elif q_has_price and not q_is_fresh and q is not None:
             # Stale quote: NEVER certify as anchored to live price (H3)
-            if raw_accel is not None and raw_flip is not None and raw_accel > 0 and raw_flip > 0 and raw_accel != raw_flip:
+            if raw_accel is not None and raw_flip is not None and raw_accel > 0 and raw_flip > 0 and raw_accel > raw_flip:
                 updates["accel"] = round(raw_accel, 2)
                 updates["flip"] = round(raw_flip, 2)
                 updates["ruler_status"] = "stale_unverified"
@@ -1128,7 +1131,7 @@ def audit_and_repair_state(
                 and prev_m.flip is not None
                 and prev_m.accel > 0
                 and prev_m.flip > 0
-                and prev_m.accel != prev_m.flip
+                and prev_m.accel > prev_m.flip
             ):
                 updates["accel"] = round(float(prev_m.accel), 2)
                 updates["flip"] = round(float(prev_m.flip), 2)

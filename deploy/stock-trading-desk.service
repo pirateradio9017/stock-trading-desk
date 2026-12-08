@@ -8,12 +8,13 @@ Type=simple
 User=stockdesk
 Group=stockdesk
 WorkingDirectory=/opt/stock-trading-desk/current
+Environment=XDG_CACHE_HOME=/tmp/stockdesk-cache
 EnvironmentFile=/opt/stock-trading-desk/.env
 ExecStart=/opt/stock-trading-desk/current/.venv/bin/python -m src.server
 Restart=always
 RestartSec=5
 TimeoutStopSec=20
-MemoryMax=1400M
+MemoryMax=512M
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
