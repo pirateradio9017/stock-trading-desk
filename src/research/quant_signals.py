@@ -1670,9 +1670,7 @@ def format_quant_briefing_lines(
         "NVDA", "AVGO", "TSM", "ASML", "AMD", "LITE", "SOXX", "SMH",
         "IREN", "NBIS", "CRWV", "LMT", "COIN", "MSTR",
     )
-    lines.append(
-        "  核心标的因果量化诊断（BBI/MACD/ATR/节奏量比/量价4规/残差IR/VCP/放飞线V2/SMC&Spring/AVWAP&POC/SEC质量）:"
-    )
+    lines.append("  核心标的量化诊断(默认量价通过，仅标否决):")
     for sym in target_syms:
         s = market.series_map.get(sym)
         if not s or not s.quote or s.quote.price is None:
@@ -1692,49 +1690,46 @@ def format_quant_briefing_lines(
         if p.bbi is not None and p.above_bbi is not None:
             parts.append(f"BBI={p.bbi}({'上方' if p.above_bbi else '下方'})")
         if p.macd_state is not None:
-            m_cn = {"bull": "多头", "bear": "空头", "neutral": "中性"}[p.macd_state]
-            parts.append(f"MACD={m_cn}")
+            m_cn = {"bull": "多", "bear": "空", "neutral": "中"}[p.macd_state]
+            parts.append(f"M:{m_cn}")
         if p.atr14 is not None and p.atr_pct is not None:
-            ratio_txt = f"/{p.atr_ratio:.2f}x" if p.atr_ratio is not None else ""
-            parts.append(f"ATR14={p.atr14}({p.atr_pct:.1f}%{ratio_txt})")
+            ratio_txt = f"/{p.atr_ratio:.1f}x" if p.atr_ratio is not None else ""
+            parts.append(f"ATR{p.atr14}({p.atr_pct:.1f}%{ratio_txt})")
         if p.vol_ratio is not None:
-            v_lbl = "盘中节奏量比" if p.vol_projected else "量比"
             v_suf = "(推算)" if p.vol_projected else ""
-            parts.append(f"{v_lbl}={p.vol_ratio:.2f}x{v_suf}")
+            parts.append(f"量比{p.vol_ratio:.2f}x{v_suf}")
         if p.resid_ir60 is not None:
-            parts.append(f"残差IR={p.resid_ir60:+.2f}")
+            parts.append(f"IR{p.resid_ir60:+.2f}")
         if p.clenow_r2 is not None and p.clenow_r2 >= 0.5:
-            parts.append(f"趋势R2={p.clenow_r2:.2f}")
+            parts.append(f"R2={p.clenow_r2:.2f}")
         if p.smc_structure:
-            smc_tag = f"SMC={p.smc_structure}" + ("+Spring扫损" if p.liquidity_sweep_bull else "")
+            smc_tag = f"SMC:{p.smc_structure}" + ("+Spring" if p.liquidity_sweep_bull else "")
             parts.append(smc_tag)
         if p.vcp_squeeze:
-            parts.append("VCP挤压")
+            parts.append("VCP")
         if p.pocket_pivot:
             parts.append("口袋支点")
         if p.fly_overheat or p.fly_cmf_div:
-            parts.append(f"放飞过热(Z35={p.zscore35 or 0:+.1f}/CMF={p.cmf20 or 0:+.2f})")
+            parts.append(f"放飞过热(Z{p.zscore35 or 0:+.1f}/CMF{p.cmf20 or 0:+.2f})")
         if p.avwap_low60 is not None or p.poc_90d is not None:
             cost_bits = []
             if p.avwap_low60 is not None:
-                cost_bits.append(f"AVWAP={p.avwap_low60}")
+                cost_bits.append(f"AVWAP{p.avwap_low60}")
             if p.poc_90d is not None:
-                ov = f"/套牢{p.overhead_supply_pct:.0f}%" if p.overhead_supply_pct is not None else ""
-                cost_bits.append(f"POC={p.poc_90d}{ov}")
+                ov = f"/套{p.overhead_supply_pct:.0f}%" if p.overhead_supply_pct is not None else ""
+                cost_bits.append(f"POC{p.poc_90d}{ov}")
             parts.append(" ".join(cost_bits))
         if p.ice_veto:
             parts.append(f"【量价否决: {'；'.join(p.ice_veto_reasons)}】")
-        elif p.vol_ratio is not None:
-            parts.append("量价门=通过")
         fund = sec_f.get(sym)
         if fund and fund.get("quality_grade"):
-            f_bits = [f"SEC质量={fund['quality_grade']}"]
+            f_bits = [f"SEC={fund['quality_grade']}"]
             if fund.get("roe_pct") is not None:
-                f_bits.append(f"ROE={fund['roe_pct']:.0f}%")
+                f_bits.append(f"ROE{fund['roe_pct']:.0f}%")
             if fund.get("rev_yoy_pct") is not None:
-                f_bits.append(f"营收YoY={fund['rev_yoy_pct']:+.0f}%")
+                f_bits.append(f"Rev{fund['rev_yoy_pct']:+.0f}%")
             parts.append("(" + "/".join(f_bits) + ")")
         if parts:
-            lines.append(f"    {sym:6s}: {' | '.join(parts)}")
+            lines.append(f"  {sym}: {' '.join(parts)}")
 
     return lines

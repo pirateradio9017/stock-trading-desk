@@ -207,3 +207,33 @@ def test_news_feed_403_and_429_cooldown_stops_hammering() -> None:
     asyncio.run(_run())
     assert calls["count"] == 1  # Tripped 403 cooldown on first call; 2nd & 3rd skipped cleanly
     reset_feed_cooldowns()
+
+
+def test_collect_briefing_urls_caps_valuation_bloat_while_reconcile_keeps_full_set() -> None:
+    from types import SimpleNamespace
+
+    vals = {
+        f"SYM{i}": SimpleNamespace(forward_pe=20.0 + i, source_url=f"https://finance.yahoo.com/quote/SYM{i}")
+        for i in range(65)
+    }
+    news_items = [
+        SimpleNamespace(
+            tag="宏观利率",
+            title=f"快讯标题{i}",
+            link=f"https://wallstreetcn.com/live/{i}",
+            pub_dt_utc=datetime(2026, 12, 8, 7, 0, tzinfo=timezone.utc) - timedelta(minutes=i),
+            importance=2,
+        )
+        for i in range(25)
+    ]
+    bundle = SimpleNamespace(
+        fetched_at_utc=datetime(2026, 12, 8, 7, 30, tzinfo=timezone.utc),
+        market=SimpleNamespace(valuations=vals, live=SimpleNamespace(session_rotation=None)),
+        primary=SimpleNamespace(sec_filings=[], macro_proxies=[], calendar_events=[]),
+        news=SimpleNamespace(research_items=news_items),
+    )
+    full_urls = analyst._collect_context_urls(bundle)
+    brief_urls = analyst._collect_briefing_urls(bundle, priority_syms=("SYM0", "SYM1", "SYM2"))
+    assert len(full_urls) >= 80
+    assert len(brief_urls) <= 25  # Curated subset instead of dumping 80+ URLs into Sec 11
+    assert any("SYM0" in u for _, u in brief_urls)
