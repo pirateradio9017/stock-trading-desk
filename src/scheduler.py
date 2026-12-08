@@ -132,6 +132,7 @@ class SchedulerConfig:
     news_idle_sec: float = 180.0
     news_event_sec: float = 12.0
     research_active_min: int = 45
+    research_after_hours_min: int = 90
     research_night_min: int = 90
     research_weekday_idle_min: int = 120
     research_idle_min: int = 360
@@ -161,6 +162,7 @@ class SchedulerConfig:
             news_idle_sec=_env_float("DESK_NEWS_IDLE_SEC", 180.0, minimum=30.0),
             news_event_sec=_env_float("DESK_NEWS_EVENT_SEC", 12.0, minimum=8.0),
             research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 45, minimum=5),
+            research_after_hours_min=_env_int("DESK_RESEARCH_AFTER_HOURS_MIN", 90, minimum=15),
             research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 90, minimum=10),
             research_weekday_idle_min=_env_int("DESK_RESEARCH_WEEKDAY_IDLE_MIN", 120, minimum=15),
             research_idle_min=_env_int("DESK_RESEARCH_IDLE_MIN", 360, minimum=30),
@@ -195,6 +197,8 @@ class ResearchRuntimeStatus:
     last_benchmarks: dict[str, float] = field(default_factory=dict)
     benchmarks_seeded_only: bool = False
     handled_breaking_ids: list[str] = field(default_factory=list)
+    quiet_skips: int = 0
+    last_quiet_skip_log_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -498,13 +502,26 @@ def _detect_cross_asset_delta_shock(
     return True, "跨资产瞬时异动: " + ", ".join(alerts[:3])
 
 
+def _is_transition_window_imminent(now_utc: datetime, lead_min: int = 20) -> str | None:
+    """Return upcoming US session-open transition window if one starts within `lead_min` minutes (prevents 21:00+21:05 collision)."""
+    et = now_utc.astimezone(TZ_ET)
+    et_min = et.hour * 60 + et.minute
+    # Before 21:05 ET night_session_open (Sun-Thu evening ET)
+    if et.weekday() in (0, 1, 2, 3, 6) and (21 * 60 + 5 - lead_min) <= et_min < (21 * 60 + 5):
+        return "night_session_open"
+    # Before 04:05 ET premarket_open (US trading days)
+    if is_us_trading_day(et.date()) and (4 * 60 + 5 - lead_min) <= et_min < (4 * 60 + 5):
+        return "premarket_open"
+    return None
+
+
 def _has_material_quiet_delta(
     live: LiveResponse | None,
     news: NewsResponse | None,
     prev_benchmarks: dict[str, float] | None,
     synced_utc: datetime | None,
 ) -> tuple[bool, bool]:
-    """Check whether market benchmarks or important news changed materially since last synthesis.
+    """Check whether market benchmarks or US-relevant important news changed materially since last synthesis.
 
     Returns `(can_evaluate, has_material_change)`. When live/prev_benchmarks are absent (e.g. cold
     start or unit tests without live snapshot), returns `(False, True)` so routine cadence runs normally.
@@ -541,10 +558,26 @@ def _has_material_quiet_delta(
     if compared == 0:
         return False, True
 
-    # Also check whether any high-importance news item (importance >= 2) arrived after last sync
+    # Only wake on truly US-relevant high-importance wires (avoid waking on routine A-share/HK/reminder importance=2 noise)
+    _QUIET_WAKE_TAGS = frozenset({"宏观利率", "地缘政策", "美股财报", "算力芯片"})
     if news is not None and news.items and synced_utc is not None:
         for item in news.items[:40]:
-            if int(getattr(item, "importance", 1) or 1) < 2:
+            imp = int(getattr(item, "importance", 1) or 1)
+            if imp < 2:
+                continue
+            title = str(getattr(item, "title", "") or "")
+            summary = str(getattr(item, "summary", "") or "")
+            combined = f"{title} {summary}"
+            if _BREAKING_EXCLUDE_RE.search(title):
+                continue
+            tag = str(getattr(item, "tag", "") or "")
+            is_us_relevant = (
+                imp >= 3
+                or tag in _QUIET_WAKE_TAGS
+                or bool(_US_SHOCK_SUBJECT_RE.search(combined))
+                or bool(_US_MACRO_ACTUAL_RE.search(combined))
+            )
+            if not is_us_relevant:
                 continue
             pub_dt = parse_cn_timestamp_utc(getattr(item, "pubDate", None))
             if pub_dt is not None and pub_dt > synced_utc + timedelta(seconds=30):
@@ -688,7 +721,8 @@ def evaluate_research_due(
         if age_sec is None or age_sec < 0 or age_sec >= max(cfg.research_cooldown_min, cfg.research_shock_min) * 60:
             return ResearchScheduleDecision(True, "shock_move_refresh", state_age_min=state_age_min)
 
-    active = session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}
+    active = session in {"PRE_MARKET", "INTRADAY"}
+    is_after_hours = session == "AFTER_HOURS"
     is_night = session == "NIGHT_SESSION"
     et = now_utc.astimezone(TZ_ET)
     is_workday = is_us_trading_day(et.date())
@@ -696,14 +730,24 @@ def evaluate_research_due(
         cfg.research_active_min
         if active
         else (
-            cfg.research_night_min
-            if is_night
-            else (cfg.research_weekday_idle_min if is_workday else cfg.research_idle_min)
+            cfg.research_after_hours_min
+            if is_after_hours
+            else (
+                cfg.research_night_min
+                if is_night
+                else (cfg.research_weekday_idle_min if is_workday else cfg.research_idle_min)
+            )
         )
     )
     if age_sec is None or age_sec < 0 or age_sec >= max_age_min * 60:
-        # Zero-delta cost-saving gate for flat NIGHT_SESSION / OFF_HOURS / HOLIDAY periods:
-        # If all major cross-asset benchmarks barely moved and no new important news arrived,
+        # Avoid back-to-back duplicate LLM spend right before a scheduled transition window (e.g. 21:00 -> 21:05 ET).
+        if not active:
+            imminent_win = _is_transition_window_imminent(now_utc)
+            if imminent_win is not None:
+                return ResearchScheduleDecision(False, f"defer_for_{imminent_win}", state_age_min=state_age_min)
+
+        # Zero-delta cost-saving gate for flat AFTER_HOURS / NIGHT_SESSION / OFF_HOURS / HOLIDAY periods:
+        # If all major cross-asset benchmarks barely moved and no new US-relevant important news arrived,
         # skip redundant LLM spend up to `research_quiet_max_age_min` (default 12h heartbeat).
         # Never apply zero-delta skip when benchmarks were only seeded from current live.json on
         # process startup (would fabricate 0% delta and suppress stale state for up to 12h).
@@ -719,9 +763,13 @@ def evaluate_research_due(
             f"active_{cfg.research_active_min}m_due"
             if active
             else (
-                f"night_{cfg.research_night_min}m_due"
-                if is_night
-                else (f"weekday_{cfg.research_weekday_idle_min}m_due" if is_workday else f"idle_{cfg.research_idle_min}m_due")
+                f"after_hours_{cfg.research_after_hours_min}m_due"
+                if is_after_hours
+                else (
+                    f"night_{cfg.research_night_min}m_due"
+                    if is_night
+                    else (f"weekday_{cfg.research_weekday_idle_min}m_due" if is_workday else f"idle_{cfg.research_idle_min}m_due")
+                )
             )
         )
         return ResearchScheduleDecision(True, reason, state_age_min=state_age_min)
@@ -1065,6 +1113,16 @@ class DeskScheduler:
                         fast_event_mode=decision.fast_event_mode,
                         event_context=decision.event_context,
                     )
+                elif decision.reason == "idle_no_material_delta":
+                    last_log = self.status.last_quiet_skip_log_at
+                    if last_log is None or (now_utc - last_log).total_seconds() >= 900.0:
+                        self.status.quiet_skips += 1
+                        self.status.last_quiet_skip_log_at = now_utc
+                        logger.info(
+                            "Quiet-skip routine research (reason=idle_no_material_delta, age=%sm, quiet_skips=%d)",
+                            decision.state_age_min,
+                            self.status.quiet_skips,
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1086,4 +1144,5 @@ class DeskScheduler:
             "lastPipelineStatus": st.last_status,
             "lastPipelineReason": st.last_reason,
             "lastPipelineError": st.last_error,
+            "quietSkipsCount": int(st.quiet_skips),
         }

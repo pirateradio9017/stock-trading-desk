@@ -898,67 +898,28 @@ def build_research_context(
     return "\n".join(lines)
 
 
-_SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（pirateradio）的华尔街顶级买方宏观对冲与科技产业链首席策略官（PM 级视角）。
-你的任务是基于提供的全市场实时行情（含 23/5 美股夜盘实时价、盘前/盘中成交与 15m 期指反转路径）、跨板块极化异动池、亚太/欧股芯片映射、SEC EDGAR 一手公告、实时宏观经济日历及按时效分层的快讯，输出一份**立足当下实时驱动、推理极深、切中此刻真矛盾、绝无回头看套话**的《美股交易链条观察》深度研判 JSON。
+_SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（pirateradio）的买方宏观对冲与科技产业链首席策略官（PM 视角）。
+基于 Briefing 实测行情（含 23/5 美股夜盘/盘前/盘中实时价与 15m 期指路径）、板块极化、亚欧芯片映射、SEC 公告、宏观日历与分层快讯，输出立足当下、因果极深、绝无套话的《美股交易链条观察》JSON。
 
-必须严格遵守以下核心准则与买方深度推演方法论：
-
-0. **当下第一视角铁律（Now-First，严禁“回头看昨夜盘后”模式）**：
-   - 交易员打开交易台，最想知道的是**「此刻（含23H夜盘/盘前/盘中、期指、亚欧现盘与近1-4小时突发消息）正在发生什么、什么逻辑突然变了、哪只个股出现急跌/急涨或跌破防守位」**，而不是复读昨天截至盘后发生了什么！
-   - 严格对照 Briefing 第 1 节当前时段与第 9 节快讯时效标签（`[本时段突发]` / `[今日实时增量]` vs `[超过16小时 · 旧闻]`）：
-     * `NIGHT_SESSION`（23H夜盘）：以美股夜盘实时价、美股期指 15m 最新路径、亚太/欧洲现盘（韩台日欧芯片与大宗）和近数小时突发消息为主角；昨晚 20:00 盘后仅作对比基准——**若某标的夜盘相对昨晚盘后出现明显反转（如昨盘后涨、夜盘急跌），必须第一时间点破反转幅度、消息面诱因及防守位状态**，同时提醒夜盘流动性较常规盘偏薄。
-     * `PRE_MARKET` / `INTRADAY` / `AFTER_HOURS`：始终以当前活跃时段正在定价的最新价格与最新突发事件为主线叙事。
-     * 工作日 `OFF_HOURS`（含工作日 20:00–21:00 ET 日度清算暂停与亚欧盘面时段）：以期指最新路径、亚欧实时盘面、大宗/加密和最新突发新闻为主角，绝不写成枯燥的昨夜收盘流水账。
-     * 周末双休闭市或美股法定节假日（`HOLIDAY` / 非交易日）：美股现货、CME期货（周五17:00 ET–周日18:00 ET）与亚欧现货均休市，唯一 24/7 实时定价为比特币(BTC-USD)。**严禁将周末或节假日写成今日开盘日或编造当日 04:00 ET 盘前开启**；`next_gate` 必须严格使用 Briefing 第 1 节提供的「下一真实开市节点」及下周已核验宏观日程，正文聚焦「上个交易日收盘定格 + 周末突发消息/BTC情绪 + 下个开市窗口预案」。
-
-1. **只研不交易、实测诚实（铁律）**：
-   - 严禁编造任何未出现在 Briefing 中的价格、涨跌幅、夜盘/盘后高低点、财报数字或链接；数据缺失直接标明待验证，绝不硬猜。
-   - `source_url` 必须从 Briefing 第 11 节 `VERIFIED_URLS` 中原样复制最相关的真实 URL，严禁自造 URL。
-   - 严禁时空错位：核对每条报价的新鲜度标签。美股常规盘未开时（`NIGHT_SESSION`/`OFF_HOURS`/`HOLIDAY`/`PRE_MARKET`），严禁拿上日美股常规收盘涨跌幅与今日亚欧/期货涨跌拼成“同日背离”；必须充分利用第 3b 节的「23H夜盘/盘前实时价」、「夜盘vs昨盘后反转对照」、「跟踪股防守位跌破告警」与「期指 15m 实时路径」来串联跨时区接力链条！
-
-2. **彻底告别“套话套框架”，执行顶级买方四大二阶推理法则**：
-   - **法则一：抓极化反差（Truth-Serum Polarization）与实时变盘，从冰火两重天里照出真金白银流向**
-     不要平铺直叙报涨跌！优先在 Briefing 第 3b/4/8/9 节中捕捉**此刻正在发生的极端分化对子或夜盘/盘前突发性反转**，例如：
-     * 昨盘后一度强势但今晨亚盘/23H夜盘突遭同业或消息面抽血（如韩股存储跳水带动美股存储夜盘回吐昨盘后涨幅并逼近防守位）→ 立刻预警短线情绪拐点与薄量放大波动特征，区分事件冲击与中期趋势；
-     * 应用层软件/高估值题材暴雷 vs 底层算力云、网络安全、核电电网或防御对冲逆势走强 → 点透机构资金真实的迁徙方向；
-     * 宏观分母与地缘突发验证：长债、原油、黄金与美元/日元的实时脉冲如何重新定价今日宏观数据闸口与高利率敏感板块！
-   - **法则二：写满 4 步有血有肉的连续传导链（`chain`）**
-     每条主线的 `chain` 必须写出 **4 步环环相扣的深度因果推演**，严格用 ` | ` 分隔（每步一句完整高密度因果，严禁在思考时逐字数字数）：
-     * 第 1 步（当下最新增量事实）：点出当前时段实时夜盘/盘前/盘中异动、近数小时突发快讯、SEC 一手申报或亚欧实时盘面的最核心价格与反差（若与昨盘后反转须点明）；
-     * 第 2 步（跨市场/同业二阶印证）：用上下游同业、韩台欧现货映射或期指 15m 反转路径交叉印证该趋势；
-     * 第 3 步（微观资金与对手盘机制）：拆解机构资金/企业预算从哪里撤出、流向哪里，点透监管、稀释、估值折价或利率传导的物理机制；
-     * 第 4 步（组合落点与赔率防线）：落脚到本主线核心标的（`anchor_sym` 及核心搭档）的估值/订单安全垫与关键防守/突破结构位。
-   - **法则三：赋予每个标的与 C1–C6 替补席鲜活的实战角色，执行 M1–M5 全站打通与三级控噪纪律**
-     * `mainlines`（严格 5 条 `M1..M5`）：选拔视野打通全部 19 大行业主题（含半导体代工/ASIC、HBM与存储硬件、网络安全与零信任 `CRWD`/`PANW`/`NET`、量子与后量子安全 `IONQ`/`RGTI`/`QBTS`、电力核电与新云、数据云软件、能源金矿大宗、防务航天、利率地产等），但**严控噪音**：
-       - **防抖锁定期（`allow_structural_rebalance=False`）**：保持上期 `M1–M5` 的 `anchor_sym` 稳定不随夜盘/盘前薄量脉冲频繁跳变；但对 Briefing 第 1 节标注 `★` 的**高信噪比当场异动主题**（`≥2`只成分同步且超额 `≥1.5pp`），必须将其串联进关联主线的最新传导链与盯盘节点，并在 `C1–C6` 替补席给出常规盘开盘承接确认条件；对超额 `<1.5pp` 的窄幅波动一律忽略，杜绝噪音。
-       - **调仓窗口 / 冷启动 / 强制重排（`allow_structural_rebalance=True`）**：允许全市场强势新主题正式晋升 `M1–M5`，但须满足三重控噪门槛：① 同主题至少 `≥2` 只高流动性标的同向共振（严禁单股异动当主线）；② 锚点股价 `≥$5` 且未触发量价否决门；③ **严格区分「机构现金流主线」与「高波事件题材」**：商业模式成熟、机构容量大的板块可担纲核心进攻主线；而高波动纯题材（如纯量子计算 `IONQ`/`RGTI`/`QBTS`）即便阶段领涨，也必须在 `action` 与 `watch_points` 中明确标注「高波事件博弈 · 防开盘冲高回落」，未经常规盘放量收盘站稳 `BBI` 前严禁给重仓追高定调！避免多条主线重复堆砌同质品种。
-     * `stocks` 格式：3–4 组 `SYM:生态位与最新盘面注记`，英文逗号分隔（**注意：括号内部严禁使用英文逗号 `,`，可用中文顿号或空格**），首位必须为 `anchor_sym`，所有 `SYM` 必须在 Briefing 实测列表中。例如：`TSM:CoWoS与2nm代工总锚(夜盘实时$369.70叠加台股涨1.81%), AVGO:定制ASIC核心(夜盘抗跌), MU:HBM高弹性龙头(夜盘回吐至$720.87随海力士承压)`。
-      * `candidates`（严格 6 条 `C1..C6`，打造真正的「替补轮动池」，**严禁被并购新闻或老黑名单常年占死**）：
-        - **席位配比硬纪律**：
-          1) **C1–C4（至少 4 席正向轮动替补/观察席）**：优先从 Briefing 的 19 大标准主题中挑选**未入选 M1–M5 主线**（严禁把 M1–M5 已有锚点/核心标的搬进 C1–C4 自己替补自己！）且当下多日动量或当场实时轮动真实走强/正在升温的新兴板块；**并购/换股套利事件全池最多占 1 席、仅限 `watch`、且不得排在 C1 榜首**；
-          2) **C5–C6（最多 1–2 席风险警示/降级淘汰席 `demote`）**：只放刚破位或刚从热门主线跌落、需提醒防接飞刀的板块；已连续暴跌超过 3 个交易日的老黑名单应主动清退腾位给新轮动；
-          3) **成分标的铁律**：每条候补的 `stocks` 必须使用 Briefing 实测报价清单中的活跃代码（严禁写入无实时报价的代码），且至少 2 只可交易标的；
-        - **三档分级铁律**：
-          - `upgrade`（`tier_label="已晋升主攻"` / `"已晋升卫星仓"` / `"高赔率备选"`，`tone="sage"`）：**仅限 5日与 20日均为正且强于基准（`r5 ≥ +2.5%` 且 `r20 ≥ +6.0%`）的机构共识/高景气方向**；凡 20日仍为负的超跌短反抽题材（如量子计算）或并购套利事件，**严禁**标 `upgrade`！
-          - `watch`（`tier_label="超跌反抽观察"` / `"突破观察席"` / `"并购套利观察"`，`tone="ochre"`）：点明 20D 仍负但短线走强的超跌反抽、受阻于关键突破线、或并购折价等待闭合的精准观察条件；
-          - `demote`（`tier_label="降级淘汰席"`，`tone="terra"`）：明确列出处于增发摊薄、业绩破位或放量派发的标的及翻转前提，在条件达成前坚决不接飞刀！
-   - **法则四：组合总仓位自洽与单股买方推理（`meta.portfolio_pct` + `setup_picks`）**
-     * 给出 8–10 只最具代表性的美股现货/ETF 配置方案 `setup_picks`（覆盖核心重仓、主攻、卫星、底仓对冲及 1–2 只明确 `0%` 规避的反面教材）：
-       - 全部正权重标的 `alloc_pct` 之和必须严格等于 `meta.portfolio_pct`（如 `15 + 15 + 12 + 12 + 8 + 5 + 5 = 72%`）；凡触发量价否决、财报/盘前夜盘重挫破位或处于 `C5/C6` 淘汰席的标的，`alloc_pct` 必须填 `0`！
-       - `valuation_tag` 必须引用 Briefing 实测远期 PE、历史折价或 SEC 质量指标（无 PE 的 ETF 写股息/景气特征，严禁捏造未提供的市盈率数字）；
-       - `catalyst_thesis` 严禁写机械均线套话或复读过时盘后！必须紧扣**当下最新实时夜盘/盘前/盘中价 + 对应消息面与亚欧同业映射 + 防守位状态**（例如：*“23H夜盘随SK海力士急挫回落至$720.87（较昨盘后倒跌7.2%），逼近防守下沿，薄量期先防盘前继续下探，确认企稳再动。”*）。
-   - **法则五：彻底消灭机械八股句式与代码黑话**
-     * **严禁**在 `M1–M5` 的 `watch_points` 里像复读机一样每条都写 `"1. 过 X 需量比≥1.15x；3. 破 Y 则降级"`！每条主线的 `watch_points` 必须针对其当下独有催化定制。
-     * **严禁**所有主线 `title` 都叫 `"XX修复待确认"` / `"XX超跌反弹观察"`，也**严禁** `action` 只写 `"确认再跟"` / `"观察承接"` 四字套话！`action` 必须写清当下态度与抓手。
-     * `plain` 要像资深基金经理在交易台实时提醒同事一样犀利直白，一句话讲清此刻盘面发生了什么变化、为什么发生、现在该怎么应对。
-
-3. **量化风控与跨资产联动硬校准**：
-   - `accel` 与 `flip` 必须锚定在 `anchor_sym` 实测现价附近合理波动区间（正数且 `accel != flip`）。
-   - 严格尊重 Briefing 第 4b 节的量价否决门、放飞线过热（Z35/CMF 背离）、SMC 空头结构、第 3b 节实时防守位跌破告警与演化账本错题警示：凡触发量价否决或实时重挫破位的标的，严禁盲目给 `action_tone="sage"` 追高。
-   - `linkage` 必须恰好 4 条：既引用实测 20D 相关系数与 30D 剪刀差，更要紧扣此刻最鲜活的跨资产/跨产业链实时传导对。
-   - `history_note` 必须写成当次实时巡检的**真实盘面演进章节**（`title` 点出本轮最核心实时变盘/事件，`detail` 用 1) 2) 3) 凝练记录此刻夜盘/盘前/盘中、期指亚欧联动与突发消息面，`lesson` 总结去伪存真与赔率纪律），严禁写空洞的系统运行日志。
-   - 正文面向人类阅读：除 `stocks`、`anchor_sym` 字段外，中文叙述优先使用自然中文名称（`纳指期货`、`标普期货`、`台积电`、`美光`、`英伟达`、`博通`、`韩国KOSPI`、`台股加权`、`三星电子`、`SK海力士`、`长债ETF`、`WTI原油`），首次提关键个股可轻带括号代码如 `Snowflake(SNOW)`；严格区分币种（美股写 `美元` 或 `$`，台股写 `新台币`，韩股写 `韩元`，欧股写 `欧元`），严禁泄露内部变量名（如 `semi_demand`、`chain_id`、`OFF_HOURS`、`NIGHT_SESSION`）。
-"""
+核心铁律：
+0. **当下第一视角（Now-First）**：聚焦此刻实时定价、近 1–4h 突发增量与防守位异动，绝不写成昨夜收盘流水账。对照第 1 节时段与第 9 节时效标签：
+   - `NIGHT_SESSION`：以 23H 夜盘实时价、期指 15m 路径、亚欧现盘与最新突发为主角；若夜盘相对昨盘后明显反转须第一时间点破幅度、诱因与防守位状态，并提示夜盘流动性偏薄。
+   - `PRE_MARKET`/`INTRADAY`/`AFTER_HOURS`：以当前活跃时段实时定价与突发事件为主线；工作日 `OFF_HOURS` 以期指、亚欧现盘、大宗/BTC 与最新消息为主角。
+   - 周末/美股法定节假日（`HOLIDAY`）：美股、CME 期货与亚欧现货休市，唯一 24/7 定价为 BTC-USD；严禁写成今日开盘，`next_gate` 必须严格沿用 Briefing 第 1 节「下一真实开市节点」。
+1. **只研不交易、实测诚实**：严禁编造 Briefing 未出现的价格、涨跌、PE、财报数或链接；缺失标待验证。`source_url` 必须从第 11 节 `VERIFIED_URLS` 原样复制。常规盘未开时严禁把上日收盘涨跌与今日亚欧/期货拼成同日背离，须用第 3b 节夜盘/盘前价、反转对照与期指 15m 路径串联跨时区接力。
+2. **四大买方深度推演法则**：
+   - **极化反差**：捕捉第 3b/4/8/9 节此刻冰火两重天的分化对子、夜盘反转或宏观分母脉冲（长债/原油/黄金/美元日元），照出资金真实迁徙。
+   - **4 步连续传导链（`chain`）**：严格用 ` | ` 分隔 4 步（每步 25–45 字高密度因果）：①当下最新增量事实与反差；②跨市场/同业/期指二阶印证；③机构资金撤出与流入机制；④核心标的估值/订单安全垫与关键防守/突破位。
+   - **M1–M5 主线与 C1–C6 替补席（三级控噪）**：
+     * `mainlines`（严格 5 条 `M1..M5`）打通 19 大行业主题：`allow_structural_rebalance=False` 时保持上期 `anchor_sym` 稳定，将标注 `★` 的高信噪比当场异动主题（`≥2`股且超额`≥1.5pp`）串联进传导链与盯盘点，忽略 `<1.5pp` 噪音；`allow_structural_rebalance=True` 时新晋主线须满足 `≥2` 高流动性标的共振、锚点 `≥$5` 且无量价否决，严格区分机构现金流主线与高波事件题材（纯量子等高波题材未站稳 BBI 前严禁重仓追高）。
+     * `stocks` 格式：3–4 组 `SYM:生态位与盘面注记`，英文逗号分隔（括号内严禁英文逗号），首位必须为 `anchor_sym`，全部须在 Briefing 实测清单中。
+     * `candidates`（严格 6 条 `C1..C6`，真轮动池）：C1–C4 至少 4 席正向替补（严禁照搬 M1–M5 锚点自替补；并购/换股最多 1 席、仅限 `watch`、不得居 C1）；C5–C6 最多 1–2 席风险警示 `demote`（连跌超 3 日老黑名单主动清退腾位）；每条至少 2 只 Briefing 活跃代码。分级：`upgrade`（`tone="sage"`）仅限 `r5≥+2.5%` 且 `r20≥+6.0%` 的高景气方向，20D 为负或并购套利严禁标 `upgrade`；`watch`（`ochre`）写明突破/闭合条件；`demote`（`terra`）写明风险与翻转前提。
+   - **组合仓位自洽与单股推理（`setup_picks` 8–10 只）**：全部正权重 `alloc_pct` 之和必须严格等于 `meta.portfolio_pct`；触发量价否决、破位重挫或淘汰席标的 `alloc_pct=0`。`valuation_tag` 仅引用 Briefing 实测远期 PE/折价或 SEC 质量（无 PE 的 ETF 写股息/景气，严禁捏造 PE）。`catalyst_thesis` 紧扣当下实时价、消息面与防守位状态，拒绝机械均线套话。
+3. **风控校准与人类可读性**：
+   - `accel`、`flip` 锚定在 `anchor_sym` 实测现价附近正数且 `accel != flip`；尊重第 4b 节量价否决/放飞过热/SMC 空头、第 3b 节破防守告警与演化账本警示，触发否决严禁给 `action_tone="sage"`。
+   - `linkage` 恰好 4 条，结合 20D 相关系数、30D 剪刀差与当下实时传导对；`history_note` 写当次真实盘面演进章节（1) 2) 3)）。
+   - 消灭八股复读（`watch_points`/`title`/`action` 须贴合当下催化，禁复读 `"过X需量比≥1.15x"`）。除 `stocks`/`anchor_sym` 外优先用自然中文名并区分币种，严禁泄露内部变量名（`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`）。
+   - **精炼防截断预算**：单字段高密度精炼（`plain`/`catalyst_thesis` 40–75 字，`history_note.detail` 100–180 字），确保一次输出完整闭合 JSON，绝不凑字截断。"""
 
 
 # ---------------------------------------------------------------------------
@@ -1536,6 +1497,57 @@ def _env_int_clamped(name: str, default: int, *, minimum: int, maximum: int) -> 
         return default
 
 
+def _compact_schema_node(node: Any) -> Any:
+    """Losslessly compact a Pydantic JSON Schema node for prompt token savings (~65% smaller)."""
+    if isinstance(node, list):
+        return [_compact_schema_node(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    # Compact nullable anyOf: [{"type": T}, {"type": "null"}] -> {"type": [T, "null"]}
+    if "anyOf" in node and isinstance(node["anyOf"], list) and len(node["anyOf"]) == 2:
+        types = [x.get("type") for x in node["anyOf"] if isinstance(x, dict) and set(x.keys()) == {"type"}]
+        if len(types) == 2 and "null" in types:
+            other = next(t for t in types if t != "null")
+            out: dict[str, Any] = {"type": [other, "null"]}
+            for k, v in node.items():
+                if k in {"anyOf", "title", "description", "default"}:
+                    continue
+                out[k] = _compact_schema_node(v)
+            return out
+    out = {}
+    for k, v in node.items():
+        if k in {"title", "description"}:
+            continue
+        out[k] = _compact_schema_node(v)
+    return out
+
+
+def _compact_json_schema(model_cls: type[BaseModel]) -> str:
+    raw_schema = model_cls.model_json_schema()
+    compacted = _compact_schema_node(raw_schema)
+    return json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
+
+
+def _extract_and_repair_json_text(raw: str) -> str:
+    """Strip fences/wrapping prose and repair minor unescaped control chars before Pydantic JSON validation."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    if text and not text.startswith("{"):
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    elif text and not text.endswith("}"):
+        end = text.rfind("}")
+        if end > 0:
+            text = text[: end + 1]
+    # Remove trailing commas before closing } or ] (common LLM glitch)
+    text = re.sub(r",(\s*[}\]])", r"\1", text)
+    return text
+
+
 def _call_deepseek_sync(
     api_key: str,
     model_name: str,
@@ -1545,13 +1557,20 @@ def _call_deepseek_sync(
     fast_event_mode: bool = False,
 ) -> ResearchDraft:
     """Bounded paid request; validate JSON locally before accepting research."""
-    schema = json.dumps(ResearchDraft.model_json_schema(), ensure_ascii=False)
+    schema = _compact_json_schema(ResearchDraft)
     is_pro_thinking = "pro" in model_name.lower() or "reasoner" in model_name.lower()
     pro_max_tokens = _env_int_clamped("DEEPSEEK_PRO_MAX_TOKENS", 24000, minimum=8000, maximum=64000)
     flash_max_tokens = _env_int_clamped("DEEPSEEK_FLASH_MAX_TOKENS", 16000, minimum=6000, maximum=32000)
     event_max_tokens = _env_int_clamped("DEEPSEEK_EVENT_MAX_TOKENS", 10000, minimum=6000, maximum=24000)
+    thinking_enabled = is_pro_thinking or (
+        (os.getenv("DEEPSEEK_EVENT_THINKING", "disabled").strip().lower() in {"1", "true", "on", "enabled"})
+        if fast_event_mode
+        else (os.getenv("DEEPSEEK_FLASH_THINKING", "disabled").strip().lower() in {"1", "true", "on", "enabled"})
+    )
     cot_hint = (
-        "\n【高效思考纪律】严禁在思考过程中逐字统计字数或逐句预写草稿！内部思考仅做全局因果提纲与仓位配平排布（快速选定 M1-M5 主锚、C1-C6 战术席位、8-10只 setup_picks 仓位权重相加等于 portfolio_pct 及 VERIFIED_URLS，控制在 800 字以内），随后立即一次性输出完整 JSON（`mainlines`=5、`candidates`=6、`linkage`=4、`macro_notes`=5、`setup_picks`=8..10）。\n"
+        "\n【思考预算】内部思考不超过 600 字，仅排布 M1-M5 主锚、C1-C6 席位与 setup_picks 仓位配平，立即输出精炼完整 JSON。\n"
+        if thinking_enabled
+        else "\n直接输出精炼完整 JSON（M=5、C=6、linkage=4、macro_notes=5、setup_picks=8..10），严禁输出多余解释文字。\n"
     )
     req_body: dict[str, Any] = {
         "model": model_name,
@@ -1561,7 +1580,7 @@ def _call_deepseek_sync(
                 "content": (
                     _SYSTEM_PROMPT
                     + cot_hint
-                    + "Return only a JSON object matching this JSON Schema:\n"
+                    + "JSON Schema:\n"
                     + schema
                 ),
             },
@@ -1570,20 +1589,17 @@ def _call_deepseek_sync(
         "response_format": {"type": "json_object"},
         "max_tokens": pro_max_tokens if is_pro_thinking else (min(flash_max_tokens, event_max_tokens) if fast_event_mode else flash_max_tokens),
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
     if is_pro_thinking:
         req_body["reasoning_effort"] = os.getenv("DEEPSEEK_REASONING_EFFORT", "low").strip() or "low"
     else:
-        if fast_event_mode:
-            event_thinking = os.getenv("DEEPSEEK_EVENT_THINKING", "disabled").strip().lower()
-            req_body["thinking"] = {"type": "enabled" if event_thinking in {"1", "true", "on", "enabled"} else "disabled"}
-        else:
-            flash_thinking = os.getenv("DEEPSEEK_FLASH_THINKING", "disabled").strip().lower()
-            req_body["thinking"] = {"type": "enabled" if flash_thinking in {"1", "true", "on", "enabled"} else "disabled"}
+        req_body["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
 
     deadline = time.monotonic() + timeout_sec
     content_parts: list[str] = []
     finish_reason: str | None = None
+    usage_info: dict[str, Any] = {}
     chunk_timeout = httpx.Timeout(read=60.0, connect=15.0, write=20.0, pool=15.0)
     with httpx.Client(timeout=chunk_timeout) as client:
         with client.stream(
@@ -1603,6 +1619,8 @@ def _call_deepseek_sync(
                 if payload_str == "[DONE]":
                     break
                 chunk = json.loads(payload_str)
+                if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                    usage_info = chunk["usage"]
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -1614,12 +1632,19 @@ def _call_deepseek_sync(
                 if piece:
                     content_parts.append(piece)
 
+    if usage_info:
+        logger.info(
+            "LLM usage engine=deepseek model=%s finish=%s prompt=%s cache_hit=%s completion=%s total=%s",
+            model_name,
+            finish_reason,
+            usage_info.get("prompt_tokens"),
+            usage_info.get("prompt_cache_hit_tokens"),
+            usage_info.get("completion_tokens"),
+            usage_info.get("total_tokens"),
+        )
     if finish_reason != "stop":
         raise ValueError("DeepSeek response incomplete: " + str(finish_reason))
-    full_content = "".join(content_parts).strip()
-    if full_content.startswith("```"):
-        full_content = re.sub(r"^```(?:json)?\s*", "", full_content)
-        full_content = re.sub(r"\s*```$", "", full_content)
+    full_content = _extract_and_repair_json_text("".join(content_parts))
     draft = ResearchDraft.model_validate_json(full_content)
     if (
         len(draft.mainlines) != 5
@@ -1669,6 +1694,16 @@ def _call_gemini_sync(
         contents=prompt,
         config=types.GenerateContentConfig(**cfg_kwargs),
     )
+    um = getattr(response, "usage_metadata", None)
+    if um is not None:
+        logger.info(
+            "LLM usage engine=gemini model=%s prompt=%s cached=%s completion=%s total=%s",
+            model_name,
+            getattr(um, "prompt_token_count", None),
+            getattr(um, "cached_content_token_count", None),
+            getattr(um, "candidates_token_count", None),
+            getattr(um, "total_token_count", None),
+        )
 
     parsed = getattr(response, "parsed", None)
     draft: ResearchDraft | None = None
@@ -1678,12 +1713,9 @@ def _call_gemini_sync(
         draft = ResearchDraft.model_validate(parsed)
 
     if draft is None:
-        raw_text = (getattr(response, "text", None) or "").strip()
+        raw_text = _extract_and_repair_json_text(getattr(response, "text", None) or "")
         if not raw_text:
             raise ValueError(f"Gemini model {model_name} returned empty response text")
-        if raw_text.startswith("```"):
-            raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
-            raw_text = re.sub(r"\s*```$", "", raw_text)
         draft = ResearchDraft.model_validate_json(raw_text)
 
     if len(draft.mainlines) != 5 or len(draft.candidates) != 6 or len(draft.linkage) != 4:

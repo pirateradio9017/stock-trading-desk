@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -505,6 +506,15 @@ def select_research_wires(items: list[RawWireItem], now_utc: datetime) -> list[R
 
 
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+# Per-feed HTTP 401/403 (30m) and 429 (10m) circuit breaker to stop hammering blocked/rate-limited hosts (e.g. Finviz/Google News).
+_FEED_COOLDOWN_UNTIL: dict[str, float] = {}
+_FEED_403_COOLDOWN_SEC = 1800.0
+_FEED_429_COOLDOWN_SEC = 600.0
+
+
+def reset_feed_cooldowns() -> None:
+    """Clear per-feed HTTP cooldown state (used by unit tests)."""
+    _FEED_COOLDOWN_UNTIL.clear()
 
 
 def _http_timeout(timeout_sec: float) -> httpx.Timeout:
@@ -524,6 +534,10 @@ async def _fetch_feed(
     *,
     req_timeout_sec: float = 8.0,
 ) -> tuple[str, list[RawWireItem]]:
+    now_mono = time.monotonic()
+    cool_until = _FEED_COOLDOWN_UNTIL.get(spec.key, 0.0)
+    if cool_until > now_mono:
+        return spec.key, []
     max_attempts = 2 if spec.tier == "L1_WIRE_ZH" else 1
     async with sem:
         for attempt in range(max_attempts):
@@ -536,11 +550,29 @@ async def _fetch_feed(
                     timeout=req_timeout_sec,
                 )
                 if resp.status_code != 200:
+                    if resp.status_code in (401, 403):
+                        _FEED_COOLDOWN_UNTIL[spec.key] = time.monotonic() + _FEED_403_COOLDOWN_SEC
+                        logger.info(
+                            "Feed %s returned HTTP %d; cooling down for %ds",
+                            spec.key,
+                            resp.status_code,
+                            int(_FEED_403_COOLDOWN_SEC),
+                        )
+                        return spec.key, []
+                    if resp.status_code == 429:
+                        _FEED_COOLDOWN_UNTIL[spec.key] = time.monotonic() + _FEED_429_COOLDOWN_SEC
+                        logger.info(
+                            "Feed %s returned HTTP 429; cooling down for %ds",
+                            spec.key,
+                            int(_FEED_429_COOLDOWN_SEC),
+                        )
+                        return spec.key, []
                     logger.debug("Feed %s returned HTTP %d", spec.key, resp.status_code)
                     if resp.status_code in _RETRYABLE_HTTP_STATUSES and attempt < max_attempts - 1:
                         await asyncio.sleep(0.3)
                         continue
                     return spec.key, []
+                _FEED_COOLDOWN_UNTIL.pop(spec.key, None)
                 if spec.kind == "json":
                     return spec.key, _parse_wscn_payload(spec, resp.json(), now_utc)
                 if spec.kind in ("rss", "atom"):
