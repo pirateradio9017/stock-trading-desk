@@ -1371,6 +1371,26 @@ process.on('beforeExit', () => {
     vm.runInContext([extractFn('sessionCn'), extractFn('sessionStageLabel'), extractFn('effectiveQuoteDisplay')].join('\n'), feNightCtx);
     assert.equal(feNightCtx.sessionCn('NIGHT_SESSION'), '23H夜盘');
     assert.equal(feNightCtx.sessionStageLabel('NIGHT_SESSION'), '夜盘');
+    const feHumanizeCtx = vm.createContext({
+      RAW_CODE_REPL: [],
+      PROSE_TICKER_REPL: [],
+    });
+    const feIndexHtml = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'index.html'), 'utf8');
+    const mSessEnum = feIndexHtml.match(/const SESSION_ENUM_REPL = (\[[\s\S]*?\n      \]);/);
+    assert.ok(mSessEnum, 'Expected SESSION_ENUM_REPL in frontend/index.html');
+    vm.runInContext([
+      'const SESSION_ENUM_REPL = ' + mSessEnum[1] + ';',
+      extractFn('stripSystemBoilerplate'),
+      extractFn('humanizeCopy'),
+    ].join('\n'), feHumanizeCtx);
+    assert.equal(
+      feHumanizeCtx.humanizeCopy('NIGHT_SESSION 深V反转 · AI算力链集体修复'),
+      '夜盘 深 V 反转 · AI 算力链集体修复'
+    );
+    assert.equal(
+      feHumanizeCtx.humanizeCopy('23H夜盘 NIGHT_SESSION 偏强，PRE_MARKET 待确认'),
+      '23H 夜盘 偏强，盘前 待确认'
+    );
     const effNight = feNightCtx.effectiveQuoteDisplay({ price: 761.10, chg: 1.15, ahPrice: 720.87, ahChg: -5.29, ahSession: 'NIGHT_SESSION' });
     assert.equal(effNight.isNight, true);
     assert.equal(effNight.extTag, '夜盘');

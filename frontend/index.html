@@ -1378,13 +1378,33 @@
         return chips.join("");
       }
 
+      const SESSION_ENUM_REPL = [
+        [/(?<![A-Za-z0-9_])NIGHT_SESSION(?![A-Za-z0-9_])/gi, "夜盘", ["夜盘"]],
+        [/(?<![A-Za-z0-9_])PRE_MARKET(?![A-Za-z0-9_])/gi, "盘前", ["盘前"]],
+        [/(?<![A-Za-z0-9_])AFTER_HOURS(?![A-Za-z0-9_])/gi, "盘后", ["盘后"]],
+        [/(?<![A-Za-z0-9_])OFF_HOURS(?![A-Za-z0-9_])/gi, "闭市", ["闭市", "休市"]],
+        [/(?<![A-Za-z0-9_])INTRADAY(?![A-Za-z0-9_])/g, "盘中", ["盘中"]],
+        [/(?<![A-Za-z0-9_])HOLIDAY(?![A-Za-z0-9_])/g, "休市", ["休市", "节假日"]],
+        [/(?<![A-Za-z0-9_])HOLIDAY_LOCK(?![A-Za-z0-9_])/gi, "休市锁定", ["休市锁定"]],
+        [/(?<![A-Za-z0-9_])INTRADAY_LOCK(?![A-Za-z0-9_])/gi, "盘中锁定", ["盘中锁定"]],
+        [/(?<![A-Za-z0-9_])POST_CLOSE_SETTLE(?![A-Za-z0-9_])/gi, "盘后结算", ["盘后结算"]],
+        [/(?<![A-Za-z0-9_])REBALANCE_WINDOW(?![A-Za-z0-9_])/gi, "盘后调仓窗口", ["调仓窗口"]],
+      ];
+
       function humanizeCopy(val) {
         if (val === null || val === undefined) return "";
         let s = stripSystemBoilerplate(val)
           .replace(/^\[First_seen:[^\]]*\]\s*/g, "")
-          .replace(/[（(](?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|NIGHT_SESSION|OFF_HOURS)[）)]/g, "")
+          .replace(/[（(]\s*(?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|NIGHT_SESSION|OFF_HOURS|AFTER_HOURS|INTRADAY|HOLIDAY)\s*[）)]/g, "")
           .replace(/对应\s*[MC]\d(?:\/[MC]\d)*(?:\s*[，,、。])?/g, "")
           .replace(/\b(\d+)D(?=\s*[+-]?\d|\s*[均涨跌回收跑走强弱])/g, "近$1日");
+        for (const [re, cn, dups] of SESSION_ENUM_REPL) {
+          s = s.replace(re, (match, offset, full) => {
+            const before = full.slice(Math.max(0, offset - 8), offset).trimEnd();
+            if (dups.some(p => before.endsWith(p))) return "";
+            return cn;
+          });
+        }
         for (const [re, cn] of RAW_CODE_REPL) {
           const cnNorm = cn.replace(/\s+/g, "");
           s = s.replace(re, (match, offset, full) => {

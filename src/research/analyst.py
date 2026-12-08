@@ -210,6 +210,102 @@ class SynthesisOutput:
 # ---------------------------------------------------------------------------
 
 
+_SESSION_CN_MAP: dict[str, str] = {
+    "NIGHT_SESSION": "夜盘",
+    "PRE_MARKET": "盘前",
+    "INTRADAY": "盘中",
+    "AFTER_HOURS": "盘后",
+    "OFF_HOURS": "闭市",
+    "HOLIDAY": "休市",
+}
+
+_WINDOW_CN_MAP: dict[str, str] = {
+    "HOLIDAY_LOCK": "休市锁定",
+    "INTRADAY_LOCK": "盘中锁定",
+    "POST_CLOSE_SETTLE": "盘后结算",
+    "REBALANCE_WINDOW": "盘后调仓窗口",
+    "PRE_MARKET": "盘前",
+    "NIGHT_SESSION": "夜盘",
+    "OFF_HOURS": "闭市",
+}
+
+_PAREN_INTERNAL_ENUM_RE = re.compile(
+    r"[（(]\s*(?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|NIGHT_SESSION|OFF_HOURS|AFTER_HOURS|INTRADAY|HOLIDAY)\s*[）)]"
+)
+
+_BARE_INTERNAL_ENUM_SPECS: tuple[tuple[re.Pattern[str], str, tuple[str, ...]], ...] = (
+    (re.compile(r"(?<![A-Za-z0-9_])NIGHT_SESSION(?![A-Za-z0-9_])", re.IGNORECASE), "夜盘", ("夜盘",)),
+    (re.compile(r"(?<![A-Za-z0-9_])PRE_MARKET(?![A-Za-z0-9_])", re.IGNORECASE), "盘前", ("盘前",)),
+    (re.compile(r"(?<![A-Za-z0-9_])AFTER_HOURS(?![A-Za-z0-9_])", re.IGNORECASE), "盘后", ("盘后",)),
+    (re.compile(r"(?<![A-Za-z0-9_])OFF_HOURS(?![A-Za-z0-9_])", re.IGNORECASE), "闭市", ("闭市", "休市")),
+    (re.compile(r"(?<![A-Za-z0-9_])INTRADAY(?![A-Za-z0-9_])"), "盘中", ("盘中",)),
+    (re.compile(r"(?<![A-Za-z0-9_])HOLIDAY(?![A-Za-z0-9_])"), "休市", ("休市", "节假日")),
+    (re.compile(r"(?<![A-Za-z0-9_])HOLIDAY_LOCK(?![A-Za-z0-9_])", re.IGNORECASE), "休市锁定", ("休市锁定",)),
+    (re.compile(r"(?<![A-Za-z0-9_])INTRADAY_LOCK(?![A-Za-z0-9_])", re.IGNORECASE), "盘中锁定", ("盘中锁定",)),
+    (re.compile(r"(?<![A-Za-z0-9_])POST_CLOSE_SETTLE(?![A-Za-z0-9_])", re.IGNORECASE), "盘后结算", ("盘后结算",)),
+    (re.compile(r"(?<![A-Za-z0-9_])REBALANCE_WINDOW(?![A-Za-z0-9_])", re.IGNORECASE), "盘后调仓窗口", ("调仓窗口",)),
+)
+
+
+def _sanitize_internal_enums(text: str | None) -> str:
+    """Replace any leaked internal session/governance enum identifiers in prose with natural Chinese."""
+    if not text:
+        return ""
+    s = _PAREN_INTERNAL_ENUM_RE.sub("", str(text))
+    for pattern, cn, dup_prefixes in _BARE_INTERNAL_ENUM_SPECS:
+        def _repl(match: re.Match[str], _cn: str = cn, _dups: tuple[str, ...] = dup_prefixes) -> str:
+            before = match.string[max(0, match.start() - 8) : match.start()].rstrip()
+            if any(before.endswith(p) for p in _dups):
+                return ""
+            return _cn
+
+        s = pattern.sub(_repl, s)
+    return re.sub(r"[ \t]{2,}", " ", s).strip()
+
+
+def _sanitize_draft_display_texts(draft: ResearchDraft) -> None:
+    """Clean leaked internal enum identifiers across all user-facing ResearchDraft text fields."""
+    for field_name in (
+        "badge",
+        "headline",
+        "plain_guide",
+        "market_brief",
+        "next_gate",
+        "regime",
+        "stance",
+        "vix_note",
+        "tnx_note",
+        "btc_note",
+    ):
+        setattr(draft.meta, field_name, _sanitize_internal_enums(getattr(draft.meta, field_name, "")))
+
+    for dm in draft.mainlines:
+        for field_name in ("title", "action", "status", "chain", "stocks", "plain", "summary", "watch_points"):
+            setattr(dm, field_name, _sanitize_internal_enums(getattr(dm, field_name, "")))
+        if dm.reasoning is not None:
+            for field_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
+                setattr(dm.reasoning, field_name, _sanitize_internal_enums(getattr(dm.reasoning, field_name, "")))
+
+    for dc in draft.candidates:
+        for field_name in ("tier_label", "name", "linked_to", "stocks", "plain", "rule", "history_log"):
+            setattr(dc, field_name, _sanitize_internal_enums(getattr(dc, field_name, "")))
+
+    for dl in draft.linkage:
+        for field_name in ("pair", "corr", "why", "signal"):
+            setattr(dl, field_name, _sanitize_internal_enums(getattr(dl, field_name, "")))
+
+    for mn in draft.macro_notes:
+        for field_name in ("feature", "concern", "plain"):
+            setattr(mn, field_name, _sanitize_internal_enums(getattr(mn, field_name, "")))
+
+    for field_name in ("title", "detail", "lesson"):
+        setattr(draft.history_note, field_name, _sanitize_internal_enums(getattr(draft.history_note, field_name, "")))
+
+    for sp in draft.setup_picks or []:
+        for field_name in ("role_label", "valuation_tag", "catalyst_thesis"):
+            setattr(sp, field_name, _sanitize_internal_enums(getattr(sp, field_name, "")))
+
+
 def _fmt_num(val: float | None, digits: int = 2, suffix: str = "") -> str:
     if val is None or not math.isfinite(val):
         return "DATA_PENDING"
@@ -633,7 +729,7 @@ def build_research_context(
         trade_day_line,
         f"下一真实开市/关键时间节点（权威日历，严禁编造休市日盘前或开盘）: {milestone['primary_gate_str']} | 常规盘: {milestone['cash_open_str']}",
         schedule_note,
-        f"当前时段: {decision.market_session} | CME期货开盘: {cme_open} | 治理窗口: {decision.window} | 允许调仓换线: {decision.allow_structural_rebalance}",
+        f"当前时段: {_SESSION_CN_MAP.get(decision.market_session, decision.market_session)} | CME期货开盘: {cme_open} | 治理窗口: {_WINDOW_CN_MAP.get(decision.window, decision.window)} | 允许调仓换线: {decision.allow_structural_rebalance}",
         f"治理说明: {decision.reason}",
         f"跨时区实时第一视角铁律: {cross_tz_note}",
     ])
@@ -643,7 +739,7 @@ def build_research_context(
     if signal:
         sig_stage = "23H夜盘" if signal.session == "NIGHT_SESSION" else ("盘前" if signal.session == "PRE_MARKET" else "盘中")
         sig_src = "Yahoo 23H夜盘/CNBC" if signal.session == "NIGHT_SESSION" else "纳斯达克/CNBC"
-        lines.append(f"{sig_src}当场实时成交：{sig_stage}（{signal.session}），相对上个美股常规收盘；有效篮子 {len(signal.themes)}/{signal.universe}。")
+        lines.append(f"{sig_src}当场实时成交：{sig_stage}，相对上个美股常规收盘；有效篮子 {len(signal.themes)}/{signal.universe}。")
         strong_themes = [
             t for t in signal.themes
             if len(t.members) >= 2
@@ -964,9 +1060,9 @@ _SYSTEM_PROMPT = """你是一位服务于资深美股实盘交易员（piraterad
 
 核心铁律：
 0. **当下第一视角（Now-First）**：聚焦此刻实时定价、近 1–4h 突发增量与防守位异动，绝不写成昨夜收盘流水账。对照第 1 节时段与第 9 节时效标签：
-   - `NIGHT_SESSION`：以 23H 夜盘实时价、期指 15m 路径、亚欧现盘与最新突发为主角；若夜盘相对昨盘后明显反转须第一时间点破幅度、诱因与防守位状态，并提示夜盘流动性偏薄。
-   - `PRE_MARKET`/`INTRADAY`/`AFTER_HOURS`：以当前活跃时段实时定价与突发事件为主线；工作日 `OFF_HOURS` 以期指、亚欧现盘、大宗/BTC 与最新消息为主角。
-   - 周末/美股法定节假日（`HOLIDAY`）：美股、CME 期货与亚欧现货休市，唯一 24/7 定价为 BTC-USD；严禁写成今日开盘，`next_gate` 必须严格沿用 Briefing 第 1 节「下一真实开市节点」。
+   - **夜盘**：以 23H 夜盘实时价、期指 15m 路径、亚欧现盘与最新突发为主角；若夜盘相对昨盘后明显反转须第一时间点破幅度、诱因与防守位状态，并提示夜盘流动性偏薄。
+   - **盘前/盘中/盘后**：以当前活跃时段实时定价与突发事件为主线；工作日**闭市**以期指、亚欧现盘、大宗/BTC 与最新消息为主角。
+   - 周末/美股法定节假日（**休市**）：美股、CME 期货与亚欧现货休市，唯一 24/7 定价为 BTC-USD；严禁写成今日开盘，`next_gate` 必须严格沿用 Briefing 第 1 节「下一真实开市节点」。
 1. **只研不交易、实测诚实**：严禁编造 Briefing 未出现的价格、涨跌、PE、财报数或链接；缺失标待验证。`source_url` 必须从第 11 节 `VERIFIED_URLS` 原样复制。常规盘未开时严禁把上日收盘涨跌与今日亚欧/期货拼成同日背离，须用第 3b 节夜盘/盘前价、反转对照与期指 15m 路径串联跨时区接力。
 2. **四大买方深度推演法则**：
    - **极化反差**：捕捉第 3b/4/8/9 节此刻冰火两重天的分化对子、夜盘反转或宏观分母脉冲（长债/原油/黄金/美元日元），照出资金真实迁徙。
@@ -2267,6 +2363,7 @@ def draft_to_state_response(
     decision: GovernanceDecision,
 ) -> StateResponse:
     """Merge ResearchDraft narratives with strictly grounded live market analytics & proxies."""
+    _sanitize_draft_display_texts(draft)
     now_utc = bundle.fetched_at_utc
     market = bundle.market
     et_today = now_utc.astimezone(TZ_ET).date().isoformat()

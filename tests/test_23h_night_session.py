@@ -42,7 +42,12 @@ from src.models.schemas import (
     SessionRotation,
     SessionTheme,
 )
-from src.research.analyst import build_deterministic_draft, build_research_context, draft_to_state_response
+from src.research.analyst import (
+    _sanitize_internal_enums,
+    build_deterministic_draft,
+    build_research_context,
+    draft_to_state_response,
+)
 from src.research.rotation import overseas_watch
 from src.research.setups import _setup, _validate_extended_quote_for_session
 from src.research.state_machine import evaluate_governance_window
@@ -518,3 +523,16 @@ def test_night_session_setup_breach_warning_and_now_first_context() -> None:
     assert "[防守位跌破告警]" in ctx
     assert "本时段突发" in ctx
     assert "23H夜盘实时" in prev_draft.meta.headline
+    assert "当前时段: 夜盘" in ctx
+    assert "当前时段: NIGHT_SESSION" not in ctx
+
+    # 6) Internal session/window enum sanitizer replaces leaked NIGHT_SESSION with 夜盘 without breaking prose
+    assert _sanitize_internal_enums("NIGHT_SESSION 深V反转 · AI算力链集体修复") == "夜盘 深V反转 · AI算力链集体修复"
+    assert _sanitize_internal_enums("23H夜盘 NIGHT_SESSION 回落，PRE_MARKET 观察") == "23H夜盘 回落，盘前 观察"
+    assert _sanitize_internal_enums("盘后(AFTER_HOURS)与(NIGHT_SESSION)波动") == "盘后与波动"
+    dirty_draft = prev_draft.model_copy(deep=True)
+    dirty_draft.meta.badge = "NIGHT_SESSION 深V反转 · AI算力链集体修复"
+    dirty_draft.meta.headline = "NIGHT_SESSION 期指深V反弹"
+    clean_state = draft_to_state_response(dirty_draft, bundle, decision)
+    assert clean_state.meta.badge == "夜盘 深V反转 · AI算力链集体修复"
+    assert clean_state.meta.headline == "夜盘 期指深V反弹"
