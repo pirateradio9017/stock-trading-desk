@@ -49,11 +49,17 @@ from test_research import _make_test_bundle
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _resolve_state_json_path() -> Path:
+def _load_h1_h2_setups() -> list:
     for cand in (PROJECT_ROOT / "data" / "state.json", PROJECT_ROOT.parent / "data" / "state.json"):
         if cand.is_file():
-            return cand
-    raise FileNotFoundError("Could not locate data/state.json in repo or audit bundle root")
+            return StateResponse.model_validate_json(cand.read_bytes()).setups
+    fixture = PROJECT_ROOT / "tests" / "fixtures" / "h1_h2_setups_snapshot.json"
+    if fixture.is_file():
+        from pydantic import TypeAdapter
+        from src.models.schemas import ResearchSetup
+
+        return TypeAdapter(list[ResearchSetup]).validate_json(fixture.read_bytes())
+    raise FileNotFoundError("Could not locate data/state.json or tracked tests/fixtures/h1_h2_setups_snapshot.json")
 
 
 def _make_minimal_market(
@@ -86,9 +92,8 @@ def _make_minimal_market(
 
 
 def test_h1_tsm_risk_cap_not_overwritten_and_integer_rounding_never_exceeds_cap() -> None:
-    """H1: Read TSM from data/state.json and verify risk cap, allocation, implied risk, and note agree."""
-    state = StateResponse.model_validate_json(_resolve_state_json_path().read_bytes())
-    items = _allocate_portfolio_positions(state.setups, macro_budget_pct=60, target_portfolio_pct=70)
+    """H1: Read TSM from data/state.json (or tracked fixture) and verify risk cap, allocation, implied risk, and note agree."""
+    items = _allocate_portfolio_positions(_load_h1_h2_setups(), macro_budget_pct=60, target_portfolio_pct=70)
 
     tsm = next(s for s in items if s.symbol == "TSM")
     assert tsm.risk_guide is not None
@@ -118,26 +123,26 @@ def test_h1_tsm_risk_cap_not_overwritten_and_integer_rounding_never_exceeds_cap(
 
 def test_h2_explicit_zero_and_small_portfolio_targets_with_residual_cash() -> None:
     """H2: Only None uses default budget; 0 -> 0, 1 -> <=1, 70 -> capped by H1 caps with residual cash."""
-    state = StateResponse.model_validate_json(_resolve_state_json_path().read_bytes())
+    setups = _load_h1_h2_setups()
 
-    items_zero = _allocate_portfolio_positions(state.setups, macro_budget_pct=60, target_portfolio_pct=0)
+    items_zero = _allocate_portfolio_positions(setups, macro_budget_pct=60, target_portfolio_pct=0)
     assert sum(i.position_pct for i in items_zero) == 0.0
     assert all(i.risk_guide is None or i.risk_guide.allocated_notional_pct == 0.0 for i in items_zero)
 
-    items_one = _allocate_portfolio_positions(state.setups, macro_budget_pct=60, target_portfolio_pct=1)
+    items_one = _allocate_portfolio_positions(setups, macro_budget_pct=60, target_portfolio_pct=1)
     assert sum(i.position_pct for i in items_one) == 1.0
 
-    items_none = _allocate_portfolio_positions(state.setups, macro_budget_pct=60, target_portfolio_pct=None)
+    items_none = _allocate_portfolio_positions(setups, macro_budget_pct=60, target_portfolio_pct=None)
     assert sum(i.position_pct for i in items_none) == 51.0
 
-    items_70 = _allocate_portfolio_positions(state.setups, macro_budget_pct=60, target_portfolio_pct=70)
+    items_70 = _allocate_portfolio_positions(setups, macro_budget_pct=60, target_portfolio_pct=70)
     assert 0 < sum(i.position_pct for i in items_70) <= 70.0
     for it in items_70:
         if it.risk_guide and it.risk_guide.risk_cap_notional_pct is not None:
             assert it.position_pct <= it.risk_guide.risk_cap_notional_pct + 1e-9
 
     # Insufficient eligible stocks -> remaining budget stays cash (never forced above per-stock caps)
-    single_tsm = [next(s for s in state.setups if s.symbol == "TSM")]
+    single_tsm = [next(s for s in setups if s.symbol == "TSM")]
     alloc_single = _allocate_portfolio_positions(single_tsm, macro_budget_pct=60, target_portfolio_pct=70)
     assert alloc_single[0].position_pct == 5.0
 

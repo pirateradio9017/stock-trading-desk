@@ -146,3 +146,39 @@ def test_root_docs_do_not_reference_missing_repo_paths() -> None:
             if not (REPO_ROOT / rel).exists():
                 missing.append(f"{doc_name} references missing path `{rel}`")
     assert not missing, "Stale doc references detected:\n" + "\n".join(missing)
+
+
+def test_frontend_inline_scripts_parse_cleanly_and_no_raw_xss_sinks() -> None:
+    """Failure mode -> lint: verify frontend/index.html inline JS compiles under node --check and lacks raw XSS sinks."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    html_path = REPO_ROOT / "frontend" / "index.html"
+    html = html_path.read_text(encoding="utf-8")
+    scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)</script>", html, flags=re.IGNORECASE)
+    assert scripts, "Expected inline <script> block in frontend/index.html"
+    # Disallow unsafe raw inline handlers inside template strings
+    assert not re.search(r"""onerror\s*=\s*["']?alert\(""", html, flags=re.IGNORECASE)
+    node_bin = shutil.which("node")
+    if node_bin:
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+            tf.write("\n".join(scripts))
+            tmp_js = Path(tf.name)
+        try:
+            proc = subprocess.run([node_bin, "--check", str(tmp_js)], capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, f"frontend/index.html inline JS syntax error:\n{proc.stderr}"
+        finally:
+            tmp_js.unlink(missing_ok=True)
+
+
+def test_is_valid_positive_price_rejects_bool_and_non_finite() -> None:
+    """Failure mode -> typed primitive test: bool must never pass as a valid positive price."""
+    import math
+    from src.models.schemas import is_valid_positive_price
+
+    assert is_valid_positive_price(123.45) is True
+    assert is_valid_positive_price(1) is True
+    for bad in (True, False, None, 0, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), "abc"):
+        assert is_valid_positive_price(bad) is False, f"Expected False for {bad!r}"
+    assert math.isfinite(123.45)

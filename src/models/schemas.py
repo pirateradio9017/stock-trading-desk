@@ -173,6 +173,17 @@ def _validate_finite_float(v: float) -> float:
     return v
 
 
+def is_valid_positive_price(v: object) -> bool:
+    """Return True iff v is a finite positive number (explicitly rejecting bool/None/NaN/Inf)."""
+    if v is None or isinstance(v, bool):
+        return False
+    try:
+        f = float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(f) and f > 0.0
+
+
 IsoDateStr = Annotated[str, BeforeValidator(_validate_iso_date)]
 CleanTimestampStr = Annotated[str, AfterValidator(_validate_clean_timestamp)]
 SyncedTimestampStr = Annotated[str, AfterValidator(_validate_synced_timestamp)]
