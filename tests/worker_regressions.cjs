@@ -295,6 +295,8 @@ process.on('beforeExit', () => {
     }
     if (u.includes('/v7/finance/spark')) {
       yahooSparkCalls++;
+      const sparkSyms = decodeURIComponent(new URL(u).searchParams.get('symbols') || '').split(',').filter(Boolean);
+      assert.ok(sparkSyms.length > 0 && sparkSyms.length <= 20, `Yahoo spark batch exceeded 20-symbol limit: ${sparkSyms.length}`);
       return { ok: true, json: async () => ({ spark: { result: [] } }) };
     }
     yahooCalls++;
@@ -692,7 +694,8 @@ process.on('beforeExit', () => {
   );
   await Promise.all(schedBg);
   assert.equal(callOrder[0], 'github', 'Scheduled maintenance must dispatch GitHub workflow FIRST before quote/news fetches');
-  assert.ok(callOrder.length <= 10, `Scheduled maintenance must stay far under CF 50-subrequest limit (got ${callOrder.length})`);
+  const maxSchedCalls = isNightRightNow ? 14 : 10;
+  assert.ok(callOrder.length <= maxSchedCalls, `Scheduled maintenance must stay far under CF 50-subrequest limit (got ${callOrder.length}, max ${maxSchedCalls})`);
   assert.equal(schedResult.refreshedLive, true);
   assert.equal(schedResult.refreshedNews, true);
   assert.equal(schedResult.dispatch.dispatched, true);
@@ -1484,6 +1487,21 @@ process.on('beforeExit', () => {
     const btcFresh = feCtx.classifyQuoteFreshness({ sym: 'BTC-USD', price: 44843, tsUtc: '2026-12-05T07:00:00Z' }, 'OFF_HOURS', Date.parse('2026-12-05T07:08:00Z'));
     assert.equal(btcFresh.status, 'fresh');
     assert.ok(btcFresh.title.includes('24/7'));
+  }
+
+  // Dedicated Yahoo v7 spark 20-symbol chunk cap regression check (Yahoo rejects >= 25 with HTTP 400)
+  {
+    const sparkChunkSizes = [];
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      assert.ok(u.includes('/v7/finance/spark'), `Unexpected URL: ${u}`);
+      const syms = decodeURIComponent(new URL(u).searchParams.get('symbols') || '').split(',').filter(Boolean);
+      sparkChunkSizes.push(syms.length);
+      return { ok: true, json: async () => ({ spark: { result: [] } }) };
+    };
+    const sample45 = Array.from({ length: 45 }, (_, i) => `SYM${String.fromCharCode(65 + (i % 26))}${String.fromCharCode(65 + Math.floor(i / 26))}`);
+    await vm.runInContext('fetchYahooOvernightBatch', ctx)(sample45, '2026-12-08T06:00:00Z');
+    assert.deepEqual(sparkChunkSizes, [20, 20, 5], `Expected <=20 symbol spark chunks, got ${JSON.stringify(sparkChunkSizes)}`);
   }
 
   testsCompleted = true;

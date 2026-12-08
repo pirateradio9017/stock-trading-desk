@@ -1326,13 +1326,15 @@ async function fetchCnbcSessionPrints(nowDate, marketSession) {
   return prints;
 }
 
+const YAHOO_SPARK_CHUNK_SIZE = 20;
+
 async function fetchYahooOvernightBatch(symbols, nowIso) {
   const usSyms = Array.from(new Set(symbols)).filter(isUsCashOvernightSymbol);
   const prints = new Map();
   if (usSyms.length === 0) return prints;
   const chunks = [];
-  for (let i = 0; i < usSyms.length; i += 30) {
-    chunks.push(usSyms.slice(i, i + 30));
+  for (let i = 0; i < usSyms.length; i += YAHOO_SPARK_CHUNK_SIZE) {
+    chunks.push(usSyms.slice(i, i + YAHOO_SPARK_CHUNK_SIZE));
   }
   const results = await Promise.all(
     chunks.map(async (chunk) => {
@@ -1821,7 +1823,7 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
     ? maxYahooOverride
     : WORKER_CONFIG.MAX_YAHOO_FALLBACK_CALLS;
   const nightSparkCalls = isNight
-    ? Math.ceil(Array.from(new Set(CNBC_SESSION_SYMBOLS)).filter(isUsCashOvernightSymbol).length / 30)
+    ? Math.ceil(Array.from(new Set(CNBC_SESSION_SYMBOLS)).filter(isUsCashOvernightSymbol).length / YAHOO_SPARK_CHUNK_SIZE)
     : 0;
   const fallbackBudget = Math.max(0, maxYahooCalls - nightSparkCalls);
   const missingOrder = LIVE_FETCH_ORDER.filter((idx) => !fetched[idx]).slice(0, fallbackBudget);

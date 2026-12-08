@@ -328,12 +328,15 @@ def _fetch_cnbc_batch_sync(symbols, now, session):
     return out
 
 
+YAHOO_SPARK_MAX_SYMBOLS = 20
+
+
 def _fetch_yahoo_overnight_prints_sync(symbols, now):
     """Fetch live 23/5 Night Session prints via Yahoo v7 spark (`fulldayPrice` vs `regularMarketPrice`)."""
     out = {}
     us_syms = [s for s in symbols if is_us_cash_overnight_symbol(s)]
-    for i in range(0, len(us_syms), 25):
-        chunk = us_syms[i:i + 25]
+    for i in range(0, len(us_syms), YAHOO_SPARK_MAX_SYMBOLS):
+        chunk = us_syms[i:i + YAHOO_SPARK_MAX_SYMBOLS]
         try:
             r = requests.get(
                 "https://query2.finance.yahoo.com/v7/finance/spark",

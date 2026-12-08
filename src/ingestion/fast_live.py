@@ -356,6 +356,9 @@ async def _fetch_cnbc_batch(
         return []
 
 
+YAHOO_SPARK_MAX_SYMBOLS = 20
+
+
 async def _fetch_yahoo_overnight_batch(
     client: httpx.AsyncClient,
     symbols: tuple[str, ...] | list[str],
@@ -395,7 +398,9 @@ async def _fetch_yahoo_overnight_batch(
                 continue
         return out
 
-    batches = await asyncio.gather(*(group(us_syms[i:i + 25]) for i in range(0, len(us_syms), 25)))
+    batches = await asyncio.gather(
+        *(group(us_syms[i:i + YAHOO_SPARK_MAX_SYMBOLS]) for i in range(0, len(us_syms), YAHOO_SPARK_MAX_SYMBOLS))
+    )
     merged: dict[str, SessionPrint] = {}
     for batch in batches:
         merged.update(batch)

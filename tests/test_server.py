@@ -145,6 +145,7 @@ def _make_bundle() -> IngestionBundle:
 
 def test_pipeline_and_server_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DESK_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DESK_SCHEDULER_ENABLED", "0")
     bundle = _make_bundle()
 
     with patch("src.pipeline.run_ingestion", new=AsyncMock(return_value=bundle)):
@@ -170,50 +171,51 @@ def test_pipeline_and_server_roundtrip(tmp_path: Path, monkeypatch: pytest.Monke
     LiveResponse.model_validate(json.loads((tmp_path / "live.json").read_text(encoding="utf-8")))
     NewsResponse.model_validate(json.loads((tmp_path / "news.json").read_text(encoding="utf-8")))
 
-    client = TestClient(app)
+    with TestClient(app) as client:
+        r_root = client.get("/")
+        assert r_root.status_code == 200
+        assert "text/html" in r_root.headers.get("content-type", "")
+        assert "美股交易链观察" in r_root.text
 
-    r_root = client.get("/")
-    assert r_root.status_code == 200
-    assert "text/html" in r_root.headers.get("content-type", "")
-    assert "美股交易链观察" in r_root.text
+        r_health = client.get("/api/health")
+        assert r_health.status_code == 200
+        health = HealthResponse.model_validate(r_health.json())
+        assert health.quotesCount == len(CORE_SYMBOLS)
+        assert health.newsCount == 1
+        assert health.stateUpdatedAt is not None
 
-    r_health = client.get("/api/health")
-    assert r_health.status_code == 200
-    health = HealthResponse.model_validate(r_health.json())
-    assert health.quotesCount == len(CORE_SYMBOLS)
-    assert health.newsCount == 1
-    assert health.stateUpdatedAt is not None
+        r_live = client.get("/api/live?sym=INVALID&force=abc")
+        assert r_live.status_code == 200
+        assert r_live.json()["count"] == 0
 
-    r_live = client.get("/api/live?sym=INVALID&force=abc")
-    assert r_live.status_code == 200
-    assert r_live.json()["count"] == 0
+        r_state = client.get("/api/state?force=1")
+        assert r_state.status_code == 200
+        StateResponse.model_validate(r_state.json())
 
-    r_state = client.get("/api/state?force=1")
-    assert r_state.status_code == 200
-    StateResponse.model_validate(r_state.json())
+        r_news = client.get("/api/news?limit=-5")
+        assert r_news.status_code == 200
+        NewsResponse.model_validate(r_news.json())
 
-    r_news = client.get("/api/news?limit=-5")
-    assert r_news.status_code == 200
-    NewsResponse.model_validate(r_news.json())
+        r_missing = client.get("/api/nonexistent")
+        assert r_missing.status_code == 404
+        assert "<html" not in r_missing.text.lower()
 
-    r_missing = client.get("/api/nonexistent")
-    assert r_missing.status_code == 404
-    assert "<html" not in r_missing.text.lower()
-
-    r_method = client.post("/api/health")
-    assert r_method.status_code == 405
+        r_method = client.post("/api/health")
+        assert r_method.status_code == 405
 
 
 def test_server_returns_503_when_state_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DESK_DATA_DIR", str(tmp_path))
-    client = TestClient(app)
-    r_state = client.get("/api/state")
-    assert r_state.status_code == 503
-    assert "application/json" in r_state.headers.get("content-type", "")
+    monkeypatch.setenv("DESK_SCHEDULER_ENABLED", "0")
+    with TestClient(app) as client:
+        r_state = client.get("/api/state")
+        assert r_state.status_code == 503
+        assert "application/json" in r_state.headers.get("content-type", "")
 
 
 def test_tier5_adversarial_server_and_worker_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DESK_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DESK_SCHEDULER_ENABLED", "0")
     bundle = _make_bundle()
     with patch("src.pipeline.run_ingestion", new=AsyncMock(return_value=bundle)):
         asyncio.run(
@@ -227,27 +229,26 @@ def test_tier5_adversarial_server_and_worker_parity(tmp_path: Path, monkeypatch:
             )
         )
 
-    client = TestClient(app)
+    with TestClient(app) as client:
+        # HEAD method parity + security headers across HTML and API routes
+        for path in ("/", "/api/health", "/api/live", "/api/state", "/api/news"):
+            r_head = client.head(path)
+            assert r_head.status_code == 200, f"HEAD {path} returned {r_head.status_code}"
+            assert r_head.headers.get("x-content-type-options") == "nosniff"
+            assert r_head.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+        assert client.get("/").headers.get("x-frame-options") == "SAMEORIGIN"
 
-    # HEAD method parity + security headers across HTML and API routes
-    for path in ("/", "/api/health", "/api/live", "/api/state", "/api/news"):
-        r_head = client.head(path)
-        assert r_head.status_code == 200, f"HEAD {path} returned {r_head.status_code}"
-        assert r_head.headers.get("x-content-type-options") == "nosniff"
-        assert r_head.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
-    assert client.get("/").headers.get("x-frame-options") == "SAMEORIGIN"
+        # Non-numeric & extreme limit params on /api/news never 422/500
+        for q in ("abc", "-99", "0", "999999999999"):
+            r_n = client.get(f"/api/news?limit={q}")
+            assert r_n.status_code == 200
+            assert 1 <= r_n.json()["count"] <= 50
 
-    # Non-numeric & extreme limit params on /api/news never 422/500
-    for q in ("abc", "-99", "0", "999999999999"):
-        r_n = client.get(f"/api/news?limit={q}")
-        assert r_n.status_code == 200
-        assert 1 <= r_n.json()["count"] <= 50
-
-    # Corrupted state.json returns clean 503 JSON
-    (tmp_path / "state.json").write_text("{bad json", encoding="utf-8")
-    r_corrupt = client.get("/api/state")
-    assert r_corrupt.status_code == 503
-    assert "application/json" in r_corrupt.headers.get("content-type", "")
+        # Corrupted state.json returns clean 503 JSON
+        (tmp_path / "state.json").write_text("{bad json", encoding="utf-8")
+        r_corrupt = client.get("/api/state")
+        assert r_corrupt.status_code == 503
+        assert "application/json" in r_corrupt.headers.get("content-type", "")
 
     # Worker edge parity static assertions
     worker_src = (Path(__file__).resolve().parent.parent / "worker" / "src" / "index.js").read_text(encoding="utf-8")

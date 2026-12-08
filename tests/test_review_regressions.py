@@ -181,8 +181,11 @@ def test_deepseek_invalid_output_retries_with_feedback(monkeypatch):
         if len(prompts) == 1:
             raise ValueError('DeepSeek response incomplete: length')
         return draft
+    async def _no_sleep(_sec):
+        return None
     monkeypatch.setenv('DEEPSEEK_API_KEY', 'test-key')
     monkeypatch.setenv('DESK_LLM_PROVIDER', 'deepseek')
+    monkeypatch.setattr(analyst.asyncio, 'sleep', _no_sleep)
     monkeypatch.setattr(analyst, '_call_deepseek_sync', fake_call)
     result = asyncio.run(analyst.synthesize_research_state(b, None, g))
     assert result.engine_mode == 'deepseek'
@@ -212,8 +215,11 @@ def test_deepseek_failure_is_bounded_and_keeps_old_research(monkeypatch, tmp_pat
     def fail(*args):
         calls.append(1)
         raise ValueError('DeepSeek response incomplete: length')
+    async def _no_sleep(_sec):
+        return None
     monkeypatch.setenv('DEEPSEEK_API_KEY', 'test-key')
     monkeypatch.setenv('DESK_LLM_PROVIDER', 'deepseek')
+    monkeypatch.setattr(analyst.asyncio, 'sleep', _no_sleep)
     monkeypatch.setattr(analyst, '_call_deepseek_sync', fail)
     with pytest.raises(RuntimeError, match='preserving previous accepted research'):
         asyncio.run(run_research_cycle(b, state_path=path))

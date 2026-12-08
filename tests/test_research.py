@@ -416,9 +416,13 @@ def test_analyst_context_and_mocked_gemini_and_fallback(monkeypatch: pytest.Monk
     assert isinstance(res_llm.state, StateResponse)
 
     # 2) Mock Gemini exception -> seamless deterministic fallback
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
     def _raise_api_err(api_key: str, model_name: str, prompt: str, timeout_sec: float = 35.0):
         raise RuntimeError("429 RESOURCE_EXHAUSTED")
 
+    monkeypatch.setattr("src.research.analyst.asyncio.sleep", _no_sleep)
     monkeypatch.setattr("src.research.analyst._call_gemini_sync", _raise_api_err)
     res_fb = asyncio.run(
         synthesize_research_state(

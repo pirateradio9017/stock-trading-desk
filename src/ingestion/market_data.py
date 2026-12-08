@@ -440,10 +440,34 @@ def _parse_yahoo_chart(
     )
 
 
+_YFINANCE_CACHE_CONFIGURED = False
+
+
+def _ensure_yfinance_cache_dir() -> str | None:
+    """Point yfinance SQLite caches at a writable temp directory (safe under systemd ProtectHome=true)."""
+    global _YFINANCE_CACHE_CONFIGURED
+    import os
+    import tempfile
+    import yfinance as yf
+
+    cache_dir = os.path.join(tempfile.gettempdir(), "py-yfinance")
+    if _YFINANCE_CACHE_CONFIGURED:
+        return cache_dir
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        if hasattr(yf, "set_tz_cache_location"):
+            yf.set_tz_cache_location(cache_dir)
+        _YFINANCE_CACHE_CONFIGURED = True
+        return cache_dir
+    except Exception:
+        return None
+
+
 def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> SymbolSeries:
     """Synchronous yfinance fallback when Yahoo v8 HTTP endpoint fails."""
     import yfinance as yf
 
+    _ensure_yfinance_cache_dir()
     ticker = yf.Ticker(spec.sym)
     hist = ticker.history(period="1y", interval="1d", auto_adjust=False, timeout=timeout_sec)
     if hist is None or hist.empty or "Close" not in hist:
@@ -1183,7 +1207,7 @@ _NON_EQUITY_STOPWORDS = frozenset({
     "AI", "CEO", "CFO", "COO", "CTO", "SEC", "FED", "FOMC", "ECB", "BOJ", "OPEC",
     "CPI", "PCE", "PPI", "GDP", "PMI", "ISM", "ADP", "NFP", "JOLTS", "ETF", "ADR",
     "USD", "EUR", "JPY", "CNY", "HKD", "TWD", "KRW", "GBP", "BTC", "ETH",
-    "HBM", "GPU", "CPU", "NPU", "TPU", "ASIC", "SAAS", "PAAS", "IAAS", "ARR",
+    "HBM", "GPU", "CPU", "NPU", "TPU", "ASIC", "SAAS", "PAAS", "IAAS", "ARR", "CSP", "LLM", "CPO",
     "YOY", "QOQ", "MOM", "EPS", "ROE", "FCF", "PE", "PEG", "IPO", "ATH", "API",
     "NDAA", "NATO", "DOJ", "FTC", "FDA", "EIA", "IEA", "IMF", "WTO", "VIX", "DXY",
     "NIST", "CISA", "FCC", "FAA", "EPA", "HHS", "DOD", "DOE", "DOC", "BIS", "PQC",
