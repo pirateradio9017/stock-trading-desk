@@ -2200,12 +2200,19 @@
         } else if (STORE.state) {
           const calShort = STORE.state.meta?.updated_at_short || "已读取";
           const calInfo = assessCalibrationStaleness(STORE.state);
-          calPill.className = "sync-pill " + (calInfo.stale ? "stale" : "slate");
-          calPill.textContent = `研究校准 · ${calShort}`;
-          calPill.title = calInfo.tip;
+          if (STORE.stateErr) {
+            calPill.className = "sync-pill err";
+            calPill.textContent = `研究校准 · ${calShort}（刷新失败·沿用缓存）`;
+            calPill.title = `${STORE.stateErr} | ${calInfo.tip}`;
+          } else {
+            calPill.className = "sync-pill " + (calInfo.stale ? "stale" : "slate");
+            calPill.textContent = `研究校准 · ${calShort}`;
+            calPill.title = calInfo.tip;
+          }
         } else if (STORE.stateErr) {
           calPill.className = "sync-pill err";
           calPill.textContent = "研究校准 · 暂不可用";
+          calPill.title = STORE.stateErr;
         } else {
           calPill.className = "sync-pill slate";
           calPill.textContent = "研究校准 · 读取中";
@@ -2223,7 +2230,8 @@
           txt.textContent = STORE.liveErr;
           return;
         }
-        pill.classList.toggle("cached", Boolean(STORE.liveErr) || STORE.liveSource === "cache");
+        pill.classList.toggle("err", Boolean(STORE.liveErr));
+        pill.classList.toggle("cached", !STORE.liveErr && STORE.liveSource === "cache");
         const batchEt = STORE.live?.batchUpdatedAtEt || STORE.live?.updatedAtEt || "待更新";
         const batchCn = STORE.live?.batchUpdatedAt || STORE.live?.updatedAt || "";
         const rotEt = STORE.live?.rotationUpdatedAtEt || "";
@@ -2234,13 +2242,15 @@
         const sessLbl = STORE.live?.marketSession ? sessionCn(STORE.live.marketSession) : "";
         const rotDiff = Boolean(rotEt && rotEt !== batchEt);
         const rotShortEt = (calDay && rotEt.startsWith(calDay + " ")) ? rotEt.slice(6) : rotEt;
-        txt.textContent = rotDiff
+        const baseLiveTxt = rotDiff
           ? `${sessLbl ? sessLbl + " · " : ""}整批 ${batchShortEt} · 轮动 ${rotShortEt}`
           : `${sessLbl ? sessLbl + " · " : ""}${batchShortEt}${cnHm ? " (" + cnHm + " 北京)" : ""}`;
+        txt.textContent = STORE.liveErr ? `${baseLiveTxt} · 刷新失败(沿用缓存)` : baseLiveTxt;
         const tipParts = [`整批报价采集：${batchEt}${batchCn ? " (" + batchCn + ")" : ""}`];
         if (rotEt || rotCn) {
           tipParts.push(`局部轮动刷新：${rotEt || ""}${rotCn ? " (" + rotCn + ")" : ""}`);
         }
+        if (STORE.liveErr) tipParts.unshift(STORE.liveErr);
         pill.title = tipParts.join(" | ");
       }
 
@@ -2248,7 +2258,14 @@
       function renderHero() {
         const el = document.getElementById("heroContainer");
         if (!STORE.state) {
-          el.innerHTML = `<div class="empty-box">${esc(STORE.stateErr || "正在加载全市场主线研判...")}</div>`;
+          el.innerHTML = STORE.stateErr
+            ? `<div class="empty-box" style="display:flex;flex-direction:column;align-items:center;gap:10px;">
+                <div>${esc(STORE.stateErr)}</div>
+                <button type="button" class="btn" id="retryHeroStateBtn">重新加载</button>
+              </div>`
+            : `<div class="empty-box">正在加载全市场主线研判...</div>`;
+          const rBtn = document.getElementById("retryHeroStateBtn");
+          if (rBtn) rBtn.onclick = () => fetchState(true);
           return;
         }
         const meta = STORE.state.meta || {};
@@ -4315,7 +4332,13 @@
         const items = STORE.news?.items || [];
         if (STORE.newsBusy && !items.length) { el.innerHTML = '<div class="empty-box">正在同步最新中文快讯...</div>'; return; }
         if (!items.length) { el.innerHTML = `<div class="empty-box">${esc(STORE.newsErr || "暂无快讯，请点击右上角「刷新快讯」")}</div>`; return; }
-        el.innerHTML = items.map(it => {
+        const staleWarnHtml = STORE.newsErr
+          ? `<div class="alert-row warn" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span>⚠ ${esc(STORE.newsErr)}，以下为上次已缓存快讯</span>
+              <button type="button" class="btn" id="retryNewsInlineBtn" style="padding:2px 9px;font-size:11px;">重试</button>
+            </div>`
+          : "";
+        el.innerHTML = staleWarnHtml + items.map(it => {
           const u = safeUrl(it.link);
           const imp = Number(it.importance || 1);
           const impBadge = imp >= 3
@@ -4331,6 +4354,8 @@
             ${u ? `<div><a class="src-link" style="font-size:11.5px;" href="${esc(u)}" target="_blank" rel="noopener noreferrer">查看原文 ↗</a></div>` : ""}
           </article>`;
         }).join("");
+        const retryNewsBtn = document.getElementById("retryNewsInlineBtn");
+        if (retryNewsBtn) retryNewsBtn.onclick = () => fetchNews(true);
       }
 
       function renderOverviewTrend() {

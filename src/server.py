@@ -285,8 +285,17 @@ def _get_hot_or_disk(
     model = _read_json_model(path, model_cls)
     if model is None:
         if existing is not None and existing.data_dir == data_dir:
+            if allow_mem_newer_than_disk:
+                return existing, "MEM-HIT"
             _HOT_CACHE.pop(key, None)
         return None, "MISS"
+
+    if allow_mem_newer_than_disk and existing is not None and existing.data_dir == data_dir:
+        mem_dt = parse_cn_timestamp_utc(getattr(existing.model, "updatedAt", None))
+        disk_dt = parse_cn_timestamp_utc(getattr(model, "updatedAt", None))
+        if mem_dt is not None and disk_dt is not None and mem_dt > disk_dt:
+            existing.file_sig = disk_sig
+            return existing, "MEM-HIT"
 
     entry = _store_hot(key, data_dir, model, file_sig=disk_sig)
     return entry, "DISK-HIT"
@@ -697,13 +706,14 @@ async def api_health(
     news_path = data_dir / "news.json"
 
     if _is_force(force):
-        try:
-            await asyncio.gather(
-                _get_or_refresh_live(force=True),
-                _get_or_refresh_news(force=True),
-            )
-        except HTTPException:
-            pass
+        results = await asyncio.gather(
+            _get_or_refresh_live(force=True),
+            _get_or_refresh_news(force=True),
+            return_exceptions=True,
+        )
+        for res in results:
+            if isinstance(res, Exception) and not isinstance(res, HTTPException):
+                logger.warning("Health force-refresh subtask error: %s", res)
 
     state_entry, _ = _get_hot_or_disk("state", state_path, StateResponse)
     live_entry, _ = _get_hot_or_disk(

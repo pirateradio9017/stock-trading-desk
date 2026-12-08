@@ -200,3 +200,375 @@ def test_deploy_worker_defaults_to_not_overwriting_prod_kv_data() -> None:
     from scripts.deploy_worker import deploy_worker_rest
 
     assert inspect.signature(deploy_worker_rest).parameters["publish_data"].default is False
+
+
+def _audit_scope_tree(tree: ast.Module, rel_path: str) -> list[str]:
+    """Definite-assignment CFG scope checker: catches NameError & conditional UnboundLocalError."""
+    import builtins as _builtins
+
+    builtin_names = set(dir(_builtins)) | {
+        "__name__", "__file__", "__doc__", "__package__", "__spec__",
+        "__annotations__", "__builtins__", "__cached__", "__loader__",
+    }
+
+    def _target_names(node: ast.AST) -> set[str]:
+        if isinstance(node, ast.Name):
+            return {node.id}
+        if isinstance(node, (ast.Tuple, ast.List)):
+            out: set[str] = set()
+            for elt in node.elts:
+                out.update(_target_names(elt))
+            return out
+        if isinstance(node, ast.Starred):
+            return _target_names(node.value)
+        return set()
+
+    def _walrus_names(expr: ast.AST) -> set[str]:
+        return {
+            sub.target.id
+            for sub in ast.walk(expr)
+            if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name)
+        }
+
+    def _collect_locals(body: list[ast.stmt]) -> tuple[set[str], set[str], set[str]]:
+        assigned: set[str] = set()
+        g_decls: set[str] = set()
+        nl_decls: set[str] = set()
+
+        def _visit(node: ast.AST) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                assigned.add(node.name)
+                return
+            if isinstance(node, ast.Lambda):
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                assigned.update(_walrus_names(node))
+                return
+            if isinstance(node, ast.Global):
+                g_decls.update(node.names)
+            elif isinstance(node, ast.Nonlocal):
+                nl_decls.update(node.names)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    assigned.update(_target_names(t))
+            elif isinstance(node, ast.AugAssign):
+                assigned.update(_target_names(node.target))
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                assigned.update(_target_names(node.target))
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                assigned.update(_target_names(node.target))
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        assigned.update(_target_names(item.optional_vars))
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                assigned.add(node.name)
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    assigned.add(a.asname or a.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom):
+                for a in node.names:
+                    if a.name != "*":
+                        assigned.add(a.asname or a.name)
+            elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+                assigned.add(node.target.id)
+            elif isinstance(node, ast.Delete):
+                for t in node.targets:
+                    assigned.update(_target_names(t))
+            for ch in ast.iter_child_nodes(node):
+                _visit(ch)
+
+        for s in body:
+            _visit(s)
+        return assigned - g_decls - nl_decls, g_decls, nl_decls
+
+    def _module_names(mod: ast.Module) -> set[str]:
+        names: set[str] = set()
+        for s in mod.body:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(s.name)
+            elif isinstance(s, ast.Import):
+                for a in s.names:
+                    names.add(a.asname or a.name.split(".", 1)[0])
+            elif isinstance(s, ast.ImportFrom):
+                for a in s.names:
+                    if a.name != "*":
+                        names.add(a.asname or a.name)
+            elif isinstance(s, ast.Assign):
+                for t in s.targets:
+                    names.update(_target_names(t))
+            elif isinstance(s, ast.AnnAssign):
+                names.update(_target_names(s.target))
+            elif isinstance(s, (ast.If, ast.Try, ast.With, ast.For)):
+                for sub in ast.walk(s):
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        names.add(sub.name)
+                    elif isinstance(sub, ast.Import):
+                        for a in sub.names:
+                            names.add(a.asname or a.name.split(".", 1)[0])
+                    elif isinstance(sub, ast.ImportFrom):
+                        for a in sub.names:
+                            if a.name != "*":
+                                names.add(a.asname or a.name)
+                    elif isinstance(sub, ast.Assign):
+                        for t in sub.targets:
+                            names.update(_target_names(t))
+                    elif isinstance(sub, ast.AnnAssign):
+                        names.update(_target_names(sub.target))
+        return names
+
+    mod_names = _module_names(tree)
+    violations: list[str] = []
+
+    def _check_fn(fn: ast.FunctionDef | ast.AsyncFunctionDef, enclosing: set[str]) -> None:
+        params = {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+        if fn.args.vararg:
+            params.add(fn.args.vararg.arg)
+        if fn.args.kwarg:
+            params.add(fn.args.kwarg.arg)
+        locals_b, g_decls, nl_decls = _collect_locals(fn.body)
+        all_locals = params | locals_b
+        outer = enclosing | mod_names | builtin_names
+
+        def _expr(node: ast.AST | None, must: set[str], maybe: set[str], cl: set[str] | None = None) -> tuple[set[str], set[str]]:
+            if node is None:
+                return must, maybe
+            comp = cl or set()
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                nid = node.id
+                if nid in comp:
+                    return must, maybe
+                if nid in all_locals:
+                    if nid not in must:
+                        tag = "UNBOUND_LOCAL" if nid not in maybe else "CONDITIONAL_UNBOUND_LOCAL"
+                        violations.append(f"{rel_path}:{node.lineno} [{tag}] in `{fn.name}()`: `{nid}`")
+                elif nid not in outer and nid not in g_decls and nid not in nl_decls:
+                    violations.append(f"{rel_path}:{node.lineno} [UNDEFINED_NAME] in `{fn.name}()`: `{nid}`")
+                return must, maybe
+            if isinstance(node, ast.BoolOp):
+                cm, cmb = _expr(node.values[0], must, maybe, comp)
+                if isinstance(node.op, ast.And):
+                    am = set(cm)
+                    for v in node.values[1:]:
+                        am, cmb = _expr(v, am, cmb, comp)
+                    return cm, cmb
+                for v in node.values[1:]:
+                    _, cmb = _expr(v, cm, cmb, comp)
+                return cm, cmb
+            if isinstance(node, ast.IfExp):
+                cm, cmb = _expr(node.test, must, maybe, comp)
+                m1, mb1 = _expr(node.body, cm, cmb, comp)
+                m2, mb2 = _expr(node.orelse, cm, cmb, comp)
+                return m1 & m2, mb1 | mb2
+            if isinstance(node, ast.NamedExpr):
+                cm, cmb = _expr(node.value, must, maybe, comp)
+                if isinstance(node.target, ast.Name):
+                    return cm | {node.target.id}, cmb | {node.target.id}
+                return cm, cmb
+            if isinstance(node, ast.Lambda):
+                lp = {a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs}
+                if node.args.vararg:
+                    lp.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    lp.add(node.args.kwarg.arg)
+                for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                    must, maybe = _expr(d, must, maybe, comp)
+                _expr(node.body, must | all_locals, maybe | all_locals, comp | lp)
+                return must, maybe
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                cm, cmb = must, maybe
+                icl = set(comp)
+                em = set(cm)
+                for idx_g, gen in enumerate(node.generators):
+                    cm, cmb = _expr(gen.iter, cm, cmb, icl if idx_g > 0 else comp)
+                    icl |= _target_names(gen.target)
+                    for cond in gen.ifs:
+                        cond_m, cmb = _expr(cond, em, cmb, icl)
+                        em |= _walrus_names(cond) | (cond_m - em)
+                        cmb |= _walrus_names(cond)
+                if isinstance(node, ast.DictComp):
+                    _, cmb = _expr(node.key, em, cmb, icl)
+                    _, cmb = _expr(node.value, em, cmb, icl)
+                else:
+                    _, cmb = _expr(node.elt, em, cmb, icl)
+                return cm, cmb
+            cm, cmb = must, maybe
+            for ch in ast.iter_child_nodes(node):
+                if not isinstance(ch, ast.expr_context):
+                    cm, cmb = _expr(ch, cm, cmb, comp)
+            return cm, cmb
+
+        def _blk(stmts: list[ast.stmt], must: set[str], maybe: set[str]) -> tuple[set[str], set[str], bool]:
+            cm, cmb = set(must), set(maybe)
+            for s in stmts:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for dec in s.decorator_list:
+                        cm, cmb = _expr(dec, cm, cmb)
+                    for d in s.args.defaults + [x for x in s.args.kw_defaults if x is not None]:
+                        cm, cmb = _expr(d, cm, cmb)
+                    cm.add(s.name)
+                    cmb.add(s.name)
+                    _check_fn(s, enclosing | all_locals)
+                elif isinstance(s, ast.ClassDef):
+                    cm.add(s.name)
+                    cmb.add(s.name)
+                    for sub in s.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            _check_fn(sub, enclosing | all_locals)
+                elif isinstance(s, ast.Assign):
+                    cm, cmb = _expr(s.value, cm, cmb)
+                    for t in s.targets:
+                        if not isinstance(t, ast.Name):
+                            for sub in ast.iter_child_nodes(t):
+                                if not isinstance(sub, ast.expr_context):
+                                    cm, cmb = _expr(sub, cm, cmb)
+                        tn = _target_names(t)
+                        cm |= tn
+                        cmb |= tn
+                elif isinstance(s, ast.AugAssign):
+                    if isinstance(s.target, ast.Name):
+                        rf = ast.Name(id=s.target.id, ctx=ast.Load())
+                        ast.copy_location(rf, s.target)
+                        cm, cmb = _expr(rf, cm, cmb)
+                    else:
+                        cm, cmb = _expr(s.target, cm, cmb)
+                    cm, cmb = _expr(s.value, cm, cmb)
+                    tn = _target_names(s.target)
+                    cm |= tn
+                    cmb |= tn
+                elif isinstance(s, ast.AnnAssign) and s.value is not None:
+                    cm, cmb = _expr(s.value, cm, cmb)
+                    tn = _target_names(s.target)
+                    cm |= tn
+                    cmb |= tn
+                elif isinstance(s, (ast.Import, ast.ImportFrom)):
+                    for a in s.names:
+                        if a.name != "*":
+                            nm = a.asname or a.name.split(".", 1)[0]
+                            cm.add(nm)
+                            cmb.add(nm)
+                elif isinstance(s, ast.If):
+                    cm, cmb = _expr(s.test, cm, cmb)
+                    tw = _walrus_names(s.test)
+                    m1, mb1, ex1 = _blk(s.body, cm | tw, cmb | tw)
+                    m2, mb2, ex2 = _blk(s.orelse, cm, cmb | tw) if s.orelse else (set(cm), set(cmb | tw), False)
+                    if ex1 and ex2:
+                        return cm, mb1 | mb2, True
+                    cm, cmb = (m2, mb1 | mb2) if ex1 else ((m1, mb1 | mb2) if ex2 else (m1 & m2, mb1 | mb2))
+                elif isinstance(s, (ast.For, ast.AsyncFor)):
+                    cm, cmb = _expr(s.iter, cm, cmb)
+                    tn = _target_names(s.target)
+                    mb, mbb, exb = _blk(s.body, cm | tn, cmb | tn)
+                    if s.orelse:
+                        me, mbe, exe = _blk(s.orelse, cm, cmb | mbb)
+                        cm = (mb if not exb else cm) if exe else (cm & me)
+                        cmb = mbb | mbe
+                    else:
+                        cmb = cmb | mbb | tn
+                elif isinstance(s, ast.While):
+                    cm, cmb = _expr(s.test, cm, cmb)
+                    _, mbb, _ = _blk(s.body, cm, cmb)
+                    cmb |= mbb
+                    if s.orelse:
+                        _, mbe, _ = _blk(s.orelse, cm, cmb)
+                        cmb |= mbe
+                elif isinstance(s, (ast.With, ast.AsyncWith)):
+                    for item in s.items:
+                        cm, cmb = _expr(item.context_expr, cm, cmb)
+                        if item.optional_vars is not None:
+                            tn = _target_names(item.optional_vars)
+                            cm |= tn
+                            cmb |= tn
+                    cm, cmb, ex = _blk(s.body, cm, cmb)
+                    if ex:
+                        return cm, cmb, True
+                elif isinstance(s, ast.Try):
+                    pre_m = set(cm)
+                    mt, mbt, ext = _blk(s.body, cm, cmb)
+                    if s.orelse and not ext:
+                        mt, mbt, ext = _blk(s.orelse, mt, mbt)
+                    live_m: list[set[str]] = []
+                    all_mb = set(mbt)
+                    if not ext:
+                        live_m.append(mt)
+                    for h in s.handlers:
+                        if h.type is not None:
+                            _expr(h.type, pre_m, all_mb)
+                        hm, hmb = set(pre_m), set(all_mb)
+                        if h.name:
+                            hm.add(h.name)
+                            hmb.add(h.name)
+                        mh, mbh, exh = _blk(h.body, hm, hmb)
+                        all_mb |= mbh
+                        if not exh:
+                            if h.name:
+                                mh = mh - {h.name}
+                            live_m.append(mh)
+                    if s.finalbody:
+                        fin_in = pre_m if (not s.handlers or not live_m) else (pre_m & set.intersection(*live_m))
+                        mf, mbf, exf = _blk(s.finalbody, fin_in, all_mb)
+                        all_mb |= mbf
+                        if exf:
+                            return mf, all_mb, True
+                        if live_m:
+                            cm, cmb = set.intersection(*live_m) | (mf - fin_in), all_mb
+                        else:
+                            return mf, all_mb, True
+                    else:
+                        if not live_m:
+                            return pre_m, all_mb, True
+                        cm, cmb = set.intersection(*live_m), all_mb
+                elif isinstance(s, (ast.Return, ast.Raise)):
+                    if isinstance(s, ast.Return) and s.value is not None:
+                        cm, cmb = _expr(s.value, cm, cmb)
+                    elif isinstance(s, ast.Raise):
+                        if s.exc is not None:
+                            cm, cmb = _expr(s.exc, cm, cmb)
+                        if s.cause is not None:
+                            cm, cmb = _expr(s.cause, cm, cmb)
+                    return cm, cmb, True
+                elif isinstance(s, (ast.Break, ast.Continue)):
+                    return cm, cmb, True
+                elif isinstance(s, ast.Assert):
+                    cm, cmb = _expr(s.test, cm, cmb)
+                    if s.msg is not None:
+                        cm, cmb = _expr(s.msg, cm, cmb)
+                elif isinstance(s, ast.Expr):
+                    cm, cmb = _expr(s.value, cm, cmb)
+                elif isinstance(s, ast.Delete):
+                    for t in s.targets:
+                        if isinstance(t, ast.Name):
+                            cm.discard(t.id)
+            return cm, cmb, False
+
+        _blk(fn.body, set(params), set(params))
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _check_fn(node, set())
+        elif isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _check_fn(sub, set())
+    return violations
+
+
+def test_no_unbound_local_or_undefined_name_in_backend() -> None:
+    """AST/CFG static gate: block NameError & conditional UnboundLocalError across src/, scripts/, .agents/."""
+    # Positive self-test: ensure analyzer catches conditional UnboundLocalError & NameError
+    sample_bad = ast.parse(
+        "def f(flag):\n"
+        "    if flag:\n"
+        "        category = 'leader'\n"
+        "    return category + unknown_var\n"
+    )
+    sample_hits = _audit_scope_tree(sample_bad, "<selftest>")
+    assert any("CONDITIONAL_UNBOUND_LOCAL" in h and "category" in h for h in sample_hits)
+    assert any("UNDEFINED_NAME" in h and "unknown_var" in h for h in sample_hits)
+
+    violations: list[str] = []
+    for py_file in _iter_python_files(("src", "scripts", ".agents")):
+        rel = py_file.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        violations.extend(_audit_scope_tree(tree, rel))
+    assert not violations, "Python scope / UnboundLocalError hazard(s) detected:\n" + "\n".join(violations)

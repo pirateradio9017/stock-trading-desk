@@ -690,7 +690,7 @@ def test_c05_c06_watch_gates_health_and_live_slice_contracts(tmp_path: Path, mon
         }
     )
     (tmp_path / "live.json").write_text(fresh_live.model_dump_json(), encoding="utf-8")
-    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DESK_DATA_DIR", str(tmp_path))
     reset_server_caches()
     client = TestClient(app)
 
@@ -783,3 +783,91 @@ def test_p0_6_p0_7_p2_1_p2_2_deploy_default_stop_hook_snapshot_pruning_and_clock
     _write_snapshot(tmp_path, now_utc, dummy_bundle, dummy_res)  # type: ignore[arg-type]
     remaining = list(snap_dir.glob("*_et.json"))
     assert len(remaining) == 60
+
+
+def test_http_endpoints_exception_branches_and_mem_newer_than_disk_guard(tmp_path: Path, monkeypatch) -> None:
+    """Verify all Trading Desk HTTP endpoints handle edge/error inputs cleanly & RAM live cache never regresses."""
+    from src.config import format_cn_timestamp, format_et_short, get_market_session
+    from src.server import _get_hot_or_disk, _store_hot
+
+    monkeypatch.setenv("DESK_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("DESK_ADMIN_TOKEN", raising=False)
+    reset_server_caches()
+    client = TestClient(app)
+
+    # 1. Cold-start /api/state missing -> structured JSON 503 (never unhandled 500)
+    r_state = client.get("/api/state")
+    assert r_state.status_code == 503
+    assert r_state.json()["detail"]["ok"] is False
+
+    # 2. /api/health?force=1 survives unexpected subtask RuntimeError without crashing
+    async def _boom(*a, **k):
+        raise RuntimeError("simulated upstream outage")
+
+    with patch("src.server._get_or_refresh_live", _boom), patch("src.server._get_or_refresh_news", _boom):
+        r_hf = client.get("/api/health?force=1")
+    assert r_hf.status_code == 200
+    assert r_hf.json()["ok"] is True
+
+    # 3. /api/live?sym=NONEXISTENT & /api/news?limit=invalid return clean 200
+    now_utc = datetime.now(timezone.utc)
+    s_nvda = _make_series("NVDA", 140.0, now_utc=now_utc)
+    live_cur = LiveResponse(
+        updatedAt=format_cn_timestamp(now_utc),
+        updatedAtEt=format_et_short(now_utc),
+        batchUpdatedAt=format_cn_timestamp(now_utc),
+        batchUpdatedAtEt=format_et_short(now_utc),
+        marketSession=get_market_session(now_utc),
+        count=1,
+        staleCount=0,
+        quotes=[s_nvda.quote],  # type: ignore[list-item]
+    )
+    news_cur = NewsResponse(
+        updatedAt=format_cn_timestamp(now_utc),
+        count=1,
+        items=[
+            NewsItem(
+                event_id="ev-1",
+                title="美联储利率决议观察",
+                pubDate=now_utc.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M UTC+8"),
+                source="华尔街见闻",
+                tag="宏观利率",
+                link="https://wallstreetcn.com/live/global",
+                importance=2,
+            )
+        ],
+    )
+    (tmp_path / "live.json").write_text(live_cur.model_dump_json(), encoding="utf-8")
+    (tmp_path / "news.json").write_text(news_cur.model_dump_json(), encoding="utf-8")
+    reset_server_caches()
+
+    async def _stub_live(_cached):
+        return live_cur
+
+    with patch("src.server._fetch_live_upstream", _stub_live):
+        r_miss_sym = client.get("/api/live?sym=DOESNOTEXIST")
+    assert r_miss_sym.status_code == 200
+    assert r_miss_sym.json()["count"] == 0 and r_miss_sym.json()["quotes"] == []
+
+    r_bad_lim = client.get("/api/news?limit=notanint")
+    assert r_bad_lim.status_code == 200 and r_bad_lim.json()["count"] == 1
+    r_neg_lim = client.get("/api/news?limit=-5")
+    assert r_neg_lim.status_code == 200 and r_neg_lim.json()["count"] == 1
+
+    # 4. /api/admin/run-pipeline without token returns clean 403
+    r_adm = client.post("/api/admin/run-pipeline")
+    assert r_adm.status_code == 403 and r_adm.json()["ok"] is False
+
+    # 5. _get_hot_or_disk(..., allow_mem_newer_than_disk=True) must NOT regress newer RAM cache with older disk live.json
+    reset_server_caches()
+    newer_dt = now_utc + timedelta(seconds=30)
+    older_dt = now_utc - timedelta(seconds=30)
+    live_newer = live_cur.model_copy(update={"updatedAt": format_cn_timestamp(newer_dt)})
+    live_older = live_cur.model_copy(update={"updatedAt": format_cn_timestamp(older_dt)})
+    live_path = tmp_path / "live.json"
+    _store_hot("live", tmp_path, live_newer, file_sig=(1, 1))
+    live_path.write_text(live_older.model_dump_json(), encoding="utf-8")
+    got_entry, layer = _get_hot_or_disk("live", live_path, LiveResponse, allow_mem_newer_than_disk=True)
+    assert got_entry is not None
+    assert layer == "MEM-HIT"
+    assert got_entry.model.updatedAt == live_newer.updatedAt
