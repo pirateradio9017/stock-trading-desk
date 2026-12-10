@@ -1000,6 +1000,14 @@ def build_macro_proxies(
         q = market.get_quote(sym)
         if not q:
             return None, None, None, None, et_date
+        if market.live.marketSession != "INTRADAY" and q.ahPrice is not None and q.ahPrice > 0:
+            return (
+                q.ahPrice,
+                q.ahChg if q.ahChg is not None else q.chg,
+                q.r5,
+                q.r20,
+                q.ahTradeDate or et_date,
+            )
         return q.price, q.chg, q.r5, q.r20, q.tsUtc[:10]
 
     tnx_p, tnx_chg, tnx_r5, _, tnx_d = _q("^TNX")

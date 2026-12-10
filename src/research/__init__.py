@@ -197,6 +197,8 @@ async def run_research_cycle(
     use_llm_candidates = (
         synthesis.engine_mode in ("deepseek", "gemini")
         and len(evolved.candidates) == 6
+        and any((c.r5 != 0.0 or c.r20 != 0.0) for c in evolved.candidates)
+        and not all("QQQ:" in c.stocks and "SPY:" in c.stocks for c in evolved.candidates)
     )
     if len(ranks) >= 6:
         candidates = (

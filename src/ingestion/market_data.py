@@ -1507,6 +1507,8 @@ def discover_catalyst_symbols(
     max_count: int = 10,
 ) -> list[SymbolSpec]:
     """Identify breaking open-universe US catalyst tickers from news wires and top screeners."""
+    if max_count <= 0:
+        return []
     found: list[SymbolSpec] = []
     seen: set[str] = set(s.upper() for s in existing_syms)
     blob_lower = "\n".join(wire_texts).lower()
@@ -1557,10 +1559,30 @@ async def enrich_snapshot_with_catalysts(
     now_utc: datetime | None = None,
     max_count: int = 10,
     timeout_sec: float = 7.0,
+    pinned_symbols: tuple[str, ...] = (),
 ) -> MarketSnapshot:
     """Dynamically fetch breaking news-catalyst US equities and attach regular + post-market quotes."""
     ts_now = now_utc or market.fetched_at_utc
-    specs = discover_catalyst_symbols(set(market.series_map.keys()), wire_texts, market.movers, max_count=max_count)
+    existing_syms = set(market.series_map.keys())
+    pinned_specs: list[SymbolSpec] = []
+    for raw_sym in pinned_symbols:
+        sym_u = (raw_sym or "").strip().upper()
+        if sym_u and sym_u not in existing_syms and all(sp.sym != sym_u for sp in pinned_specs):
+            cat_meta = _CATALYST_TICKER_CATALOG.get(sym_u)
+            cn_label = cat_meta[0] if cat_meta else sym_u
+            cat_label = cat_meta[1] if cat_meta else "equity_catalyst"
+            pinned_specs.append(SymbolSpec(sym_u, cn_label, cat_label, region="US"))
+    discovered = (
+        discover_catalyst_symbols(
+            existing_syms | {sp.sym for sp in pinned_specs},
+            wire_texts,
+            market.movers,
+            max_count=max_count,
+        )
+        if max_count > 0
+        else []
+    )
+    specs = [*pinned_specs, *discovered]
     if not specs:
         return market
 

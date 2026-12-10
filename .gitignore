@@ -13,3 +13,5 @@ build/
 *.egg-info/
 .DS_Store
 Thumbs.db
+.agents/last_receipt.json
+.agents/hooks.json

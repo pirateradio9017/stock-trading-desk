@@ -18,7 +18,8 @@ import httpx
 from pydantic import BaseModel
 
 from src.config import TZ_CN, TZ_ET, format_utc_iso, get_market_close, load_settings
-from src.ingestion import IngestionBundle, run_ingestion
+from src.ingestion import IngestionBundle, annotate_live_quote_freshness, run_ingestion
+from src.ingestion.market_data import enrich_snapshot_with_catalysts
 from src.models.schemas import LiveResponse, NewsResponse, StateResponse
 from src.research import ResearchResult, load_previous_state, run_research_cycle
 from src.storage import atomic_write_json_file, cross_process_write_lock
@@ -582,6 +583,28 @@ async def run_pipeline(
         include_screener=include_screener,
         fast_event_mode=fast_event_mode,
     )
+    prior_for_pins = restored_state if restored_state is not None else load_previous_state(target_dir / "state.json")
+    if prior_for_pins is not None:
+        pinned_missing: list[str] = []
+        for ml in prior_for_pins.mainlines:
+            ml_tokens = [ml.anchor_sym, *(p.split(":", 1)[0] for p in (ml.stocks or "").split(",") if ":" in p)]
+            for raw_tok in ml_tokens:
+                sym_u = (raw_tok or "").strip().upper()
+                if (
+                    re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym_u)
+                    and sym_u not in bundle.market.series_map
+                    and sym_u not in pinned_missing
+                ):
+                    pinned_missing.append(sym_u)
+        if pinned_missing:
+            bundle.market = await enrich_snapshot_with_catalysts(
+                bundle.market,
+                [],
+                now_utc=ts_now,
+                max_count=0,
+                pinned_symbols=tuple(pinned_missing),
+            )
+            bundle.market.live = annotate_live_quote_freshness(bundle.market.live, bundle.market.fetched_at_utc)
     from src.scheduler import parse_cn_timestamp_utc
     from src.storage import cross_process_write_lock
 

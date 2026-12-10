@@ -1682,10 +1682,12 @@ def audit_and_repair_state(
         f"因果证据: 实证{claim_direct}/{total_mls}·推断{claim_macro}·待证{claim_unverified}"
         + ("(标题已柔化)" if causal_headline_repaired else "")
     )
+    failed_dims = [f"{c.dim}({c.detail})" for c in checks if not c.passed]
+    failed_note = f" | 未过维度: {'; '.join(failed_dims)}" if failed_dims else ""
     summary_text = (
         f"6维自审 {passed_count}/6 通过(仅结构合规) | {causal_badge} | 引擎: {mode_tag} | "
         f"行情 {live_ok}/{live_total} | SEC {len(bundle.primary.sec_filings)} | "
-        f"新闻 {bundle.news.response.count} | {repair_note}{guard_note}"
+        f"新闻 {bundle.news.response.count} | {repair_note}{guard_note}{failed_note}"
     )
 
     final_state = StateResponse.model_validate(

@@ -240,6 +240,11 @@ THEMATIC_BASKET_SYMBOLS: tuple[SymbolSpec, ...] = (
     SymbolSpec("CVX", "雪佛龙", "equity_energy"),
     SymbolSpec("OXY", "西方石油", "equity_energy"),
     SymbolSpec("LEN", "莱纳建筑", "equity_housing"),
+    SymbolSpec("SNPS", "新思科技", "equity_software"),
+    SymbolSpec("KMI", "金德摩根", "equity_energy"),
+    SymbolSpec("APP", "AppLovin", "equity_software"),
+    SymbolSpec("ADBE", "Adobe", "equity_software"),
+    SymbolSpec("ORCL", "甲骨文", "equity_software"),
 )
 
 CORE_SYMBOL_MAP: dict[str, SymbolSpec] = {s.sym: s for s in CORE_SYMBOLS}

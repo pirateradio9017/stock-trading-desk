@@ -871,3 +871,52 @@ def test_http_endpoints_exception_branches_and_mem_newer_than_disk_guard(tmp_pat
     assert got_entry is not None
     assert layer == "MEM-HIT"
     assert got_entry.model.updatedAt == live_newer.updatedAt
+
+
+def test_pinned_mainline_catalyst_enrichment_and_zero_max_count_guard() -> None:
+    """Pinned mainline symbols must be fetched even with max_count=0, while max_count=0 pulls zero extra movers."""
+    from src.ingestion.market_data import ScreenerMover, discover_catalyst_symbols
+
+    now_utc = datetime(2026, 12, 10, 1, 30, tzinfo=timezone.utc)
+    movers = [ScreenerMover(category="day_gainers", sym="XYZ", name="XYZ Corp", price=50.0, chg=12.5)]
+    assert discover_catalyst_symbols(set(), ["(XYZ) surges"], movers, max_count=0) == []
+
+    s_spy = _make_series("SPY", 600.0, category="etf", now_utc=now_utc)
+    live = LiveResponse(
+        updatedAt="2026/12/10 09:30:00 UTC+8",
+        updatedAtEt="12-09 20:30 ET",
+        marketSession="NIGHT_SESSION",
+        count=1,
+        quotes=[s_spy.quote],  # type: ignore[list-item]
+    )
+    market = _make_market(now_utc, live, {"SPY": s_spy})
+    market.movers = movers
+
+    fetched_syms: list[str] = []
+
+    async def _fake_fetch(_client, _sem, sp, **_kwargs):
+        fetched_syms.append(sp.sym)
+        return _make_series(sp.sym, 203.41, category="equity_software", now_utc=now_utc)
+
+    async def _fake_15m(*_args, **_kwargs):
+        return {}, {}
+
+    with (
+        patch("src.ingestion.market_data._fetch_single_symbol", side_effect=_fake_fetch),
+        patch("src.ingestion.market_data._enrich_intraday_15m_paths", side_effect=_fake_15m),
+    ):
+        enriched = asyncio.run(
+            enrich_snapshot_with_catalysts(
+                market,
+                ["(XYZ) surges"],
+                now_utc=now_utc,
+                max_count=0,
+                pinned_symbols=("ADBE", "SPY", "ADBE"),
+            )
+        )
+
+    assert fetched_syms == ["ADBE"]
+    assert "ADBE" in enriched.series_map
+    assert enriched.get_quote("ADBE") is not None
+    assert enriched.live.count == 2
+
