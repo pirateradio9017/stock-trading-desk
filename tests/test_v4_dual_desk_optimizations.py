@@ -277,17 +277,23 @@ def test_v4_candidates_dedup_and_lightweight_scout_bridge_cap(tmp_path: Path, mo
     ]
     llm_cands = [
         CandidateItem(id="C1", name="光模块", tier="watch", tier_label="跟踪", tone="ochre", r5=-4.5, r20=2.3, linked_to="M1", stocks="LITE:光模块, COHR:相干", plain="p", rule="r", first_seen="2026-12-09"),
+        CandidateItem(id="C3", name="量子计算主题", tier="watch", tier_label="跟踪", tone="ochre", r5=3.0, r20=10.0, linked_to="M1", stocks="IONQ:量子锚, RGTI:超导, QUBT:弹性", plain="p", rule="r", first_seen="2026-12-09"),
         CandidateItem(id="C5", name="云软件克隆", tier="demote", tier_label="淘汰", tone="slate", r5=-8.0, r20=-16.0, linked_to="M5", stocks="ADBE:云, CRM:云, NOW:云", plain="p", rule="r", first_seen="2026-12-09"),
         CandidateItem(id="C6", name="网安克隆", tier="demote", tier_label="淘汰", tone="slate", r5=8.5, r20=21.5, linked_to="M4", stocks="PANW:网安, NET:网安, CRWD:网安", plain="p", rule="r", first_seen="2026-12-09"),
     ]
     det_cands = [
-        CandidateItem(id=f"C{i}", name=f"独立替补{i}", tier="watch", tier_label="跟踪", tone="ochre", r5=1.0, r20=2.0, linked_to="M1", stocks=f"T{i}A:腿, T{i}B:腿", plain="p", rule="r", first_seen="2026-12-09")
-        for i in range(1, 7)
+        # Superset of C3 quantum theme must NOT be re-added as a duplicate bench seat
+        CandidateItem(id="C1", name="量子计算与加密安全", tier="watch", tier_label="跟踪", tone="ochre", r5=3.0, r20=10.0, linked_to="M1", stocks="IONQ:量子, RGTI:量子, QBTS:量子, QUBT:量子, ARQQ:量子", plain="p", rule="r", first_seen="2026-12-09"),
+        *[
+            CandidateItem(id=f"C{i}", name=f"独立替补{i}", tier="watch", tier_label="跟踪", tone="ochre", r5=1.0, r20=2.0, linked_to="M1", stocks=f"T{i}A:腿, T{i}B:腿", plain="p", rule="r", first_seen="2026-12-09")
+            for i in range(2, 8)
+        ],
     ]
     deduped = _deduplicate_candidates_against_mainlines(llm_cands, mls, det_cands)
     assert len(deduped) == 6
     names = [c.name for c in deduped]
     assert "云软件克隆" not in names and "网安克隆" not in names
+    assert "量子计算与加密安全" not in names  # No internal C3/C5 subset duplication!
     assert [c.id for c in deduped] == ["C1", "C2", "C3", "C4", "C5", "C6"]
 
     # Lightweight Scout bridge caps at 5 unique symbols & strictly keeps alloc_pct=0.0

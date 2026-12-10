@@ -212,28 +212,42 @@ def _deduplicate_candidates_against_mainlines(
 
     kept: list[CandidateItem] = []
     seen_names: set[str] = set()
-    seen_sym_keys: set[tuple[str, ...]] = set()
+    kept_sym_sets: list[set[str]] = []
+
+    def _overlaps_kept(c_syms: set[str]) -> bool:
+        if not c_syms:
+            return False
+        for k_set in kept_sym_sets:
+            overlap = len(c_syms & k_set)
+            if overlap and overlap * 2 >= min(len(c_syms), len(k_set)):
+                return True
+        return False
 
     for raw_c in list(candidates) + list(fallback_candidates):
         if not isinstance(raw_c, CandidateItem):
             continue
         if _overlaps_mainline(raw_c):
             continue
-        c_key = tuple(sorted(_parse_syms_from_stocks_field(raw_c.stocks)))
+        c_syms = set(_parse_syms_from_stocks_field(raw_c.stocks))
         norm_name = raw_c.name.strip()
-        if norm_name in seen_names or (c_key and c_key in seen_sym_keys):
+        if norm_name in seen_names or _overlaps_kept(c_syms):
             continue
         seen_names.add(norm_name)
-        if c_key:
-            seen_sym_keys.add(c_key)
+        if c_syms:
+            kept_sym_sets.append(c_syms)
         kept.append(raw_c)
         if len(kept) >= 6:
             break
 
     if len(kept) < 6:
         for raw_c in list(fallback_candidates) + list(candidates):
-            if isinstance(raw_c, CandidateItem) and raw_c.name.strip() not in seen_names:
+            if not isinstance(raw_c, CandidateItem):
+                continue
+            c_syms = set(_parse_syms_from_stocks_field(raw_c.stocks))
+            if raw_c.name.strip() not in seen_names and not _overlaps_kept(c_syms):
                 seen_names.add(raw_c.name.strip())
+                if c_syms:
+                    kept_sym_sets.append(c_syms)
                 kept.append(raw_c)
                 if len(kept) >= 6:
                     break
