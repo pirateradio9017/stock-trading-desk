@@ -143,11 +143,25 @@ def load_scout_us_bridge(
         return []
     try:
         ref_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        age_hr = (ref_now.timestamp() - bridge_path.stat().st_mtime) / 3600.0
-        if age_hr > max_age_hours:
-            return []
         payload = _json.loads(bridge_path.read_text(encoding="utf-8"))
-        picks = payload.get("picks") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return []
+        gen_raw = str(payload.get("generated_at") or "").strip()
+        event_ts: float | None = None
+        if gen_raw:
+            try:
+                norm_iso = gen_raw[:-1] + "+00:00" if gen_raw.endswith("Z") else gen_raw
+                dt_gen = datetime.fromisoformat(norm_iso)
+                if dt_gen.tzinfo is None:
+                    dt_gen = dt_gen.replace(tzinfo=timezone.utc)
+                event_ts = dt_gen.astimezone(timezone.utc).timestamp()
+            except ValueError:
+                event_ts = None
+        basis_ts = event_ts if event_ts is not None else bridge_path.stat().st_mtime
+        delta_sec = ref_now.timestamp() - basis_ts
+        if delta_sec < -300.0 or (delta_sec / 3600.0) > max_age_hours:
+            return []
+        picks = payload.get("picks")
         if not isinstance(picks, list):
             return []
         cap = max(1, min(8, int(max_picks)))
@@ -255,12 +269,61 @@ def _deduplicate_candidates_against_mainlines(
     return [c.model_copy(update={"id": f"C{idx}"}) for idx, c in enumerate(kept[:6], start=1)]
 
 
+def _reconcile_stance_clause_with_allocations(clean_stance: str, setups: list[Any]) -> str:
+    """Eliminate factual contradictions between LLM narrative stance and actual setup allocations."""
+    ml_alloc: dict[str, int] = {f"M{i}": 0 for i in range(1, 6)}
+    indep_alloc = 0
+    for s in setups:
+        pct = int(round(float(getattr(s, "position_pct", 0.0) or 0.0)))
+        if pct <= 0:
+            continue
+        ml_id = str(getattr(s, "mainline", "") or "").upper()
+        if ml_id in ml_alloc:
+            ml_alloc[ml_id] += pct
+        else:
+            indep_alloc += pct
+
+    ranked_mls = [ml for ml, pct in sorted(ml_alloc.items(), key=lambda kv: (-kv[1], kv[0])) if pct > 0]
+    if not ranked_mls and indep_alloc <= 0:
+        return clean_stance
+
+    # Detect narrative contradiction:
+    # (a) claiming an M-line is an offensive base when its actual allocated weight is 0%, or
+    # (b) claiming an M-line is a trim/avoid target while giving it >= 6% long allocation.
+    has_conflict = False
+    for m_pair in re.finditer(r"(M[1-5])(?:\s*[/、与和]\s*(M[1-5]))?\s*为\s*(进攻|主攻|核心|底仓|减持|规避|回避)", clean_stance):
+        m_ids = [g for g in (m_pair.group(1), m_pair.group(2)) if g]
+        role_kw = m_pair.group(3)
+        if role_kw in ("进攻", "主攻", "核心", "底仓") and any(ml_alloc.get(mid, 0) == 0 for mid in m_ids):
+            has_conflict = True
+            break
+        if role_kw in ("减持", "规避", "回避") and any(ml_alloc.get(mid, 0) >= 6 for mid in m_ids):
+            has_conflict = True
+            break
+
+    if not has_conflict:
+        return clean_stance
+
+    alloc_bits = [f"{ml}({ml_alloc[ml]}%)" for ml in ranked_mls[:3]]
+    if indep_alloc > 0:
+        alloc_bits.append(f"独立对冲({indep_alloc}%)")
+    zero_mls = [ml for ml in ("M1", "M2", "M3", "M4", "M5") if ml_alloc[ml] == 0]
+    truth_clause = f"实配重心{'/'.join(alloc_bits)}" + (f"、{'/'.join(zero_mls[:2])}暂0%观望" if zero_mls else "")
+    repaired = re.sub(
+        r"M[1-5](?:\s*[/、与和]\s*M[1-5])*\s*为[^·|｜；;。]*(?:[、，,]\s*M[1-5][^·|｜；;。]*)?",
+        truth_clause,
+        clean_stance,
+    )
+    return repaired
+
+
 def _sync_stance_with_setups(meta: Any, setups: list[Any], *, engine_mode: str, portfolio_pct: int | None) -> Any:
     if engine_mode not in ("deepseek", "gemini"):
         return meta
     total_alloc = int(round(sum(s.position_pct for s in setups if s.position_pct > 0)))
     if total_alloc > 0 or portfolio_pct == 0:
         clean_stance = re.sub(r"^\d+%\s*(?:研究)?仓位\s*[·|｜:：-]\s*", "", meta.stance.strip()).strip()
+        clean_stance = _reconcile_stance_clause_with_allocations(clean_stance, setups)
         return meta.model_copy(update={"stance": f"{total_alloc}% 仓位 · {clean_stance}"})
     return meta
 

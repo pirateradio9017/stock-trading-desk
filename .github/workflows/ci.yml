@@ -113,3 +113,58 @@ jobs:
             -o ConnectTimeout=15 \
             "${SSH_USER}@${VPS_HOST}" \
             "deploy ${GITHUB_SHA} ${SKIP_VAL}"
+
+  deploy-worker:
+    name: Auto-Sync Cloudflare Worker & Edge SPA
+    needs: verify
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: stock-desk-worker-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check whether frontend, calendar, or worker files changed
+        id: filter_worker
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_deploy_worker=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD~1 HEAD)"
+            if printf '%s\n' "${CHANGED}" | grep -Eq '^(frontend/|worker/|src/us_market_calendar\.json$|scripts/deploy_worker\.py$)'; then
+              echo "should_deploy_worker=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "should_deploy_worker=false" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            echo "should_deploy_worker=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Set up Python 3.12
+        if: steps.filter_worker.outputs.should_deploy_worker == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Deploy Cloudflare Worker & SPA bundle (if secrets configured)
+        if: steps.filter_worker.outputs.should_deploy_worker == 'true'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_DISABLE_CRON: "true"
+        run: |
+          if [ -z "${CF_ACCOUNT_ID}" ] || [ -z "${CF_API_TOKEN}" ]; then
+            echo "::notice::CF_ACCOUNT_ID / CF_API_TOKEN secret not configured; skipping Cloudflare Worker auto-deploy."
+            exit 0
+          fi
+          pip install --disable-pip-version-check httpx>=0.28
+          python scripts/deploy_worker.py --no-data

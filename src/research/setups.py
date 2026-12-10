@@ -190,7 +190,8 @@ def _infer_mainline_for_symbol(
         (("量子",), spec_category == "equity_quantum" or sym_u in {"IONQ", "RGTI", "QBTS", "QUBT", "ARQQ"}),
         (("网安", "网络安全", "零信任"), spec_category == "equity_cyber" or sym_u in {"PANW", "CRWD", "FTNT", "NET", "ZS", "S"}),
         (("算力", "半导体", "芯片", "光模块", "光通信", "存储", "HBM"), spec_category in {"equity_ai", "equity_semi", "equity_optical", "equity_storage"} or sym_u in {"SOXX", "SMH", "NVDA", "TSM", "MU", "AVGO", "AMD", "ASML", "COHR", "LITE"}),
-        (("软件", "云计算", "SaaS"), spec_category in {"equity_software", "equity_tech"} or sym_u in {"SNOW", "CRM", "NOW", "DDOG", "PLTR", "QQQ"}),
+        (("大型科技", "科技巨头", "硬件终端", "平台生态", "苹果"), spec_category == "equity_tech" or sym_u in {"AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"}),
+        (("软件", "云计算", "SaaS", "AI应用"), spec_category == "equity_software" or sym_u in {"SNOW", "CRM", "NOW", "DDOG", "PLTR", "ADBE", "ORCL", "APP"}),
         (("电力", "新云", "电网", "核电", "公用事业", "基建"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST", "CEG", "GEV", "VRT", "OKLO", "SMR", "CCJ"}),
         (("消费", "必需消费", "零售"), sym_u in {"XLP", "WMT", "COST", "PG", "KO"}),
         (("医药", "生物医药", "创新药", "生科", "医疗"), spec_category == "equity_biotech" or sym_u in {"LLY", "IBB", "XBI", "MRNA", "UNH", "JNJ", "EW"}),
@@ -1618,6 +1619,8 @@ def _allocate_portfolio_positions(
     macro_budget_pct: int,
     target_portfolio_pct: int | None = None,
     llm_setup_hints: dict[str, dict[str, Any]] | None = None,
+    bearish_terra_mainlines: set[str] | None = None,
+    bearish_terra_rosters: set[str] | None = None,
 ) -> list[ResearchSetup]:
     """Allocate top-down integer portfolio weights capped by both target_portfolio_pct and per-stock risk caps.
 
@@ -1650,6 +1653,12 @@ def _allocate_portfolio_positions(
         is_cryp = is_crypto_observation_only(it.symbol)
         rg_ok = it.risk_guide is None or it.risk_guide.eligible
         hard_cap = min(18.0, cap_pct) if cap_pct is not None else 18.0
+        if bearish_terra_mainlines and it.mainline in bearish_terra_mainlines:
+            # Severely bearish terra mainline (score <= 38): direct roster laggards get 0%, contrarian dips capped <= 4%
+            if bearish_terra_rosters and it.symbol.upper() in bearish_terra_rosters and it.conviction_tier != "A":
+                hard_cap = 0.0
+            else:
+                hard_cap = min(hard_cap, 4.0)
         int_cap = max(0, int(math.floor(hard_cap + 1e-9)))
         int_caps[idx] = int_cap
         if (
@@ -1977,11 +1986,20 @@ def build_setups(
         item.model_copy(update={"rank": idx})
         for idx, item in enumerate(selected[:max_items], start=1)
     ]
+    bearish_terra_mls = {line.id for line in mainlines if line.action_tone == "terra" and line.score <= 38}
+    bearish_terra_syms = {
+        sym
+        for line in mainlines
+        if line.id in bearish_terra_mls
+        for sym in _roster(line)
+    }
     return _allocate_portfolio_positions(
         ranked,
         macro_budget_pct=macro_budget_pct,
         target_portfolio_pct=target_portfolio_pct,
         llm_setup_hints=hints,
+        bearish_terra_mainlines=bearish_terra_mls,
+        bearish_terra_rosters=bearish_terra_syms,
     )
 
 
