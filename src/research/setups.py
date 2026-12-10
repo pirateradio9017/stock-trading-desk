@@ -26,6 +26,7 @@ from src.research.quant_signals import (
     compute_reference_risk_guide,
     compute_symbol_quant_profile,
     compute_theme_rrg_map,
+    is_clean_pivot_base,
     is_crypto_observation_only,
 )
 from src.research.state_machine import GovernanceDecision
@@ -47,6 +48,34 @@ _CONVICTION_TIER_LABELS: dict[Literal["A", "B", "C", "D"], str] = {
     "C": "C级 · 等待确认信号",
     "D": "D级 · 风控否决回避",
 }
+
+
+def _is_pivot_reversal_setup(
+    category: str,
+    drawdown: float | None,
+    quant_profile: SymbolQuantProfile | None,
+) -> bool:
+    """Return True when a shallow-drawdown (<25%) dip setup is a clean VCP/Spring pivot reversal."""
+    if category != "dip" or quant_profile is None or quant_profile.ice_veto:
+        return False
+    if drawdown is not None and drawdown >= 25.0:
+        return False
+    if quant_profile.above_bbi is not True:
+        return False
+    bear_smc = (quant_profile.smc_structure or "").startswith("BEAR_")
+    below_ma35 = quant_profile.zscore35 is not None and quant_profile.zscore35 < 0.0
+    clean_spring = bool(quant_profile.liquidity_sweep_bull and not bear_smc and not below_ma35)
+    return is_clean_pivot_base(quant_profile, drawdown) or clean_spring
+
+
+def _resolve_category_label(
+    category: str,
+    drawdown: float | None,
+    quant_profile: SymbolQuantProfile | None,
+) -> str:
+    if _is_pivot_reversal_setup(category, drawdown, quant_profile):
+        return "支点反转"
+    return _CATEGORY_LABELS[category]
 
 
 def _split_stock_entries(stocks_str: str) -> list[str]:
@@ -315,13 +344,42 @@ def _watch_category(
     if single_day_chase:
         return "watch", "单日急涨偏离过大（触发防追高硬门控），严禁追高站岗，等待回踩均线或缩量换手确认。"
     if quant_profile and not ice_veto and quant_profile.above_bbi is True:
-        has_pivot_base = bool(quant_profile.vcp_squeeze or quant_profile.pocket_pivot)
+        clean_pivot = is_clean_pivot_base(quant_profile, drawdown)
         bear_smc = (quant_profile.smc_structure or "").startswith("BEAR_")
         heavy_supply = quant_profile.overhead_supply_pct is not None and quant_profile.overhead_supply_pct > 45.0
         weak_resid = quant_profile.resid_ir60 is not None and quant_profile.resid_ir60 < 0.60
+        neg_resid = quant_profile.resid_ir60 is not None and quant_profile.resid_ir60 < 0.0
         below_ma35 = quant_profile.zscore35 is not None and quant_profile.zscore35 < 0.0
         slope_down = quant_profile.bbi_slope_up is False
-        if has_pivot_base or (not bear_smc and not heavy_supply and not weak_resid and not below_ma35 and not slope_down):
+        clean_shallow_spring = bool(
+            quant_profile.liquidity_sweep_bull
+            and not bear_smc
+            and not below_ma35
+            and (drawdown is None or drawdown < 25.0)
+        )
+        overheat_warn = (
+            "；短线偏离偏高忌追涨，宜等均线回踩"
+            if (quant_profile.fly_overheat or quant_profile.fly_cmf_div or quant_profile.fly_chase_wait)
+            else ""
+        )
+        if (neg_resid and (clean_pivot or clean_shallow_spring)) or (clean_shallow_spring and weak_resid):
+            pivot_signals: list[str] = []
+            if quant_profile.liquidity_sweep_bull:
+                pivot_signals.append("Spring 扫损收回")
+            if quant_profile.vcp_squeeze:
+                pivot_signals.append("VCP 波动收缩挤压")
+            if quant_profile.pocket_pivot:
+                pivot_signals.append("口袋支点放量")
+            if quant_profile.clenow_r2 is not None and quant_profile.clenow_r2 >= 0.55 and (quant_profile.clenow_slope or 0) > 0:
+                pivot_signals.append(f"趋势拟合 R²={quant_profile.clenow_r2:.2f}")
+            sig_txt = "、".join(pivot_signals[:2]) if pivot_signals else "右侧支点企稳"
+            if not clean_pivot and quant_profile.atr_pct is not None and quant_profile.atr_pct > 6.5:
+                return "spec", f"站上 BBI（{sig_txt}），但日均波幅 ATR {quant_profile.atr_pct:.1f}% 极高，归入高波观察档控仓。"
+            return "dip", f"浅幅回撤后站稳 BBI（{sig_txt}），属右侧支点反转标的{overheat_warn}。"
+
+        if not neg_resid and (
+            clean_pivot or (not bear_smc and not heavy_supply and not weak_resid and not below_ma35 and not slope_down)
+        ):
             leader_signals: list[str] = []
             if quant_profile.vcp_squeeze:
                 leader_signals.append("VCP 波动收缩挤压")
@@ -334,13 +392,8 @@ def _watch_category(
             short_hist_ok = quant_profile.resid_ir60 is None and r5 is not None and r20 is not None and r5 >= 1.0 and r20 >= 2.0
             if leader_signals or short_hist_ok:
                 sig_txt = "、".join(leader_signals[:2]) if leader_signals else f"5日 {r5:+.1f}% / 20日 {r20:+.1f}%"
-                if not has_pivot_base and quant_profile.atr_pct is not None and quant_profile.atr_pct > 6.5:
+                if not clean_pivot and quant_profile.atr_pct is not None and quant_profile.atr_pct > 6.5:
                     return "spec", f"站上 BBI（{sig_txt}），但日均波幅 ATR {quant_profile.atr_pct:.1f}% 极高，归入高波观察档控仓。"
-                overheat_warn = (
-                    "；短线偏离偏高忌追涨，宜等均线回踩"
-                    if (quant_profile.fly_overheat or quant_profile.fly_cmf_div or quant_profile.fly_chase_wait)
-                    else ""
-                )
                 return "leader", f"站稳 BBI 多头结构（{sig_txt}），属右侧强势领跑标的{overheat_warn}。"
 
     if ice_veto:
@@ -538,12 +591,13 @@ def _compute_scenario_levels(
 def _playbook_key_for_setup(
     category: str,
     quant_profile: SymbolQuantProfile | None,
+    drawdown_52w_pct: float | None = None,
 ) -> str:
     if quant_profile and quant_profile.ice_veto:
         return "ice_veto_guard"
     if quant_profile and quant_profile.liquidity_sweep_bull:
         return "spring_reversal"
-    if quant_profile and (quant_profile.vcp_squeeze or quant_profile.pocket_pivot):
+    if is_clean_pivot_base(quant_profile, drawdown_52w_pct):
         return "vcp_breakout"
     if category == "leader":
         return "leader_momentum"
@@ -566,6 +620,7 @@ def _compute_conviction(
     mainline_score: int,
     rrg_quadrant: str | None,
     calibration_map: dict[str, int] | None = None,
+    drawdown_52w_pct: float | None = None,
 ) -> tuple[int, Literal["A", "B", "C", "D"], str, ConvictionPillars]:
     """Compute transparent 0-100 Real-Money Conviction Score with hard safety gates."""
     is_equity = series.spec.category.startswith("equity_")
@@ -623,9 +678,10 @@ def _compute_conviction(
         v_pts += 9 if (quant_profile.vol_ratio is not None and quant_profile.vol_ratio >= 1.05) else 7
         if quant_profile.liquidity_sweep_bull:
             v_pts += 5
-        if quant_profile.vcp_squeeze:
+        clean_piv_p3 = is_clean_pivot_base(quant_profile, drawdown_52w_pct)
+        if quant_profile.vcp_squeeze and clean_piv_p3:
             v_pts += 4
-        if quant_profile.pocket_pivot:
+        if quant_profile.pocket_pivot and clean_piv_p3:
             v_pts += 4
         if quant_profile.ud_vol_ratio50 is not None:
             if quant_profile.ud_vol_ratio50 >= 1.25:
@@ -702,7 +758,7 @@ def _compute_conviction(
         avwap_pts = 3
     p5_rr = max(0, min(20, rr_pts + sup_pts + avwap_pts))
 
-    pb_key = _playbook_key_for_setup(category, quant_profile)
+    pb_key = _playbook_key_for_setup(category, quant_profile, drawdown_52w_pct=drawdown_52w_pct)
     evo_adj = max(-8, min(8, int((calibration_map or {}).get(pb_key, 0))))
 
     pillars = ConvictionPillars(
@@ -756,6 +812,7 @@ def _build_setup_action_plan(
     quant_profile: SymbolQuantProfile | None,
     suggested_pct: float | None,
     net_rr: float | None,
+    drawdown_52w_pct: float | None = None,
 ) -> tuple[str, str]:
     """Generate concrete per-card entry zone and 3-step operating rule."""
     if price is None or price <= 0:
@@ -819,7 +876,7 @@ def _build_setup_action_plan(
         anchor_hi = max(stop * 1.012, price * 0.985)
         z_lo, z_hi = min(anchor_lo, anchor_hi), max(anchor_lo, anchor_hi)
         entry_zone = f"忌追高 · 等回踩 {fmt_p(z_lo)}–{fmt_p(z_hi)}"
-    elif category == "leader" and (quant_profile and (quant_profile.vcp_squeeze or quant_profile.pocket_pivot)):
+    elif (category == "leader" or _is_pivot_reversal_setup(category, drawdown_52w_pct, quant_profile)) and is_clean_pivot_base(quant_profile, drawdown_52w_pct):
         entry_zone = f"右侧支点 {fmt_p(max(stop * 1.005, price * 0.99))}–{fmt_p(price * 1.015)}（勿追高超2%）"
     elif support_anchors:
         sup = max(stop * 1.005, max(support_anchors))
@@ -1372,6 +1429,7 @@ def _setup(
         mainline_score=mainline_score,
         rrg_quadrant=rrg_quadrant,
         calibration_map=calibration_map,
+        drawdown_52w_pct=drawdown,
     )
 
     # v5.1 Macro index headwind gate: when macro_budget_pct <= 60 and SPY < MA20, pure leader_momentum
@@ -1444,6 +1502,7 @@ def _setup(
         quant_profile=quant_profile,
         suggested_pct=risk_guide.suggested_notional_pct if risk_guide else None,
         net_rr=net_rr,
+        drawdown_52w_pct=drawdown,
     )
 
     val_tag, val_score = _build_valuation_tag_and_score(
@@ -1552,7 +1611,7 @@ def _setup(
         mainline_binding_status="UNBOUND_STANDALONE" if is_independent else "BOUND",
         mainline_title=resolved_ml_title,
         category=category,
-        category_label=_CATEGORY_LABELS[category],
+        category_label=_resolve_category_label(category, drawdown, quant_profile),
         summary=summary if has_price else "缺少可用于本轮的近期报价，等待更新。",
         valuation=valuation,
         drawdown_52w_pct=drawdown,
@@ -1839,7 +1898,8 @@ def _allocate_portfolio_positions(
                 tone = "sage" if pct >= 7 else "ochre"
             else:
                 # Small tactical weight (1%..4%) NEVER wears '核心重仓' or '晋升主攻'
-                role = raw_role if (raw_role and not re.search(r"核心重仓|重仓首选|晋升主攻|核心主攻", raw_role)) else "轻仓试探"
+                default_small_role = "支点反转" if it.category_label == "支点反转" else "轻仓试探"
+                role = raw_role if (raw_role and not re.search(r"核心重仓|重仓首选|晋升主攻|核心主攻", raw_role)) else default_small_role
                 tone = "ochre"
             pos_label = f"{role} ({pct}%)"
         else:
@@ -1857,7 +1917,7 @@ def _allocate_portfolio_positions(
                 watch_role = (
                     raw_role
                     if (raw_role and any(w in raw_role for w in ("观察", "观望", "等待", "套利")))
-                    else "突破观察"
+                    else ("支点观察" if it.category_label == "支点反转" else "突破观察")
                 )
                 pos_label = f"{watch_role} (0%)" if "0%" not in watch_role else watch_role
                 tone = "slate"

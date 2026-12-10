@@ -1748,3 +1748,44 @@ def format_quant_briefing_lines(
             lines.append(f"  {sym}: {' '.join(parts)}")
 
     return lines
+
+
+def is_clean_pivot_base(
+    profile: Any,
+    drawdown_52w_pct: float | None = None,
+) -> bool:
+    """v5.2 Conditional Clean-Pivot Gate for VCP / Pocket-Pivot exemptions.
+
+    - Requires `(vcp_squeeze or pocket_pivot)`, `above_bbi is True`, and `not ice_veto`.
+    - Non-negative 60d residual (`resid_ir60 is None or resid_ir60 >= 0.0`) passes directly.
+    - Negative 60d residual (`resid_ir60 < 0.0`) ONLY qualifies when the pivot base is structurally clean:
+      1) Shallow/moderate drawdown (`< 25.0%`), blocking brief pauses in deep fallen knives;
+      2) Non-BEAR SMC structure (`not BEAR_LH_LL` / `BEAR_BOS`);
+      3) Holding at/above MA35 (`zscore35 is None or zscore35 >= 0.0`);
+      4) Controlled overhead trapped supply (`<= 45.0%`) OR confirmed Spring reclaim (`liquidity_sweep_bull`).
+    """
+    if profile is None:
+        return False
+    if bool(getattr(profile, "ice_veto", False)):
+        return False
+    if getattr(profile, "above_bbi", None) is not True:
+        return False
+    if not (bool(getattr(profile, "vcp_squeeze", False)) or bool(getattr(profile, "pocket_pivot", False))):
+        return False
+    ir60 = getattr(profile, "resid_ir60", None)
+    if ir60 is None or ir60 >= 0.0:
+        return True
+    if drawdown_52w_pct is not None and drawdown_52w_pct >= 25.0:
+        return False
+    smc = str(getattr(profile, "smc_structure", "") or "")
+    if smc.startswith("BEAR_"):
+        return False
+    z35 = getattr(profile, "zscore35", None)
+    if z35 is not None and z35 < 0.0:
+        return False
+    supply = getattr(profile, "overhead_supply_pct", None)
+    spring = bool(getattr(profile, "liquidity_sweep_bull", False))
+    if supply is not None and supply > 45.0 and not spring:
+        return False
+    return True
+

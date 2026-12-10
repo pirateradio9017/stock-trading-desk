@@ -33,7 +33,7 @@ from src.models.schemas import (
     QuoteItem,
     StateResponse,
 )
-from src.research.quant_signals import compute_symbol_quant_profile, is_crypto_observation_only
+from src.research.quant_signals import is_clean_pivot_base, compute_symbol_quant_profile, is_crypto_observation_only
 from src.storage import (
     atomic_write_json_file,
     canonical_ledger_sha256,
@@ -470,7 +470,7 @@ def _extract_entries_from_state(
             continue
         ice_v = bool(s.technicals and s.technicals.ice_veto)
         spring = bool(s.technicals and s.technicals.liquidity_sweep_bull)
-        vcp_piv = bool(s.technicals and (s.technicals.vcp_squeeze or s.technicals.pocket_pivot))
+        vcp_piv = is_clean_pivot_base(s.technicals, s.drawdown_52w_pct)
         pos_pct = round(float(s.position_pct or 0.0), 2)
 
         if s.conviction_tier in ("A", "B") and s.risk_guide and s.risk_guide.eligible:
@@ -1258,9 +1258,14 @@ def _run_causal_walkforward_replay(
             elif prof.liquidity_sweep_bull:
                 pb_key = "spring_reversal"
                 stance = "Spring扫损"
-            elif (prof.vcp_squeeze or prof.pocket_pivot) and prof.above_bbi is True:
+            elif is_clean_pivot_base(
+                prof,
+                (1.0 - float(entry_px) / float(sub_ser.high_52w)) * 100.0
+                if (sub_ser.high_52w is not None and float(sub_ser.high_52w) > 0)
+                else None,
+            ):
                 pb_key = "vcp_breakout"
-                stance = "VCP/支点"
+                stance = "支点反转" if (prof.resid_ir60 is not None and prof.resid_ir60 < 0.0) else "VCP/支点"
             elif sym in _DEFENSIVE_SYMS and prof.above_bbi is True:
                 pb_key = "defensive_hedge"
                 stance = "防御顺势"
