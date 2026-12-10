@@ -32,7 +32,12 @@ from src.models.schemas import (
     SetupValuation,
     StateResponse,
 )
-from src.research import _deduplicate_candidates_against_mainlines, load_scout_us_bridge
+from src.research import (
+    _deduplicate_candidates_against_mainlines,
+    _parse_syms_from_stocks_field,
+    load_scout_us_bridge,
+)
+from src.research.rotation import THEMES as ROTATION_THEMES, rotation_candidates
 from src.research.analyst import build_research_context
 from src.research.auditor import audit_and_repair_state
 from src.research.evolution import (
@@ -314,6 +319,80 @@ def test_v4_candidates_dedup_and_lightweight_scout_bridge_cap(tmp_path: Path, mo
     picks = load_scout_us_bridge()
     assert [p["symbol"] for p in picks] == ["ANET", "COHR", "LITE", "CEG", "VST"]
     assert all(p["alloc_pct"] == 0.0 for p in picks)
+
+
+def test_v4_rotation_full_pool_backfills_zero_mainline_overlap() -> None:
+    """When top-4 ranked themes overlap M1-M5, full 19-theme pool must backfill C1-C6 from ranks 7-12+ with 0% overlap."""
+    mls = [
+        MainlineItem(id="M1", title="芯片计算", action="核心主攻", action_tone="sage", first_seen="2026-12-09", status="稳固", summary="s", score=82, plain="p", chain="a|b|c", stocks="NVDA:锚, AVGO:腿, AMD:腿", anchor_sym="NVDA", accel=160, flip=135, watch_points="w", source_url="https://x.com", spark=[100.0] * 11),
+        MainlineItem(id="M2", title="存储硬件", action="观察", action_tone="ochre", first_seen="2026-12-09", status="稳固", summary="s", score=74, plain="p", chain="a|b|c", stocks="MU:锚, WDC:腿, STX:腿", anchor_sym="MU", accel=130, flip=105, watch_points="w", source_url="https://x.com", spark=[100.0] * 11),
+        MainlineItem(id="M3", title="黄金矿企", action="观察", action_tone="ochre", first_seen="2026-12-09", status="观察", summary="s", score=66, plain="p", chain="a|b|c", stocks="GLD:锚, GDX:腿, NEM:腿", anchor_sym="GLD", accel=270, flip=245, watch_points="w", source_url="https://x.com", spark=[100.0] * 11),
+        MainlineItem(id="M4", title="网络安全", action="观察", action_tone="ochre", first_seen="2026-12-09", status="观察", summary="s", score=58, plain="p", chain="a|b|c", stocks="PANW:锚, CRWD:腿, NET:腿", anchor_sym="PANW", accel=460, flip=418, watch_points="w", source_url="https://x.com", spark=[100.0] * 11),
+        MainlineItem(id="M5", title="云软件", action="规避", action_tone="terra", first_seen="2026-12-09", status="规避", summary="s", score=32, plain="p", chain="a|b|c", stocks="ADBE:锚, CRM:腿, NOW:腿", anchor_sym="ADBE", accel=210, flip=190, watch_points="w", source_url="https://x.com", spark=[100.0] * 11),
+    ]
+    mainline_syms = {
+        sym
+        for m in mls
+        for sym in ([m.anchor_sym.strip().upper()] + _parse_syms_from_stocks_field(m.stocks))
+        if sym
+    }
+
+    # Order all 19 canonical themes so the top 5 directly collide with M1-M5 (forcing backfill from rank 6..12+)
+    overlapping_first = [
+        "芯片设计与计算",
+        "存储与数据中心硬件",
+        "黄金与贵金属矿企",
+        "网络安全与零信任",
+        "企业软件与AI应用",  # Shares CRM+NOW (2/3 of M5) even though M5 anchor ADBE is absent
+    ]
+    remaining_themes = [name for name in ROTATION_THEMES if name not in overlapping_first]
+    ordered_names = overlapping_first + remaining_themes
+    rows = [
+        {
+            "name": name,
+            "members": ROTATION_THEMES[name],
+            "r5": round(10.0 - idx * 0.4, 2),
+            "r20": round(20.0 - idx * 0.8, 2),
+            "tier": "upgrade" if idx < 8 else "watch",
+            "score": 10.0 - idx * 0.5,
+            "as_of": "2026-12-09",
+            "rs5": round(5.0 - idx * 0.3, 2),
+            "plain": f"主题 {name} 动量测试。",
+        }
+        for idx, name in enumerate(ordered_names)
+    ]
+
+    # Default limit=6 preserves backward compatibility; limit=None exposes all 19 themes
+    assert len(rotation_candidates(rows, mls, [], "2026-12-10")) == 6
+    det_pool = rotation_candidates(rows, mls, [], "2026-12-10", limit=None)
+    assert len(det_pool) == len(ROTATION_THEMES) == 19
+
+    # 1) Non-LLM fallback path (use_llm_candidates=False): must backfill from ranks 6..12+ with 0% mainline ticker overlap
+    det_only = _deduplicate_candidates_against_mainlines([], mls, det_pool)
+    assert len(det_only) == 6
+    assert [c.id for c in det_only] == ["C1", "C2", "C3", "C4", "C5", "C6"]
+    for c in det_only:
+        c_syms = set(_parse_syms_from_stocks_field(c.stocks))
+        assert c_syms, f"empty stocks in {c.name}"
+        assert c_syms.isdisjoint(mainline_syms), f"{c.id} {c.name} overlapped mainlines: {c_syms & mainline_syms}"
+        assert c.name not in overlapping_first
+
+    # 2) LLM path where 2 LLM seats collide with M4/M3 and must be replaced from deeper ranks (7-12+)
+    llm_cands = [
+        CandidateItem(id="C1", name="光模块与高速互联", tier="upgrade", tier_label="晋升观察", tone="sage", r5=6.0, r20=14.0, linked_to="独立观察", stocks="COHR:相干, LITE:光模块", plain="p", rule="r", first_seen="2026-12-09"),
+        CandidateItem(id="C2", name="核电与先进核能", tier="upgrade", tier_label="晋升观察", tone="sage", r5=5.0, r20=12.0, linked_to="独立观察", stocks="CEG:核电, OKLO:核能, SMR:核能, CCJ:铀矿", plain="p", rule="r", first_seen="2026-12-09"),
+        CandidateItem(id="C3", name="量子计算与加密安全", tier="watch", tier_label="继续观察", tone="ochre", r5=4.0, r20=10.0, linked_to="独立观察", stocks="IONQ:量子, RGTI:量子, QBTS:量子", plain="p", rule="r", first_seen="2026-12-09"),
+        CandidateItem(id="C4", name="住宅建筑与开发", tier="watch", tier_label="继续观察", tone="ochre", r5=3.0, r20=8.0, linked_to="独立观察", stocks="ITB:住宅, XHB:住宅, DHI:住宅, LEN:住宅", plain="p", rule="r", first_seen="2026-12-09"),
+        CandidateItem(id="C5", name="网络安全与零信任", tier="watch", tier_label="继续观察", tone="ochre", r5=2.0, r20=6.0, linked_to="M4", stocks="CRWD:网安, PANW:网安, NET:网安", plain="p", rule="r", first_seen="2026-12-09"),
+        CandidateItem(id="C6", name="黄金与贵金属矿企", tier="watch", tier_label="继续观察", tone="ochre", r5=1.0, r20=4.0, linked_to="M3", stocks="GLD:黄金, GDX:金矿, NEM:纽蒙特", plain="p", rule="r", first_seen="2026-12-09"),
+    ]
+    llm_deduped = _deduplicate_candidates_against_mainlines(llm_cands, mls, det_pool)
+    assert len(llm_deduped) == 6
+    assert [c.id for c in llm_deduped] == ["C1", "C2", "C3", "C4", "C5", "C6"]
+    for c in llm_deduped:
+        c_syms = set(_parse_syms_from_stocks_field(c.stocks))
+        assert c_syms.isdisjoint(mainline_syms), f"{c.id} {c.name} overlapped mainlines: {c_syms & mainline_syms}"
+        assert c.name not in overlapping_first
 
 
 def test_v4_evolution_premarket_gap_benchmark_parity_and_losing_live_cap(tmp_path: Path) -> None:

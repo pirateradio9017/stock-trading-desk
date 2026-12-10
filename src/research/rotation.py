@@ -80,7 +80,7 @@ def _session_stage_label(session: str | None) -> str:
     return "盘中"
 
 
-def rotation_candidates(rows, mainlines, previous, today, *, market=None):
+def rotation_candidates(rows, mainlines, previous, today, *, market=None, limit: int | None = 6):
     old = {c.name: c for c in previous}
     session_by_name = {}
     session_stage = ""
@@ -95,7 +95,8 @@ def rotation_candidates(rows, mainlines, previous, today, *, market=None):
             tnx_price = tnx_q.price
 
     result = []
-    for i, row in enumerate(rows[:6], 1):
+    selected_rows = rows if limit is None else rows[:limit]
+    for i, row in enumerate(selected_rows, 1):
         members = row["members"]
         matches = [(len(set(members) & {p.split(":")[0].strip() for p in m.stocks.split(",")}), m.id) for m in mainlines]
         overlap, linked = max(matches, default=(0, ""))

@@ -206,7 +206,7 @@ def _deduplicate_candidates_against_mainlines(
         if c_syms & ml_anchors and len(c_syms & ml_anchors) * 2 >= min(2, len(c_syms)):
             return True
         for m_set in ml_sets:
-            if m_set and len(c_syms & m_set) * 2 >= len(c_syms):
+            if m_set and len(c_syms & m_set) * 2 >= min(len(c_syms), len(m_set)):
                 return True
         return False
 
@@ -335,18 +335,19 @@ async def run_research_cycle(
         and not all("QQQ:" in c.stocks and "SPY:" in c.stocks for c in evolved.candidates)
     )
     if len(ranks) >= 6:
-        det_candidates = rotation_candidates(
+        det_pool = rotation_candidates(
             ranks,
             evolved.mainlines,
             prev_state.candidates if prev_state else [],
             now_utc.astimezone(TZ_ET).date().isoformat(),
             market=bundle.market,
+            limit=None,
         )
-        candidates = (
-            _deduplicate_candidates_against_mainlines(evolved.candidates, evolved.mainlines, det_candidates)  # type: ignore[assignment]
-            if use_llm_candidates
-            else det_candidates
-        )
+        candidates = _deduplicate_candidates_against_mainlines(
+            evolved.candidates if use_llm_candidates else [],
+            evolved.mainlines,
+            det_pool,
+        )  # type: ignore[assignment]
         sig = bundle.market.live.session_rotation
         note = f"美股收盘动量截至 {ranks[0]['as_of']} · {len(ranks)}/{len(THEMES)} 个主题数据齐全（1日40%/5日45%/20日15%相对标普加权，展示前六）。"
         if sig and sig.themes and sig.themes[0].name != ranks[0]["name"]:
