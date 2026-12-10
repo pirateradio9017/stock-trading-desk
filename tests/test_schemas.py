@@ -564,7 +564,7 @@ def test_config_symbols_feeds_sessions_and_no_deepseek() -> None:
     assert config.format_utc_iso(sample_utc) == "2026-11-26T10:30:00Z"
 
 
-def test_load_settings_and_holiday_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_load_settings_and_holiday_edge_cases(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for key in config.ENV_VAR_NAMES:
         monkeypatch.delenv(key, raising=False)
     defaults = config.load_settings()
@@ -574,7 +574,7 @@ def test_load_settings_and_holiday_edge_cases(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setenv("DESK_PORT", "9090")
     monkeypatch.setenv("DESK_LOG_LEVEL", "debug")
-    monkeypatch.setenv("DESK_DATA_DIR", "E:/tmp/desk_data")
+    monkeypatch.setenv("DESK_DATA_DIR", str(tmp_path / "desk_data"))
     custom = config.load_settings()
     assert custom.port == 9090
     assert custom.log_level == "DEBUG"

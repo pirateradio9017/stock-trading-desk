@@ -1,4 +1,5 @@
 # AGENTS.md
 
-- VPS RAM is ~1.6 GiB: deploy/refresh serially with stock-scout-desk; atomic release: `ssh -n vps-desk "DESK_COMMIT=<sha> SKIP_REFRESH=0 bash /opt/stock-trading-desk/current/deploy/update_vps.sh"`.
-- URL syntax validation is not body fact verification; research TODOs are not official macro economic events; never fabricate missing market data.
+- 1.6 GiB VPS coexists with `stock-scout-desk`: deploy serially via `flock` lock and restricted-command SSH key.
+- Never commit `.env`, private keys, or `.agents/` runtime files; never fabricate missing market data.
+- Ask human confirmation before editing `deploy/update_vps.sh` or `deploy/stock-trading-desk.service`.

@@ -6,6 +6,10 @@ const path = require('node:path');
 let source = fs.readFileSync(path.join(__dirname, '../worker/src/index.js'), 'utf8');
 const calJsonPath = path.join(__dirname, '../src/us_market_calendar.json');
 const calJson = JSON.parse(fs.readFileSync(calJsonPath, 'utf8'));
+const contractFixturesDir = path.join(__dirname, 'fixtures');
+const contractState = JSON.parse(fs.readFileSync(path.join(contractFixturesDir, 'contract_state.json'), 'utf8'));
+const contractLive = JSON.parse(fs.readFileSync(path.join(contractFixturesDir, 'contract_live.json'), 'utf8'));
+const contractHealth = JSON.parse(fs.readFileSync(path.join(contractFixturesDir, 'contract_health.json'), 'utf8'));
 source = source
   .replace(/^import INDEX_HTML from "\.\/spa_html\.js";\s*$/m, 'const INDEX_HTML = "<!doctype html><html><body>test</body></html>"; const SPA_HTML = INDEX_HTML;')
   .replace(/^import US_MARKET_CALENDAR from "\.\/calendar_data\.js";\s*$/m, `const US_MARKET_CALENDAR = ${JSON.stringify(calJson)};`)
@@ -1570,13 +1574,12 @@ process.on('beforeExit', () => {
     assert.equal(rNoKv502.headers.get('cache-control'), 'no-store');
     assert.equal(rNoKv502.headers.get('x-spa-etag'), spaEtag);
 
-    const fallbackState = { meta: { updated_at_short: '12-08 09:00' }, mainlines: [], serverSyncedAt: '2026/12/08 09:00:00' };
     const kvEnv = {
       VPS_ORIGIN_URL: 'https://vps.example.com',
       VPS_ORIGIN_SECRET: 'sec-123',
       DESK_STATE: {
         async get(k) {
-          if (k === 'state') return fallbackState;
+          if (k === 'state') return contractState;
           return null;
         },
         async put() {},
@@ -1587,7 +1590,104 @@ process.on('beforeExit', () => {
     assert.equal(rFallback.status, 200);
     assert.equal(rFallback.headers.get('x-desk-proxy'), 'vps-fallback-edge');
     assert.equal(rFallback.headers.get('x-spa-etag'), spaEtag);
-    assert.deepEqual((await rFallback.json()).meta.updated_at_short, '12-08 09:00');
+    assert.deepEqual((await rFallback.json()).meta.updated_at_short, contractState.meta.updated_at_short);
+
+    // 4b. Cross-language shared contract suite (Python pytest fixtures -> Worker proxy + KV fallback)
+    {
+      assert.equal(contractHealth.ok, true);
+      assert.equal(contractHealth.quotesCount, contractLive.count);
+      assert.deepEqual(contractState.mainlines.map((m) => m.id), ['M1', 'M2', 'M3', 'M4', 'M5']);
+      assert.equal(contractState.candidates.length, 6);
+      const uniqueCoords = new Set(contractState.candidates.map((c) => `${Number(c.r5).toFixed(4)}:${Number(c.r20).toFixed(4)}`));
+      assert.ok(uniqueCoords.size >= 3, `Expected >=3 unique (r5, r20) candidate coords, got ${uniqueCoords.size}`);
+
+      // (a) VPS origin proxy forwarding using exported Python contract payloads
+      const contractOriginMap = {
+        '/api/state': contractState,
+        '/api/live': contractLive,
+        '/api/health': contractHealth,
+      };
+      ctx.fetch = async (url) => {
+        const pathname = new URL(String(url)).pathname;
+        const body = contractOriginMap[pathname];
+        assert.ok(body, `Unexpected origin proxy path: ${pathname}`);
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
+        });
+      };
+      const proxyEnv = {
+        VPS_ORIGIN_URL: 'https://vps.example.com',
+        VPS_ORIGIN_SECRET: 'sec-contract',
+        WORKER_BUILD_SHA: 'sha-contract-1',
+      };
+      for (const ep of ['/api/state', '/api/live', '/api/health']) {
+        const resp = await ctx.worker.fetch(new Request(`https://desk.example.com${ep}`), proxyEnv, null);
+        assert.equal(resp.status, 200, `Proxy ${ep} should return 200`);
+        assert.equal(resp.headers.get('x-desk-proxy'), 'vps-origin');
+        assert.equal(resp.headers.get('x-worker-build-sha'), 'sha-contract-1');
+        const json = await resp.json();
+        assert.deepEqual(json, contractOriginMap[ep], `Proxy ${ep} payload must match Python contract`);
+      }
+
+      // (b) VPS 502 transient outage -> Edge KV fallback serving contract_state + contract_live + synthesized /api/health
+      const nowCn = ctx.formatCnTimestamp(new Date());
+      const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const freshContractLive = {
+        ...contractLive,
+        updatedAt: nowCn,
+        batchUpdatedAt: nowCn,
+        quotes: contractLive.quotes.map((q) => ({ ...q, tsUtc: nowIso, fetchedAtUtc: nowIso })),
+      };
+      ctx.fetch = async () => new Response(JSON.stringify({ ok: false, error: 'origin 502' }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const fallbackEnv = {
+        VPS_ORIGIN_URL: 'https://vps.example.com',
+        VPS_ORIGIN_SECRET: 'sec-contract',
+        WORKER_BUILD_SHA: 'sha-contract-2',
+        DESK_STATE: {
+          async get(k) {
+            if (k === 'state') return contractState;
+            if (k === 'live') return freshContractLive;
+            if (k === 'news') return { updatedAt: nowCn, count: 0, items: [] };
+            return null;
+          },
+          async put() {},
+        },
+      };
+      vm.runInContext('resetWorkerCaches()', ctx);
+
+      const fbStateResp = await ctx.worker.fetch(new Request('https://desk.example.com/api/state'), fallbackEnv, null);
+      assert.equal(fbStateResp.status, 200);
+      assert.equal(fbStateResp.headers.get('x-desk-proxy'), 'vps-fallback-edge');
+      const fbState = await fbStateResp.json();
+      assert.deepEqual(fbState.mainlines.map((m) => m.id), ['M1', 'M2', 'M3', 'M4', 'M5']);
+      assert.equal(fbState.candidates.length, 6);
+
+      const fbLiveResp = await ctx.worker.fetch(new Request('https://desk.example.com/api/live'), fallbackEnv, null);
+      assert.equal(fbLiveResp.status, 200);
+      assert.equal(fbLiveResp.headers.get('x-desk-proxy'), 'vps-fallback-edge');
+      const fbLive = await fbLiveResp.json();
+      assert.equal(fbLive.count, contractLive.count);
+      const fbNvda = fbLive.quotes.find((q) => q.sym === 'NVDA');
+      assert.ok(fbNvda && fbNvda.ahPrice > 0 && fbNvda.ahTradeDate === '2026-11-27');
+
+      const fbLiveSymResp = await ctx.worker.fetch(new Request('https://desk.example.com/api/live?sym=NVDA'), fallbackEnv, null);
+      assert.equal(fbLiveSymResp.status, 200);
+      const fbLiveSym = await fbLiveSymResp.json();
+      assert.equal(fbLiveSym.count, 1);
+      assert.equal(fbLiveSym.quotes[0].sym, 'NVDA');
+
+      const fbHealthResp = await ctx.worker.fetch(new Request('https://desk.example.com/api/health'), fallbackEnv, null);
+      assert.equal(fbHealthResp.status, 200);
+      assert.equal(fbHealthResp.headers.get('x-desk-proxy'), 'vps-fallback-edge');
+      const fbHealth = await fbHealthResp.json();
+      assert.equal(fbHealth.ok, true);
+      assert.equal(fbHealth.quotesCount, contractLive.count);
+      assert.ok(typeof fbHealth.stateUpdatedAt === 'string' && fbHealth.stateUpdatedAt.endsWith('Z'));
+    }
 
     // 5. Contract C-07: robustThemeChange trims >=15pp single-stock outliers when >=3 members
     const robustFn = vm.runInContext('robustThemeChange', ctx);
