@@ -377,6 +377,7 @@ class QuantTechnicals(_DeskModel):
     pocket_pivot: bool = False
     fly_overheat: bool = False
     fly_cmf_div: bool = False
+    fly_chase_wait: bool = False
     smc_structure: str | None = None
     liquidity_sweep_bull: bool = False
     avwap_low60: FiniteFloat | None = Field(default=None, gt=0)
@@ -712,6 +713,8 @@ class EvolutionSummary(_DeskModel):
     replay_window_days: int = Field(default=20, ge=0)
     replay_samples: int = Field(default=0, ge=0)
     live_published_stats: EvolutionCohortStats | None = None
+    live_setup_stats: EvolutionCohortStats | None = None
+    live_mainline_stats: EvolutionCohortStats | None = None
     live_allocated_stats: EvolutionCohortStats | None = None
     replay_backtest_stats: EvolutionCohortStats | None = None
     conviction_ab_win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)

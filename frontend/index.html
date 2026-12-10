@@ -4036,6 +4036,8 @@
         };
 
         const pubC = evo.live_published_stats || null;
+        const setupC = evo.live_setup_stats || null;
+        const mlC = evo.live_mainline_stats || null;
         const allocC = evo.live_allocated_stats || null;
         const repC = evo.replay_backtest_stats || null;
         const fmtCohortFrac = c => c ? `${c.wins}/${c.decided} (${numOrNull(c.win_rate_pct) !== null ? c.win_rate_pct.toFixed(0) + "%" : "--"} · ${c.holding_sessions || 3}期)` : "--";
@@ -4045,7 +4047,7 @@
             <div class="evo-kpi">
               <span>实盘发布信号</span>
               <strong>${pubC ? `${pubC.wins}/${pubC.decided}` : `${evo.live_total_graded} 笔已验`}</strong>
-              <small>在途 ${evo.live_pending_calls} 笔 · 胜率 ${numOrNull(pubC?.win_rate_pct ?? evo.live_win_rate_pct) !== null ? (pubC?.win_rate_pct ?? evo.live_win_rate_pct).toFixed(0) + "%" : "--"} · 3期</small>
+              <small>${setupC && mlC ? `剧本 ${setupC.wins}/${setupC.decided} · 主线 ${mlC.wins}/${mlC.decided} · ` : ""}在途 ${evo.live_pending_calls} 笔 · 3期</small>
             </div>
             <div class="evo-kpi">
               <span>非零建议仓位</span>

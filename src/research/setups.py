@@ -315,19 +315,33 @@ def _watch_category(
     if single_day_chase:
         return "watch", "单日急涨偏离过大（触发防追高硬门控），严禁追高站岗，等待回踩均线或缩量换手确认。"
     if quant_profile and not ice_veto and quant_profile.above_bbi is True:
-        leader_signals: list[str] = []
-        if quant_profile.vcp_squeeze:
-            leader_signals.append("VCP 波动收缩挤压")
-        if quant_profile.pocket_pivot:
-            leader_signals.append("口袋支点放量")
-        if quant_profile.resid_ir60 is not None and quant_profile.resid_ir60 >= 0.6:
-            leader_signals.append(f"60日独立残差 IR {quant_profile.resid_ir60:+.1f}")
-        if quant_profile.clenow_r2 is not None and quant_profile.clenow_r2 >= 0.55 and (quant_profile.clenow_slope or 0) > 0:
-            leader_signals.append(f"趋势拟合 R²={quant_profile.clenow_r2:.2f}")
-        if leader_signals or (r5 is not None and r20 is not None and r5 >= 1.0 and r20 >= 2.0):
-            sig_txt = "、".join(leader_signals[:2]) if leader_signals else f"5日 {r5:+.1f}% / 20日 {r20:+.1f}%"
-            overheat_warn = "；短线偏离偏高忌追涨，宜等均线回踩" if (quant_profile.fly_overheat or quant_profile.fly_cmf_div) else ""
-            return "leader", f"站稳 BBI 多头结构（{sig_txt}），属右侧强势领跑标的{overheat_warn}。"
+        has_pivot_base = bool(quant_profile.vcp_squeeze or quant_profile.pocket_pivot)
+        bear_smc = (quant_profile.smc_structure or "").startswith("BEAR_")
+        heavy_supply = quant_profile.overhead_supply_pct is not None and quant_profile.overhead_supply_pct > 45.0
+        weak_resid = quant_profile.resid_ir60 is not None and quant_profile.resid_ir60 < 0.60
+        below_ma35 = quant_profile.zscore35 is not None and quant_profile.zscore35 < 0.0
+        slope_down = quant_profile.bbi_slope_up is False
+        if has_pivot_base or (not bear_smc and not heavy_supply and not weak_resid and not below_ma35 and not slope_down):
+            leader_signals: list[str] = []
+            if quant_profile.vcp_squeeze:
+                leader_signals.append("VCP 波动收缩挤压")
+            if quant_profile.pocket_pivot:
+                leader_signals.append("口袋支点放量")
+            if quant_profile.resid_ir60 is not None and quant_profile.resid_ir60 >= 0.60:
+                leader_signals.append(f"60日独立残差 IR {quant_profile.resid_ir60:+.1f}")
+            if quant_profile.clenow_r2 is not None and quant_profile.clenow_r2 >= 0.55 and (quant_profile.clenow_slope or 0) > 0:
+                leader_signals.append(f"趋势拟合 R²={quant_profile.clenow_r2:.2f}")
+            short_hist_ok = quant_profile.resid_ir60 is None and r5 is not None and r20 is not None and r5 >= 1.0 and r20 >= 2.0
+            if leader_signals or short_hist_ok:
+                sig_txt = "、".join(leader_signals[:2]) if leader_signals else f"5日 {r5:+.1f}% / 20日 {r20:+.1f}%"
+                if not has_pivot_base and quant_profile.atr_pct is not None and quant_profile.atr_pct > 6.5:
+                    return "spec", f"站上 BBI（{sig_txt}），但日均波幅 ATR {quant_profile.atr_pct:.1f}% 极高，归入高波观察档控仓。"
+                overheat_warn = (
+                    "；短线偏离偏高忌追涨，宜等均线回踩"
+                    if (quant_profile.fly_overheat or quant_profile.fly_cmf_div or quant_profile.fly_chase_wait)
+                    else ""
+                )
+                return "leader", f"站稳 BBI 多头结构（{sig_txt}），属右侧强势领跑标的{overheat_warn}。"
 
     if ice_veto:
         return "watch", f"触发量价否决（{ice_reason}），跟踪能否重新放量站稳关键均线。"
@@ -373,14 +387,17 @@ def _compute_scenario_levels(
 
         # For actionable non-vetoed setups where 20d ceiling compresses R:R (<1.6) or 20d low is overly wide,
         # anchor stop to nearest causal institutional support (BBI/AVWAP/10d swing/ATR) and target to 60d/90d/52w recovery structure.
-        if not is_vetoed_or_avoid and (raw_box_ratio < 1.65 or (price - lower_bound) > price * 0.10):
-            # v4.0: Volatility-adaptive ATR breathing room — for high-vol names (ATR/Price >= 3.2%),
-            # filter out overly tight structural stops (< 1.25x ATR) and widen ATR floor to 1.75x so
-            # max(stop_cands) actually leaves room instead of getting whipsawed on day-1 noise.
+        min_safe_stop_span = max(price * 0.030, 1.35 * atr)
+        if not is_vetoed_or_avoid and (
+            raw_box_ratio < 1.65
+            or (price - lower_bound) > price * 0.10
+            or (price - lower_bound) < min_safe_stop_span
+        ):
+            # v5.1: Eliminate both <1.35x ATR 20d-box stop bypass and tight structural stop compression.
             atr_pct = atr / price
             atr_mult = 1.75 if atr_pct >= 0.032 else 1.50
             atr_stop = price - max(price * 0.032, min(price * 0.105, atr_mult * atr))
-            max_tight_stop = min(price * 0.975, price - (1.25 * atr if atr_pct >= 0.032 else 0.90 * atr))
+            max_tight_stop = min(price * 0.970, price - 1.35 * atr)
             stop_cands: list[float] = []
             lo_10 = min(recent_closes[-10:])
             if price * 0.90 <= lo_10 <= max_tight_stop:
@@ -407,10 +424,17 @@ def _compute_scenario_levels(
                 if (quant_profile and quant_profile.poc_90d and quant_profile.poc_90d > price * 1.07)
                 else 0.0
             )
-            atr_tgt = price + max(2.6 * atr, risk_span * 2.4)
-            struct_cands = [v for v in (upper_bound, hi_60, hi_90, fib50, poc_up, atr_tgt) if v > price * 1.055]
-            raw_tgt = max(struct_cands) if struct_cands else (price + risk_span * 2.5)
-            chosen_target = round(min(raw_tgt, price + risk_span * 4.85, price * 1.28), precision)
+            is_short_swing_leader = prelim_category == "leader" and not (
+                quant_profile and (quant_profile.vcp_squeeze or quant_profile.pocket_pivot)
+            )
+            atr_tgt = price + (max(2.20 * atr, risk_span * 1.95) if is_short_swing_leader else max(2.5 * atr, risk_span * 2.25))
+            struct_cands = [v for v in (upper_bound, hi_60, hi_90, fib50, poc_up, atr_tgt) if v > price * 1.050]
+            raw_tgt = min(struct_cands) if (is_short_swing_leader and struct_cands) else (max(struct_cands) if struct_cands else (price + risk_span * 2.25))
+            if is_short_swing_leader:
+                raw_tgt = max(raw_tgt, atr_tgt)
+                chosen_target = round(min(raw_tgt, price + max(2.50 * atr, risk_span * 2.65), price * 1.18), precision)
+            else:
+                chosen_target = round(min(raw_tgt, price + risk_span * 4.20, price * 1.25), precision)
             if chosen_target <= price * 1.03:
                 chosen_target = round(price + min(max(2.2 * atr, risk_span * 2.2), risk_span * 4.5), precision)
 
@@ -460,17 +484,18 @@ def _compute_scenario_levels(
     # Case 2: Right-side breakout at or above prior 20d high -> anchor stop to Chandelier/BBI/AVWAP/ATR
     if price >= upper_bound:
         stop_candidates: list[float] = []
+        max_breakout_stop = min(price * 0.970, price - 1.35 * atr)
         if quant_profile:
             for anchor_val in (quant_profile.chandelier_22, quant_profile.bbi, quant_profile.avwap_low60):
-                if anchor_val is not None and price * 0.84 <= anchor_val <= price * 0.985:
+                if anchor_val is not None and price * 0.84 <= anchor_val <= max_breakout_stop:
                     stop_candidates.append(anchor_val)
-        atr_stop = price - max(price * 0.022, min(price * 0.12, 1.8 * atr))
+        atr_stop = price - max(price * 0.030, min(price * 0.12, 1.75 * atr))
         stop_candidates.append(atr_stop)
         chosen_stop = round(max(stop_candidates), precision)
-        if chosen_stop >= price * 0.995:
-            chosen_stop = round(price * 0.965, precision)
+        if chosen_stop > max_breakout_stop:
+            chosen_stop = round(max_breakout_stop, precision)
         risk_span = price - chosen_stop
-        target_span = max(2.6 * atr, risk_span * 1.85)
+        target_span = max(2.40 * atr, risk_span * 1.85)
         chosen_target = round(price + target_span, precision)
         if 0 < chosen_stop < price < chosen_target:
             rr = round((chosen_target - price) / (price - chosen_stop), 2)
@@ -699,6 +724,9 @@ def _compute_conviction(
     elif not risk_guide_eligible or (net_rr is not None and net_rr < 1.0):
         final_score = max(35, min(58, raw_total))
         tier = "C"
+    elif category == "leader" and quant_profile and quant_profile.fly_chase_wait:
+        final_score = max(45, min(60, raw_total))
+        tier = "C"
     elif quant_profile and (quant_profile.fly_overheat or quant_profile.fly_cmf_div):
         final_score = max(50, min(68, raw_total))
         tier = "B" if final_score >= 62 else "C"
@@ -767,6 +795,11 @@ def _build_setup_action_plan(
             ref_str = f"防守位 {fmt_p(stop)} 上方关键支撑"
         else:
             ref_str = "近20日关键中枢"
+        if quant_profile and (quant_profile.fly_overheat or quant_profile.fly_cmf_div or quant_profile.fly_chase_wait):
+            return (
+                f"忌追高 · 待回踩 {ref_str}",
+                f"短线偏离偏高忌追涨；须待缩量回踩 {ref_str} 企稳确认后再评估。",
+            )
         return (
             f"耐心等待 · 盯 {ref_str}",
             f"待回踩 {ref_str} 缩量企稳，或放量突破（量比≥1.15x）再关注。",
@@ -1341,8 +1374,28 @@ def _setup(
         calibration_map=calibration_map,
     )
 
+    # v5.1 Macro index headwind gate: when macro_budget_pct <= 60 and SPY < MA20, pure leader_momentum
+    # without VCP/PocketPivot/Spring requires volume expansion (vol_ratio >= 1.15), else wait in Tier C.
+    spy_below_ma20 = False
+    if bench_series is not None and len(bench_series.closes) >= 20:
+        spy_ma20 = sum(float(x) for x in bench_series.closes[-20:]) / 20.0
+        spy_below_ma20 = float(bench_series.closes[-1]) < spy_ma20
+    if (
+        has_price
+        and macro_budget_pct <= 60
+        and spy_below_ma20
+        and category == "leader"
+        and conv_tier in ("A", "B")
+        and quant_profile is not None
+        and not (quant_profile.vcp_squeeze or quant_profile.pocket_pivot or quant_profile.liquidity_sweep_bull)
+        and (quant_profile.vol_ratio is None or quant_profile.vol_ratio < 1.15)
+    ):
+        conv_score = min(conv_score, 59)
+        conv_tier = "C"
+        conv_label = _CONVICTION_TIER_LABELS["C"]
+
     # Non-overridable single-day sharp-drop / chase hard gates (mirrors Stock Scout Desk safety rules)
-    if has_price and (sharp_drop_gated or single_day_chase_gated) and conv_tier in ("A", "B"):
+    if has_price and (sharp_drop_gated or single_day_chase_gated) and (conv_tier in ("A", "B") or conv_score > 58):
         conv_score = min(conv_score, 58)
         conv_tier = "C"
         conv_label = _CONVICTION_TIER_LABELS["C"]

@@ -800,7 +800,9 @@ def _grade_single_entry(
 ) -> dict[str, Any]:
     """Deterministically grade an open ledger entry over a fixed 3-completed-session window (v2.1)."""
     if entry.get("status") == "graded" and not force_regrade:
-        return entry
+        if entry.get("excess_vs_spy_pct") is not None or not entry.get("benchmark_missing_dates"):
+            return entry
+        return _backfill_graded_benchmark(entry, market)
 
     sym = str(entry.get("symbol") or "").upper()
     rec_date = str(entry.get("recorded_date") or "")
@@ -1042,6 +1044,63 @@ def _grade_single_entry(
     return updated
 
 
+def _effective_benchmark_trade_date(raw_date: str, bench_series: SymbolSeries | None, as_of_utc: datetime | None) -> str:
+    """Map legacy weekend/holiday recorded_date to last completed trading session; keep real trading days exact (H5)."""
+    try:
+        d_obj = date.fromisoformat(str(raw_date)[:10])
+    except ValueError:
+        return raw_date
+    if is_us_trading_day(d_obj):
+        return raw_date
+    if bench_series is not None and bench_series.dates:
+        prior = [
+            d for d, c in zip(bench_series.dates, bench_series.closes)
+            if d <= raw_date and c is not None and math.isfinite(c) and c > 0 and _is_bar_completed(d, bench_series, as_of_utc)
+        ]
+        if prior:
+            return prior[-1]
+    return raw_date
+
+
+def _backfill_graded_benchmark(entry: dict[str, Any], market: MarketSnapshot) -> dict[str, Any]:
+    """Backfill excess_vs_spy_pct on already-graded entries when benchmark bars arrive or rec_date was weekend."""
+    rec_date = str(entry.get("recorded_date") or "")
+    eval_date = str(entry.get("evaluated_date") or "")
+    ret_pct = entry.get("return_pct")
+    if not rec_date or not eval_date or not isinstance(ret_pct, (int, float)):
+        return entry
+    smap = getattr(market, "series_map", None) or {}
+    req_sym = entry.get("benchmark_symbol") or ("SPY" if "SPY" in smap else None)
+    b_ser = smap.get(req_sym) if req_sym else None
+    eff_rec = _effective_benchmark_trade_date(rec_date, b_ser, market.fetched_at_utc)
+    eff_eval = _effective_benchmark_trade_date(eval_date, b_ser, market.fetched_at_utc)
+    b_sym, d0, p0 = _resolve_benchmark_close(
+        market, eff_rec, required_symbol=req_sym, as_of_utc=market.fetched_at_utc, exact_date=True
+    )
+    _, d1, p1 = _resolve_benchmark_close(
+        market, eff_eval, required_symbol=b_sym or req_sym, as_of_utc=market.fetched_at_utc, exact_date=True
+    )
+    if not (b_sym and d0 == eff_rec and d1 == eff_eval and p0 and p0 > 0 and p1 and p1 > 0):
+        return entry
+    excess_pct = round(float(ret_pct) - ((p1 / p0 - 1.0) * 100.0), 2)
+    b_out = entry.get("barrier_outcome")
+    hit_type: Literal["stop", "target"] | None = (
+        "stop" if b_out in ("stop_hit", "both_hit_stop_first") else ("target" if b_out == "target_hit" else None)
+    )
+    outcome, _ = _classify_eval_outcome(str(entry.get("kind") or "setup_long"), float(ret_pct), excess_pct, barrier_hit_type=hit_type)
+    upd = dict(entry)
+    upd["benchmark_symbol"] = b_sym
+    upd["benchmark_entry_date"] = d0
+    upd["benchmark_entry_price"] = round(float(p0), 4)
+    upd["benchmark_exit_date"] = d1
+    upd["benchmark_exit_price"] = round(float(p1), 4)
+    upd["excess_vs_spy_pct"] = excess_pct
+    upd["benchmark_missing_dates"] = []
+    upd["outcome"] = outcome
+    upd["note"] = re.sub(r"（基准缺日[^）]*）", "", str(upd.get("note") or ""))
+    return upd
+
+
 def recalculate_ledger_entries(
     entries: list[dict[str, Any]],
     market: MarketSnapshot,
@@ -1207,8 +1266,18 @@ def _run_causal_walkforward_replay(
                 stance = "防御顺势"
             elif (
                 prof.above_bbi is True
+                and prof.bbi_slope_up is not False
                 and not prof.fly_overheat
-                and ((prof.resid_ir60 is not None and prof.resid_ir60 >= 0.5) or prof.macd_state == "bull")
+                and not prof.fly_cmf_div
+                and not prof.fly_chase_wait
+                and (prof.zscore35 is None or prof.zscore35 >= 0.0)
+                and not (prof.smc_structure or "").startswith("BEAR_")
+                and (prof.overhead_supply_pct is None or prof.overhead_supply_pct <= 45.0)
+                and (
+                    (prof.resid_ir60 >= 0.60)
+                    if prof.resid_ir60 is not None
+                    else (prof.macd_state == "bull")
+                )
             ):
                 pb_key = "leader_momentum"
                 stance = "右侧主升"
@@ -1235,7 +1304,7 @@ def _run_causal_walkforward_replay(
                     float(entry_px) - max(float(entry_px) * 0.032, min(float(entry_px) * 0.105, rep_atr_mult * atr_v)),
                     4,
                 )
-                rep_tgt = round(float(entry_px) + max(float(entry_px) * 0.055, 2.6 * atr_v), 4)
+                rep_tgt = round(float(entry_px) + max(float(entry_px) * 0.052, 2.5 * atr_v), 4)
                 for step_i in range(1, horizon + 1):
                     b_idx = t + step_i
                     b_hi = float(series.highs[b_idx])
@@ -1434,10 +1503,14 @@ def _compute_calibrations_and_summary(
     live_pending = sum(1 for e in primary_live if e.get("status") == "open")
 
     live_long_graded = [e for e in live_graded if e.get("kind") in ("mainline", "setup_long")]
+    live_setup_only = [e for e in live_graded if e.get("kind") == "setup_long"]
+    live_mainline_only = [e for e in live_graded if e.get("kind") == "mainline"]
     live_allocated_graded = [e for e in live_graded if _is_allocated_ab_setup(e)]
     replay_long_entries = [e for e in replay_entries if e.get("kind") != "setup_veto"]
 
     live_published_stats = _build_cohort_stats("实盘发布信号", live_long_graded)
+    live_setup_stats = _build_cohort_stats("实盘个股剧本", live_setup_only)
+    live_mainline_stats = _build_cohort_stats("实盘主线锚点", live_mainline_only)
     live_allocated_stats = _build_cohort_stats("实盘非零建议仓位", live_allocated_graded)
     replay_backtest_stats = _build_cohort_stats("历史因果模拟", replay_long_entries)
     live_win_rate = live_published_stats.win_rate_pct
@@ -1745,6 +1818,8 @@ def _compute_calibrations_and_summary(
         replay_window_days=20,
         replay_samples=len(replay_entries),
         live_published_stats=live_published_stats,
+        live_setup_stats=live_setup_stats,
+        live_mainline_stats=live_mainline_stats,
         live_allocated_stats=live_allocated_stats,
         replay_backtest_stats=replay_backtest_stats,
         conviction_ab_win_rate_pct=ab_wr,

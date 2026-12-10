@@ -103,6 +103,7 @@ class SymbolQuantProfile:
     pocket_pivot: bool = False
     fly_overheat: bool = False
     fly_cmf_div: bool = False
+    fly_chase_wait: bool = False
     smc_structure: str | None = None
     liquidity_sweep_bull: bool = False
     bull_ob_zone: tuple[float, float] | None = None
@@ -136,6 +137,7 @@ class SymbolQuantProfile:
             pocket_pivot=self.pocket_pivot,
             fly_overheat=self.fly_overheat,
             fly_cmf_div=self.fly_cmf_div,
+            fly_chase_wait=self.fly_chase_wait,
             smc_structure=self.smc_structure,
             liquidity_sweep_bull=self.liquidity_sweep_bull,
             avwap_low60=self.avwap_low60,
@@ -993,6 +995,18 @@ def compute_symbol_quant_profile(
         chand = float(high.iloc[-22:].max()) - 2.8 * atr14_val
         if math.isfinite(chand) and chand > 0:
             profile.chandelier_22 = round(chand, prec)
+
+    # v5.1: Close zscore35 (1.15, 2.20) chase blind spot for non-squeezed / non-Spring extensions
+    if (
+        not profile.fly_overheat
+        and not profile.fly_cmf_div
+        and not profile.vcp_squeeze
+        and not profile.pocket_pivot
+        and not profile.liquidity_sweep_bull
+        and profile.zscore35 is not None
+        and profile.zscore35 > 1.15
+    ):
+        profile.fly_chase_wait = True
 
     # Calibrated Playbook Tags & Institutional Action Summary
     tags: list[str] = []
