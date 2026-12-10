@@ -43,6 +43,11 @@ ensure_service_user() {
   mkdir -p "${RELEASES_DIR}" "${DATA_DIR}/snapshots" "${DATA_DIR}/batches"
   chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}"
   chmod 750 "${DATA_DIR}"
+  # 跨台重扫描非 sticky 共享锁目录（root:stockdesk 2770，穿透 PrivateTmp=true 且规避 fs.protected_regular=2）
+  install -d -m 2770 -o root -g "${SERVICE_USER}" /run/stock-vps-lock
+  if [[ -d /etc/tmpfiles.d ]]; then
+    printf 'd /run/stock-vps-lock 2770 root %s -\n' "${SERVICE_USER}" > /etc/tmpfiles.d/stock-vps-lock.conf
+  fi
   if [[ -f "${APP_DIR}/.env" ]]; then
     chown "root:${SERVICE_USER}" "${APP_DIR}/.env"
     chmod 640 "${APP_DIR}/.env"

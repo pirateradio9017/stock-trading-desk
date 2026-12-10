@@ -727,7 +727,22 @@ def build_research_context(
         "=== 1. 时段与治理状态（23/5 全天候时段坐标系） ===",
         f"美东时间: {et_dt.strftime('%Y-%m-%d')} ({et_wd}) {et_dt.strftime('%H:%M')} ET | 北京时间: {cn_str} ({cn_wd}) | {dst_label}",
         trade_day_line,
-        f"下一真实开市/关键时间节点（权威日历，严禁编造休市日盘前或开盘）: {milestone['primary_gate_str']} | 常规盘: {milestone['cash_open_str']}",
+        f"下一真实开市/关键时间节点（权威日历，严禁编造休市日盘前或开盘；若存在今日/明日 L1 重磅宏观发布务必一并写入 next_gate）: {milestone['primary_gate_str']} | 常规盘: {milestone['cash_open_str']}"
+        + (
+            " | 临近L1宏观闸口: "
+            + "；".join(
+                f"{ev.day} {ev.time} {ev.title}"
+                for ev in (bundle.primary.calendar_events or [])
+                if ev.tone == "terra"
+                and ev.day in {et_dt.date().isoformat(), (et_dt.date() + timedelta(days=1)).isoformat()}
+            )[:220]
+            if any(
+                ev.tone == "terra"
+                and ev.day in {et_dt.date().isoformat(), (et_dt.date() + timedelta(days=1)).isoformat()}
+                for ev in (bundle.primary.calendar_events or [])
+            )
+            else ""
+        ),
         schedule_note,
         f"当前时段: {_SESSION_CN_MAP.get(decision.market_session, decision.market_session)} | CME期货开盘: {cme_open} | 治理窗口: {_WINDOW_CN_MAP.get(decision.window, decision.window)} | 允许调仓换线: {decision.allow_structural_rebalance}",
         f"治理说明: {decision.reason}",

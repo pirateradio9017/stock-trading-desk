@@ -373,15 +373,21 @@ def _compute_scenario_levels(
         # For actionable non-vetoed setups where 20d ceiling compresses R:R (<1.6) or 20d low is overly wide,
         # anchor stop to nearest causal institutional support (BBI/AVWAP/10d swing/ATR) and target to 60d/90d/52w recovery structure.
         if not is_vetoed_or_avoid and (raw_box_ratio < 1.65 or (price - lower_bound) > price * 0.10):
+            # v4.0: Volatility-adaptive ATR breathing room — for high-vol names (ATR/Price >= 3.2%),
+            # filter out overly tight structural stops (< 1.25x ATR) and widen ATR floor to 1.75x so
+            # max(stop_cands) actually leaves room instead of getting whipsawed on day-1 noise.
+            atr_pct = atr / price
+            atr_mult = 1.75 if atr_pct >= 0.032 else 1.50
+            atr_stop = price - max(price * 0.032, min(price * 0.105, atr_mult * atr))
+            max_tight_stop = min(price * 0.975, price - (1.25 * atr if atr_pct >= 0.032 else 0.90 * atr))
             stop_cands: list[float] = []
             lo_10 = min(recent_closes[-10:])
-            if price * 0.90 <= lo_10 <= price * 0.975:
+            if price * 0.90 <= lo_10 <= max_tight_stop:
                 stop_cands.append(lo_10)
             if quant_profile is not None:
                 for sup in (quant_profile.bbi, quant_profile.avwap_low60, quant_profile.chandelier_22):
-                    if sup is not None and price * 0.895 <= sup <= price * 0.975:
+                    if sup is not None and price * 0.895 <= sup <= max_tight_stop:
                         stop_cands.append(sup)
-            atr_stop = price - max(price * 0.032, min(price * 0.095, 1.45 * atr))
             stop_cands.append(atr_stop)
             chosen_stop = round(max(stop_cands), precision)
             if chosen_stop >= price * 0.985:

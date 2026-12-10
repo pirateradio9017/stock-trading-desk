@@ -559,10 +559,13 @@ async def fetch_sec_quality_fundamentals(
     if not stale_targets:
         return results
 
+    # v4.0: Cap concurrent 15MB+ XBRL JSON parses to 2 to prevent peak RAM spikes on 1.6 GiB VPS
+    xbrl_parse_sem = asyncio.Semaphore(2)
+
     async def _fetch_one(sym: str, cik: str) -> tuple[str, dict[str, Any] | None]:
         cik10 = str(cik).zfill(10)
         url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json"
-        async with sem:
+        async with xbrl_parse_sem, sem:
             try:
                 resp = await asyncio.wait_for(
                     client.get(
@@ -572,7 +575,9 @@ async def fetch_sec_quality_fundamentals(
                     timeout=req_timeout_sec,
                 )
                 if resp.status_code == 200:
-                    parsed = parse_sec_companyfacts_quality(resp.json(), cik=cik10, as_of_date=as_of_date)
+                    raw_json = resp.json()
+                    parsed = parse_sec_companyfacts_quality(raw_json, cik=cik10, as_of_date=as_of_date)
+                    del raw_json
                     return sym, parsed
             except Exception as exc:
                 logger.debug("SEC XBRL companyfacts fetch failed for %s: %s", sym, exc)
@@ -1001,14 +1006,20 @@ def build_macro_proxies(
         if not q:
             return None, None, None, None, et_date
         if market.live.marketSession != "INTRADAY" and q.ahPrice is not None and q.ahPrice > 0:
+            ext_d = q.ahTradeDate or et_date
+            if market.live.marketSession == "NIGHT_SESSION" and len(ext_d) == 10 and ext_d > et_date:
+                ext_d = f"{et_date} 夜盘"
             return (
                 q.ahPrice,
                 q.ahChg if q.ahChg is not None else q.chg,
                 q.r5,
                 q.r20,
-                q.ahTradeDate or et_date,
+                ext_d,
             )
-        return q.price, q.chg, q.r5, q.r20, q.tsUtc[:10]
+        raw_d = q.tsUtc[:10] if q.tsUtc else et_date
+        if market.live.marketSession == "NIGHT_SESSION" and len(raw_d) == 10 and raw_d > et_date:
+            raw_d = f"{et_date} 夜盘"
+        return q.price, q.chg, q.r5, q.r20, raw_d
 
     tnx_p, tnx_chg, tnx_r5, _, tnx_d = _q("^TNX")
     irx_p, _, _, _, _ = _q("^IRX")

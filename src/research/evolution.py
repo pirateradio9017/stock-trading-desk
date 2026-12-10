@@ -482,6 +482,36 @@ def _extract_entries_from_state(
                 pub_et_dt.date().isoformat() == recorded_date
                 and (pub_et_dt.hour * 60 + pub_et_dt.minute) < (9 * 60 + 30)
             )
+            # v4.0: In pre-market / night-session before 09:30 ET, anchor to real extended-hours quote if present
+            # instead of yesterday's unreachable regular close, skip already-triggered post-gap phantom calls,
+            # and keep benchmark entry aligned with extended quote when available.
+            live_sess_now = str(getattr(market.live, "marketSession", "") or "")
+            entry_bench_px = bench_px
+            if is_premarket_pub or live_sess_now in {"PRE_MARKET", "NIGHT_SESSION"}:
+                q_ext = market.get_quote(sym)
+                ext_px = (
+                    float(s.ah_price)
+                    if (s.ah_price is not None and math.isfinite(s.ah_price) and s.ah_price > 0)
+                    else (
+                        float(q_ext.ahPrice)
+                        if (q_ext and q_ext.ahPrice is not None and math.isfinite(q_ext.ahPrice) and q_ext.ahPrice > 0)
+                        else None
+                    )
+                )
+                if ext_px is not None:
+                    if s.target_price is not None and ext_px >= float(s.target_price):
+                        continue
+                    if s.invalidation_price is not None and ext_px <= float(s.invalidation_price):
+                        continue
+                    px = ext_px
+                    q_bench = market.get_quote(bench_sym) if bench_sym else None
+                    if (
+                        q_bench is not None
+                        and q_bench.ahPrice is not None
+                        and math.isfinite(q_bench.ahPrice)
+                        and q_bench.ahPrice > 0
+                    ):
+                        entry_bench_px = float(q_bench.ahPrice)
             out.append(
                 {
                     "call_id": f"{recorded_date}:setup_long:{sym}",
@@ -506,8 +536,8 @@ def _extract_entries_from_state(
                     "entry_price": round(float(px), 4),
                     "benchmark_symbol": bench_sym,
                     "benchmark_entry_date": bench_date,
-                    "benchmark_entry_price": round(float(bench_px), 4) if bench_px else None,
-                    "spy_entry_price": round(float(bench_px), 4) if (bench_px and bench_sym == "SPY") else None,
+                    "benchmark_entry_price": round(float(entry_bench_px), 4) if entry_bench_px else None,
+                    "spy_entry_price": round(float(entry_bench_px), 4) if (entry_bench_px and bench_sym == "SPY") else None,
                     "stop_price": s.invalidation_price,
                     "target_price": s.target_price,
                     "status": "open",
@@ -865,6 +895,8 @@ def _grade_single_entry(
                     "fixed_horizon_date",
                     "fixed_horizon_close",
                     "fixed_horizon_return_pct",
+                    "next_open_entry_price",
+                    "next_open_return_pct",
                     "benchmark_missing_dates",
                 ):
                     reopened.pop(k, None)
@@ -880,6 +912,17 @@ def _grade_single_entry(
 
     assert exit_px is not None and eval_date is not None and eval_idx is not None
     ret_pct = round((exit_px / float(entry_px) - 1.0) * 100.0, 2)
+    first_bar_idx = window_idx[0]
+    live_next_open_px: float | None = None
+    live_next_open_ret: float | None = None
+    if (
+        has_op
+        and ser.opens[first_bar_idx] is not None
+        and math.isfinite(ser.opens[first_bar_idx])
+        and ser.opens[first_bar_idx] > 0
+    ):
+        live_next_open_px = round(float(ser.opens[first_bar_idx]), 4)
+        live_next_open_ret = round((exit_px / live_next_open_px - 1.0) * 100.0, 2)
 
     # Record fixed 3-day close return immediately if eval_idx is bar 3 (preserves H4 schedule-invariance;
     # for early barrier exits < 3 sessions, `enrich_fixed_horizon_returns` backfills once bar 3 finalizes).
@@ -979,6 +1022,8 @@ def _grade_single_entry(
             "evaluated_date": eval_date,
             "exit_price": round(exit_px, 4),
             "return_pct": ret_pct,
+            "next_open_entry_price": live_next_open_px,
+            "next_open_return_pct": live_next_open_ret,
             "fixed_horizon_date": fixed_horizon_date,
             "fixed_horizon_close": fixed_horizon_close,
             "fixed_horizon_return_pct": fixed_horizon_return_pct,
@@ -1174,6 +1219,48 @@ def _run_causal_walkforward_replay(
             if pb_key is None:
                 continue
 
+            # v4.0: Align causal replay with live ATR barrier exits when OHLC & ATR14 are present
+            rep_has_hl = len(series.highs) == len(series.closes) and len(series.lows) == len(series.closes)
+            rep_has_op = len(series.opens) == len(series.closes)
+            rep_hit_type: Literal["stop", "target"] | None = None
+            rep_b_outcome: str = "time_exit"
+            rep_exit_rule: str = "horizon_close"
+            rep_actual_hold = horizon
+            fixed_h_date = eval_date
+            fixed_h_ret = round((float(series.closes[t + horizon]) / float(entry_px) - 1.0) * 100.0, 2)
+            if kind == "setup_long" and rep_has_hl and prof.atr14 and prof.atr14 > 0:
+                atr_v = float(prof.atr14)
+                rep_atr_mult = 1.75 if (atr_v / float(entry_px)) >= 0.032 else 1.50
+                rep_stop = round(
+                    float(entry_px) - max(float(entry_px) * 0.032, min(float(entry_px) * 0.105, rep_atr_mult * atr_v)),
+                    4,
+                )
+                rep_tgt = round(float(entry_px) + max(float(entry_px) * 0.055, 2.6 * atr_v), 4)
+                for step_i in range(1, horizon + 1):
+                    b_idx = t + step_i
+                    b_hi = float(series.highs[b_idx])
+                    b_lo = float(series.lows[b_idx])
+                    b_cl = float(series.closes[b_idx])
+                    b_op = float(series.opens[b_idx]) if (rep_has_op and series.opens[b_idx] is not None) else None
+                    ht, bo, fpx, frule, _ = _simulate_barrier_exit_on_bar(
+                        entry_px=float(entry_px),
+                        stop_px=rep_stop,
+                        tgt_px=rep_tgt,
+                        bar_open=b_op,
+                        bar_high=b_hi,
+                        bar_low=b_lo,
+                        bar_close=b_cl,
+                        has_hl=True,
+                    )
+                    if ht is not None and bo is not None and fpx is not None:
+                        rep_hit_type = ht
+                        rep_b_outcome = bo
+                        rep_exit_rule = frule
+                        rep_actual_hold = step_i
+                        exit_px = fpx
+                        eval_date = series.dates[b_idx]
+                        break
+
             ret_pct = round((exit_px / entry_px - 1.0) * 100.0, 2)
             s0 = spy_by_date.get(rec_date)
             s1 = spy_by_date.get(eval_date)
@@ -1194,18 +1281,24 @@ def _run_causal_walkforward_replay(
                     if so0 and s1 and so0 > 0:
                         next_open_excess = round(next_open_ret - ((s1 / so0 - 1.0) * 100.0), 2)
 
-            outcome, _ = _classify_eval_outcome(kind, ret_pct, excess)
+            outcome, _ = _classify_eval_outcome(kind, ret_pct, excess, barrier_hit_type=rep_hit_type)
+            if rep_hit_type == "target":
+                rep_basis_note = f"因果回放(第{rep_actual_hold}日触达止盈) {ret_pct:+.2f}%"
+            elif rep_hit_type == "stop":
+                rep_basis_note = f"因果回放(第{rep_actual_hold}日触达止损) {ret_pct:+.2f}%"
+            else:
+                rep_basis_note = f"3日因果回放(t收→t+3收) {ret_pct:+.2f}%"
 
             records.append(
                 {
                     "recorded_date": rec_date,
                     "evaluated_date": eval_date,
                     "holding_sessions": horizon,
-                    "actual_hold_sessions": horizon,
-                    "barrier_outcome": "time_exit",
-                    "exit_price_rule": "horizon_close",
-                    "fixed_horizon_date": eval_date,
-                    "fixed_horizon_return_pct": ret_pct,
+                    "actual_hold_sessions": rep_actual_hold,
+                    "barrier_outcome": rep_b_outcome,
+                    "exit_price_rule": rep_exit_rule,
+                    "fixed_horizon_date": fixed_h_date,
+                    "fixed_horizon_return_pct": fixed_h_ret,
                     "kind": kind,
                     "playbook_key": pb_key,
                     "symbol": sym,
@@ -1224,7 +1317,7 @@ def _run_causal_walkforward_replay(
                     "source_mode": "causal_replay",
                     "rules_version": EVOLUTION_RULES_VERSION,
                     "note": (
-                        f"3日因果回放(t收→t+3收) {ret_pct:+.2f}%"
+                        rep_basis_note
                         + (f" / 次日开盘入场 {next_open_ret:+.2f}%" if next_open_ret is not None else "")
                         + (f" (超额 {excess:+.2f}pp/{bench_sym})" if excess is not None else " (基准缺失)")
                     ),
@@ -1456,6 +1549,15 @@ def _compute_calibrations_and_summary(
             excess_edge = max(-4.0, min(4.0, avg_ex)) * 1.15 if avg_ex is not None else 0.0
             raw_edge = ((win_rate / 100.0) - 0.50) * 11.0 + excess_edge
             adj = int(round(max(-7.0, min(7.0, shrink * raw_edge))))
+            # v4.0: Prevent large replay N from drowning out sparse or net-losing live feedback
+            live_wins_pb = sum(1 for e, _, is_live in bucket_tagged if is_live and e.get("outcome") == "WIN")
+            live_losses_pb = sum(1 for e, _, is_live in bucket_tagged if is_live and e.get("outcome") == "LOSS")
+            live_capped_note = ""
+            if n_live_pb < 5:
+                adj = max(-3, min(3, adj))
+            if n_live_pb >= 2 and live_losses_pb > live_wins_pb and adj > 0:
+                adj = 0
+                live_capped_note = "（实盘净亏压制正加分）"
             cal_map[pb_key] = adj
 
             bench_clause = "（缺基准，超额项按0计）" if avg_ex is None else ""
@@ -1465,7 +1567,7 @@ def _compute_calibrations_and_summary(
             elif adj <= -2:
                 status_note = f"近期逆风失效偏多{cohort_clause}，信任度自动 {adj} 分降权{bench_clause}"
             else:
-                status_note = f"表现中性{cohort_clause}，维持标准权重{bench_clause}"
+                status_note = f"表现中性{cohort_clause}，维持标准权重{live_capped_note}{bench_clause}"
 
             calibrations.append(
                 PlaybookCalibration(

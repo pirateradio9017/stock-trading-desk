@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -10,10 +11,10 @@ import re
 import shutil
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, AsyncIterator, Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -254,3 +255,125 @@ def commit_research_batch(
         _prune_old_batches(data_dir, active_batch_id=safe_id, keep_batches=keep_batches)
 
     return manifest
+
+
+DEFAULT_CROSS_DESK_LOCK_PATH = Path("/run/stock-vps-lock/heavy-scan.lock")
+
+
+def _resolve_cross_desk_lock_path(lock_file: str | Path | None = None) -> Path:
+    if lock_file is not None:
+        return Path(lock_file)
+    env_p = os.getenv("STOCK_VPS_HEAVY_SCAN_LOCK", "").strip()
+    return Path(env_p) if env_p else DEFAULT_CROSS_DESK_LOCK_PATH
+
+
+def _open_cross_desk_lock_fd(lpath: Path) -> int:
+    """Open shared cross-service lock file safely without mutating process-global umask.
+
+    Prefers non-O_CREAT open first so existing files remain accessible under Linux
+    `fs.protected_regular=2` when co-located services run under different UIDs (`stockdesk`
+    vs `stockscout`) sharing the `stockdesk` group inside `/run/stock-vps-lock` (mode 2770).
+    """
+    lpath.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        return os.open(str(lpath), os.O_RDWR)
+    except FileNotFoundError:
+        fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o660)
+        try:
+            os.chmod(lpath, 0o660)
+        except OSError:
+            pass
+        return fd
+    except PermissionError:
+        # Linux flock(LOCK_EX) works on O_RDONLY descriptors as a safe fallback if write perms lag.
+        return os.open(str(lpath), os.O_RDONLY)
+
+
+def _close_cross_desk_lock_fd(fd: int | None, acquired: bool) -> None:
+    if fd is None:
+        return
+    if acquired:
+        try:
+            import fcntl  # type: ignore[import-not-found]
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+@contextmanager
+def cross_desk_heavy_scan_lock(
+    lock_file: str | Path | None = None,
+    *,
+    timeout_sec: float = 45.0,
+    poll_interval_sec: float = 0.25,
+) -> Iterator[bool]:
+    """Synchronous best-effort cross-desk heavy-scan stagger lock for 1.6 GiB co-located VPS."""
+    if os.name == "nt":
+        yield True
+        return
+    lpath = _resolve_cross_desk_lock_path(lock_file)
+    fd: int | None = None
+    acquired = False
+    try:
+        import fcntl  # type: ignore[import-not-found]
+
+        fd = _open_cross_desk_lock_fd(lpath)
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    logger.warning("Cross-desk heavy scan lock %s busy after %.1fs; proceeding", lpath, timeout_sec)
+                    break
+                time.sleep(poll_interval_sec)
+    except Exception as exc:
+        logger.warning("Cross-desk heavy scan lock %s unavailable (%s); proceeding", lpath, exc)
+    try:
+        yield acquired
+    finally:
+        _close_cross_desk_lock_fd(fd, acquired)
+
+
+@asynccontextmanager
+async def async_cross_desk_heavy_scan_lock(
+    lock_file: str | Path | None = None,
+    *,
+    timeout_sec: float = 45.0,
+    poll_interval_sec: float = 0.25,
+) -> AsyncIterator[bool]:
+    """Async non-blocking cross-desk stagger lock so FastAPI event loop never stalls while waiting."""
+    if os.name == "nt":
+        yield True
+        return
+    lpath = _resolve_cross_desk_lock_path(lock_file)
+    fd: int | None = None
+    acquired = False
+    try:
+        import fcntl  # type: ignore[import-not-found]
+
+        fd = _open_cross_desk_lock_fd(lpath)
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    logger.warning("Cross-desk heavy scan lock %s busy after %.1fs; proceeding", lpath, timeout_sec)
+                    break
+                await asyncio.sleep(poll_interval_sec)
+    except Exception as exc:
+        logger.warning("Cross-desk heavy scan lock %s unavailable (%s); proceeding", lpath, exc)
+    try:
+        yield acquired
+    finally:
+        _close_cross_desk_lock_fd(fd, acquired)

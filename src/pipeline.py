@@ -578,33 +578,43 @@ async def run_pipeline(
         else:
             effective_force_rebalance = True
 
-    bundle = await run_ingestion(
-        now_utc=ts_now,
-        include_screener=include_screener,
-        fast_event_mode=fast_event_mode,
-    )
+    from src.research import load_scout_us_bridge
+    from src.storage import async_cross_desk_heavy_scan_lock
+
     prior_for_pins = restored_state if restored_state is not None else load_previous_state(target_dir / "state.json")
-    if prior_for_pins is not None:
-        pinned_missing: list[str] = []
-        for ml in prior_for_pins.mainlines:
-            ml_tokens = [ml.anchor_sym, *(p.split(":", 1)[0] for p in (ml.stocks or "").split(",") if ":" in p)]
-            for raw_tok in ml_tokens:
-                sym_u = (raw_tok or "").strip().upper()
-                if (
-                    re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym_u)
-                    and sym_u not in bundle.market.series_map
-                    and sym_u not in pinned_missing
-                ):
-                    pinned_missing.append(sym_u)
-        if pinned_missing:
-            bundle.market = await enrich_snapshot_with_catalysts(
-                bundle.market,
-                [],
-                now_utc=ts_now,
-                max_count=0,
-                pinned_symbols=tuple(pinned_missing),
-            )
-            bundle.market.live = annotate_live_quote_freshness(bundle.market.live, bundle.market.fetched_at_utc)
+    scout_bridge_syms = [str(it.get("symbol") or "").upper() for it in load_scout_us_bridge(now_utc=ts_now)]
+
+    async with async_cross_desk_heavy_scan_lock(timeout_sec=15.0 if fast_event_mode else 45.0):
+        bundle = await run_ingestion(
+            now_utc=ts_now,
+            include_screener=include_screener,
+            fast_event_mode=fast_event_mode,
+        )
+        if prior_for_pins is not None or scout_bridge_syms:
+            pinned_missing: list[str] = [
+                s
+                for s in scout_bridge_syms
+                if re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", s) and s not in bundle.market.series_map
+            ]
+            for ml in (prior_for_pins.mainlines if prior_for_pins is not None else []):
+                ml_tokens = [ml.anchor_sym, *(p.split(":", 1)[0] for p in (ml.stocks or "").split(",") if ":" in p)]
+                for raw_tok in ml_tokens:
+                    sym_u = (raw_tok or "").strip().upper()
+                    if (
+                        re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym_u)
+                        and sym_u not in bundle.market.series_map
+                        and sym_u not in pinned_missing
+                    ):
+                        pinned_missing.append(sym_u)
+            if pinned_missing:
+                bundle.market = await enrich_snapshot_with_catalysts(
+                    bundle.market,
+                    [],
+                    now_utc=ts_now,
+                    max_count=0,
+                    pinned_symbols=tuple(pinned_missing),
+                )
+                bundle.market.live = annotate_live_quote_freshness(bundle.market.live, bundle.market.fetched_at_utc)
     from src.scheduler import parse_cn_timestamp_utc
     from src.storage import cross_process_write_lock
 

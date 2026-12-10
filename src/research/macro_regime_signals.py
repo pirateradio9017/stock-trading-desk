@@ -299,14 +299,37 @@ def evaluate_yield_curve_regime(
             spread_10_3m = None
             consistency_status = "PENDING"
 
-    if t10y2y_fred is not None:
+    # v4.0: Enforce symmetric same-date + <=3bps arithmetic closure on (DGS10, DGS2, T10Y2Y)
+    # without clobbering an already-closed 10Y-3M spread or its derivation diagnostics.
+    if y10_fred is not None and y2_fred is not None and (not y10_fdt or not y2_fdt or y10_fdt == y2_fdt):
+        derived_10_2 = round(y10_fred - y2_fred, 2)
+        if t10y2y_fred is not None and (not t10y2y_fdt or not y10_fdt or t10y2y_fdt == y10_fdt):
+            if abs(derived_10_2 - t10y2y_fred) <= 0.03:
+                spread_10_2 = round(t10y2y_fred, 2)
+                leg_sources["spread_10y_2y"] = "FRED:T10Y2Y"
+                if t10y2y_fdt:
+                    leg_dates["spread_10y_2y"] = t10y2y_fdt
+            else:
+                consistency_status = "DEGRADED_UNCLOSED"
+                spread_10_2 = None
+                err_10_2 = f"MISMATCH_10Y2Y_UNCLOSED(dgs_diff={derived_10_2:+.2f},t10y2y={t10y2y_fred:+.2f})"
+                spread_derivation = f"{spread_derivation}; {err_10_2}" if spread_derivation else err_10_2
+        else:
+            # T10Y2Y missing or rolled to a different observation date -> derive cleanly from matched-date DGS10-DGS2
+            spread_10_2 = derived_10_2
+            leg_sources["spread_10y_2y"] = "DERIVED:FRED(DGS10-DGS2)"
+            if y10_fdt:
+                leg_dates["spread_10y_2y"] = y10_fdt
+    elif t10y2y_fred is not None and (y10_fred is None or not y10_fdt or not t10y2y_fdt or t10y2y_fdt == y10_fdt):
         spread_10_2 = round(t10y2y_fred, 2)
         leg_sources["spread_10y_2y"] = "FRED:T10Y2Y"
         if t10y2y_fdt:
             leg_dates["spread_10y_2y"] = t10y2y_fdt
-    elif y10_fred is not None and y2_fred is not None and (not y10_fdt or not y2_fdt or y10_fdt == y2_fdt):
-        spread_10_2 = round(y10_fred - y2_fred, 2)
-        leg_sources["spread_10y_2y"] = "DERIVED:FRED(DGS10-DGS2)"
+    elif t10y2y_fred is not None and y10_fred is not None:
+        consistency_status = "DEGRADED_UNCLOSED"
+        spread_10_2 = None
+        err_10_2 = "DATE_MISMATCH_10Y2Y_UNCLOSED"
+        spread_derivation = f"{spread_derivation}; {err_10_2}" if spread_derivation else err_10_2
     else:
         spread_10_2 = None
 
@@ -368,7 +391,7 @@ def evaluate_yield_curve_regime(
             y2=round(y2, 2) if y2 is not None else None,
             y3m=round(y3m, 2) if y3m is not None else None,
             spread_10y_2y=round(spread_10_2, 2) if spread_10_2 is not None else None,
-            spread_10y_3m=None,
+            spread_10y_3m=round(spread_10_3m, 2) if spread_10_3m is not None else None,
             delta_spread_20d=delta_spread_20d,
             delta_y10_20d=delta_y10_20d,
             min_spread_120d=min_spread_120d,

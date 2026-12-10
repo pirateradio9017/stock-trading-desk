@@ -121,13 +121,18 @@ def _audit_mainline_price_and_bbi_facts(
     market = bundle.market
     members = list(dict.fromkeys([m.anchor_sym.upper(), *_extract_syms_any_sep(updates.get("stocks", m.stocks))]))
 
-    # 1) Measure BBI truth & live 1D returns for all mainline members
+    # 1) Measure BBI truth & session-aware returns (regular chg + extended ahChg) for all mainline members
     bbi_truth: dict[str, tuple[bool, float | None]] = {}
     chg_truth: dict[str, float] = {}
+    ext_chg_truth: dict[str, float] = {}
+    live_sess = str(getattr(market.live, "marketSession", "") or "")
+    is_ext_active = live_sess in {"NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"}
     for sym in members:
         q = market.get_quote(sym)
         if q and q.chg is not None and math.isfinite(q.chg):
             chg_truth[sym] = float(q.chg)
+        if is_ext_active and q and q.ahChg is not None and math.isfinite(q.ahChg):
+            ext_chg_truth[sym] = float(q.ahChg)
         if sym == m.anchor_sym.upper() and m.technicals and m.technicals.above_bbi is not None:
             bbi_truth[sym] = (bool(m.technicals.above_bbi), m.technicals.bbi)
         else:
@@ -157,50 +162,100 @@ def _audit_mainline_price_and_bbi_facts(
         if new_txt != txt:
             updates[field_name] = new_txt
 
-    # 3) Repair false counter-trend strength claims ('逆市扛/抗跌/领涨') on stocks actually down <= -2.0% today
-    weak_syms = {sym: chg for sym, chg in chg_truth.items() if chg <= -2.0}
-    if weak_syms:
+    # 3) Repair false counter-trend strength claims ('逆市扛/抗跌/领涨') with full extended-session awareness
+    # (NIGHT_SESSION, PRE_MARKET, and AFTER_HOURS), evaluated per match rather than first-match global sub.
+    eff_chg_map: dict[str, float] = {
+        sym: (ext_chg_truth[sym] if (is_ext_active and sym in ext_chg_truth) else chg_truth[sym])
+        for sym in members
+        if sym in chg_truth or sym in ext_chg_truth
+    }
+    ext_lbl = (
+        "夜盘"
+        if live_sess == "NIGHT_SESSION"
+        else ("盘前" if live_sess == "PRE_MARKET" else ("盘后" if live_sess == "AFTER_HOURS" else "当日"))
+    )
+    candidate_weak_syms = {
+        sym
+        for sym in members
+        if (chg_truth.get(sym, 0.0) <= -2.0) or (ext_chg_truth.get(sym, 0.0) <= -2.0)
+    }
+    if candidate_weak_syms:
+        ext_kw_re = re.compile(r"夜盘|盘前|盘后|23H|扩展盘")
         for field_name in ("plain", "chain"):
             txt = str(updates.get(field_name, getattr(m, field_name, "")) or "")
             if not txt:
                 continue
             new_txt = txt
-            for sym, chg in weak_syms.items():
-                # Case A: paired claim like "S 和 FTNT 逆市扛" where partner is green/stronger and sym is down <= -2%
+            for sym in sorted(candidate_weak_syms):
+                reg_c = chg_truth.get(sym)
+                ext_c = ext_chg_truth.get(sym)
                 pair_re = re.compile(
                     rf"((?<![A-Za-z0-9])[A-Z]{{1,5}}(?![A-Za-z0-9]))\s*(?:和|与|及|、)\s*{re.escape(sym)}(?![A-Za-z0-9])\s*({_COUNTER_TREND_STRONG_RE})"
                 )
-                if pair_re.search(new_txt):
-                    new_txt = pair_re.sub(
-                        rf"\g<1>\g<2>（{sym}当日{chg:+.2f}%未抗跌）",
-                        new_txt,
-                    )
+
+                def _pair_repl(match: re.Match[str], _sym: str = sym, _reg: float | None = reg_c, _ext: float | None = ext_c) -> str:
+                    ctx_win = match.string[max(0, match.start() - 10) : min(len(match.string), match.end() + 10)]
+                    mentions_ext = bool(ext_kw_re.search(ctx_win))
+                    if mentions_ext and _ext is not None:
+                        if _ext > -2.0:
+                            return match.group(0)
+                        ref_c, ref_tag = _ext, ext_lbl
+                    else:
+                        if _reg is None or _reg > -2.0:
+                            return match.group(0)
+                        ref_c, ref_tag = _reg, "当日"
                     local_repairs.append(
-                        f"M{idx}.{field_name}: 拦截对当日下跌股 {sym}({chg:+.2f}%) 的「逆市/抗跌」误判"
+                        f"M{idx}.{field_name}: 拦截对{ref_tag}下跌股 {_sym}({ref_c:+.2f}%) 的「逆市/抗跌」误判"
                     )
+                    return f"{match.group(1)}{match.group(2)}（{_sym}{ref_tag}{ref_c:+.2f}%未抗跌）"
+
+                paired_txt = pair_re.sub(_pair_repl, new_txt)
+                if paired_txt != new_txt:
+                    new_txt = paired_txt
                     continue
-                # Case B: standalone claim like "FTNT 逆市扛" / "FTNT 当日领涨" (ignore explicit 5日/20日 horizon)
+
                 solo_re = re.compile(
                     rf"(?<![A-Za-z0-9]){re.escape(sym)}(?![A-Za-z0-9])(?![^，,。；;|]{{0,12}}(?:5日|5D|20日|20D|盘初))([^，,。；;|]{{0,14}}?)({_COUNTER_TREND_STRONG_RE})"
                 )
-                if solo_re.search(new_txt):
-                    new_txt = solo_re.sub(
-                        rf"{sym}当日回落({chg:+.2f}%)",
-                        new_txt,
-                    )
+
+                def _solo_repl(match: re.Match[str], _sym: str = sym, _reg: float | None = reg_c, _ext: float | None = ext_c) -> str:
+                    mid_clause = match.group(1) or ""
+                    ctx_win = match.string[max(0, match.start() - 8) : min(len(match.string), match.end() + 8)]
+                    mentions_ext = bool(ext_kw_re.search(mid_clause) or ext_kw_re.search(ctx_win))
+                    # Never corrupt an accurate extended-hours rebound claim (e.g. 'AVGO夜盘逆势翻红') using yesterday's regular loss
+                    if mentions_ext and _ext is not None:
+                        if _ext > -2.0:
+                            return match.group(0)
+                        chg_use, tag_use = _ext, ext_lbl
+                    else:
+                        if _reg is None or _reg > -2.0:
+                            return match.group(0)
+                        chg_use, tag_use = _reg, "当日"
                     local_repairs.append(
-                        f"M{idx}.{field_name}: 拦截对当日下跌股 {sym}({chg:+.2f}%) 的「逆市/抗跌」误判"
+                        f"M{idx}.{field_name}: 拦截对{tag_use}下跌股 {_sym}({chg_use:+.2f}%) 的「逆市/抗跌」误判"
                     )
+                    return f"{_sym}{tag_use}回落({chg_use:+.2f}%)"
+
+                new_txt = solo_re.sub(_solo_repl, new_txt)
             if new_txt != txt:
                 updates[field_name] = new_txt
 
-    # 4) Prevent aggressive 'sage' (核心主攻) tone when mainline basket or anchor is sharply selling off intraday
+    # 4) Prevent aggressive 'sage' (核心主攻) tone when mainline basket or anchor is sharply selling off regular OR extended
     cur_tone = updates.get("action_tone", m.action_tone)
     cur_action = str(updates.get("action", m.action) or "")
-    anchor_chg = chg_truth.get(m.anchor_sym.upper())
-    basket_avg_1d = (sum(chg_truth.values()) / len(chg_truth)) if chg_truth else None
-    down_cnt = sum(1 for v in chg_truth.values() if v <= -0.5)
-    majority_down = len(chg_truth) >= 3 and (down_cnt * 3 >= len(chg_truth) * 2)
+    anc_u = m.anchor_sym.upper()
+    reg_anc = chg_truth.get(anc_u)
+    eff_anc = eff_chg_map.get(anc_u)
+    anchor_chg = min(v for v in (reg_anc, eff_anc) if v is not None) if (reg_anc is not None or eff_anc is not None) else None
+    reg_avg = (sum(chg_truth.values()) / len(chg_truth)) if chg_truth else None
+    eff_avg = (sum(eff_chg_map.values()) / len(eff_chg_map)) if eff_chg_map else None
+    basket_avg_1d = min(v for v in (reg_avg, eff_avg) if v is not None) if (reg_avg is not None or eff_avg is not None) else None
+    reg_down_cnt = sum(1 for v in chg_truth.values() if v <= -0.5)
+    eff_down_cnt = sum(1 for v in eff_chg_map.values() if v <= -0.5)
+    majority_down = (
+        (len(chg_truth) >= 3 and (reg_down_cnt * 3 >= len(chg_truth) * 2))
+        or (len(eff_chg_map) >= 3 and (eff_down_cnt * 3 >= len(eff_chg_map) * 2))
+    )
     severe_selloff = bool(
         (anchor_chg is not None and anchor_chg <= -3.5)
         or (basket_avg_1d is not None and basket_avg_1d <= -2.5)

@@ -121,6 +121,126 @@ def _build_meta_watch_gates(
     return gates[:10]
 
 
+DEFAULT_SCOUT_US_BRIDGE_PATH = Path("/opt/stock-scout-desk/data/scout_us_bridge.json")
+
+
+def load_scout_us_bridge(
+    *,
+    max_age_hours: float = 18.0,
+    max_picks: int = 5,
+    now_utc: datetime | None = None,
+) -> list[dict[str, object]]:
+    """Read-only lightweight cross-desk bridge: ingest up to 5 vetted US picks from Stock Scout Desk.
+
+    Strictly observation-only hints (`alloc_pct=0.0`): never bypasses Trading Desk risk gates,
+    mainline ownership, or portfolio allocation caps, and silently returns [] if absent or stale.
+    """
+    import json as _json
+
+    raw_path = os.getenv("DESK_SCOUT_BRIDGE_PATH", "").strip()
+    bridge_path = Path(raw_path) if raw_path else DEFAULT_SCOUT_US_BRIDGE_PATH
+    if not bridge_path.is_file():
+        return []
+    try:
+        ref_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        age_hr = (ref_now.timestamp() - bridge_path.stat().st_mtime) / 3600.0
+        if age_hr > max_age_hours:
+            return []
+        payload = _json.loads(bridge_path.read_text(encoding="utf-8"))
+        picks = payload.get("picks") if isinstance(payload, dict) else None
+        if not isinstance(picks, list):
+            return []
+        cap = max(1, min(8, int(max_picks)))
+        valid: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for item in picks:
+            if not isinstance(item, dict):
+                continue
+            sym = str(item.get("symbol") or "").strip().upper()
+            if not re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym) or sym in seen:
+                continue
+            seen.add(sym)
+            valid.append(
+                {
+                    "symbol": sym,
+                    "role_label": str(item.get("role_label") or "筛选台全池精选").strip()[:28],
+                    "catalyst_thesis": str(item.get("catalyst_thesis") or item.get("short_call") or "").strip()[:140],
+                    "valuation_tag": str(item.get("valuation_tag") or "").strip()[:48],
+                    "alloc_pct": 0.0,
+                }
+            )
+            if len(valid) >= cap:
+                break
+        return valid
+    except Exception:
+        return []
+
+
+def _parse_syms_from_stocks_field(stocks: str) -> list[str]:
+    out: list[str] = []
+    for chunk in re.split(r"[,，、;；|]", str(stocks or "")):
+        sym = chunk.partition(":")[0].strip().upper()
+        if sym and re.fullmatch(r"[A-Z0-9.^=-]{1,10}", sym) and sym not in out:
+            out.append(sym)
+    return out
+
+
+def _deduplicate_candidates_against_mainlines(
+    candidates: list[object],
+    mainlines: list[MainlineItem],
+    fallback_candidates: list[object],
+) -> list[object]:
+    """Ensure C1-C6 substitute bench never clones active M1-M5 mainlines (e.g. C5/C6 duplicating M5/M4)."""
+    from src.models.schemas import CandidateItem
+
+    ml_anchors = {(m.anchor_sym or "").strip().upper() for m in mainlines if m.anchor_sym}
+    ml_sets = [
+        set([m.anchor_sym.strip().upper(), *_parse_syms_from_stocks_field(m.stocks)]) - {""}
+        for m in mainlines
+    ]
+
+    def _overlaps_mainline(cand: CandidateItem) -> bool:
+        c_syms = set(_parse_syms_from_stocks_field(cand.stocks))
+        if not c_syms:
+            return False
+        if c_syms & ml_anchors and len(c_syms & ml_anchors) * 2 >= min(2, len(c_syms)):
+            return True
+        for m_set in ml_sets:
+            if m_set and len(c_syms & m_set) * 2 >= len(c_syms):
+                return True
+        return False
+
+    kept: list[CandidateItem] = []
+    seen_names: set[str] = set()
+    seen_sym_keys: set[tuple[str, ...]] = set()
+
+    for raw_c in list(candidates) + list(fallback_candidates):
+        if not isinstance(raw_c, CandidateItem):
+            continue
+        if _overlaps_mainline(raw_c):
+            continue
+        c_key = tuple(sorted(_parse_syms_from_stocks_field(raw_c.stocks)))
+        norm_name = raw_c.name.strip()
+        if norm_name in seen_names or (c_key and c_key in seen_sym_keys):
+            continue
+        seen_names.add(norm_name)
+        if c_key:
+            seen_sym_keys.add(c_key)
+        kept.append(raw_c)
+        if len(kept) >= 6:
+            break
+
+    if len(kept) < 6:
+        for raw_c in list(fallback_candidates) + list(candidates):
+            if isinstance(raw_c, CandidateItem) and raw_c.name.strip() not in seen_names:
+                seen_names.add(raw_c.name.strip())
+                kept.append(raw_c)
+                if len(kept) >= 6:
+                    break
+
+    return [c.model_copy(update={"id": f"C{idx}"}) for idx, c in enumerate(kept[:6], start=1)]
+
+
 def _sync_stance_with_setups(meta: Any, setups: list[Any], *, engine_mode: str, portfolio_pct: int | None) -> Any:
     if engine_mode not in ("deepseek", "gemini"):
         return meta
@@ -201,16 +321,17 @@ async def run_research_cycle(
         and not all("QQQ:" in c.stocks and "SPY:" in c.stocks for c in evolved.candidates)
     )
     if len(ranks) >= 6:
+        det_candidates = rotation_candidates(
+            ranks,
+            evolved.mainlines,
+            prev_state.candidates if prev_state else [],
+            now_utc.astimezone(TZ_ET).date().isoformat(),
+            market=bundle.market,
+        )
         candidates = (
-            evolved.candidates
+            _deduplicate_candidates_against_mainlines(evolved.candidates, evolved.mainlines, det_candidates)  # type: ignore[assignment]
             if use_llm_candidates
-            else rotation_candidates(
-                ranks,
-                evolved.mainlines,
-                prev_state.candidates if prev_state else [],
-                now_utc.astimezone(TZ_ET).date().isoformat(),
-                market=bundle.market,
-            )
+            else det_candidates
         )
         sig = bundle.market.live.session_rotation
         note = f"美股收盘动量截至 {ranks[0]['as_of']} · {len(ranks)}/{len(THEMES)} 个主题数据齐全（1日40%/5日45%/20日15%相对标普加权，展示前六）。"
@@ -230,6 +351,14 @@ async def run_research_cycle(
         fred_history=bundle.primary.fred_history,
     )
     sec_funds = bundle.primary.sec_fundamentals
+    merged_hints: dict[str, dict[str, object]] = {}
+    for sb_item in load_scout_us_bridge(now_utc=now_utc):
+        sb_sym = str(sb_item.get("symbol") or "").upper()
+        if sb_sym:
+            merged_hints[sb_sym] = sb_item
+    if synthesis.setup_hints:
+        merged_hints.update(synthesis.setup_hints)
+    eff_setup_hints = merged_hints or None
     initial_setups = build_setups(
         evolved.mainlines,
         bundle.market,
@@ -237,7 +366,7 @@ async def run_research_cycle(
         sec_fundamentals=sec_funds,
         calibration_map=cal_map,
         candidates=candidates,
-        llm_setup_hints=synthesis.setup_hints,
+        llm_setup_hints=eff_setup_hints,  # type: ignore[arg-type]
         target_portfolio_pct=synthesis.portfolio_pct,
     )
     meta_pre_audit = _sync_stance_with_setups(
@@ -303,7 +432,7 @@ async def run_research_cycle(
             sec_fundamentals=sec_funds,
             calibration_map=cal_map,
             candidates=audited_state.candidates,
-            llm_setup_hints=synthesis.setup_hints,
+            llm_setup_hints=eff_setup_hints,  # type: ignore[arg-type]
             target_portfolio_pct=synthesis.portfolio_pct,
         )
         rebuilt_meta = _sync_stance_with_setups(
