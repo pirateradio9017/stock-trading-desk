@@ -25,6 +25,17 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
+# 宿主机级串行部署锁（与 1.6 GiB RAM 红线对齐，防止交易台/筛选台/CI 并发构建触发 OOM）
+DEPLOY_LOCK="/var/lock/stock-vps-serial-deploy.lock"
+if command -v flock >/dev/null 2>&1; then
+  mkdir -p /var/lock
+  exec 9>"${DEPLOY_LOCK}"
+  if ! flock -w 240 9; then
+    echo "[ERROR] 获取宿主机串行部署锁 ${DEPLOY_LOCK} 超时（240s），为防 1.6 GiB OOM 终止并发部署。" >&2
+    exit 1
+  fi
+fi
+
 ensure_service_user() {
   if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
@@ -102,6 +113,12 @@ echo "==> 拉取远端代码 (${BRANCH})..."
 git -C "${REPO_CACHE}" fetch --tags origin "${BRANCH}" --quiet
 if [[ -n "${TARGET_COMMIT}" ]]; then
   TARGET_SHA="$(git -C "${REPO_CACHE}" rev-parse --verify "${TARGET_COMMIT}^{commit}")"
+  if [[ "${DESK_REQUIRE_ON_BRANCH:-0}" == "1" ]]; then
+    if ! git -C "${REPO_CACHE}" merge-base --is-ancestor "${TARGET_SHA}" "origin/${BRANCH}"; then
+      echo "[ERROR] 提交 ${TARGET_SHA} 不在 origin/${BRANCH} 历史中，拒绝受限部署。" >&2
+      exit 1
+    fi
+  fi
 else
   TARGET_SHA="$(git -C "${REPO_CACHE}" rev-parse --verify "origin/${BRANCH}^{commit}")"
 fi

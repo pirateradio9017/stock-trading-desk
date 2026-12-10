@@ -572,3 +572,22 @@ def test_no_unbound_local_or_undefined_name_in_backend() -> None:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         violations.extend(_audit_scope_tree(tree, rel))
     assert not violations, "Python scope / UnboundLocalError hazard(s) detected:\n" + "\n".join(violations)
+
+
+def test_vps_autodeploy_security_and_serial_lock_guardrails() -> None:
+    """Guardrails: update_vps.sh uses host flock, forced-command wrapper validates 40-hex SHA, CI pins known_hosts & concurrency."""
+    upd = (REPO_ROOT / "deploy" / "update_vps.sh").read_text(encoding="utf-8")
+    assert "flock -w" in upd and "/var/lock/stock-vps-serial-deploy.lock" in upd
+    assert "merge-base --is-ancestor" in upd
+
+    wrapper = (REPO_ROOT / "deploy" / "deploy-stock-desk.sh").read_text(encoding="utf-8")
+    assert "SSH_ORIGINAL_COMMAND" in wrapper
+    assert "[0-9a-f]{40}" in wrapper
+    assert "DESK_REQUIRE_ON_BRANCH=\"1\"" in wrapper
+
+    ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "stock-desk-vps-serial-deploy" in ci
+    assert "StrictHostKeyChecking=yes" in ci
+    assert "VPS_KNOWN_HOSTS" in ci
+    assert "deploy ${GITHUB_SHA}" in ci
+

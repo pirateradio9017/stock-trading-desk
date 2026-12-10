@@ -1,9 +1,17 @@
-name: CI Lint & Regression Tests
+name: CI Lint, Regression Tests & VPS Auto-Deploy
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      skip_refresh:
+        description: "Skip immediate post-deploy research refresh on VPS (0 or 1)"
+        required: false
+        default: "0"
+        type: choice
+        options: ["0", "1"]
 
 jobs:
   verify:
@@ -34,3 +42,74 @@ jobs:
 
       - name: Run Worker & SPA regression tests
         run: node tests/worker_regressions.cjs
+
+  deploy-vps:
+    name: Serial Atomic Deploy to Alibaba Cloud VPS
+    needs: verify
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: stock-desk-vps-serial-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Checkout history for deploy-path filter
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check whether VPS runtime or deploy files changed
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD~1 HEAD)"
+            if printf '%s\n' "${CHANGED}" | grep -Eq '^(src/|frontend/|deploy/|requirements(\.lock)?\.txt$|pyproject\.toml$)'; then
+              echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "::notice::No VPS runtime/deploy files changed in this commit; skipping VPS deploy to protect 1.6 GiB host."
+              echo "should_deploy=false" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Trigger restricted forced-command atomic deploy on VPS
+        if: steps.filter.outputs.should_deploy == 'true'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          SKIP_REFRESH_INPUT: ${{ inputs.skip_refresh }}
+        run: |
+          if [ -z "${VPS_HOST}" ] || [ -z "${VPS_SSH_KEY}" ] || [ -z "${VPS_KNOWN_HOSTS}" ]; then
+            echo "::notice::VPS_HOST / VPS_SSH_KEY / VPS_KNOWN_HOSTS secret not configured; skipping VPS auto-deploy."
+            exit 0
+          fi
+
+          SSH_USER="${VPS_USER:-root}"
+          SSH_PORT="${VPS_PORT:-22}"
+          SKIP_VAL="${SKIP_REFRESH_INPUT:-0}"
+
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${VPS_SSH_KEY}" > ~/.ssh/vps_deploy_ed25519
+          chmod 600 ~/.ssh/vps_deploy_ed25519
+          printf '%s\n' "${VPS_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+          ssh -n -i ~/.ssh/vps_deploy_ed25519 \
+            -p "${SSH_PORT}" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o ConnectTimeout=15 \
+            "${SSH_USER}@${VPS_HOST}" \
+            "deploy ${GITHUB_SHA} ${SKIP_VAL}"
