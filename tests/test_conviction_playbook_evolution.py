@@ -11,7 +11,7 @@ import pytest
 
 from src.config import SymbolSpec
 from src.ingestion.market_data import EquityValuation, SymbolSeries
-from src.models.schemas import QuantAlert, QuoteItem
+from src.models.schemas import QuantAlert, QuoteItem, SetupValuation
 from src.research import run_research_cycle
 from src.research.analyst import (
     _build_verifier_prompt,
@@ -24,7 +24,8 @@ from src.research.evolution import (
     ledger_path_for,
     record_cycle_predictions,
 )
-from src.research.setups import _setup, build_setups
+from src.research.quant_signals import SymbolQuantProfile
+from src.research.setups import _compute_conviction, _setup, build_setups
 from src.research.state_machine import evaluate_governance_window
 from test_research import _make_test_bundle
 
@@ -267,3 +268,143 @@ def test_spa_bundle_synced_and_contains_layered_ui_sections() -> None:
     ):
         assert removed not in html
         assert removed not in spa_js
+
+
+def test_conviction_phase4_hard_caps_and_wait_pullback_label() -> None:
+    """Guard Phase 4 hard caps in _compute_conviction: deep 52w drawdown, negative ROE, extreme PE/premium & wait label."""
+    series = SymbolSeries(
+        spec=SymbolSpec("TEST", "测试股", "equity_ai"),
+        dates=["2026-11-30"],
+        closes=[100.0],
+        quote=QuoteItem(sym="TEST", name="测试股", price=100.0, chg=1.0, r5=3.0, r20=6.0, tsUtc="2026-11-30T21:00:00Z"),
+        high_52w=220.0,
+    )
+    bull_profile = SymbolQuantProfile(
+        sym="TEST",
+        bbi=96.0,
+        above_bbi=True,
+        bbi_slope_up=True,
+        macd_state="bull",
+        atr14=2.5,
+        atr_pct=2.5,
+        atr_ratio=1.0,
+        vol_ratio=1.3,
+        ice_veto=False,
+        ice_veto_reasons=[],
+        resid_ir60=1.5,
+        clenow_r2=0.80,
+        clenow_slope=0.35,
+        cmf20=0.10,
+        zscore35=0.8,
+        ud_vol_ratio50=1.35,
+        bb_pct_120=0.25,
+        vcp_squeeze=False,
+        pocket_pivot=False,
+        fly_overheat=False,
+        fly_cmf_div=False,
+        fly_chase_wait=False,
+        smc_structure="BULL_HH_HL",
+        liquidity_sweep_bull=False,
+        avwap_low60=94.0,
+        poc_90d=95.0,
+        overhead_supply_pct=15.0,
+        chandelier_22=92.0,
+        blacklist_flags=[],
+        signal_action="残差强势跟踪",
+    )
+
+    # 1) Deep 52w drawdown (>40%) caps trend_alpha at <= 15/25 (while <=40% stays uncapped at 25)
+    healthy_val = SetupValuation(
+        forward_pe=20.0,
+        forward_pe_discount_pct=40.0,
+        roe_pct=28.0,
+        quality_grade="A",
+        note="healthy",
+    )
+    _, _, label_ok, pillars_shallow = _compute_conviction(
+        series=series,
+        category="leader",
+        valuation=healthy_val,
+        quant_profile=bull_profile,
+        risk_guide_eligible=True,
+        net_rr=2.5,
+        macro_budget_pct=100,
+        mainline_score=80,
+        rrg_quadrant="LEADING",
+        drawdown_52w_pct=35.0,
+    )
+    assert pillars_shallow.trend_alpha == 25
+    assert label_ok == "A级 · 真金白银击球"
+
+    _, _, _, pillars_deep = _compute_conviction(
+        series=series,
+        category="dip",
+        valuation=healthy_val,
+        quant_profile=bull_profile,
+        risk_guide_eligible=True,
+        net_rr=2.5,
+        macro_budget_pct=100,
+        mainline_score=80,
+        rrg_quadrant="LEADING",
+        drawdown_52w_pct=55.9,
+    )
+    assert pillars_deep.trend_alpha <= 15
+
+    # 2) Negative/zero ROE caps valuation_quality at <= 8/20 even with quality_grade='A' and steep discount
+    neg_roe_val = SetupValuation(
+        forward_pe=18.0,
+        forward_pe_discount_pct=40.0,
+        roe_pct=-3.2,
+        quality_grade="A",
+        note="neg roe",
+    )
+    _, _, _, pillars_neg_roe = _compute_conviction(
+        series=series,
+        category="leader",
+        valuation=neg_roe_val,
+        quant_profile=bull_profile,
+        risk_guide_eligible=True,
+        net_rr=2.5,
+        macro_budget_pct=100,
+        mainline_score=80,
+        rrg_quadrant="LEADING",
+        drawdown_52w_pct=10.0,
+    )
+    assert pillars_neg_roe.valuation_quality <= 8
+
+    # 3) Extreme forward PE (>150x) or >200% premium (discount < -200%) caps valuation_quality at <= 9/20
+    for extreme_val in (
+        SetupValuation(forward_pe=220.0, forward_pe_discount_pct=10.0, roe_pct=25.0, quality_grade="A", note="high pe"),
+        SetupValuation(forward_pe=40.0, forward_pe_discount_pct=-250.0, roe_pct=25.0, quality_grade="A", note="high prem"),
+    ):
+        _, _, _, pillars_ext = _compute_conviction(
+            series=series,
+            category="leader",
+            valuation=extreme_val,
+            quant_profile=bull_profile,
+            risk_guide_eligible=True,
+            net_rr=2.5,
+            macro_budget_pct=100,
+            mainline_score=80,
+            rrg_quadrant="LEADING",
+            drawdown_52w_pct=10.0,
+        )
+        assert pillars_ext.valuation_quality <= 9
+
+    # 4) Tier A with WAIT_PULLBACK or fly_chase_wait must never show '真金白银击球'
+    wait_profile = SymbolQuantProfile(**{**bull_profile.__dict__, "fly_chase_wait": True})
+    _, tier_wait, label_wait, _ = _compute_conviction(
+        series=series,
+        category="dip",
+        valuation=healthy_val,
+        quant_profile=wait_profile,
+        risk_guide_eligible=True,
+        net_rr=2.5,
+        macro_budget_pct=100,
+        mainline_score=80,
+        rrg_quadrant="LEADING",
+        drawdown_52w_pct=10.0,
+    )
+    assert tier_wait == "A"
+    assert label_wait == "A级 · 优质标的等回踩"
+    assert "真金白银击球" not in label_wait

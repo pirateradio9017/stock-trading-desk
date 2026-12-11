@@ -671,6 +671,9 @@ def _compute_conviction(
         elif smc == "RANGE_CONSOLIDATION":
             t_pts += 1
     p2_trend = max(0, min(25, t_pts))
+    # Shared Phase 4 Hard Cap: deep 52w drawdown (>40%) caps Trend Alpha at <= 15/25
+    if drawdown_52w_pct is not None and drawdown_52w_pct > 40.0 and p2_trend > 15:
+        p2_trend = 15
 
     # Pillar 3: Volume-Price Gate & Institutional Pivot Patterns (0..20)
     v_pts = 0
@@ -716,8 +719,15 @@ def _compute_conviction(
             val_pts = 6
 
         q_grade = valuation.quality_grade
+        if q_grade == "A" and valuation.roe_pct is not None and valuation.roe_pct <= 0.0:
+            q_grade = "B"
         qual_pts = {"A": 10, "B": 7, "C": 3, "D": 0}.get(q_grade or "", 5)
         p4_val = max(0, min(20, val_pts + qual_pts))
+        # Shared Phase 4 Hard Caps: negative ROE <= 8/20; extreme PE (>150x) or >200% premium <= 9/20
+        if valuation.roe_pct is not None and valuation.roe_pct <= 0.0:
+            p4_val = min(p4_val, 8)
+        if (pe is not None and pe > 150.0) or (disc is not None and disc < -200.0):
+            p4_val = min(p4_val, 9)
 
     # Pillar 5: Net Reward/Risk & Volume-Profile Supply Structure (0..20)
     rr_pts = 1
@@ -797,7 +807,12 @@ def _compute_conviction(
         else:
             tier = "D"
 
-    return final_score, tier, _CONVICTION_TIER_LABELS[tier], pillars
+    tier_label = _CONVICTION_TIER_LABELS[tier]
+    if tier == "A" and quant_profile and (
+        quant_profile.signal_action == "WAIT_PULLBACK" or quant_profile.fly_chase_wait
+    ):
+        tier_label = "A级 · 优质标的等回踩"
+    return final_score, tier, tier_label, pillars
 
 
 def _build_setup_action_plan(
