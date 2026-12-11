@@ -510,10 +510,8 @@ def _collect_briefing_urls(
         _add(f"Macro {m.chain_id}", m.source_url)
     for ev in bundle.primary.calendar_events[:4]:
         _add(f"日历 {ev.title[:16]}", ev.source_url)
-    for n in _prioritize_news_wires(bundle)[:12]:
-        _add(f"新闻[{n.tag}] {n.title[:20]}", n.link)
 
-    # Include quote URLs only for top priority symbols (mainline anchors & active movers) instead of all 70+ tickers
+    # Place static quote URLs before volatile news links to maximize automatic prefix-cache stability
     signal = bundle.market.live.session_rotation
     prio_pool = list(dict.fromkeys([s.upper() for s in priority_syms if s]))
     if signal and signal.themes:
@@ -532,6 +530,8 @@ def _collect_briefing_urls(
         elif signal is not None and signal.session == "NIGHT_SESSION":
             _add(f"Yahoo {sym}", f"https://finance.yahoo.com/quote/{sym}")
             added_quotes += 1
+    for n in _prioritize_news_wires(bundle)[:12]:
+        _add(f"新闻[{n.tag}] {n.title[:20]}", n.link)
     return items
 
 
@@ -616,6 +616,52 @@ def _reconcile_draft_source_urls(draft: ResearchDraft, bundle: IngestionBundle) 
         dm.source_url = replacement
         repaired += 1
     return repaired
+
+
+_BRIEFING_SECTION_HEADER_RE = re.compile(r"^===\s*(\d+b?)\.", re.MULTILINE)
+_PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
+    "10": 10,
+    "8": 20,
+    "7": 30,
+    "6": 40,
+    "2": 50,
+    "11": 60,
+    "4": 70,
+    "5": 80,
+    "3": 90,
+    "3b": 100,
+    "9": 110,
+    "1": 120,
+    "0": 130,
+}
+
+
+def _order_briefing_for_prefix_cache(
+    raw_briefing: str,
+    *,
+    allow_structural_rebalance: bool = True,
+) -> str:
+    """Order slow-changing daily sections ahead of live ticks so DeepSeek auto-cache hits >=55% of prompt tokens."""
+    matches = list(_BRIEFING_SECTION_HEADER_RE.finditer(raw_briefing))
+    if len(matches) < 3:
+        return raw_briefing
+    preamble = raw_briefing[: matches[0].start()].strip()
+    blocks: list[tuple[int, int, str, str]] = []
+    for idx, m in enumerate(matches):
+        sec_id = m.group(1)
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_briefing)
+        chunk = raw_briefing[m.start() : end].strip()
+        if sec_id == "1" and not allow_structural_rebalance:
+            chunk += (
+                "\n常规锁定刷新输出精简纪律: 当前为非调仓锁定窗口(allow_structural_rebalance=False)，"
+                "请将 macro_notes、linkage、history_note 各子字段精简至 25–45 字高密度结论，"
+                "把输出 Token 集中在当下实时异动与 setup_picks。"
+            )
+        rank = _PREFIX_CACHE_SECTION_RANK.get(sec_id, 95)
+        blocks.append((rank, idx, sec_id, chunk))
+    blocks.sort(key=lambda item: (item[0], item[1]))
+    ordered_chunks = ([preamble] if preamble else []) + [b[3] for b in blocks]
+    return "\n\n".join(ordered_chunks)
 
 
 def build_research_context(
@@ -1067,7 +1113,10 @@ def build_research_context(
     for label, url in _collect_briefing_urls(bundle, priority_syms=quant_priority_syms):
         lines.append(f"  - {label}: {url}")
 
-    return "\n".join(lines)
+    return _order_briefing_for_prefix_cache(
+        "\n".join(lines),
+        allow_structural_rebalance=bool(getattr(decision, "allow_structural_rebalance", True)),
+    )
 
 
 _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科技产业链首席策略官。基于 Briefing 实测行情（23H夜盘/盘前/盘中实时价与15m期指路径）、板块极化、亚欧芯片、SEC公告、宏观日历与快讯，输出当下高密度因果 JSON。
@@ -2756,9 +2805,13 @@ async def synthesize_research_state(
                     # Do NOT pollute the fallback provider prompt with upstream rate-limit/timeout text
                     prompt = base_prompt
                 else:
-                    prompt = ("上一轮输出未通过校验：" + detail +
-                              "。请重新生成完整且精简的 JSON，严格满足所有字段和卡片数量，"
-                              "source_url 必须原样复制 VERIFIED_URLS，不得添加其他网址。\n\n" + briefing)
+                    prompt = (
+                        base_prompt
+                        + "\n\n=== 重试修正要求（保持前缀缓存） ===\n上一轮输出未通过校验："
+                        + detail
+                        + "。请重新生成完整且精简的 JSON，严格满足所有字段和卡片数量，"
+                        "source_url 必须原样复制 VERIFIED_URLS，不得添加其他网址。"
+                    )
                 await asyncio.sleep(2)
 
         fallback_reason = f"模型调用失败回退定量引擎 ({last_err})"

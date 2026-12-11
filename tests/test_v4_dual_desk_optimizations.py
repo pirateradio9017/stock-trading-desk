@@ -316,7 +316,7 @@ def test_v4_candidates_dedup_and_lightweight_scout_bridge_cap(tmp_path: Path, mo
         encoding="utf-8",
     )
     monkeypatch.setenv("DESK_SCOUT_BRIDGE_PATH", str(bridge_file))
-    picks = load_scout_us_bridge()
+    picks = load_scout_us_bridge(now_utc=datetime(2026, 12, 10, 4, 0, tzinfo=timezone.utc))
     assert [p["symbol"] for p in picks] == ["ANET", "COHR", "LITE", "CEG", "VST"]
     assert all(p["alloc_pct"] == 0.0 for p in picks)
 

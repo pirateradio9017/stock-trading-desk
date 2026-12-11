@@ -760,7 +760,8 @@ def evaluate_research_due(
         quiet_benchmarks_valid = (
             prev_benchmarks is not None or not status.benchmarks_seeded_only
         )
-        if not active and quiet_benchmarks_valid and age_sec is not None and 0 <= age_sec < cfg.research_quiet_max_age_min * 60:
+        quiet_eligible = (not active) or (session == "PRE_MARKET" and et.hour < 8)
+        if quiet_eligible and quiet_benchmarks_valid and age_sec is not None and 0 <= age_sec < cfg.research_quiet_max_age_min * 60:
             can_eval, has_delta = _has_material_quiet_delta(live, news, eff_benchmarks, synced_utc)
             if can_eval and not has_delta:
                 return ResearchScheduleDecision(False, "idle_no_material_delta", state_age_min=state_age_min)

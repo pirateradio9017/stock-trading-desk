@@ -237,3 +237,75 @@ def test_collect_briefing_urls_caps_valuation_bloat_while_reconcile_keeps_full_s
     assert len(full_urls) >= 80
     assert len(brief_urls) <= 25  # Curated subset instead of dumping 80+ URLs into Sec 11
     assert any("SYM0" in u for _, u in brief_urls)
+
+
+def test_early_premarket_quiet_skip_and_prefix_cache_ordering() -> None:
+    """Verify early pre-market (<08:00 ET) skips flat cycles while preserving >=08:00 ET cadence and static prefix cache."""
+    # 1) Early pre-market 05:30 ET (10:30 UTC) with 65m old state and flat quotes -> quiet skip
+    now_early_pm = datetime(2026, 12, 9, 10, 30, tzinfo=timezone.utc)
+    cfg = SchedulerConfig(enabled=True)
+    st_65m = _minimal_state(now_early_pm - timedelta(minutes=65))
+    status = ResearchRuntimeStatus(last_benchmarks={"NQ=F": 21000.0, "ES=F": 6000.0, "^TNX": 4.20, "^VIX": 16.0})
+    flat_live = LiveResponse(
+        updatedAt=now_early_pm.isoformat(),
+        updatedAtEt="12-09 05:30 ET",
+        marketSession="PRE_MARKET",
+        count=4,
+        quotes=[
+            QuoteItem(sym="NQ=F", price=21004.0, chg=0.02, tsUtc=now_early_pm.isoformat()),
+            QuoteItem(sym="ES=F", price=6001.0, chg=0.02, tsUtc=now_early_pm.isoformat()),
+            QuoteItem(sym="^TNX", price=4.20, chg=0.0, tsUtc=now_early_pm.isoformat()),
+            QuoteItem(sym="^VIX", price=16.0, chg=0.0, tsUtc=now_early_pm.isoformat()),
+        ],
+    )
+    empty_news = NewsResponse(updatedAt="2026-12-09 18:30 UTC+8", count=0, items=[])
+    dec_early_flat = evaluate_research_due(st_65m, status, now_early_pm, cfg, live=flat_live, news=empty_news)
+    assert dec_early_flat.should_run is False and dec_early_flat.reason == "idle_no_material_delta"
+
+    # Early pre-market with >=0.35% NQ futures delta wakes immediately on regular cadence
+    moved_live = flat_live.model_copy(
+        update={
+            "quotes": [
+                QuoteItem(sym="NQ=F", price=21120.0, chg=0.57, tsUtc=now_early_pm.isoformat()),
+                *flat_live.quotes[1:],
+            ]
+        }
+    )
+    dec_early_move = evaluate_research_due(st_65m, status, now_early_pm, cfg, live=moved_live, news=empty_news)
+    assert dec_early_move.should_run is True and dec_early_move.reason == "active_45m_due"
+
+    # Late pre-market 08:45 ET (13:45 UTC) runs active cadence unconditionally even if benchmarks are flat
+    now_late_pm = datetime(2026, 12, 9, 13, 45, tzinfo=timezone.utc)
+    st_late_65m = _minimal_state(now_late_pm - timedelta(minutes=65))
+    dec_late_flat = evaluate_research_due(st_late_65m, status, now_late_pm, cfg, live=flat_live, news=empty_news)
+    assert dec_late_flat.should_run is True and dec_late_flat.reason == "active_45m_due"
+
+    # 2) Prefix cache ordering: static sections precede dynamic Section 1 timestamp across consecutive ticks
+    from test_research import _make_test_bundle
+    from src.research.state_machine import evaluate_governance_window
+
+    t1 = datetime(2026, 12, 9, 15, 5, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 9, 15, 55, tzinfo=timezone.utc)
+    b1 = _make_test_bundle(t1)
+    b2 = _make_test_bundle(t2)
+    for sym in ("SPY", "NVDA"):
+        if sym in b2.market.series_map and b2.market.series_map[sym].quote is not None:
+            q_old = b2.market.series_map[sym].quote
+            b2.market.series_map[sym].quote = q_old.model_copy(update={"price": (q_old.price or 100.0) * 1.012, "chg": 1.45})
+    d1 = evaluate_governance_window(t1, has_prev_state=True)
+    d2 = evaluate_governance_window(t2, has_prev_state=True)
+    prev_st = analyst.draft_to_state_response(analyst.build_deterministic_draft(b1, None, d1), b1, d1)
+
+    ctx1 = analyst.build_research_context(b1, prev_st, d1)
+    ctx2 = analyst.build_research_context(b2, prev_st, d2)
+
+    assert ctx1.index("=== 7.") < ctx1.index("=== 1.")
+    assert ctx1.index("=== 2.") < ctx1.index("=== 1.")
+    assert "常规锁定刷新输出精简纪律" in ctx1
+
+    common_len = 0
+    for c_a, c_b in zip(ctx1, ctx2):
+        if c_a != c_b:
+            break
+        common_len += 1
+    assert common_len >= 1200, f"Expected >=1200 static prefix chars, got {common_len}"
