@@ -512,6 +512,74 @@ def test_task2_high_atr_leaders_preserve_anti_whipsaw_stop_and_target_expansion_
     assert (100.0 - stop_sp) / 8.6 >= 1.0
     assert (compute_net_reward_risk(100.0, stop_sp, tgt_sp) or 0.0) >= 1.50
 
+    # Case D: High-ATR right-side 20d breakout (Case 2, price >= upper_bound) must symmetrically expand target cap
+    # with atr_pct_ext (never choked by old +18%/+25% static caps, yet bounded at +35% on extreme ATR spikes).
+    recent_bo = [165.0 + i * 1.5 for i in range(20)]  # upper_bound = 193.5
+    bo_ser = SymbolSeries(
+        spec=SymbolSpec("MU", "美光", "equity_ai", "US"),
+        dates=_trading_dates(21),
+        closes=recent_bo + [200.0],
+        opens=recent_bo + [196.0],
+        highs=[c * 1.035 for c in recent_bo + [200.0]],
+        lows=[c * 0.965 for c in recent_bo + [200.0]],
+        high_52w=240.0,
+        quote=QuoteItem(sym="MU", name="美光", price=200.0, chg=3.2, tsUtc="2026-12-11T21:00:00Z"),
+    )
+    # 7% ATR breakout (atr14=14.0 on price=200.0): anti-whipsaw stop >= 1.0x ATR & unsqueezed R/R >= 1.80
+    qp_bo_7 = SymbolQuantProfile(
+        sym="MU",
+        atr14=14.0,
+        atr_pct=7.0,
+        bbi=192.0,  # 0.57x ATR -> ignored by anti-whipsaw floor
+        chandelier_22=177.0,  # 1.64x ATR -> valid structural anchor
+        above_bbi=True,
+        bbi_slope_up=True,
+        resid_ir60=1.25,
+    )
+    stop_bo7, tgt_bo7, rr_bo7, label_bo7, _ = _compute_scenario_levels(
+        price=200.0,
+        recent_closes=recent_bo,
+        series=bo_ser,
+        quant_profile=qp_bo_7,
+        prelim_category="leader",
+        has_quality_val_cushion=False,
+    )
+    assert label_bo7 == "突破态ATR×趋势止损锚"
+    assert stop_bo7 is not None and tgt_bo7 is not None and rr_bo7 is not None
+    assert (200.0 - stop_bo7) / 14.0 >= 1.05
+    assert tgt_bo7 > 200.0 * 1.185, f"7% ATR breakout target squeezed below +18.5%: {tgt_bo7}"
+    assert tgt_bo7 <= 200.0 * 1.25 + 1e-6
+    assert (compute_net_reward_risk(200.0, stop_bo7, tgt_bo7) or 0.0) >= 1.75
+
+    # 12.5% ultra-high ATR breakout: stop expands toward 15% & target cap symmetrically expands beyond +25% up to +35%
+    qp_bo_125 = SymbolQuantProfile(sym="COHR", atr14=25.0, atr_pct=12.5, bbi=190.0, above_bbi=True, resid_ir60=1.3)
+    stop_bo125, tgt_bo125, rr_bo125, _, _ = _compute_scenario_levels(
+        price=200.0,
+        recent_closes=recent_bo,
+        series=bo_ser,
+        quant_profile=qp_bo_125,
+        prelim_category="leader",
+        has_quality_val_cushion=False,
+    )
+    assert stop_bo125 is not None and tgt_bo125 is not None and rr_bo125 is not None
+    assert (200.0 - stop_bo125) / 25.0 >= 1.05
+    assert tgt_bo125 > 200.0 * 1.25, f"12.5% ATR breakout target should expand symmetrically past +25%: {tgt_bo125}"
+    assert tgt_bo125 <= 200.0 * 1.35 + 1e-6
+    assert (compute_net_reward_risk(200.0, stop_bo125, tgt_bo125) or 0.0) >= 1.85
+
+    # Extreme 20% ATR spike breakout: bounded cleanly at symmetric +35% ceiling (never runaway +48%)
+    qp_bo_20 = SymbolQuantProfile(sym="COHR", atr14=40.0, atr_pct=20.0, bbi=190.0, above_bbi=True)
+    stop_bo20, tgt_bo20, rr_bo20, _, _ = _compute_scenario_levels(
+        price=200.0,
+        recent_closes=recent_bo,
+        series=bo_ser,
+        quant_profile=qp_bo_20,
+        prelim_category="leader",
+        has_quality_val_cushion=False,
+    )
+    assert stop_bo20 is not None and tgt_bo20 is not None and rr_bo20 is not None
+    assert tgt_bo20 == pytest.approx(270.0, abs=0.05)
+
 
 def test_task2_v39_offline_replay_preserves_offensive_sharpness_on_core_leaders() -> None:
     """Replay v3.9 snapshot leaders (COR/META/AVGO/MU/COHR) offline: zero irrational tier/position degradation."""

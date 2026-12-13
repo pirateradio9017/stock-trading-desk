@@ -579,8 +579,9 @@ def _compute_scenario_levels(
         if chosen_stop > max_breakout_stop:
             chosen_stop = round(max_breakout_stop, precision)
         risk_span = price - chosen_stop
+        bo_tgt_cap_mult = 1.25 if atr_pct_ext < 0.055 else min(1.35, max(1.25, 1.0 + 3.2 * atr_pct_ext))
         target_span = max(2.40 * atr, risk_span * 1.85)
-        chosen_target = round(price + target_span, precision)
+        chosen_target = round(min(price + target_span, price * bo_tgt_cap_mult), precision)
         if 0 < chosen_stop < price < chosen_target:
             rr = round((chosen_target - price) / (price - chosen_stop), 2)
             if 0.5 <= rr <= 10.0:
