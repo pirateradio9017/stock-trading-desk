@@ -18,20 +18,23 @@ import httpx
 from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 
 from src.config import (
+    CASH_LIKE_ETFS,
     EARLY_CLOSE_DATES,
     FEED_SOURCES,
     SEC_TRACKED_CIKS,
     SEC_USER_AGENT,
+    SYMBOL_NAME_MAP,
+    SYMBOL_SPEC_MAP,
+    SymbolSpec,
     TZ_ET,
     TZ_CN,
     get_market_close,
     get_us_holiday_name,
-    is_us_market_holiday,
     is_us_trading_day,
     load_settings,
 )
 from src.ingestion.market_data import MarketSnapshot
-from src.models.schemas import CalendarEvent, MacroChainId, MacroDimItem
+from src.models.schemas import CalendarEvent, MacroDimItem
 
 logger = logging.getLogger(__name__)
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
@@ -1391,10 +1394,184 @@ async def _fetch_live_usd_macro_calendar(
     return out
 
 
+_NASDAQ_EARNINGS_CALENDAR_URL = "https://api.nasdaq.com/api/calendar/earnings"
+_EARNINGS_SOURCE_URL = "https://www.sec.gov/edgar/searchedgar/companysearch"
+_US_EQUITY_SYM_RE = re.compile(r"^[A-Z]{1,5}(?:\.[A-Z])?$")
+_NON_US_EQUITY_CATEGORIES = frozenset({"equity_apac_semi", "equity_eu_semi"})
+
+
+def _is_trackable_us_equity(
+    sym: str,
+    spec: SymbolSpec | None = None,
+    name: str = "",
+) -> bool:
+    """Return True only for US-listed individual equities (excluding indices, futures, FX, crypto, and ETFs)."""
+    s = (sym or "").strip().upper()
+    if not s or not _US_EQUITY_SYM_RE.fullmatch(s):
+        return False
+    if s in CASH_LIKE_ETFS:
+        return False
+    resolved_spec = spec or SYMBOL_SPEC_MAP.get(s)
+    if resolved_spec is not None:
+        cat = (resolved_spec.category or "").lower()
+        return cat.startswith("equity") and cat not in _NON_US_EQUITY_CATEGORIES
+    if "ETF" in (name or "").upper():
+        return False
+    return True
+
+
+def _collect_tracked_equity_symbols(market: MarketSnapshot) -> set[str]:
+    """Collect tracked US equity tickers from current market snapshot (excluding indices and ETFs)."""
+    syms: set[str] = set()
+    series_map = getattr(market, "series_map", None) or {}
+    for sym, series in series_map.items():
+        spec = getattr(series, "spec", None)
+        spec_name = getattr(spec, "name", "") if spec is not None else ""
+        if _is_trackable_us_equity(sym, spec=spec, name=spec_name):
+            syms.add(sym.strip().upper())
+    live_obj = getattr(market, "live", None)
+    live_quotes = list(getattr(live_obj, "quotes", None) or [])
+    catalyst_quotes = list(getattr(market, "catalyst_quotes", None) or [])
+    for q in live_quotes + catalyst_quotes:
+        q_sym = getattr(q, "sym", "")
+        q_name = getattr(q, "name", "")
+        if _is_trackable_us_equity(q_sym, name=q_name):
+            syms.add(q_sym.strip().upper())
+    if not syms:
+        for sym, spec in SYMBOL_SPEC_MAP.items():
+            if _is_trackable_us_equity(sym, spec=spec, name=spec.name):
+                syms.add(sym.strip().upper())
+    return syms
+
+
+def _format_earnings_session_time(raw_time: str) -> str:
+    norm = (raw_time or "").strip().lower()
+    if norm == "time-pre-market":
+        return "盘前 (04:00–09:30 ET)"
+    if norm == "time-after-hours":
+        return "盘后 (16:00–20:00 ET)"
+    return "待定（以官方公告为准）"
+
+
+async def _fetch_upcoming_tracked_earnings(
+    client: httpx.AsyncClient,
+    today_et: date,
+    tracked_syms: set[str] | list[str] | tuple[str, ...],
+    *,
+    req_timeout_sec: float = 4.5,
+) -> list[CalendarEvent]:
+    """Query Nasdaq earnings calendar over trading days in [today_et, today_et + 7d] for tracked US equities."""
+    allowed_syms = {
+        str(s).strip().upper()
+        for s in tracked_syms
+        if _is_trackable_us_equity(str(s).strip().upper())
+    }
+    if not allowed_syms:
+        return []
+
+    query_days = [
+        today_et + timedelta(days=offset)
+        for offset in range(0, 8)
+        if is_us_trading_day(today_et + timedelta(days=offset))
+    ]
+    if not query_days:
+        return []
+
+    per_req_timeout = min(max(1.0, float(req_timeout_sec)), 5.0)
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.nasdaq.com",
+        "Referer": "https://www.nasdaq.com/",
+    }
+
+    async def _fetch_one_day(ev_day: date) -> list[tuple[str, str, CalendarEvent]]:
+        day_iso = ev_day.isoformat()
+        try:
+            resp = await client.get(
+                _NASDAQ_EARNINGS_CALENDAR_URL,
+                params={"date": day_iso},
+                headers=hdrs,
+                timeout=per_req_timeout,
+            )
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+        except Exception as exc:
+            logger.debug("Nasdaq earnings calendar unavailable (%s): %s", day_iso, exc)
+            return []
+
+        data_obj = payload.get("data") if isinstance(payload, dict) else None
+        rows = data_obj.get("rows") if isinstance(data_obj, dict) else None
+        if not isinstance(rows, list):
+            return []
+
+        day_out: list[tuple[str, str, CalendarEvent]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            if sym not in allowed_syms:
+                continue
+            raw_name = str(row.get("name") or "").strip()
+            if "ETF" in raw_name.upper():
+                continue
+            session_str = _format_earnings_session_time(str(row.get("time") or ""))
+            eps_est = str(row.get("epsForecast") or "").strip()
+            fiscal_q = str(row.get("fiscalQuarterEnding") or "").strip()
+            est_bits: list[str] = []
+            if fiscal_q and fiscal_q.upper() != "N/A":
+                est_bits.append(f"财季 {fiscal_q}")
+            if eps_est and eps_est.upper() not in ("N/A", "$N/A", ""):
+                est_bits.append(f"EPS 一致预期 {eps_est}")
+            est_clause = f"（{'，'.join(est_bits)}）" if est_bits else ""
+            cn_name = SYMBOL_NAME_MAP.get(sym) or raw_name or sym
+            title = f"财报发布：{sym}（{cn_name}）"
+            desc = (
+                f"{raw_name or cn_name} ({sym}) 拟于 {day_iso} {session_str}披露财报{est_clause}，"
+                "重点跟踪业绩指引、毛利率与盘后/次日量价承接。"
+            )
+            day_out.append(
+                (
+                    day_iso,
+                    sym,
+                    CalendarEvent(
+                        day=day_iso,
+                        time=session_str,
+                        title=title,
+                        tag="核心财报催化",
+                        tone="ochre",
+                        desc=desc,
+                        source_url=_EARNINGS_SOURCE_URL,
+                    ),
+                )
+            )
+        return day_out
+
+    try:
+        batches = await asyncio.gather(*(_fetch_one_day(d) for d in query_days))
+    except Exception as exc:
+        logger.debug("Nasdaq earnings calendar batch failed: %s", exc)
+        return []
+
+    events: list[CalendarEvent] = []
+    seen_day_sym: set[tuple[str, str]] = set()
+    for batch in batches:
+        for day_iso, sym, ev in batch:
+            key = (day_iso, sym)
+            if key in seen_day_sym:
+                continue
+            seen_day_sym.add(key)
+            events.append(ev)
+    events.sort(key=lambda e: (e.day, e.time, e.title))
+    return events
+
+
 def build_holiday_safe_calendar(
     now_utc: datetime,
     sec_filings: list[SecFilingSignal],
     live_macro_events: list[CalendarEvent] | None = None,
+    earnings_events: list[CalendarEvent] | None = None,
 ) -> list[CalendarEvent]:
     """Build a trading-day-validated calendar with early closes and verified official events."""
     today_et = now_utc.astimezone(TZ_ET).date()
@@ -1499,6 +1676,17 @@ def build_holiday_safe_calendar(
     for live_ev in (live_macro_events or []):
         _push(live_ev)
 
+    # Tracked US equity earnings within the upcoming 7-day window (deduplicated by day & ticker/title).
+    seen_earn_day_sym: set[tuple[str, str]] = set()
+    for earn_ev in (earnings_events or []):
+        m_sym = re.search(r"财报发布[：:]\s*([A-Z]{1,5}(?:\.[A-Z])?)\b", earn_ev.title)
+        if m_sym:
+            ds_key = (earn_ev.day, m_sym.group(1).upper())
+            if ds_key in seen_earn_day_sym:
+                continue
+            seen_earn_day_sym.add(ds_key)
+        _push(earn_ev)
+
     # Explicitly verified official fixed-calendar macro/policy events (never month-guessed).
     horizon = today_et + timedelta(days=21)
     for ev_day, ev_time, title, tag, tone, desc, url in _VERIFIED_OFFICIAL_EVENTS:
@@ -1533,7 +1721,6 @@ def build_holiday_safe_calendar(
     # Include any near-term SEC filing review checkpoint on the next trading day if fresh.
     if sec_filings:
         latest_sec = sec_filings[0]
-        sec_m_tag = "M4" if latest_sec.sym in ("COIN", "MSTR") else ("M5" if latest_sec.sym == "LMT" else "M1")
         topic_hint = infer_sec_filing_topic(latest_sec)
         form_fallback = _SEC_FORM_LABELS.get(latest_sec.form.upper(), "常规披露")
         topic_str = topic_hint or (f"Items: {latest_sec.items}" if latest_sec.items else form_fallback)
@@ -1543,7 +1730,7 @@ def build_holiday_safe_calendar(
                 day=check_day.isoformat(),
                 time="开盘前后（研究待办）",
                 title=f"SEC 披露跟踪：{latest_sec.sym} {latest_sec.form}（{latest_sec.filing_date}）",
-                tag=f"{sec_m_tag} 一手公告核验",
+                tag="SEC 一手公告核验",
                 tone="sage",
                 desc=f"最近抓取到 {latest_sec.company} ({latest_sec.sym}) 提交 {latest_sec.form}（{topic_str}），开盘前后跟踪机构解读与量价承接。{excerpt_hint}",
                 source_url=latest_sec.url,
@@ -1576,6 +1763,7 @@ async def fetch_primary_signals(
     limits = httpx.Limits(max_connections=24, max_keepalive_connections=12)
     req_budget = min(timeout_sec, 8.5)
     tracked_filing_ciks = {**SEC_TRACKED_CIKS, **_SEC_EXTRA_FILING_CIKS}
+    tracked_equity_syms = _collect_tracked_equity_symbols(market)
 
     cache_ts = _PRIMARY_SIGNAL_CACHE.get("fetched_at_utc")
     cache_warm = (
@@ -1590,6 +1778,7 @@ async def fetch_primary_signals(
         fred_metrics = dict(_PRIMARY_SIGNAL_CACHE.get("fred_metrics") or {})
         fred_history = dict(_PRIMARY_SIGNAL_CACHE.get("fred_history") or {})
         live_macro_events = list(_PRIMARY_SIGNAL_CACHE.get("live_macro_events") or [])
+        upcoming_earnings = list(_PRIMARY_SIGNAL_CACHE.get("upcoming_earnings") or [])
         sec_fundamentals = dict(_PRIMARY_SIGNAL_CACHE.get("sec_fundamentals") or {})
     elif fast_event_mode:
         # Cold fast-event path: skip slow 17-CIK SEC & FRED round trips; fetch only live calendar + disk-cached XBRL.
@@ -1614,13 +1803,18 @@ async def fetch_primary_signals(
             limits=limits,
             follow_redirects=True,
         ) as client:
+            cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
+            earn_task = asyncio.create_task(
+                _fetch_upcoming_tracked_earnings(client, today_et, tracked_equity_syms)
+            )
             try:
-                live_macro_events = await asyncio.wait_for(
-                    _fetch_live_usd_macro_calendar(client, today_et),
-                    timeout=5.0,
-                )
+                live_macro_events = await asyncio.wait_for(cal_task, timeout=5.0)
             except Exception:
                 live_macro_events = []
+            try:
+                upcoming_earnings = await asyncio.wait_for(earn_task, timeout=5.0)
+            except Exception:
+                upcoming_earnings = []
     else:
         async with httpx.AsyncClient(
             timeout=_http_timeout(timeout_sec),
@@ -1634,6 +1828,9 @@ async def fetch_primary_signals(
             atom_task = asyncio.create_task(_fetch_edgar_current_atom(client))
             fred_task = asyncio.create_task(_fetch_fred_metrics_with_history(client, as_of_date=today_et))
             cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
+            earn_task = asyncio.create_task(
+                _fetch_upcoming_tracked_earnings(client, today_et, tracked_equity_syms)
+            )
             xbrl_task = asyncio.create_task(
                 fetch_sec_quality_fundamentals(
                     client,
@@ -1660,6 +1857,11 @@ async def fetch_primary_signals(
                 logger.debug("Live macro calendar timed out; falling back to static verified schedule")
                 live_macro_events = []
             try:
+                upcoming_earnings = await asyncio.wait_for(earn_task, timeout=5.0)
+            except Exception:
+                logger.debug("Upcoming tracked earnings calendar timed out; continuing without earnings items")
+                upcoming_earnings = []
+            try:
                 sec_fundamentals = await asyncio.wait_for(xbrl_task, timeout=12.0)
             except asyncio.TimeoutError:
                 logger.debug("SEC XBRL fundamentals timed out; continuing without L1 quality metrics")
@@ -1680,12 +1882,18 @@ async def fetch_primary_signals(
                 "fred_metrics": dict(fred_metrics),
                 "fred_history": dict(fred_history),
                 "live_macro_events": list(live_macro_events),
+                "upcoming_earnings": list(upcoming_earnings),
                 "sec_fundamentals": dict(sec_fundamentals),
             }
         )
 
     macro_proxies = build_macro_proxies(market, ts_now, fred_metrics=fred_metrics)
-    calendar_events = build_holiday_safe_calendar(ts_now, sec_filings, live_macro_events=live_macro_events)
+    calendar_events = build_holiday_safe_calendar(
+        ts_now,
+        sec_filings,
+        live_macro_events=live_macro_events,
+        earnings_events=upcoming_earnings,
+    )
 
     apac_eu_summary: dict[str, dict[str, Any]] = {}
     for sym in (

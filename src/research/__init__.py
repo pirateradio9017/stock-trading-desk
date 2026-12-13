@@ -7,10 +7,10 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from src.ingestion import IngestionBundle
-from src.models.schemas import MainlineItem, RedTeamReview, StateResponse, ThemeComparison, WatchGate
+from src.models.schemas import CalendarEvent, MainlineItem, RedTeamReview, StateResponse, ThemeComparison, WatchGate
 from src.research.analyst import (
     ResearchDraft,
     SynthesisOutput,
@@ -277,7 +277,222 @@ def _deduplicate_candidates_against_mainlines(
 
 
 _HOLDING_FRAME_RE = re.compile(r"锁定|持仓|重仓|配置|底仓|骨架|持有|主攻|实配")
-_WATCH_QUALIFIER_RE = re.compile(r"0%|盯盘|观察|观望|回踩|突破|验证|待确认")
+_WATCH_QUALIFIER_RE = re.compile(r"0%|盯盘|盯紧|观察|观望|回踩|突破|验证|待确认|候补|不追")
+_GUIDE_CLAUSE_DELIM_CHARS = frozenset("，,。；;！？!\n")
+_GUIDE_TOTAL_PCT_BEFORE_RE = re.compile(
+    r"(不足|不到|低于|超|超过|约|近)?\s*(\d+(?:\.\d+)?)\s*%\s*(?:左右的?|以下的?|以内的?)?\s*(?:总?仓位|总仓|轻仓|重仓|底仓|配置|持仓)"
+)
+_GUIDE_TOTAL_PCT_AFTER_RE = re.compile(
+    r"(?:总?仓位|总仓|持仓|配置|底仓)\s*(?:仅|约|为|在|维持在?|控制在?|压缩至?|降[至到])?\s*(不足|不到|低于|超|超过)?\s*(\d+(?:\.\d+)?)\s*%"
+)
+_GUIDE_HOLDING_CONTEXT_RE = re.compile(r"仓位|总仓|持仓|持有|底仓|重仓|轻仓|实配|配置|锁定|空仓|全现金")
+_GUIDE_CURRENT_PREFIX_RE = re.compile(r"仅|维持|保持|当前|目前|现有|实配|仍|重仓|轻仓|持有|持仓|底仓|配置|锁定|不足\s*\d")
+_GUIDE_CONDITIONAL_FUTURE_RE = re.compile(r"^(?:若|如果|一旦|届时|如能|若能)|(?:可加仓|再加仓|才考虑|上限|红线|目标仓位|风险预算)")
+_ACTIVE_MAINLINE_IDS = frozenset({"M1", "M2", "M3", "M4", "M5"})
+_CAL_NON_TICKER_TOKENS = frozenset(
+    {"SEC", "ET", "USD", "EPS", "FOMC", "CPI", "PCE", "GDP", "PMI", "NFP", "ISM", "ADP", "NYSE", "BLS", "BEA", "UTC"}
+)
+
+
+def _align_calendar_tags_with_mainlines(
+    calendar: list[CalendarEvent],
+    mainlines: list[MainlineItem],
+    setups: list[Any] | None = None,
+) -> list[CalendarEvent]:
+    """Deterministically align earnings & SEC calendar tags with active M1-M5 mainlines (never stale hardcoding)."""
+    sym_to_ml: dict[str, str] = {}
+    for m in mainlines:
+        mid = str(getattr(m, "id", "") or "").strip().upper()
+        if mid not in _ACTIVE_MAINLINE_IDS:
+            continue
+        anchor = str(getattr(m, "anchor_sym", "") or "").strip().upper()
+        if anchor and anchor not in sym_to_ml:
+            sym_to_ml[anchor] = mid
+    for m in mainlines:
+        mid = str(getattr(m, "id", "") or "").strip().upper()
+        if mid not in _ACTIVE_MAINLINE_IDS:
+            continue
+        for sym in _parse_syms_from_stocks_field(getattr(m, "stocks", "")):
+            if sym not in sym_to_ml:
+                sym_to_ml[sym] = mid
+    for s in (setups or []):
+        mid = str(getattr(s, "mainline", "") or "").strip().upper()
+        sym = str(getattr(s, "symbol", "") or "").strip().upper()
+        if mid in _ACTIVE_MAINLINE_IDS and sym and sym not in sym_to_ml:
+            sym_to_ml[sym] = mid
+
+    def _extract_event_symbol(ev: CalendarEvent, kind: Literal["earnings", "sec"]) -> str | None:
+        if kind == "sec":
+            m_sec = re.search(r"SEC\s*披露跟踪[：:]\s*([A-Z]{1,5}(?:\.[A-Z])?)\b", ev.title)
+            if m_sec:
+                return m_sec.group(1).upper()
+        else:
+            m_earn = re.search(r"财报发布[：:]\s*([A-Z]{1,5}(?:\.[A-Z])?)\b", ev.title)
+            if m_earn:
+                return m_earn.group(1).upper()
+        for tok in re.findall(r"(?<![A-Z0-9])([A-Z]{1,5}(?:\.[A-Z])?)(?![A-Z0-9])", ev.title):
+            if tok not in _CAL_NON_TICKER_TOKENS and not re.fullmatch(r"M[1-5]", tok):
+                return tok
+        m_desc = re.search(r"\(([A-Z]{1,5}(?:\.[A-Z])?)\)", ev.desc)
+        if m_desc and m_desc.group(1) not in _CAL_NON_TICKER_TOKENS:
+            return m_desc.group(1).upper()
+        return None
+
+    aligned: list[CalendarEvent] = []
+    for ev in calendar:
+        is_sec = ("一手公告核验" in ev.tag) or ev.title.startswith("SEC 披露跟踪")
+        is_earnings = ("财报" in ev.tag) or ev.title.startswith("财报发布")
+        if not is_sec and not is_earnings:
+            aligned.append(ev)
+            continue
+        kind: Literal["earnings", "sec"] = "sec" if is_sec else "earnings"
+        sym = _extract_event_symbol(ev, kind)
+        matched_ml = sym_to_ml.get(sym) if sym else None
+        if kind == "earnings":
+            new_tag = f"{matched_ml} 财报催化" if matched_ml else "核心财报催化"
+        else:
+            new_tag = f"{matched_ml} 一手公告核验" if matched_ml else "SEC 一手公告核验"
+        aligned.append(ev.model_copy(update={"tag": new_tag}) if new_tag != ev.tag else ev)
+    return aligned
+
+
+def _split_clauses_with_delims(text: str) -> list[tuple[str, str]]:
+    """Split text into (clause, delimiter) pairs at top-level punctuation without breaking inside parentheses."""
+    out: list[tuple[str, str]] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）") and depth > 0:
+            depth -= 1
+        if depth == 0 and ch in _GUIDE_CLAUSE_DELIM_CHARS:
+            out.append(("".join(buf), ch))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        out.append(("".join(buf), ""))
+    return out
+
+
+def _reconcile_plain_guide_holdings(
+    plain_guide: str,
+    setups: list[Any],
+) -> str:
+    """Deterministically repair distorted position-percentage or holding-ticker clauses in meta.plain_guide."""
+    if not plain_guide or not plain_guide.strip():
+        return plain_guide
+
+    nonzero_items: list[tuple[int, str]] = []
+    zero_syms: set[str] = set()
+    for s in setups:
+        sym = str(getattr(s, "symbol", "") or "").strip().upper()
+        pct = int(round(float(getattr(s, "position_pct", 0.0) or 0.0)))
+        if pct > 0 and sym:
+            nonzero_items.append((pct, sym))
+        elif sym:
+            zero_syms.add(sym)
+
+    nonzero_items.sort(key=lambda it: (-it[0], it[1]))
+    total_alloc = sum(pct for pct, _ in nonzero_items)
+    nonzero_pct_map = {sym: pct for pct, sym in nonzero_items}
+    nonzero_syms = set(nonzero_pct_map.keys())
+    known_setup_syms = nonzero_syms | zero_syms
+
+    if total_alloc == 0 or not nonzero_items:
+        ledger_summary = "当前 0% 空仓观望"
+    else:
+        detail = " + ".join(f"{sym} {pct}%" for pct, sym in nonzero_items)
+        prefix = "当前仅配置" if total_alloc <= 15 else "当前配置"
+        ledger_summary = f"{prefix} {total_alloc}% 仓位（{detail}）"
+
+    rebuilt_parts: list[str] = []
+    changed = False
+    for raw_clause, delim in _split_clauses_with_delims(plain_guide):
+        clause = raw_clause.strip()
+        if not clause:
+            rebuilt_parts.append(raw_clause + delim)
+            continue
+
+        pct_matches = list(_GUIDE_TOTAL_PCT_BEFORE_RE.finditer(clause)) + list(_GUIDE_TOTAL_PCT_AFTER_RE.finditer(clause))
+        clause_u = clause.upper()
+        mentioned_nonzero = [
+            sym for sym in nonzero_syms if re.search(rf"(?<![A-Z0-9]){re.escape(sym)}(?![A-Z0-9])", clause_u)
+        ]
+        mentioned_zero = [
+            sym for sym in zero_syms if re.search(rf"(?<![A-Z0-9]){re.escape(sym)}(?![A-Z0-9])", clause_u)
+        ]
+        has_empty_claim = bool(re.search(r"(?:空仓|全现金)", clause))
+        has_holding_context = bool(_GUIDE_HOLDING_CONTEXT_RE.search(clause))
+        has_current_prefix = bool(_GUIDE_CURRENT_PREFIX_RE.search(clause))
+        is_conditional_future = bool(_GUIDE_CONDITIONAL_FUTURE_RE.search(clause)) and not bool(
+            re.search(r"当前|目前|现有|仅.{0,16}仓位|不足\s*\d+(?:\.\d+)?\s*%\s*仓位", clause)
+        )
+
+        is_holding_clause = not is_conditional_future and (
+            bool(pct_matches)
+            or (has_empty_claim and has_current_prefix)
+            or (has_holding_context and has_current_prefix and (bool(mentioned_nonzero) or bool(mentioned_zero)))
+        )
+        if not is_holding_clause:
+            rebuilt_parts.append(raw_clause + delim)
+            continue
+
+        distorted = False
+        # 1) Total position percentage mismatch or misleading inequality qualifier (e.g. 不足5%仓位 when actual is 8%)
+        for m_pct in pct_matches:
+            qual = (m_pct.group(1) or "").strip()
+            claimed_pct = int(round(float(m_pct.group(2))))
+            if claimed_pct != total_alloc:
+                distorted = True
+                break
+            if qual in ("不足", "不到", "低于", "超", "超过"):
+                distorted = True
+                break
+
+        # 2) Claiming empty cash when holding positions, or naming holdings when actual is 0%
+        if not distorted:
+            if total_alloc > 0 and has_empty_claim:
+                distorted = True
+            elif total_alloc == 0 and (
+                (mentioned_zero and not _WATCH_QUALIFIER_RE.search(clause))
+                or any(int(round(float(m.group(2)))) > 0 for m in pct_matches)
+            ):
+                distorted = True
+
+        # 3) Missing any actual non-zero holding ticker when the clause enumerates holding tickers
+        if not distorted and nonzero_syms and (mentioned_nonzero or mentioned_zero):
+            if len(mentioned_nonzero) < len(nonzero_syms):
+                distorted = True
+
+        # 4) Portraying any 0%-weight watch ticker as active holding
+        if not distorted and mentioned_zero and not _WATCH_QUALIFIER_RE.search(clause):
+            distorted = True
+
+        # 5) Per-symbol percentage mismatch inside an enumerated holding clause
+        if not distorted and mentioned_nonzero:
+            for sym in mentioned_nonzero:
+                m_sym_pct = re.search(rf"(?<![A-Z0-9]){re.escape(sym)}\s*(\d+(?:\.\d+)?)\s*%", clause_u)
+                if m_sym_pct and int(round(float(m_sym_pct.group(1)))) != nonzero_pct_map[sym]:
+                    distorted = True
+                    break
+
+        # 6) Check for any unknown/hallucinated uppercase ticker explicitly framed with '+' or holding verbs when setups exist
+        if not distorted and known_setup_syms and (mentioned_nonzero or mentioned_zero):
+            for tok in re.findall(r"(?<![A-Z0-9])([A-Z]{2,5})(?![A-Z0-9])", clause_u):
+                if tok in zero_syms and not _WATCH_QUALIFIER_RE.search(clause):
+                    distorted = True
+                    break
+
+        if distorted:
+            lead_ws = raw_clause[: len(raw_clause) - len(raw_clause.lstrip())]
+            rebuilt_parts.append(lead_ws + ledger_summary + delim)
+            changed = True
+        else:
+            rebuilt_parts.append(raw_clause + delim)
+
+    return "".join(rebuilt_parts) if changed else plain_guide
 
 
 def _build_ledger_aligned_stance(
@@ -433,6 +648,7 @@ def _sync_stance_with_setups(
     if engine_mode not in ("deepseek", "gemini"):
         return meta
     total_alloc = int(round(sum(s.position_pct for s in setups if s.position_pct > 0)))
+    updates: dict[str, Any] = {}
     if total_alloc > 0 or portfolio_pct == 0:
         clean_stance = re.sub(r"^(?:当前配置\s*)?\d+%\s*(?:(?:研究)?仓位\s*[·|｜:：-]\s*)?", "", meta.stance.strip()).strip()
         reconciled, overwritten = _reconcile_stance_clause_with_allocations(
@@ -440,10 +656,13 @@ def _sync_stance_with_setups(
             setups,
             mainlines=mainlines,
         )
-        if overwritten:
-            return meta.model_copy(update={"stance": reconciled})
-        return meta.model_copy(update={"stance": f"{total_alloc}% 仓位 · {reconciled}"})
-    return meta
+        updates["stance"] = reconciled if overwritten else f"{total_alloc}% 仓位 · {reconciled}"
+    if total_alloc > 0 or portfolio_pct == 0 or bool(setups):
+        orig_guide = str(getattr(meta, "plain_guide", "") or "")
+        reconciled_guide = _reconcile_plain_guide_holdings(orig_guide, setups)
+        if reconciled_guide != orig_guide:
+            updates["plain_guide"] = reconciled_guide
+    return meta.model_copy(update=updates) if updates else meta
 
 
 async def run_research_cycle(
@@ -581,6 +800,11 @@ async def run_research_cycle(
         update={
             "meta": meta_pre_audit,
             "candidates": candidates,
+            "calendar": _align_calendar_tags_with_mainlines(
+                evolved.calendar,
+                evolved.mainlines,
+                initial_setups,
+            ),
             "rotation_note": note,
             "session_rotation": bundle.market.live.session_rotation,
             "macro_regime_signals": macro_regime_signals,
@@ -648,6 +872,11 @@ async def run_research_cycle(
             update={
                 "meta": rebuilt_meta,
                 "setups": rebuilt_setups,
+                "calendar": _align_calendar_tags_with_mainlines(
+                    audited_state.calendar,
+                    audited_state.mainlines,
+                    rebuilt_setups,
+                ),
                 "anchor_reviews": build_anchor_reviews(audited_state.mainlines, bundle.market, governance),
             }
         )
