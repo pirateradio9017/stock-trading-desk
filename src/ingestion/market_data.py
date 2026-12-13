@@ -172,6 +172,9 @@ class EquityValuation:
     forward_pe: float | None
     historical_forward_pe: tuple[float, ...]
     source_url: str
+    earnings_day: str | None = None
+    earnings_session: str | None = None
+    is_earnings_estimate: bool = False
 
 
 @dataclass
@@ -574,8 +577,65 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
     )
 
 
+_YAHOO_EARNINGS_DATE_RAW_RE = re.compile(
+    r'\\?"earningsDate\\?"\s*:\s*\[\s*\{\s*\\?"raw\\?"\s*:\s*(\d{9,11})\b'
+)
+_YAHOO_EARNINGS_TS_FALLBACK_RE = re.compile(
+    r'\\?"(?:earningsTimestampStart|earningsTimestamp|earningsCallTimestampStart)\\?"'
+    r'\s*:\s*(?:\{\s*\\?"raw\\?"\s*:\s*)?(\d{9,11})\b'
+)
+_YAHOO_EARNINGS_EST_RE = re.compile(
+    r'\\?"isEarningsDateEstimate\\?"\s*:\s*(true|false)\b',
+    re.IGNORECASE,
+)
+
+
+def _format_yahoo_earnings_timestamp(ts: int) -> tuple[str, str]:
+    """Convert Unix timestamp to (YYYY-MM-DD, session label) with UTC-midnight back-shift guard."""
+    if ts % 86400 == 0:
+        # Pure UTC-midnight date stamp (e.g., YYYY-MM-DDT00:00:00Z): never shift to ET (would back-shift 1 day).
+        ev_date = datetime.fromtimestamp(ts, tz=timezone.utc).date()
+        return ev_date.isoformat(), "待定（以官方公告为准）"
+
+    dt_et = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(TZ_ET)
+    ev_day = dt_et.date().isoformat()
+    if 4 <= dt_et.hour < 9 or (dt_et.hour == 9 and dt_et.minute < 30):
+        session = "盘前 (04:00–09:30 ET)"
+    elif 16 <= dt_et.hour <= 21:
+        session = "盘后 (16:00–20:00 ET)"
+    else:
+        session = "待定（以官方公告为准）"
+    return ev_day, session
+
+
+def _extract_yahoo_earnings_from_html(html: str) -> tuple[str | None, str | None, bool]:
+    """Extract upcoming earnings date, session, and estimate flag from Yahoo Finance SSR HTML."""
+    if not html:
+        return None, None, False
+
+    m_ts = _YAHOO_EARNINGS_DATE_RAW_RE.search(html) or _YAHOO_EARNINGS_TS_FALLBACK_RE.search(html)
+    if not m_ts:
+        return None, None, False
+
+    try:
+        ts = int(m_ts.group(1))
+    except (TypeError, ValueError):
+        return None, None, False
+    if ts < 1_000_000_000:
+        return None, None, False
+
+    earnings_day, earnings_session = _format_yahoo_earnings_timestamp(ts)
+
+    window_start = max(0, m_ts.start() - 200)
+    window_end = min(len(html), m_ts.end() + 500)
+    m_est = _YAHOO_EARNINGS_EST_RE.search(html, window_start, window_end) or _YAHOO_EARNINGS_EST_RE.search(html)
+    is_est = bool(m_est and m_est.group(1).lower() == "true")
+    return earnings_day, earnings_session, is_est
+
+
 def _parse_equity_valuation(html: str, source_url: str, market_date: date) -> EquityValuation | None:
-    """Read the issuer's Current and explicitly dated Forward P/E columns."""
+    """Read the issuer's Current/historical Forward P/E columns and embedded Yahoo earnings date."""
+    earnings_day, earnings_session, is_earnings_estimate = _extract_yahoo_earnings_from_html(html)
     soup = BeautifulSoup(html, "html.parser", parse_only=SoupStrainer("table"))
     for table in soup.find_all("table"):
         headers = [cell.get_text(strip=True) for cell in table.select("thead th")]
@@ -597,7 +657,23 @@ def _parse_equity_valuation(html: str, source_url: str, market_date: date) -> Eq
                 if date.resolution <= market_date - sample_date <= timedelta(days=550) and value is not None and value > 0:
                     samples[sample_date] = value
             valid_samples = tuple(samples[day] for day in sorted(samples, reverse=True)[:5])
-            return EquityValuation(current if current is not None and current > 0 else None, valid_samples, source_url)
+            return EquityValuation(
+                current if current is not None and current > 0 else None,
+                valid_samples,
+                source_url,
+                earnings_day=earnings_day,
+                earnings_session=earnings_session,
+                is_earnings_estimate=is_earnings_estimate,
+            )
+    if earnings_day:
+        return EquityValuation(
+            None,
+            (),
+            source_url,
+            earnings_day=earnings_day,
+            earnings_session=earnings_session,
+            is_earnings_estimate=is_earnings_estimate,
+        )
     return None
 
 

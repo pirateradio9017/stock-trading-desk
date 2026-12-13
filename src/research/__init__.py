@@ -637,6 +637,24 @@ def _reconcile_stance_clause_with_allocations(
     return clean_stance, False
 
 
+_STANCE_LEADING_ALLOC_RE = re.compile(
+    r"^(?:(?:当前|实际|目前|现有)?(?:配置|持仓|实配|总仓位?|研究仓位)\s*)?"
+    r"\d+(?:\.\d+)?\s*%\s*(?:(?:研究)?(?:总?仓位|持仓|配置))?\s*[·|｜:：\-—，,]*\s*"
+)
+_STANCE_ZERO_WATCH_RE = re.compile(r"0%\s*仓(?:位)?(?=(?:仅作|仅|观望|观察|盯盘|待))")
+
+
+def _strip_leading_stance_alloc_prefixes(raw_stance: str) -> str:
+    """Iteratively strip all redundant leading total-allocation prefixes until stable."""
+    cleaned = str(raw_stance or "").strip()
+    while cleaned:
+        nxt = _STANCE_LEADING_ALLOC_RE.sub("", cleaned, count=1).strip()
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return _STANCE_ZERO_WATCH_RE.sub("0% ", cleaned)
+
+
 def _sync_stance_with_setups(
     meta: Any,
     setups: list[Any],
@@ -650,13 +668,17 @@ def _sync_stance_with_setups(
     total_alloc = int(round(sum(s.position_pct for s in setups if s.position_pct > 0)))
     updates: dict[str, Any] = {}
     if total_alloc > 0 or portfolio_pct == 0:
-        clean_stance = re.sub(r"^(?:当前配置\s*)?\d+%\s*(?:(?:研究)?仓位\s*[·|｜:：-]\s*)?", "", meta.stance.strip()).strip()
+        clean_stance = _strip_leading_stance_alloc_prefixes(meta.stance)
         reconciled, overwritten = _reconcile_stance_clause_with_allocations(
             clean_stance,
             setups,
             mainlines=mainlines,
         )
-        updates["stance"] = reconciled if overwritten else f"{total_alloc}% 仓位 · {reconciled}"
+        reconciled = _STANCE_ZERO_WATCH_RE.sub("0% ", reconciled).strip()
+        if overwritten:
+            updates["stance"] = reconciled
+        else:
+            updates["stance"] = f"{total_alloc}% 仓位 · {reconciled}" if reconciled else f"{total_alloc}% 仓位"
     if total_alloc > 0 or portfolio_pct == 0 or bool(setups):
         orig_guide = str(getattr(meta, "plain_guide", "") or "")
         reconciled_guide = _reconcile_plain_guide_holdings(orig_guide, setups)

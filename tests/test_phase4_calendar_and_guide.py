@@ -666,3 +666,192 @@ def test_phase4_frontend_and_worker_spa_upgraded_to_v40_and_synced() -> None:
     actual_js = worker_spa_path.read_text(encoding="utf-8")
     assert actual_js == expected_js
     assert "v4.0 真金白银进化版" in actual_js
+    assert ".stance-card" in html and "buildHeroStanceHtml" in html
+    assert ".stance-card" in actual_js and "buildHeroStanceHtml" in actual_js
+
+
+# ---------------------------------------------------------------------------
+# v4.0.3: Yahoo earnings VPS fallback, UTC-midnight guard & stance dedup
+# ---------------------------------------------------------------------------
+
+
+def test_v403_yahoo_earnings_parser_handles_ssr_and_utc_midnight_guard() -> None:
+    from src.ingestion.market_data import _parse_equity_valuation
+
+    # 1) Escaped SvelteKit JSON with 16:00 ET (21:00 UTC) timestamp -> 2026-12-17 盘后
+    mu_html = (
+        '<script type="application/json">'
+        r'{"body":"{\"calendarEvents\":{\"earnings\":{\"earningsDate\":[{\"raw\":1797541200,\"fmt\":\"2026-12-17\"}],\"isEarningsDateEstimate\":false}}}"}'
+        "</script>"
+        "<table><thead><tr><th>Metric</th><th>Current</th><th>9/30/2026</th></tr></thead>"
+        "<tbody><tr><td>Forward P/E</td><td>14.5</td><td>16.0</td></tr></tbody></table>"
+    )
+    mu_val = _parse_equity_valuation(mu_html, "https://finance.yahoo.com/quote/MU/key-statistics/", date(2026, 12, 13))
+    assert mu_val is not None
+    assert mu_val.forward_pe == 14.5
+    assert mu_val.earnings_day == "2026-12-17"
+    assert mu_val.earnings_session == "盘后 (16:00–20:00 ET)"
+    assert mu_val.is_earnings_estimate is False
+
+    # 2) Pure UTC midnight timestamp (2026-12-17T00:00:00Z -> ts=1797465600, ts % 86400 == 0)
+    # Must NOT shift backward to 2026-12-16 19:00 ET; session must be 待定; works even without Forward P/E table.
+    utc_midnight_ts = int(datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc).timestamp())
+    assert utc_midnight_ts % 86400 == 0
+    midnight_html = (
+        '{"earningsDate":[{"raw":'
+        f"{utc_midnight_ts}"
+        ',"fmt":"2026-12-17"}],"isEarningsDateEstimate":true}'
+    )
+    midnight_val = _parse_equity_valuation(
+        midnight_html,
+        "https://finance.yahoo.com/quote/LEN/key-statistics/",
+        date(2026, 12, 13),
+    )
+    assert midnight_val is not None
+    assert midnight_val.forward_pe is None
+    assert midnight_val.earnings_day == "2026-12-17"
+    assert midnight_val.earnings_session == "待定（以官方公告为准）"
+    assert midnight_val.is_earnings_estimate is True
+
+    # 3) Pre-market ET timestamp (07:30 ET -> 12:30 UTC in EST)
+    pre_ts = int(datetime(2026, 12, 16, 7, 30, tzinfo=TZ_ET).astimezone(timezone.utc).timestamp())
+    pre_html = f'{{"earningsTimestampStart":{pre_ts},"isEarningsDateEstimate":false}}'
+    pre_val = _parse_equity_valuation(pre_html, "https://finance.yahoo.com/quote/LMT/key-statistics/", date(2026, 12, 13))
+    assert pre_val is not None
+    assert pre_val.earnings_day == "2026-12-16"
+    assert pre_val.earnings_session == "盘前 (04:00–09:30 ET)"
+
+
+def test_v403_yahoo_fallback_populates_calendar_and_m2_tag_when_nasdaq_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.ingestion.primary_sources as ps
+    import src.research as research_mod
+    from src.ingestion.market_data import EquityValuation
+
+    now_utc = _et(2026, 12, 13, 10, 0)
+    bundle = _make_test_bundle(now_utc)
+    bundle.market.valuations["MU"] = EquityValuation(
+        forward_pe=14.5,
+        historical_forward_pe=(16.0,),
+        source_url="https://finance.yahoo.com/quote/MU/key-statistics/",
+        earnings_day="2026-12-17",
+        earnings_session="盘后 (16:00–20:00 ET)",
+        is_earnings_estimate=False,
+    )
+    bundle.market.valuations["LEN"] = EquityValuation(
+        forward_pe=12.0,
+        historical_forward_pe=(13.0,),
+        source_url="https://finance.yahoo.com/quote/LEN/key-statistics/",
+        earnings_day="2026-12-16",
+        earnings_session="待定（以官方公告为准）",
+        is_earnings_estimate=True,
+    )
+    # Out-of-window earnings (>7d) must be excluded
+    bundle.market.valuations["NVDA"] = EquityValuation(
+        forward_pe=30.0,
+        historical_forward_pe=(32.0,),
+        source_url="https://finance.yahoo.com/quote/NVDA/key-statistics/",
+        earnings_day="2027-02-24",
+        earnings_session="盘后 (16:00–20:00 ET)",
+        is_earnings_estimate=True,
+    )
+    _PRIMARY_SIGNAL_CACHE.clear()
+
+    async def _fake_noop_list(*args: Any, **kwargs: Any) -> list[Any]:
+        return []
+
+    async def _fake_noop_dict(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    async def _fake_fred(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        return {}, {}
+
+    monkeypatch.setattr(ps, "_fetch_cik_submissions", _fake_noop_list)
+    monkeypatch.setattr(ps, "_fetch_edgar_current_atom", _fake_noop_list)
+    monkeypatch.setattr(ps, "_fetch_fred_metrics_with_history", _fake_fred)
+    monkeypatch.setattr(ps, "_fetch_live_usd_macro_calendar", _fake_noop_list)
+    monkeypatch.setattr(ps, "fetch_sec_quality_fundamentals", _fake_noop_dict)
+    # Simulate Akamai block on VPS: Nasdaq returns []
+    monkeypatch.setattr(ps, "_fetch_upcoming_tracked_earnings", _fake_noop_list)
+
+    primary = asyncio.run(fetch_primary_signals(market=bundle.market, now_utc=now_utc, fast_event_mode=False))
+    mu_evs = [ev for ev in primary.calendar_events if ev.day == "2026-12-17" and "MU" in ev.title]
+    len_evs = [ev for ev in primary.calendar_events if ev.day == "2026-12-16" and "LEN" in ev.title]
+    assert len(mu_evs) == 1
+    assert mu_evs[0].time == "盘后 (16:00–20:00 ET)"
+    assert mu_evs[0].tag == "核心财报催化"
+    assert len(len_evs) == 1
+    assert "预计披露窗口，以公司官方公告为准" in len_evs[0].desc
+    assert not any("NVDA" in ev.title for ev in primary.calendar_events)
+    assert len(_PRIMARY_SIGNAL_CACHE.get("upcoming_earnings") or []) == 2
+
+    # End-to-end research cycle mounts Yahoo-fallback MU earnings and aligns tag -> M2 财报催化
+    bundle.primary = primary
+    gov = evaluate_governance_window(now_utc, has_prev_state=False)
+    det_draft = build_deterministic_draft(bundle, None, gov)
+    det_state = draft_to_state_response(det_draft, bundle, gov)
+    mls = list(det_state.mainlines)
+    mls[1] = mls[1].model_copy(update={"stocks": f"MU:美光科技, {mls[1].stocks}"})
+    patched_state = det_state.model_copy(update={"mainlines": mls})
+
+    async def _fake_synth(*args: Any, **kwargs: Any) -> SynthesisOutput:
+        return SynthesisOutput(
+            draft_state=patched_state,
+            engine_mode="deepseek",
+            model_used="mock-offline",
+            history_note=("Mock", "Mock", "Mock"),
+            portfolio_pct=0,
+        )
+
+    monkeypatch.setattr(research_mod, "synthesize_research_state", _fake_synth)
+    res = asyncio.run(
+        run_research_cycle(
+            bundle,
+            state_path=tmp_path / "state.json",
+            persist=False,
+            use_llm=True,
+            enable_verifier=False,
+        )
+    )
+    assert res.audit.passed is True
+    mu_cal = next(ev for ev in res.state.calendar if ev.day == "2026-12-17" and "MU" in ev.title)
+    assert mu_cal.tag == "M2 财报催化"
+    assert mu_cal.url_audit_status == "verified"
+    _PRIMARY_SIGNAL_CACHE.clear()
+
+
+def test_v403_sync_stance_deduplicates_leading_alloc_prefix_and_normalizes_zero_watch() -> None:
+    setups = [
+        _make_setup("TLT", "INDEPENDENT", 3.0),
+        _make_setup("LMT", "M4", 4.0),
+        _make_setup("META", "INDEPENDENT", 1.0),
+        _make_setup("AVGO", "M1", 0.0),
+    ]
+    meta = MetaInfo(
+        updated_at="12-13 21:00 ET",
+        updated_at_short="12-13 21:00 ET",
+        badge="周末复盘",
+        headline="测试导语",
+        plain_guide="当前仅配置 8% 仓位（LMT 4% + TLT 3% + META 1%），耐心盯盘。",
+        next_gate="12-14 09:30 ET 开盘",
+        regime="防御偏谨慎",
+        stance="实际持仓8%：TLT 3% + LMT 4% + META 1%，防御对冲为骨架；M1–M3硬核半导体/光模块0%仓仅作进攻盯盘焦点",
+        vix_note="ok",
+        tnx_note="ok",
+        btc_note="ok",
+        self_review="ok",
+        market_brief="1) 测试一\n2) 测试二",
+    )
+    synced = _sync_stance_with_setups(meta, setups, engine_mode="deepseek", portfolio_pct=8)
+    assert synced.stance.startswith("8% 仓位 · TLT 3% + LMT 4% + META 1%")
+    assert "8% 仓位 · 实际持仓8%" not in synced.stance
+    assert "实际持仓8%" not in synced.stance
+    assert "0%仓仅作" not in synced.stance
+    assert "0% 仅作进攻盯盘焦点" in synced.stance
+
+    # Idempotency check: passing already-prefixed or doubly-prefixed stance strips cleanly to a single prefix
+    doubled = meta.model_copy(update={"stance": f"8% 仓位 · 实际持仓8%：{meta.stance}"})
+    synced_twice = _sync_stance_with_setups(doubled, setups, engine_mode="deepseek", portfolio_pct=8)
+    assert synced_twice.stance == synced.stance

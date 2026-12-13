@@ -1459,7 +1459,7 @@ async def _fetch_upcoming_tracked_earnings(
     today_et: date,
     tracked_syms: set[str] | list[str] | tuple[str, ...],
     *,
-    req_timeout_sec: float = 6.0,
+    req_timeout_sec: float = 3.0,
 ) -> list[CalendarEvent]:
     """Query Nasdaq earnings calendar over trading days in [today_et, today_et + 7d] for tracked US equities."""
     allowed_syms = {
@@ -1479,10 +1479,10 @@ async def _fetch_upcoming_tracked_earnings(
         return []
 
     per_req_timeout = httpx.Timeout(
-        connect=4.0,
-        read=min(max(2.0, float(req_timeout_sec)), 6.0),
-        write=5.0,
-        pool=8.0,
+        connect=2.5,
+        read=min(max(1.5, float(req_timeout_sec)), 3.0),
+        write=3.0,
+        pool=4.0,
     )
     hdrs = {
         "User-Agent": HTTP_USER_AGENT,
@@ -1558,7 +1558,7 @@ async def _fetch_upcoming_tracked_earnings(
     try:
         if client is None:
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=4.0, read=6.0, write=5.0, pool=8.0),
+                timeout=httpx.Timeout(connect=2.5, read=3.0, write=3.0, pool=4.0),
                 limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
                 follow_redirects=True,
             ) as isolated_client:
@@ -1580,6 +1580,90 @@ async def _fetch_upcoming_tracked_earnings(
             events.append(ev)
     events.sort(key=lambda e: (e.day, e.time, e.title))
     return events
+
+
+_EARNINGS_TITLE_SYM_RE = re.compile(r"财报发布[：:]\s*([A-Z]{1,5}(?:\.[A-Z])?)\b")
+
+
+def _build_yahoo_fallback_earnings_events(
+    market: MarketSnapshot,
+    today_et: date,
+) -> list[CalendarEvent]:
+    """Build 7-day tracked US equity earnings events from already-fetched Yahoo key-statistics valuations."""
+    valuations = getattr(market, "valuations", None) or {}
+    if not valuations:
+        return []
+
+    horizon = today_et + timedelta(days=7)
+    events: list[CalendarEvent] = []
+    seen_day_sym: set[tuple[str, str]] = set()
+
+    for raw_sym, val in valuations.items():
+        sym = str(raw_sym or "").strip().upper()
+        if not _is_trackable_us_equity(sym):
+            continue
+        raw_day = getattr(val, "earnings_day", None)
+        if not raw_day:
+            continue
+        try:
+            ev_day = date.fromisoformat(str(raw_day)[:10])
+        except ValueError:
+            continue
+        if not (today_et <= ev_day <= horizon) or not is_us_trading_day(ev_day):
+            continue
+
+        day_iso = ev_day.isoformat()
+        key = (day_iso, sym)
+        if key in seen_day_sym:
+            continue
+        seen_day_sym.add(key)
+
+        session_str = str(getattr(val, "earnings_session", None) or "").strip() or "待定（以官方公告为准）"
+        is_est = bool(getattr(val, "is_earnings_estimate", False))
+        cn_name = SYMBOL_NAME_MAP.get(sym) or sym
+        title = f"财报发布：{sym}（{cn_name}）"
+        if is_est:
+            desc = (
+                f"{cn_name} ({sym}) 预计披露窗口为 {day_iso} {session_str}"
+                "（预计披露窗口，以公司官方公告为准），重点跟踪业绩指引、毛利率与盘后/次日量价承接。"
+            )
+        else:
+            desc = (
+                f"{cn_name} ({sym}) 拟于 {day_iso} {session_str}披露财报，"
+                "重点跟踪业绩指引、毛利率与盘后/次日量价承接。"
+            )
+        events.append(
+            CalendarEvent(
+                day=day_iso,
+                time=session_str,
+                title=title,
+                tag="核心财报催化",
+                tone="ochre",
+                desc=desc,
+                source_url=_EARNINGS_SOURCE_URL,
+            )
+        )
+
+    events.sort(key=lambda e: (e.day, e.time, e.title))
+    return events
+
+
+def _merge_earnings_events(
+    nasdaq_events: list[CalendarEvent],
+    yahoo_events: list[CalendarEvent],
+) -> list[CalendarEvent]:
+    """Merge Nasdaq (primary, with EPS consensus) and Yahoo (VPS fallback) earnings deduplicated by (day, sym)."""
+    merged: list[CalendarEvent] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for ev in (*nasdaq_events, *yahoo_events):
+        m = _EARNINGS_TITLE_SYM_RE.search(ev.title)
+        key = (ev.day, m.group(1).upper()) if m else (ev.day, ev.title)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        merged.append(ev)
+    merged.sort(key=lambda e: (e.day, e.time, e.title))
+    return merged
 
 
 def build_holiday_safe_calendar(
@@ -1827,9 +1911,11 @@ async def fetch_primary_signals(
             except Exception:
                 live_macro_events = []
             try:
-                upcoming_earnings = await asyncio.wait_for(earn_task, timeout=8.0)
+                nasdaq_earnings = await asyncio.wait_for(earn_task, timeout=3.5)
             except Exception:
-                upcoming_earnings = []
+                nasdaq_earnings = []
+            yahoo_earnings = _build_yahoo_fallback_earnings_events(market, today_et)
+            upcoming_earnings = _merge_earnings_events(nasdaq_earnings, yahoo_earnings)
     else:
         async with httpx.AsyncClient(
             timeout=_http_timeout(timeout_sec),
@@ -1872,10 +1958,12 @@ async def fetch_primary_signals(
                 logger.debug("Live macro calendar timed out; falling back to static verified schedule")
                 live_macro_events = []
             try:
-                upcoming_earnings = await asyncio.wait_for(earn_task, timeout=8.0)
+                nasdaq_earnings = await asyncio.wait_for(earn_task, timeout=3.5)
             except Exception:
-                logger.debug("Upcoming tracked earnings calendar timed out; continuing without earnings items")
-                upcoming_earnings = []
+                logger.debug("Upcoming tracked earnings calendar timed out; falling back to Yahoo SSR earnings")
+                nasdaq_earnings = []
+            yahoo_earnings = _build_yahoo_fallback_earnings_events(market, today_et)
+            upcoming_earnings = _merge_earnings_events(nasdaq_earnings, yahoo_earnings)
             try:
                 sec_fundamentals = await asyncio.wait_for(xbrl_task, timeout=12.0)
             except asyncio.TimeoutError:

@@ -178,6 +178,39 @@
     }
     .judgment { margin: 3px 0 5px; font-size: 20.5px; font-weight: 700; line-height: 1.34; letter-spacing: -0.02em; color: #161A18; }
     .stance-line { margin: 0 0 8px; font-size: 13px; font-weight: 600; line-height: 1.5; color: var(--slate); }
+    .stance-card {
+      margin: 6px 0 10px; padding: 9px 12px;
+      background: #F5F8FA; border: 1px solid var(--blue-bd); border-left: 2.5px solid var(--slate);
+      border-radius: 0 10px 10px 0; min-width: 0; max-width: 100%;
+    }
+    .stance-alloc-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 6px; }
+    .stance-total-pill {
+      display: inline-flex; align-items: center; padding: 2px 8.5px; border-radius: 999px;
+      background: var(--slate); color: #FFFFFF; font-size: 11.5px; font-weight: 700;
+      line-height: 1.45; white-space: nowrap; letter-spacing: 0.01em;
+    }
+    .stance-total-pill.is-cash {
+      background: var(--slate-bg); color: var(--slate); border: 1px solid var(--blue-bd);
+    }
+    .stance-pos-chip {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 7.5px; border-radius: 7px;
+      background: #FFFFFF; border: 1px solid var(--blue-bd); color: var(--ink);
+      font-size: 11.5px; font-weight: 500; line-height: 1.42; white-space: nowrap;
+    }
+    .stance-pos-chip b { color: var(--slate); font-weight: 700; font-family: var(--mono); }
+    .stance-focus-row {
+      display: flex; align-items: baseline; gap: 6px; margin-top: 6.5px; padding-top: 6px;
+      border-top: 1px dashed rgba(71, 98, 122, 0.18);
+      font-size: 12px; line-height: 1.56; color: #36424A; font-weight: 500;
+    }
+    .stance-focus-row.is-solo { margin-top: 0; padding-top: 0; border-top: 0; }
+    .stance-focus-tag {
+      flex: 0 0 auto; display: inline-block; padding: 1px 6px; border-radius: 5px;
+      background: rgba(71, 98, 122, 0.10); color: var(--slate);
+      font-size: 10.5px; font-weight: 700; line-height: 1.45; white-space: nowrap;
+    }
+    .stance-focus-text { min-width: 0; flex: 1 1 auto; overflow-wrap: break-word; }
+    .stance-nowrap { white-space: nowrap; }
     .headline-full { margin-top: 6px; font-size: 13px; font-weight: 600; line-height: 1.6; color: #2C322F; }
 
     .warm-box {
@@ -986,6 +1019,9 @@
       .macro-card .pill,
       .cand-card .cand-live-pill { border-radius: 10px; padding: 4.5px 10px; font-size: 11px; line-height: 1.45; }
       .judgment { font-size: 18px; }
+      .stance-card { padding: 8.5px 10.5px; margin: 5px 0 9px; }
+      .stance-total-pill, .stance-pos-chip { font-size: 11px; }
+      .stance-focus-row { font-size: 11.8px; line-height: 1.54; }
       .nav { padding: 4px; gap: 2px; }
       .tab-btn { padding: 7px 2px; font-size: 11px; letter-spacing: -0.02em; }
       .mom-row { grid-template-columns: 168px minmax(0, 1fr) 34px; gap: 8px; padding: 4px 3px; }
@@ -2266,6 +2302,116 @@
         pill.title = tipParts.join(" | ");
       }
 
+      /* Hero Stance Card: Two-Layer Mobile-Friendly Allocation Chips + Focus Discipline */
+      function shortStanceName(setup) {
+        const sym = String(setup?.symbol || "").trim().toUpperCase();
+        if (sym === "TLT") return "长债 ETF";
+        if (sym === "META") return "META";
+        let label = humanizeCopy(setup?.name || ASSET_CN[sym] || sym)
+          .replace(/[（(][^）)]*[）)]/g, "")
+          .replace(/洛克希德[·・\s]?马丁/g, "洛克希德")
+          .replace(/(?:20\+?年\+?|美国)美?长?债\s*ETF/gi, "长债 ETF")
+          .trim();
+        if (!label) return sym || "--";
+        if (label.length > 8 && /^[A-Z]{1,5}$/.test(sym)) return sym;
+        return label;
+      }
+
+      function stripLeadingParenBlock(text) {
+        const s = String(text || "").trimStart();
+        if (!s || (s[0] !== "（" && s[0] !== "(")) return null;
+        let depth = 0;
+        for (let i = 0; i < s.length; i++) {
+          const ch = s[i];
+          if (ch === "（" || ch === "(") depth++;
+          else if (ch === "）" || ch === ")") {
+            depth--;
+            if (depth === 0) return { block: s.slice(0, i + 1), rest: s.slice(i + 1) };
+          }
+        }
+        return null;
+      }
+
+      function buildHeroStanceHtml(meta, state) {
+        const setups = Array.isArray(state?.setups) ? state.setups : [];
+        const holdings = setups
+          .filter(s => Number(s?.position_pct) > 0)
+          .sort((a, b) => (Number(b.position_pct) - Number(a.position_pct)) || String(a.symbol || "").localeCompare(String(b.symbol || "")));
+        const totalAlloc = Math.round(holdings.reduce((sum, s) => sum + Number(s.position_pct || 0), 0));
+
+        let allocHtml = "";
+        if (setups.length > 0) {
+          const pillCls = totalAlloc > 0 ? "stance-total-pill" : "stance-total-pill is-cash";
+          const pillTxt = totalAlloc > 0 ? `总仓 ${totalAlloc}%` : "0% 空仓观望";
+          const chipsHtml = holdings.map(s => {
+            const pct = Math.round(Number(s.position_pct));
+            return `<span class="stance-pos-chip">${esc(shortStanceName(s))} <b>${pct}%</b></span>`;
+          }).join("");
+          allocHtml = `<div class="stance-alloc-row"><span class="${pillCls}">${esc(pillTxt)}</span>${chipsHtml}</div>`;
+        }
+
+        let focus = humanizeCopy(meta?.stance || "")
+          .replace(/[（(][^）)]*风险预算[^）)]*[）)]/g, "")
+          .trim();
+
+        const leadAllocRe = /^(?:(?:(?:当前|实际|目前|现有)?(?:配置|持仓|实配|总仓位?|研究仓位)\s*)\d+(?:\.\d+)?\s*%(?:\s*(?:(?:研究)?(?:总?仓位|持仓|配置|空仓观望|空仓|现金观望)))?|\d+(?:\.\d+)?\s*%\s*(?:(?:研究)?(?:总?仓位|持仓|配置|空仓观望|空仓|现金观望))|\d+(?:\.\d+)?\s*%\s*(?=[·|｜:：\-—，,;；（(]))\s*/;
+        while (focus) {
+          let nxt = focus.replace(leadAllocRe, "").trim();
+          const strippedPrefix = nxt !== focus;
+          const pBlock = stripLeadingParenBlock(nxt);
+          if (pBlock && (strippedPrefix || holdings.length > 0) && /%|全现金|空仓/.test(pBlock.block)) {
+            nxt = pBlock.rest.trim();
+          }
+          if (strippedPrefix || nxt !== focus) {
+            nxt = nxt.replace(/^[·|｜:：\-—，,;；\s]+/, "").trim();
+          }
+          if (nxt === focus) break;
+          focus = nxt;
+        }
+
+        if (holdings.length > 0 && focus) {
+          focus = focus
+            .replace(/^(?:(?:仅|含|以)\s*)?[^，,；;。·|｜]*\d+(?:\.\d+)?%\s*\+[^，,；;。·|｜]*\d+(?:\.\d+)?%[^，,；;。·|｜]*[，,；;·|｜:：\-—\s]*/, "")
+            .trim();
+          if (holdings.length === 1) {
+            focus = focus.replace(/^(?:(?:仅|含|以)\s*)?[^，,；;。·|｜]{1,22}\d+(?:\.\d+)?%\s*(?:仓位|持仓|配置|底仓)?\s*[，,；;·|｜:：\-—]+/, "").trim();
+          }
+          focus = focus.replace(/^[·|｜:：\-—，,;；\s]+/, "").trim();
+        }
+
+        let focusTag = "攻守纪律";
+        const offHeadM = focus.match(/^(?:主线)?进攻盯盘\s*/);
+        if (offHeadM) {
+          const afterHead = focus.slice(offHeadM[0].length);
+          const offParen = stripLeadingParenBlock(afterHead);
+          if (offParen && !offParen.rest.trim()) {
+            focusTag = "进攻盯盘";
+            focus = offParen.block.slice(1, -1).trim();
+          } else if (/^[：:·\-—]\s*\S/.test(afterHead)) {
+            focusTag = "进攻盯盘";
+            focus = afterHead.replace(/^[：:·\-—]\s*/, "").trim();
+          }
+        }
+
+        focus = focus
+          .replace(/0%\s*仓(?:位)?(?=\s*(?:仅|观望|观察|盯盘|待))/g, "0% ")
+          .replace(/\s{2,}/g, " ")
+          .trim();
+
+        if (!allocHtml && !focus) return "";
+
+        const focusRendered = focus
+          ? esc(focus).replace(
+              /(?:破|守)\s*\$\d+(?:\.\d+)?(?:\s*\/\s*(?:破|守)\s*\$\d+(?:\.\d+)?)?/g,
+              m => `<span class="stance-nowrap">${m}</span>`
+            )
+          : "";
+        const focusHtml = focusRendered
+          ? `<div class="stance-focus-row${allocHtml ? "" : " is-solo"}"><span class="stance-focus-tag">${esc(focusTag)}</span><span class="stance-focus-text">${focusRendered}</span></div>`
+          : "";
+        return `<div class="stance-card">${allocHtml}${focusHtml}</div>`;
+      }
+
       /* Hero Brief: Judgment First, Details On-Demand */
       function renderHero() {
         const el = document.getElementById("heroContainer");
@@ -2337,14 +2483,14 @@
           ? `快照点评：${vixNoteRaw}`
           : vixNoteRaw;
 
-        const stanceClean = humanizeCopy(meta.stance || "").replace(/[（(][^）)]*风险预算[^）)]*[）)]/g, "").trim();
+        const stanceCardHtml = buildHeroStanceHtml(meta, STORE.state);
 
         el.innerHTML = `
           <div class="hero-top">
             <span class="pill tone-slate">${fmtHtml(meta.badge || "主线研判")}</span>
           </div>
           <h2 class="judgment">${esc(judge)}</h2>
-          ${stanceClean ? `<p class="stance-line">${esc(stanceClean)}</p>` : ""}
+          ${stanceCardHtml}
           <div class="warm-box">
             <strong>一句话读盘</strong>
             <div style="margin-top:3px;">${fmtHtml(meta.plain_guide || "")}</div>
