@@ -305,6 +305,110 @@ def test_phase4_fetch_primary_signals_caches_upcoming_earnings(monkeypatch: pyte
     _PRIMARY_SIGNAL_CACHE.clear()
 
 
+def test_phase4_upcoming_earnings_isolated_client_when_none_avoids_pool_contention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.ingestion.primary_sources as ps
+    from src.config import HTTP_USER_AGENT
+    from src.ingestion.primary_sources import _fetch_upcoming_tracked_earnings
+
+    real_async_client = httpx.AsyncClient
+    created_client_kwargs: list[dict[str, Any]] = []
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.params.get("date") == "2026-12-17":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "rows": [
+                            {
+                                "symbol": "MU",
+                                "name": "Micron Technology, Inc.",
+                                "time": "time-after-hours",
+                                "epsForecast": "$1.82",
+                                "fiscalQuarterEnding": "Nov/2026",
+                            }
+                        ]
+                    },
+                    "status": {"rCode": 200},
+                },
+            )
+        return httpx.Response(200, json={"data": {"rows": []}, "status": {"rCode": 200}})
+
+    def _mock_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        created_client_kwargs.append(dict(kwargs))
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(ps.httpx, "AsyncClient", _mock_async_client)
+
+    events = asyncio.run(_fetch_upcoming_tracked_earnings(None, date(2026, 12, 13), {"MU"}))
+    assert len(created_client_kwargs) == 1
+    limits = created_client_kwargs[0].get("limits")
+    assert isinstance(limits, httpx.Limits)
+    assert limits.max_connections == 8
+    assert limits.max_keepalive_connections == 4
+    assert created_client_kwargs[0].get("follow_redirects") is True
+
+    assert len(seen_headers) == 5
+    for hdr in seen_headers:
+        lower_hdr = {k.lower(): v for k, v in hdr.items()}
+        assert lower_hdr.get("user-agent") == HTTP_USER_AGENT
+        assert lower_hdr.get("accept") == "application/json, text/plain, */*"
+        assert "origin" not in lower_hdr
+        assert "referer" not in lower_hdr
+
+    assert len(events) == 1
+    assert events[0].day == "2026-12-17"
+    assert "MU" in events[0].title
+    assert events[0].time == "盘后 (16:00–20:00 ET)"
+
+    # Verify fetch_primary_signals passes None (never shared client) in both full & cold fast_event paths.
+    monkeypatch.setattr(ps.httpx, "AsyncClient", real_async_client)
+    now_utc = _et(2026, 12, 13, 10, 0)
+    bundle = _make_test_bundle(now_utc)
+    _PRIMARY_SIGNAL_CACHE.clear()
+
+    captured_clients: list[Any] = []
+
+    async def _fake_noop_list(*args: Any, **kwargs: Any) -> list[Any]:
+        return []
+
+    async def _fake_noop_dict(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    async def _fake_fred(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        return {}, {}
+
+    async def _capture_earnings(
+        client_arg: httpx.AsyncClient | None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> list[CalendarEvent]:
+        captured_clients.append(client_arg)
+        return events
+
+    monkeypatch.setattr(ps, "_fetch_cik_submissions", _fake_noop_list)
+    monkeypatch.setattr(ps, "_fetch_edgar_current_atom", _fake_noop_list)
+    monkeypatch.setattr(ps, "_fetch_fred_metrics_with_history", _fake_fred)
+    monkeypatch.setattr(ps, "_fetch_live_usd_macro_calendar", _fake_noop_list)
+    monkeypatch.setattr(ps, "fetch_sec_quality_fundamentals", _fake_noop_dict)
+    monkeypatch.setattr(ps, "_fetch_upcoming_tracked_earnings", _capture_earnings)
+
+    res_full = asyncio.run(fetch_primary_signals(market=bundle.market, now_utc=now_utc, fast_event_mode=False))
+    assert any(ev.day == "2026-12-17" and "MU" in ev.title for ev in res_full.calendar_events)
+
+    _PRIMARY_SIGNAL_CACHE.clear()
+    res_fast_cold = asyncio.run(fetch_primary_signals(market=bundle.market, now_utc=now_utc, fast_event_mode=True))
+    assert any(ev.day == "2026-12-17" and "MU" in ev.title for ev in res_fast_cold.calendar_events)
+
+    assert captured_clients == [None, None]
+    _PRIMARY_SIGNAL_CACHE.clear()
+
+
 # ---------------------------------------------------------------------------
 # Task 1b: Dynamic M1-M5 calendar tag alignment (eliminate hardcoded M1/M4/M5)
 # ---------------------------------------------------------------------------

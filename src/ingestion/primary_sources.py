@@ -21,6 +21,7 @@ from src.config import (
     CASH_LIKE_ETFS,
     EARLY_CLOSE_DATES,
     FEED_SOURCES,
+    HTTP_USER_AGENT,
     SEC_TRACKED_CIKS,
     SEC_USER_AGENT,
     SYMBOL_NAME_MAP,
@@ -1454,11 +1455,11 @@ def _format_earnings_session_time(raw_time: str) -> str:
 
 
 async def _fetch_upcoming_tracked_earnings(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
     today_et: date,
     tracked_syms: set[str] | list[str] | tuple[str, ...],
     *,
-    req_timeout_sec: float = 4.5,
+    req_timeout_sec: float = 6.0,
 ) -> list[CalendarEvent]:
     """Query Nasdaq earnings calendar over trading days in [today_et, today_et + 7d] for tracked US equities."""
     allowed_syms = {
@@ -1477,18 +1478,24 @@ async def _fetch_upcoming_tracked_earnings(
     if not query_days:
         return []
 
-    per_req_timeout = min(max(1.0, float(req_timeout_sec)), 5.0)
+    per_req_timeout = httpx.Timeout(
+        connect=4.0,
+        read=min(max(2.0, float(req_timeout_sec)), 6.0),
+        write=5.0,
+        pool=8.0,
+    )
     hdrs = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": HTTP_USER_AGENT,
         "Accept": "application/json, text/plain, */*",
-        "Origin": "https://www.nasdaq.com",
-        "Referer": "https://www.nasdaq.com/",
     }
 
-    async def _fetch_one_day(ev_day: date) -> list[tuple[str, str, CalendarEvent]]:
+    async def _fetch_one_day(
+        http_client: httpx.AsyncClient,
+        ev_day: date,
+    ) -> list[tuple[str, str, CalendarEvent]]:
         day_iso = ev_day.isoformat()
         try:
-            resp = await client.get(
+            resp = await http_client.get(
                 _NASDAQ_EARNINGS_CALENDAR_URL,
                 params={"date": day_iso},
                 headers=hdrs,
@@ -1549,7 +1556,15 @@ async def _fetch_upcoming_tracked_earnings(
         return day_out
 
     try:
-        batches = await asyncio.gather(*(_fetch_one_day(d) for d in query_days))
+        if client is None:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=4.0, read=6.0, write=5.0, pool=8.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+                follow_redirects=True,
+            ) as isolated_client:
+                batches = await asyncio.gather(*(_fetch_one_day(isolated_client, d) for d in query_days))
+        else:
+            batches = await asyncio.gather(*(_fetch_one_day(client, d) for d in query_days))
     except Exception as exc:
         logger.debug("Nasdaq earnings calendar batch failed: %s", exc)
         return []
@@ -1805,14 +1820,14 @@ async def fetch_primary_signals(
         ) as client:
             cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
             earn_task = asyncio.create_task(
-                _fetch_upcoming_tracked_earnings(client, today_et, tracked_equity_syms)
+                _fetch_upcoming_tracked_earnings(None, today_et, tracked_equity_syms)
             )
             try:
                 live_macro_events = await asyncio.wait_for(cal_task, timeout=5.0)
             except Exception:
                 live_macro_events = []
             try:
-                upcoming_earnings = await asyncio.wait_for(earn_task, timeout=5.0)
+                upcoming_earnings = await asyncio.wait_for(earn_task, timeout=8.0)
             except Exception:
                 upcoming_earnings = []
     else:
@@ -1829,7 +1844,7 @@ async def fetch_primary_signals(
             fred_task = asyncio.create_task(_fetch_fred_metrics_with_history(client, as_of_date=today_et))
             cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
             earn_task = asyncio.create_task(
-                _fetch_upcoming_tracked_earnings(client, today_et, tracked_equity_syms)
+                _fetch_upcoming_tracked_earnings(None, today_et, tracked_equity_syms)
             )
             xbrl_task = asyncio.create_task(
                 fetch_sec_quality_fundamentals(
@@ -1857,7 +1872,7 @@ async def fetch_primary_signals(
                 logger.debug("Live macro calendar timed out; falling back to static verified schedule")
                 live_macro_events = []
             try:
-                upcoming_earnings = await asyncio.wait_for(earn_task, timeout=5.0)
+                upcoming_earnings = await asyncio.wait_for(earn_task, timeout=8.0)
             except Exception:
                 logger.debug("Upcoming tracked earnings calendar timed out; continuing without earnings items")
                 upcoming_earnings = []
