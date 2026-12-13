@@ -679,14 +679,17 @@ async def run_pipeline(
             existing_live_syms.add(sym_act)
     if added_live_quotes:
         merged_quotes = [*bundle.live_response.quotes, *added_live_quotes]
-        bundle.market.live = annotate_live_quote_freshness(
+        updated_live = annotate_live_quote_freshness(
             bundle.live_response.model_copy(
                 update={"count": len(merged_quotes), "quotes": merged_quotes}
             ),
             bundle.fetched_at_utc,
         )
+        bundle.market.live = updated_live
+        if "live_response" in getattr(bundle, "__dict__", {}):
+            bundle.live_response = updated_live
         with cross_process_write_lock(target_dir):
-            live_path = atomic_write_json(live_path, bundle.live_response)
+            live_path = atomic_write_json(live_path, updated_live)
     snap_path = _write_snapshot(target_dir, bundle.fetched_at_utc, bundle, research)
 
     kv_status: dict[str, bool] = {}

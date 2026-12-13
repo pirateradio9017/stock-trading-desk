@@ -40,7 +40,8 @@ from src.config import (
     load_settings,
 )
 from src.ingestion import IngestionBundle
-from src.ingestion.market_data import MarketSnapshot
+from src.ingestion.market_data import MarketSnapshot, _CATALYST_TICKER_CATALOG
+from src.ingestion.news_aggregator import keyword_matches_text
 from src.ingestion.primary_sources import format_sec_filing_evidence
 from src.models.schemas import (
     AnalyticsData,
@@ -2153,7 +2154,9 @@ def _extract_syms(stocks: str) -> list[str]:
 
 
 _AMBIGUOUS_TICKERS = frozenset({
-    "NET", "NOW", "S", "MP", "LEN", "ALL", "KEY", "ON", "LOW", "FAST", "COST", "AI", "IT", "CAN", "ARE", "OR", "DO",
+    "NET", "NOW", "S", "MP", "LEN", "ALL", "KEY", "ON", "LOW", "FAST", "COST",
+    "AI", "IT", "CAN", "ARE", "OR", "DO",
+    "APP", "ARM", "COR", "GD", "MS", "META", "CAT", "GE", "GS", "SE", "SO", "GO", "UP", "IN", "AT", "BY", "TO",
 })
 
 _COMPANY_ALIASES: dict[str, tuple[str, ...]] = {
@@ -2198,7 +2201,7 @@ _COMPANY_ALIASES: dict[str, tuple[str, ...]] = {
     "MSFT": ("microsoft", "微软"),
     "AMZN": ("amazon", "亚马逊"),
     "GOOGL": ("alphabet", "google", "谷歌"),
-    "META": ("meta platforms",),
+    "META": ("meta platforms", "扎克伯格", "脸书"),
     "TSLA": ("tesla", "特斯拉"),
     "LMT": ("lockheed", "洛克希德"),
     "RTX": ("raytheon", "雷神"),
@@ -2220,12 +2223,38 @@ _COMPANY_ALIASES: dict[str, tuple[str, ...]] = {
     "NEM": ("newmont", "纽蒙特"),
     "FCX": ("freeport", "自由港"),
     "MP": ("mp materials",),
+    "COR": ("cencora", "amerisourcebergen", "森科拉"),
+    "APP": ("applovin",),
+    "ADBE": ("adobe",),
+    "ORCL": ("oracle", "甲骨文"),
+    "SNPS": ("synopsys", "新思科技"),
+    "KMI": ("kinder morgan", "金德摩根"),
     "BTC-USD": ("bitcoin", "比特币"),
     "GC=F": ("gold", "黄金"),
     "CL=F": ("wti", "crude oil", "原油"),
     "BZ=F": ("brent", "布伦特"),
     "TLT": ("treasury", "美债", "长债"),
 }
+
+
+def _build_aligned_company_aliases() -> dict[str, tuple[str, ...]]:
+    """Align company aliases with _CATALYST_TICKER_CATALOG while excluding bare ambiguous tickers."""
+    merged: dict[str, list[str]] = {k: list(v) for k, v in _COMPANY_ALIASES.items()}
+    for sym, (_, _, cat_aliases) in _CATALYST_TICKER_CATALOG.items():
+        sym_u = sym.strip().upper()
+        bucket = merged.setdefault(sym_u, [])
+        for raw_al in cat_aliases:
+            al = raw_al.strip()
+            if not al:
+                continue
+            if al.isascii() and al.upper() in _AMBIGUOUS_TICKERS:
+                continue
+            if al.lower() not in {x.lower() for x in bucket}:
+                bucket.append(al)
+    return {k: tuple(v) for k, v in merged.items()}
+
+
+_ALIGNED_COMPANY_ALIASES: dict[str, tuple[str, ...]] = _build_aligned_company_aliases()
 
 _MACRO_DOMAIN_TERMS: tuple[str, ...] = (
     "fed", "fomc", "powell", "treasury", "yield", "inflation", "cpi", "pce", "ppi", "ism", "pmi",
@@ -2237,25 +2266,29 @@ _MACRO_DOMAIN_TERMS: tuple[str, ...] = (
 
 
 def text_matches_company(text: str, members: set[str]) -> bool:
-    """Strictly check whether `text` references any member ticker/company without lowercase word collisions."""
+    """Strictly check whether `text` references any member ticker/company without word-boundary collisions."""
     raw = (text or "").strip()
     if not raw or not members:
         return False
-    low = raw.lower()
     for sym in members:
         sym_u = sym.strip().upper()
         if not sym_u:
             continue
-        aliases = _COMPANY_ALIASES.get(sym_u, ())
-        if any(alias in low for alias in aliases):
+        aliases = _ALIGNED_COMPANY_ALIASES.get(sym_u, ())
+        if any(keyword_matches_text(raw, alias) for alias in aliases):
+            return True
+        if sym_u == "META" and re.search(r"(?<![A-Za-z0-9])Meta(?=\s*[\u4e00-\u9fff])", raw):
             return True
         spec = SYMBOL_SPEC_MAP.get(sym_u)
         if spec:
             clean_name = re.sub(r"\s*ETF\b", "", spec.name, flags=re.I).strip()
-            if len(clean_name) >= 3 and clean_name.lower() in low:
+            skip_ascii_name = clean_name.isascii() and (
+                clean_name.upper() == sym_u or clean_name.upper() in _AMBIGUOUS_TICKERS
+            )
+            if len(clean_name) >= 3 and not skip_ascii_name and keyword_matches_text(raw, clean_name):
                 return True
         if sym_u in _AMBIGUOUS_TICKERS or len(sym_u) <= 1:
-            if re.search(rf"(?:\$|[\(（:]\s*){re.escape(sym_u)}(?:\s*[\)）]|(?![A-Za-z0-9]))", raw):
+            if re.search(rf"(?:\$|[\(（:]\s*|(?:NASDAQ|NYSE)\s*[:：]\s*){re.escape(sym_u)}(?:\s*[\)）]|(?![A-Za-z0-9]))", raw):
                 return True
         elif re.fullmatch(r"[A-Z]{2,6}", sym_u):
             # Case-sensitive uppercase ticker boundary prevents matching ordinary English words (e.g. 'net', 'now').

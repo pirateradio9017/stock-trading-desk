@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from statistics import median
 from typing import Any, Literal
 from urllib.parse import quote as url_quote
@@ -796,33 +796,51 @@ def _compute_conviction(
         else max(-8, min(8, int((calibration_map or {}).get(pb_key, 0))))
     )
 
-    pillars = ConvictionPillars(
-        macro_regime=p1_macro,
-        trend_alpha=p2_trend,
-        volume_pattern=p3_vol,
-        valuation_quality=p4_val,
-        rr_structure=p5_rr,
-        evolution_adj=evo_adj,
-    )
-
     raw_total = p1_macro + p2_trend + p3_vol + p4_val + p5_rr + evo_adj
+    raw_clamped = max(0, min(100, raw_total))
     hard_blocks = bool(quant_profile and any(f != "CRYPTO_OBSERVE_ONLY" for f in quant_profile.blacklist_flags))
+    cap_reasons: list[str] = []
 
     # Hard Real-Money Trust Gates (一票否决硬门控)
     if (quant_profile and quant_profile.ice_veto) or category == "avoid" or is_crypto or hard_blocks:
         final_score = max(8, min(39, raw_total))
         tier: Literal["A", "B", "C", "D"] = "D"
+        if final_score < raw_clamped:
+            if quant_profile and quant_profile.ice_veto:
+                cap_reasons.append("量价冰点否决封顶(≤39)")
+            if is_crypto:
+                cap_reasons.append("加密高波仅观测封顶(≤39)")
+            if hard_blocks:
+                cap_reasons.append("流动性/黑名单硬门控封顶(≤39)")
+            if category == "avoid" and not cap_reasons:
+                cap_reasons.append("风险警示/规避分类封顶(≤39)")
     elif not risk_guide_eligible or (net_rr is not None and net_rr < 1.0):
         final_score = max(35, min(58, raw_total))
         tier = "C"
+        if final_score < raw_clamped:
+            if net_rr is not None and net_rr < 1.0:
+                cap_reasons.append("盈亏比<1.0封顶(≤58)")
+            elif not risk_guide_eligible:
+                cap_reasons.append("风控仓位资格未达标封顶(≤58)")
     elif category == "leader" and quant_profile and quant_profile.fly_chase_wait:
         final_score = max(45, min(60, raw_total))
         tier = "C"
+        if final_score < raw_clamped:
+            cap_reasons.append("右侧追高等待回踩封顶(≤60)")
     elif quant_profile and (quant_profile.fly_overheat or quant_profile.fly_cmf_div):
         final_score = max(50, min(68, raw_total))
         tier = "B" if final_score >= 62 else "C"
+        if final_score < raw_clamped:
+            if quant_profile.fly_overheat and quant_profile.fly_cmf_div:
+                cap_reasons.append("放飞线过热/量价背离封顶(≤68)")
+            elif quant_profile.fly_overheat:
+                cap_reasons.append("放飞线过热等待回踩封顶(≤68)")
+            else:
+                cap_reasons.append("放飞线资金背离封顶(≤68)")
     else:
         final_score = max(20, min(96, raw_total))
+        if final_score < raw_clamped:
+            cap_reasons.append("信任分上限封顶(≤96)")
         if final_score >= 75 and (net_rr is None or net_rr >= 1.35):
             tier = "A"
         elif final_score >= 62:
@@ -831,6 +849,17 @@ def _compute_conviction(
             tier = "C"
         else:
             tier = "D"
+
+    pillars = ConvictionPillars(
+        macro_regime=p1_macro,
+        trend_alpha=p2_trend,
+        volume_pattern=p3_vol,
+        valuation_quality=p4_val,
+        rr_structure=p5_rr,
+        evolution_adj=evo_adj,
+        raw_conviction_score=raw_clamped,
+        cap_reasons=cap_reasons,
+    )
 
     tier_label = _CONVICTION_TIER_LABELS[tier]
     if tier == "A" and quant_profile and (
@@ -1184,7 +1213,9 @@ def _validate_extended_quote_for_session(
     ah_trade_date: str | None = getattr(q, "ahTradeDate", None)
     ah_source: str | None = getattr(q, "ahSource", None) or getattr(q, "source", None)
 
-    # Infer session/date from ahTsUtc when reading legacy quotes without explicit ahSession
+    # Parse ahTsUtc once for both fallback inference and cross-session timestamp sanity checks
+    dt_ext: Any = None
+    et_ext: Any = None
     if ah_ts:
         try:
             from datetime import datetime, timezone
@@ -1207,7 +1238,8 @@ def _validate_extended_quote_for_session(
                     else et_ext.date().isoformat()
                 )
         except ValueError:
-            pass
+            dt_ext = None
+            et_ext = None
 
     if ah_session is None:
         # Backward compatibility for minimal fixtures in OFF_HOURS/AFTER_HOURS lacking ahSession & ahTsUtc
@@ -1222,11 +1254,21 @@ def _validate_extended_quote_for_session(
         expected_trade_date = get_us_trade_date(market.fetched_at_utc).isoformat()
         if ah_trade_date is not None and ah_trade_date != expected_trade_date:
             return None, None, None, None, None, None
+        if dt_ext is not None and et_ext is not None:
+            if not (et_ext.hour >= 21 or et_ext.hour < 4):
+                return None, None, None, None, None, None
+            if get_us_trade_date(dt_ext).isoformat() != expected_trade_date:
+                return None, None, None, None, None, None
     elif mkt_session == "PRE_MARKET":
         if ah_session != "PRE_MARKET":
             return None, None, None, None, None, None
         if ah_trade_date is not None and ah_trade_date != market_date.isoformat():
             return None, None, None, None, None, None
+        if et_ext is not None:
+            if et_ext.date().isoformat() != market_date.isoformat():
+                return None, None, None, None, None, None
+            if not (time(4, 0) <= et_ext.time() < time(9, 30)):
+                return None, None, None, None, None, None
     else:
         # AFTER_HOURS / OFF_HOURS / HOLIDAY: only accept AFTER_HOURS from a recent trading day
         if ah_session != "AFTER_HOURS":
@@ -1659,6 +1701,8 @@ def _setup(
         calibration_map=calibration_map,
         drawdown_52w_pct=drawdown,
     )
+    raw_conv_score = pillars.raw_conviction_score
+    cap_reasons: list[str] = list(pillars.cap_reasons)
 
     # v5.1 Macro index headwind gate: when macro_budget_pct <= 60 and SPY < MA20, pure leader_momentum
     # without VCP/PocketPivot/Spring requires volume expansion (vol_ratio >= 1.15), else wait in Tier C.
@@ -1676,15 +1720,24 @@ def _setup(
         and not (quant_profile.vcp_squeeze or quant_profile.pocket_pivot or quant_profile.liquidity_sweep_bull)
         and (quant_profile.vol_ratio is None or quant_profile.vol_ratio < 1.15)
     ):
+        prev_score = conv_score
         conv_score = min(conv_score, 59)
         conv_tier = "C"
         conv_label = _CONVICTION_TIER_LABELS["C"]
+        if conv_score < prev_score:
+            cap_reasons.append("大盘弱势无放量/支点领跑封顶(≤59)")
 
     # Non-overridable single-day sharp-drop / chase hard gates (mirrors Stock Scout Desk safety rules)
     if has_price and (sharp_drop_gated or single_day_chase_gated) and (conv_tier in ("A", "B") or conv_score > 58):
+        prev_score = conv_score
         conv_score = min(conv_score, 58)
         conv_tier = "C"
         conv_label = _CONVICTION_TIER_LABELS["C"]
+        if conv_score < prev_score:
+            if sharp_drop_gated:
+                cap_reasons.append("单日急跌防接刀封顶(≤58)")
+            if single_day_chase_gated:
+                cap_reasons.append("单日急涨防追高封顶(≤58)")
         if risk_guide is not None and risk_guide.eligible:
             risk_guide = risk_guide.model_copy(
                 update={
@@ -1706,8 +1759,11 @@ def _setup(
     if has_price and hint_alloc == 0.0 and ("规避" in hint_role or "淘汰" in hint_role or "禁" in hint_role):
         category = "avoid"
         conv_tier = "D"
+        prev_score = conv_score
         conv_score = min(conv_score, 35)
         conv_label = _CONVICTION_TIER_LABELS["D"]
+        if conv_score < prev_score:
+            cap_reasons.append("AI风控否决规避封顶(≤35)")
         if risk_guide is not None and risk_guide.eligible:
             risk_guide = risk_guide.model_copy(
                 update={
@@ -1815,13 +1871,21 @@ def _setup(
                 "session": ah_session,
                 "status": execution_status,
                 "stop_loss": low,
+                "quote_as_of": ah_ts_utc or (q.tsUtc if q else None),
+                "reg_quote_as_of": q.tsUtc if q else None,
+                "bar_date": latest or None,
+                "ah_trade_date": ah_trade_date,
+                "ext_gap_pct": round(((ah_price / price) - 1.0) * 100.0, 2) if price > 0 else None,
                 "note": f"扩展盘现价 ${ah_price:.{prec_s}f} 已跌破失效止损位 ${low:.{prec_s}f}，原多头计划失效。",
             }
             # P0-1: An invalidated setup MUST NEVER retain A/B conviction or receive positive portfolio weight.
             if conv_tier in ("A", "B"):
+                prev_score = conv_score
                 conv_tier = "C"
                 conv_score = min(conv_score, 48)
                 conv_label = _CONVICTION_TIER_LABELS["C"]
+                if conv_score < prev_score:
+                    cap_reasons.append("扩展盘跌破防守位失效封顶(≤48)")
             if risk_guide is not None and risk_guide.eligible:
                 risk_guide = risk_guide.model_copy(
                     update={
@@ -1867,11 +1931,19 @@ def _setup(
                     "price": round(ah_price, 4),
                     "session": ah_session,
                     "status": execution_status,
+                    "quote_as_of": ah_ts_utc or (q.tsUtc if q else None),
+                    "reg_quote_as_of": q.tsUtc if q else None,
+                    "bar_date": latest or None,
+                    "ah_trade_date": ah_trade_date,
+                    "ext_gap_pct": round(((ah_price / price) - 1.0) * 100.0, 2) if price > 0 else None,
                     "chase_stop_distance_pct": chase_stop_pct,
                     "chase_gross_rr": chase_rr,
                     "max_safe_position_pct_at_ext_price": max_safe_pos,
                     "note": f"扩展盘现价 ${ah_price:.2f} 高于常规参考价 ${price:.2f}，追价止损距扩大至 {chase_stop_pct:.2f}%，切勿直接沿用常规价仓位。",
                 }
+
+    if has_price and pillars is not None and cap_reasons != pillars.cap_reasons:
+        pillars = pillars.model_copy(update={"cap_reasons": list(cap_reasons)})
 
     is_independent = mainline_id == "INDEPENDENT"
     resolved_ml_title = mainline_title if not is_independent else "独立相对强弱/防御标的（非M1–M5主线归属）"
@@ -1912,6 +1984,8 @@ def _setup(
         technicals=quant_profile.to_schema() if quant_profile is not None else None,
         risk_guide=risk_guide,
         conviction_score=conv_score if has_price else None,
+        raw_conviction_score=raw_conv_score if has_price else None,
+        cap_reasons=cap_reasons if has_price else [],
         conviction_tier=conv_tier if has_price else None,
         conviction_label=conv_label if has_price else "数据待更新",
         pillars=pillars if has_price else None,

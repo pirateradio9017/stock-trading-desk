@@ -26,8 +26,7 @@ from src.research.quant_signals import compute_symbol_quant_profile
 from src.research.setups import build_setups
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-BACKUP_DIR = PROJECT_ROOT.parent / "_backups" / "automation-v3.9-20261213"
-LIVE_STATE_V39 = BACKUP_DIR / "live_state_v3.9.json"
+LIVE_STATE_V39 = PROJECT_ROOT / "tests" / "fixtures" / "v39_state_snapshot.json"
 
 
 def _load_v39_state() -> StateResponse:

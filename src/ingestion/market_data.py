@@ -1199,7 +1199,7 @@ _CATALYST_TICKER_CATALOG: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "QCOM": ("高通", "equity_ai", ("高通", "qualcomm", "qcom")),
     "AMAT": ("应用材料", "equity_semi", ("应用材料", "applied materials", "amat")),
     "LRCX": ("泛林集团", "equity_semi", ("泛林", "lam research", "lrcx")),
-    "KLAC": ("科磊", "equity_semi", ("科磊", "kla ", "klac")),
+    "KLAC": ("科磊", "equity_semi", ("科磊", "kla", "klac")),
     "MSFT": ("微软", "equity_tech", ("微软", "microsoft", "msft")),
     "GOOGL": ("谷歌", "equity_tech", ("谷歌", "alphabet", "googl")),
     "AMZN": ("亚马逊", "equity_tech", ("亚马逊", "amazon", "amzn")),
@@ -1518,15 +1518,17 @@ def discover_catalyst_symbols(
     """Identify breaking open-universe US catalyst tickers from news wires and top screeners."""
     if max_count <= 0:
         return []
+    from src.ingestion.news_aggregator import keyword_matches_text
+
     found: list[SymbolSpec] = []
     seen: set[str] = set(s.upper() for s in existing_syms)
-    blob_lower = "\n".join(wire_texts).lower()
+    blob = "\n".join(wire_texts)
 
     # 1) Curated high-signal company/ticker mentions in breaking news wires (e.g. C3.ai -> AI, Netskope -> NTSK)
     for sym, (cn_name, cat, aliases) in _CATALYST_TICKER_CATALOG.items():
         if sym in seen:
             continue
-        if any(alias in blob_lower for alias in aliases):
+        if any(keyword_matches_text(blob, alias) for alias in aliases):
             seen.add(sym)
             found.append(SymbolSpec(sym, cn_name, cat, region="US"))
             if len(found) >= max_count:

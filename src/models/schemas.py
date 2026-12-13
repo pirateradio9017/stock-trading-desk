@@ -626,6 +626,8 @@ class ConvictionPillars(_DeskModel):
     valuation_quality: int = Field(default=0, ge=0, le=20)
     rr_structure: int = Field(default=0, ge=0, le=20)
     evolution_adj: int = Field(default=0, ge=-8, le=8)
+    raw_conviction_score: int | None = Field(default=None, ge=0, le=100)
+    cap_reasons: list[str] = Field(default_factory=list)
 
 
 class PlaybookCalibration(_DeskModel):
@@ -765,6 +767,8 @@ class ResearchSetup(_DeskModel):
     risk_guide: ReferenceRiskGuide | None = None
     rank: int | None = Field(default=None, ge=1, le=25)
     conviction_score: int | None = Field(default=None, ge=0, le=100)
+    raw_conviction_score: int | None = Field(default=None, ge=0, le=100)
+    cap_reasons: list[str] = Field(default_factory=list)
     conviction_tier: Literal["A", "B", "C", "D"] | None = None
     conviction_label: str = ""
     pillars: ConvictionPillars | None = None
