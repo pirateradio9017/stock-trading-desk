@@ -2487,9 +2487,11 @@ def draft_to_state_response(
     et_short = format_et_short(now_utc)
     cn_ts = now_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8")
 
+    updated_at_full = f"{et_short} · {decision.badge_suffix}"[:120]
     meta = MetaInfo(
-        updated_at=f"{et_short} · {decision.badge_suffix}"[:120],
+        updated_at=updated_at_full,
         updated_at_short=et_short,
+        updatedAt=updated_at_full,
         badge=draft.meta.badge,
         headline=draft.meta.headline,
         plain_guide=draft.meta.plain_guide,

@@ -900,6 +900,35 @@ def _scan_forbidden_tokens(obj: Any, path: str = "$") -> list[str]:
     return issues
 
 
+_INTERNAL_ENUM_DISPLAY_MAP: tuple[tuple[str, str], ...] = (
+    ("STOP_BREACHED_INVALIDATED", "跌破防守位失效"),
+    ("BELOW_BUY_ZONE_ABOVE_STOP", "低于买区待承接"),
+    ("ABOVE_ENTRY_ZONE_WAIT", "高于买区等回踩"),
+    ("CASH_PARK_ACTIVE", "现金压舱"),
+    ("IN_ENTRY_ZONE", "处于参考买区"),
+    ("STOP_BREACHED", "跌破防守位"),
+    ("VETO_AVOID", "风控否决回避"),
+    ("NIGHT_SESSION", "23H夜盘"),
+    ("AFTER_HOURS", "美股盘后"),
+    ("PRE_MARKET", "美股盘前"),
+    ("OFF_HOURS", "休市复盘"),
+    ("amber_elevated", "波动偏高警戒"),
+    ("amber_inverted", "波动倒挂警戒"),
+    ("red_crisis", "危机防守"),
+)
+_INTERNAL_ENUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(k) for k, _ in _INTERNAL_ENUM_DISPLAY_MAP) + r")(?![A-Za-z0-9_])"
+)
+_INTERNAL_ENUM_LOOKUP: dict[str, str] = dict(_INTERNAL_ENUM_DISPLAY_MAP)
+
+
+def _sanitize_internal_enums(text: str) -> str:
+    """Replace leaked machine-only internal enum tokens in user-facing meta copy with Chinese labels."""
+    if not text:
+        return text
+    return _INTERNAL_ENUM_RE.sub(lambda m: _INTERNAL_ENUM_LOOKUP.get(m.group(1), m.group(1)), text)
+
+
 def _sanitize_text(text: str, default: str) -> str:
     s = (text or "").strip()
     if not s:
@@ -1538,6 +1567,19 @@ def audit_and_repair_state(
                     meta_updates[f_name] = fixed
                     repairs.append(f"meta.{f_name}: 修正周末/节假日休市期间仍残留的「今日开盘/今天要盯」措辞")
 
+    # Scrub any leaked machine-only internal enum tokens from user-facing meta narratives (Cross-desk read-only contract)
+    for f_name in ("plain_guide", "headline", "stance", "regime", "badge", "next_gate", "market_brief"):
+        val = meta_updates.get(f_name, getattr(state.meta, f_name, ""))
+        if val:
+            scrubbed = _sanitize_internal_enums(val)
+            if scrubbed != val:
+                meta_updates[f_name] = scrubbed
+                repairs.append(f"meta.{f_name}: 清洗泄露的内部机器枚举标记为中文展示口径")
+
+    eff_updated_at = meta_updates.get("updated_at", state.meta.updated_at)
+    if state.meta.updatedAt != eff_updated_at:
+        meta_updates["updatedAt"] = eff_updated_at
+
     repaired_state = state.model_copy(
         update={
             "meta": state.meta.model_copy(update=meta_updates) if meta_updates else state.meta,
@@ -1553,6 +1595,10 @@ def audit_and_repair_state(
     # --- Dimension 2: Schema Cleanliness & Forbidden Tokens ---
     dumped = repaired_state.model_dump(mode="json")
     forbidden = _scan_forbidden_tokens(dumped)
+    for meta_field in ("plain_guide", "headline", "stance", "regime"):
+        leaked_enums = _INTERNAL_ENUM_RE.findall(str(dumped.get("meta", {}).get(meta_field) or ""))
+        if leaked_enums:
+            forbidden.append(f"$.meta.{meta_field}: leaked internal enum {leaked_enums[0]}")
     counts_ok = (
         len(repaired_state.mainlines) == 5
         and len(repaired_state.candidates) == 6

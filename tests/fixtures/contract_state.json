@@ -5,6 +5,7 @@
   "meta": {
     "updated_at": "11-27 08:15 ET · 冷启动初始化建档",
     "updated_at_short": "11-27 08:15 ET",
+    "updatedAt": "11-27 08:15 ET · 冷启动初始化建档",
     "badge": "宏观高压防守 · 防御与长债占优",
     "headline": "标普500 近20日 -9.00%、纳指 +4.80%，恐慌指数 95.00、10Y 美债 110.00%，格局定调「高波避险去杠杆」。",
     "plain_guide": "当前处于冷启动初始化建档，盘面情绪由恐慌指数 95.00 与 10Y 美债 110.00% 主导。节奏上坚持防守优先，严控高 Beta 追高，等待波动率回落与右侧企稳确认，重点盯紧各主线的突破确认位与防守底线。",
@@ -2065,14 +2066,14 @@
     "stale": false
   },
   "evolution": {
-    "rules_version": "2.1",
+    "rules_version": "2.2",
     "scoring_basis": "first_published_per_day",
     "publish_batch_id": "sync-20261127T211500",
-    "ledger_sha256": "998ec148b1d747c98b367437cd08526ee0c5865d60b4c59be64c2fa57a43e146",
+    "ledger_sha256": "3c692451dc5d0142f36bf30f8289f82daf51ff7af104e39a1555113214b10444",
     "ledger_entry_count": 4,
     "reconciliation_status": "matched",
-    "reconciliation_note": "同批对账一致(batch=sync-20261127T211500, sha256=998ec148b1d7)",
-    "replay_execution_note": "历史回放(N=0)与实盘已结算(N=0)分列统计；主口径衡量第t日收盘信号后3日收盘变化，当前行情缺次日开盘价，可执行入场口径待补。",
+    "reconciliation_note": "同批对账一致(batch=sync-20261127T211500, sha256=3c692451dc5d)",
+    "replay_execution_note": "历史回放(N=0)与实盘已结算(N=0)分列统计；主口径严格按Bar N+1 Open次日开盘价因果入场（禁Bar N收盘偷看），当前行情缺次日开盘价，已回退次日收盘入场。",
     "updated_at": "2026-11-27 21:15 UTC+8",
     "live_total_graded": 0,
     "live_pending_calls": 4,
@@ -2156,7 +2157,7 @@
     },
     "conviction_ab_win_rate_pct": null,
     "conviction_ab_avg_excess_pct": null,
-    "blended_rule_note": "混合口径(v2.1)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + 近20日3期因果回放(1x权重)；严格要求标的与基准起止交易日精确对齐（缺日超额置空），触价退出按规则定价（普通触价按限价/止损价、跳空按开盘价、同日双触保守按止损计）并独立记录实际持有日数与固定3日收盘收益；同日改判仅计首判样本，避免重复放大权重。",
+    "blended_rule_note": "混合口径(v2.2)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + 近20日3期严格Bar N+1 Open因果回放(1x权重，禁Bar N收盘偷看)；严格要求标的与基准起止交易日精确对齐（缺日超额置空），触价退出按规则定价（普通触价按限价/止损价、跳空按真实开盘价、同日双触保守按止损计 STOP_FIRST_AMBIGUOUS_BAR）并独立记录实际持有日数与固定3日收盘收益；单战法样本<5门控归零、5..14线性收缩、>=15释放满额[-8,+8]权重；同日改判仅计首判样本，避免重复放大权重。",
     "veto_save_rate_pct": null,
     "veto_avg_avoided_loss_pct": null,
     "calibrations": [
@@ -2171,7 +2172,9 @@
         "avg_excess_pct": null,
         "benchmark_matched_samples": 0,
         "score_adj": 0,
-        "status_note": "样本积累中（保持基准权重）"
+        "sample_gated": true,
+        "effective_weight": 0.0,
+        "status_note": "样本积累中（样本门控，保持基准权重）"
       },
       {
         "key": "vcp_breakout",
@@ -2184,7 +2187,9 @@
         "avg_excess_pct": null,
         "benchmark_matched_samples": 0,
         "score_adj": 0,
-        "status_note": "样本积累中（保持基准权重）"
+        "sample_gated": true,
+        "effective_weight": 0.0,
+        "status_note": "样本积累中（样本门控，保持基准权重）"
       },
       {
         "key": "spring_reversal",
@@ -2197,7 +2202,9 @@
         "avg_excess_pct": null,
         "benchmark_matched_samples": 0,
         "score_adj": 0,
-        "status_note": "样本积累中（保持基准权重）"
+        "sample_gated": true,
+        "effective_weight": 0.0,
+        "status_note": "样本积累中（样本门控，保持基准权重）"
       },
       {
         "key": "deep_value_dip",
@@ -2210,7 +2217,9 @@
         "avg_excess_pct": null,
         "benchmark_matched_samples": 0,
         "score_adj": 0,
-        "status_note": "样本积累中（保持基准权重）"
+        "sample_gated": true,
+        "effective_weight": 0.0,
+        "status_note": "样本积累中（样本门控，保持基准权重）"
       },
       {
         "key": "defensive_hedge",
@@ -2223,7 +2232,9 @@
         "avg_excess_pct": null,
         "benchmark_matched_samples": 0,
         "score_adj": 0,
-        "status_note": "样本积累中（保持基准权重）"
+        "sample_gated": true,
+        "effective_weight": 0.0,
+        "status_note": "样本积累中（样本门控，保持基准权重）"
       },
       {
         "key": "ice_veto_guard",
@@ -2236,14 +2247,16 @@
         "avg_excess_pct": null,
         "benchmark_matched_samples": 0,
         "score_adj": 0,
-        "status_note": "样本积累中（保持基准权重）"
+        "sample_gated": true,
+        "effective_weight": 0.0,
+        "status_note": "样本积累中（样本门控，保持基准权重）"
       }
     ],
     "recent_graded": [],
     "adaptive_rules": [
       "预测账本已启动持续追踪，随每日收盘自动迭代战法因子加减分与错题约束。"
     ],
-    "headline_summary": "[规则v2.1] 实盘已结 0 条（多头 0/0 / 非零仓位 0/0，在途 4） · 历史3日回放 0/0(N=0)"
+    "headline_summary": "[规则v2.2] 实盘已结 0 条（多头 0/0 / 非零仓位 0/0，在途 4） · 历史3日回放 0/0(N=0)"
   },
   "macro_regime_signals": {
     "vix_term": {
@@ -2442,6 +2455,6 @@
     "data_batch_id": "sync-20261127T211500",
     "generated_at_utc": "2026-11-27T13:15:00Z",
     "build_sha": "local",
-    "rules_version": "2.1"
+    "rules_version": "2.2"
   }
 }

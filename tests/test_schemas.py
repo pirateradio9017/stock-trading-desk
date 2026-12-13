@@ -15,9 +15,7 @@ from src.models import (
     CandidateItem,
     HealthResponse,
     HistoryEntry,
-    LinkageStory,
     LinkageTrend,
-    LinkageTrendSeries,
     LiveResponse,
     MacroDimItem,
     MainlineItem,
@@ -25,7 +23,6 @@ from src.models import (
     NewsItem,
     NewsResponse,
     QuoteItem,
-    RotationAsset,
     StateResponse,
 )
 
@@ -264,6 +261,7 @@ def test_state_response_full_round_trip() -> None:
     }
     model = StateResponse.model_validate(payload)
     assert model.meta.market_brief == ""
+    payload["meta"]["updatedAt"] = payload["meta"]["updated_at"]
     payload["meta"]["market_brief"] = ""
     payload["meta"]["brief_session"] = None
     payload["meta"]["watch_gates"] = []

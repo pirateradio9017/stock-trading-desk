@@ -467,18 +467,22 @@ def _compute_scenario_levels(
             or (price - lower_bound) > price * 0.10
             or (price - lower_bound) < min_safe_stop_span
         ):
-            # v5.1: Eliminate both <1.35x ATR 20d-box stop bypass and tight structural stop compression.
+            # Phase 3 high-ATR leader adaptation: preserve >=1.0x ATR anti-whipsaw floor & reachable structural anchors,
+            # and expand target cap proportionally with ATR% so high-beta leaders (MU/COHR/AVGO/LITE) are not R/R-squeezed.
             atr_pct = atr / price
             atr_mult = 1.75 if atr_pct >= 0.032 else 1.50
-            atr_stop = price - max(price * 0.032, min(price * 0.105, atr_mult * atr))
-            max_tight_stop = min(price * 0.970, price - 1.35 * atr)
+            max_stop_pct = 0.105 if atr_pct < 0.06 else min(0.15, max(0.105, 1.15 * atr_pct))
+            atr_stop = price - max(price * 0.032, min(price * max_stop_pct, atr_mult * atr))
+            min_struct_atr_mult = 1.05 if atr_pct >= 0.06 else 1.35
+            max_tight_stop = min(price * 0.970, price - min_struct_atr_mult * atr)
+            struct_floor = price * (1.0 - max_stop_pct)
             stop_cands: list[float] = []
             lo_10 = min(recent_closes[-10:])
-            if price * 0.90 <= lo_10 <= max_tight_stop:
+            if struct_floor <= lo_10 <= max_tight_stop:
                 stop_cands.append(lo_10)
             if quant_profile is not None:
                 for sup in (quant_profile.bbi, quant_profile.avwap_low60, quant_profile.chandelier_22):
-                    if sup is not None and price * 0.895 <= sup <= max_tight_stop:
+                    if sup is not None and struct_floor <= sup <= max_tight_stop:
                         stop_cands.append(sup)
             stop_cands.append(atr_stop)
             chosen_stop = round(max(stop_cands), precision)
@@ -506,9 +510,11 @@ def _compute_scenario_levels(
             raw_tgt = min(struct_cands) if (is_short_swing_leader and struct_cands) else (max(struct_cands) if struct_cands else (price + risk_span * 2.25))
             if is_short_swing_leader:
                 raw_tgt = max(raw_tgt, atr_tgt)
-                chosen_target = round(min(raw_tgt, price + max(2.50 * atr, risk_span * 2.65), price * 1.18), precision)
+                leader_tgt_cap_mult = 1.18 if atr_pct < 0.05 else min(1.32, max(1.18, 1.0 + 3.2 * atr_pct))
+                chosen_target = round(min(raw_tgt, price + max(2.50 * atr, risk_span * 2.65), price * leader_tgt_cap_mult), precision)
             else:
-                chosen_target = round(min(raw_tgt, price + risk_span * 4.20, price * 1.25), precision)
+                swing_tgt_cap_mult = 1.25 if atr_pct < 0.06 else min(1.35, max(1.25, 1.0 + 3.2 * atr_pct))
+                chosen_target = round(min(raw_tgt, price + risk_span * 4.20, price * swing_tgt_cap_mult), precision)
             if chosen_target <= price * 1.03:
                 chosen_target = round(price + min(max(2.2 * atr, risk_span * 2.2), risk_span * 4.5), precision)
 
@@ -554,16 +560,20 @@ def _compute_scenario_levels(
         )
 
     atr = quant_profile.atr14 if (quant_profile and quant_profile.atr14 and quant_profile.atr14 > 0) else price * 0.025
+    atr_pct_ext = atr / price
 
     # Case 2: Right-side breakout at or above prior 20d high -> anchor stop to Chandelier/BBI/AVWAP/ATR
     if price >= upper_bound:
         stop_candidates: list[float] = []
-        max_breakout_stop = min(price * 0.970, price - 1.35 * atr)
+        bo_min_atr_mult = 1.05 if atr_pct_ext >= 0.06 else 1.35
+        bo_max_stop_pct = 0.12 if atr_pct_ext < 0.06 else min(0.15, max(0.12, 1.20 * atr_pct_ext))
+        max_breakout_stop = min(price * 0.970, price - bo_min_atr_mult * atr)
+        bo_struct_floor = price * (1.0 - bo_max_stop_pct - 0.02)
         if quant_profile:
             for anchor_val in (quant_profile.chandelier_22, quant_profile.bbi, quant_profile.avwap_low60):
-                if anchor_val is not None and price * 0.84 <= anchor_val <= max_breakout_stop:
+                if anchor_val is not None and bo_struct_floor <= anchor_val <= max_breakout_stop:
                     stop_candidates.append(anchor_val)
-        atr_stop = price - max(price * 0.030, min(price * 0.12, 1.75 * atr))
+        atr_stop = price - max(price * 0.030, min(price * bo_max_stop_pct, 1.75 * atr))
         stop_candidates.append(atr_stop)
         chosen_stop = round(max(stop_candidates), precision)
         if chosen_stop > max_breakout_stop:
@@ -586,9 +596,12 @@ def _compute_scenario_levels(
     if price <= lower_bound and (
         has_quality_val_cushion or (quant_profile and quant_profile.liquidity_sweep_bull)
     ):
-        chosen_stop = round(max(0.01, price - max(price * 0.035, min(price * 0.12, 1.6 * atr))), precision)
+        c3_max_stop_pct = 0.12 if atr_pct_ext < 0.06 else min(0.15, max(0.12, 1.15 * atr_pct_ext))
+        chosen_stop = round(max(0.01, price - max(price * 0.035, min(price * c3_max_stop_pct, 1.6 * atr))), precision)
+        risk_span = price - chosen_stop
         poc_ref = quant_profile.poc_90d if (quant_profile and quant_profile.poc_90d and quant_profile.poc_90d > price * 1.03) else upper_bound
-        chosen_target = round(max(price * 1.06, poc_ref), precision)
+        atr_target_floor = min(price + max(2.20 * atr, risk_span * 1.65), price * 1.35)
+        chosen_target = round(max(price * 1.06, poc_ref, atr_target_floor), precision)
         if 0 < chosen_stop < price < chosen_target:
             rr = round((chosen_target - price) / (price - chosen_stop), 2)
             if 0.8 <= rr <= 10.0:
