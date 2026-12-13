@@ -247,6 +247,22 @@ THEMATIC_BASKET_SYMBOLS: tuple[SymbolSpec, ...] = (
     SymbolSpec("ORCL", "甲骨文", "equity_software"),
 )
 
+CASH_LIKE_ETFS: frozenset[str] = frozenset({"BIL", "SGOV", "SHV", "USFR", "TBIL"})
+
+EXTRA_SYMBOL_NAMES: dict[str, str] = {
+    "COR": "Cencora森科拉",
+    "SGOV": "0-3月短债现金 ETF",
+    "SHV": "短债现金 ETF",
+    "USFR": "浮息短债现金 ETF",
+    "TBIL": "3月美债现金 ETF",
+}
+
+
+def is_cash_like_etf(symbol: str, category: str = "") -> bool:
+    """Single source of truth for ultra-short Treasury cash-like ETFs."""
+    return (symbol or "").strip().upper() in CASH_LIKE_ETFS or (category or "").strip().lower() == "cash_etf"
+
+
 CORE_SYMBOL_MAP: dict[str, SymbolSpec] = {s.sym: s for s in CORE_SYMBOLS}
 BENCHMARK_SYMBOLS: tuple[SymbolSpec, ...] = (
     US_FUTURES_SYMBOLS + APAC_SYMBOLS + EU_SYMBOLS + CREDIT_MACRO_SYMBOLS
@@ -261,7 +277,7 @@ ALL_SYMBOLS: tuple[SymbolSpec, ...] = (
     + THEMATIC_BASKET_SYMBOLS
 )
 SYMBOL_SPEC_MAP: dict[str, SymbolSpec] = {s.sym: s for s in ALL_SYMBOLS}
-SYMBOL_NAME_MAP: dict[str, str] = {s.sym: s.name for s in ALL_SYMBOLS}
+SYMBOL_NAME_MAP: dict[str, str] = {**EXTRA_SYMBOL_NAMES, **{s.sym: s.name for s in ALL_SYMBOLS}}
 
 CORR_ASSETS: tuple[tuple[str, str], ...] = (
     ("SPY", "SPY"),

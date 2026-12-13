@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -23,7 +22,6 @@ from src.config import (
     get_market_close,
     get_research_window,
     get_us_holiday_name,
-    get_us_trade_date,
     is_daily_clearing_pause,
     is_us_market_holiday,
     is_us_weekend_closed,
@@ -853,6 +851,7 @@ def evolve_state(
         update={
             "updated_at": updated_at_full,
             "updated_at_short": et_short,
+            "updatedAt": updated_at_full,
         }
     )
 

@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from src.config import TZ_CN, TZ_ET, format_utc_iso, get_market_close, load_settings
 from src.ingestion import IngestionBundle, annotate_live_quote_freshness, run_ingestion
+from src.ingestion.fast_live import extract_active_state_symbols
 from src.ingestion.market_data import enrich_snapshot_with_catalysts
 from src.models.schemas import LiveResponse, NewsResponse, StateResponse
 from src.research import ResearchResult, load_previous_state, run_research_cycle
@@ -596,16 +597,14 @@ async def run_pipeline(
                 for s in scout_bridge_syms
                 if re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", s) and s not in bundle.market.series_map
             ]
-            for ml in (prior_for_pins.mainlines if prior_for_pins is not None else []):
-                ml_tokens = [ml.anchor_sym, *(p.split(":", 1)[0] for p in (ml.stocks or "").split(",") if ":" in p)]
-                for raw_tok in ml_tokens:
-                    sym_u = (raw_tok or "").strip().upper()
-                    if (
-                        re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym_u)
-                        and sym_u not in bundle.market.series_map
-                        and sym_u not in pinned_missing
-                    ):
-                        pinned_missing.append(sym_u)
+            for raw_tok in extract_active_state_symbols(prior_for_pins):
+                sym_u = (raw_tok or "").strip().upper()
+                if (
+                    re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym_u)
+                    and sym_u not in bundle.market.series_map
+                    and sym_u not in pinned_missing
+                ):
+                    pinned_missing.append(sym_u)
             if pinned_missing:
                 bundle.market = await enrich_snapshot_with_catalysts(
                     bundle.market,
@@ -668,6 +667,29 @@ async def run_pipeline(
         raise
 
     state_path = research.saved_path or (target_dir / "state.json")
+    # Ensure every symbol present in final setups/mainlines/candidates is covered by live.json
+    existing_live_syms = {q.sym for q in bundle.live_response.quotes}
+    added_live_quotes = []
+    for sym_act in extract_active_state_symbols(research.state):
+        if sym_act in existing_live_syms:
+            continue
+        ser_act = bundle.market.series_map.get(sym_act)
+        if ser_act is not None and ser_act.quote is not None:
+            added_live_quotes.append(ser_act.quote)
+            existing_live_syms.add(sym_act)
+    if added_live_quotes:
+        merged_quotes = [*bundle.live_response.quotes, *added_live_quotes]
+        updated_live = annotate_live_quote_freshness(
+            bundle.live_response.model_copy(
+                update={"count": len(merged_quotes), "quotes": merged_quotes}
+            ),
+            bundle.fetched_at_utc,
+        )
+        bundle.market.live = updated_live
+        if "live_response" in getattr(bundle, "__dict__", {}):
+            bundle.live_response = updated_live
+        with cross_process_write_lock(target_dir):
+            live_path = atomic_write_json(live_path, updated_live)
     snap_path = _write_snapshot(target_dir, bundle.fetched_at_utc, bundle, research)
 
     kv_status: dict[str, bool] = {}

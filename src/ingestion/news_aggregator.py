@@ -51,6 +51,25 @@ def _compile_kw_regex(keywords: tuple[str, ...]) -> re.Pattern[str]:
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
+_KW_MATCH_CACHE: dict[tuple[str, bool], re.Pattern[str]] = {}
+
+
+def keyword_matches_text(text: str, keyword: str, *, case_sensitive: bool = False) -> bool:
+    """Match a keyword/alias with strict ASCII word boundaries to prevent substring collisions."""
+    kw = (keyword or "").strip()
+    if not text or not kw:
+        return False
+    if not kw.isascii():
+        return kw in text if case_sensitive else kw.lower() in text.lower()
+    cache_key = (kw if case_sensitive else kw.lower(), case_sensitive)
+    pat = _KW_MATCH_CACHE.get(cache_key)
+    if pat is None:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(kw)}(?![A-Za-z0-9])", flags)
+        _KW_MATCH_CACHE[cache_key] = pat
+    return bool(pat.search(text))
+
+
 _TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("加密联动", ("比特币", "bitcoin", "btc", "以太坊", "加密", "crypto", "coinbase", "mstr")),
     ("M1 算力", (
@@ -465,19 +484,21 @@ _HARD_NOISE_TITLE_RE = re.compile(
 )
 
 
+_BOILERPLATE_KEEP_RE = _compile_kw_regex(
+    (
+        "美股", "纳指", "标普", "美联储", "英伟达", "台积电", "苹果", "特斯拉",
+        "比特币", "原油", "黄金", "欧央行", "日央行", "东京", "cpi", "pce", "fomc", "opec",
+    )
+)
+
+
 def _is_boilerplate_noise(raw: RawWireItem) -> bool:
     if _HARD_NOISE_TITLE_RE.search(raw.title):
         return True
     if not _BOILERPLATE_TITLE_RE.search(raw.title):
         return False
     # Keep if it explicitly mentions US/global core macro or US tickers.
-    return not bool(
-        re.search(
-            r"(美股|纳指|标普|美联储|英伟达|台积电|苹果|特斯拉|比特币|原油|黄金|欧央行|日央行|东京|CPI|PCE|FOMC|OPEC)",
-            raw.title,
-            re.IGNORECASE,
-        )
-    )
+    return not bool(_BOILERPLATE_KEEP_RE.search(raw.title))
 
 
 def _is_relevant_to_us_desk(raw: RawWireItem) -> bool:

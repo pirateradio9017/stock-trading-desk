@@ -28,14 +28,11 @@ from src.research.evolution import (
     _run_causal_walkforward_replay,
     evaluate_and_calibrate_evolution,
     prepare_cycle_predictions,
-    record_cycle_predictions,
 )
 from src.storage import commit_research_batch
 from src.research.macro_regime_signals import build_macro_regime_signals
 from src.research.quant_signals import (
-    compute_symbol_quant_profile,
     evaluate_macro_environment,
-    evaluate_quant_guard,
 )
 from src.research.rotation import THEMES, overseas_watch, ranked_baskets, rotation_candidates
 from src.research.setups import build_anchor_reviews, build_setups
@@ -174,15 +171,25 @@ def load_scout_us_bridge(
             if not re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym) or sym in seen:
                 continue
             seen.add(sym)
-            valid.append(
-                {
-                    "symbol": sym,
-                    "role_label": str(item.get("role_label") or "筛选台全池精选").strip()[:28],
-                    "catalyst_thesis": str(item.get("catalyst_thesis") or item.get("short_call") or "").strip()[:140],
-                    "valuation_tag": str(item.get("valuation_tag") or "").strip()[:48],
-                    "alloc_pct": 0.0,
-                }
-            )
+            row_hint: dict[str, object] = {
+                "symbol": sym,
+                "role_label": str(item.get("role_label") or "筛选台全池精选").strip()[:28],
+                "catalyst_thesis": str(item.get("catalyst_thesis") or item.get("short_call") or "").strip()[:140],
+                "valuation_tag": str(item.get("valuation_tag") or "").strip()[:48],
+                "alloc_pct": 0.0,
+            }
+            for opt_k in (
+                "forward_pe",
+                "reference_forward_pe",
+                "forward_pe_discount_pct",
+                "quality_grade",
+                "roe_pct",
+                "fcf_to_assets_pct",
+                "rev_yoy_pct",
+            ):
+                if item.get(opt_k) is not None:
+                    row_hint[opt_k] = item[opt_k]
+            valid.append(row_hint)
             if len(valid) >= cap:
                 break
         return valid
@@ -269,62 +276,173 @@ def _deduplicate_candidates_against_mainlines(
     return [c.model_copy(update={"id": f"C{idx}"}) for idx, c in enumerate(kept[:6], start=1)]
 
 
-def _reconcile_stance_clause_with_allocations(clean_stance: str, setups: list[Any]) -> str:
-    """Eliminate factual contradictions between LLM narrative stance and actual setup allocations."""
+_HOLDING_FRAME_RE = re.compile(r"锁定|持仓|重仓|配置|底仓|骨架|持有|主攻|实配")
+_WATCH_QUALIFIER_RE = re.compile(r"0%|盯盘|观察|观望|回踩|突破|验证|待确认")
+
+
+def _build_ledger_aligned_stance(
+    setups: list[Any],
+    mainlines: list[MainlineItem] | None = None,
+) -> str:
+    """Deterministic SSOT stance: exact non-zero holdings + M1-M3 offensive watch focus."""
     ml_alloc: dict[str, int] = {f"M{i}": 0 for i in range(1, 6)}
     indep_alloc = 0
+    nonzero_items: list[tuple[int, str, str]] = []
     for s in setups:
         pct = int(round(float(getattr(s, "position_pct", 0.0) or 0.0)))
         if pct <= 0:
             continue
+        sym = str(getattr(s, "symbol", "") or "").upper()
         ml_id = str(getattr(s, "mainline", "") or "").upper()
         if ml_id in ml_alloc:
             ml_alloc[ml_id] += pct
         else:
             indep_alloc += pct
+        nonzero_items.append((pct, sym, ml_id))
+
+    nonzero_items.sort(key=lambda it: (-it[0], it[1]))
+    total_alloc = sum(it[0] for it in nonzero_items)
+    if nonzero_items:
+        holding_bits = [f"{sym} {pct}%" for pct, sym, _ in nonzero_items]
+        ranked_mls = [ml for ml, pct in sorted(ml_alloc.items(), key=lambda kv: (-kv[1], kv[0])) if pct > 0]
+        if ranked_mls:
+            ml_bits = [f"{ml}({ml_alloc[ml]}%)" for ml in ranked_mls[:3]]
+            if indep_alloc > 0:
+                ml_bits.append(f"独立({indep_alloc}%)")
+            alloc_detail = " + ".join(holding_bits) + " · " + "/".join(ml_bits)
+        else:
+            alloc_detail = " + ".join(holding_bits)
+    else:
+        alloc_detail = "全现金观望"
+
+    watch_bits: list[str] = []
+    if mainlines:
+        core_mls = [m for m in mainlines if str(getattr(m, "id", "")).upper() in {"M1", "M2", "M3"}]
+        if not core_mls:
+            core_mls = list(mainlines[:3])
+        for m in core_mls[:3]:
+            anchor = str(getattr(m, "anchor_sym", "") or "").strip().upper()
+            accel = getattr(m, "accel", None)
+            flip = getattr(m, "flip", None)
+            if accel is not None and flip is not None:
+                trig = f"破${float(accel):.2f}/守${float(flip):.2f}"
+            elif accel is not None:
+                trig = f"破${float(accel):.2f}"
+            elif flip is not None:
+                trig = f"守${float(flip):.2f}"
+            else:
+                trig = "等放量突破"
+            watch_bits.append(f"{m.id} {anchor} {trig}" if anchor else f"{m.id} {trig}")
+    else:
+        zero_mls = [ml for ml in ("M1", "M2", "M3", "M4", "M5") if ml_alloc[ml] == 0]
+        zero_syms = [
+            str(getattr(s, "symbol", "") or "").upper()
+            for s in setups
+            if int(round(float(getattr(s, "position_pct", 0.0) or 0.0))) <= 0
+            and str(getattr(s, "category", "") or "") != "avoid"
+            and str(getattr(s, "conviction_tier", "") or "") != "D"
+        ]
+        if zero_mls:
+            watch_bits.append(f"{'/'.join(zero_mls[:3])}暂0%观望")
+        if zero_syms:
+            watch_bits.append("/".join(zero_syms[:3]) + "待触发")
+
+    watch_focus = " / ".join(watch_bits) if watch_bits else "M1–M3核心锚点待右侧放量触发"
+    return f"当前配置 {total_alloc}%（{alloc_detail}）· 主线进攻盯盘（{watch_focus}）"
+
+
+def _reconcile_stance_clause_with_allocations(
+    clean_stance: str,
+    setups: list[Any],
+    mainlines: list[MainlineItem] | None = None,
+) -> tuple[str, bool]:
+    """Eliminate factual contradictions between LLM narrative stance and actual setup allocations.
+
+    Returns (reconciled_text, overwritten_with_ssot_template).
+    """
+    ml_alloc: dict[str, int] = {f"M{i}": 0 for i in range(1, 6)}
+    indep_alloc = 0
+    nonzero_syms: list[str] = []
+    zero_syms: list[str] = []
+    for s in setups:
+        sym = str(getattr(s, "symbol", "") or "").strip().upper()
+        pct = int(round(float(getattr(s, "position_pct", 0.0) or 0.0)))
+        if pct > 0:
+            if sym:
+                nonzero_syms.append(sym)
+            ml_id = str(getattr(s, "mainline", "") or "").upper()
+            if ml_id in ml_alloc:
+                ml_alloc[ml_id] += pct
+            else:
+                indep_alloc += pct
+        elif sym:
+            zero_syms.append(sym)
 
     ranked_mls = [ml for ml, pct in sorted(ml_alloc.items(), key=lambda kv: (-kv[1], kv[0])) if pct > 0]
     if not ranked_mls and indep_alloc <= 0:
-        return clean_stance
+        return clean_stance, False
 
-    # Detect narrative contradiction:
-    # (a) claiming an M-line is an offensive base when its actual allocated weight is 0%, or
-    # (b) claiming an M-line is a trim/avoid target while giving it >= 6% long allocation.
-    has_conflict = False
+    # (1) M-line narrative conflict (claiming 0% M-line is offensive base, or >=6% M-line is avoid)
+    has_ml_conflict = False
     for m_pair in re.finditer(r"(M[1-5])(?:\s*[/、与和]\s*(M[1-5]))?\s*为\s*(进攻|主攻|核心|底仓|减持|规避|回避)", clean_stance):
         m_ids = [g for g in (m_pair.group(1), m_pair.group(2)) if g]
         role_kw = m_pair.group(3)
         if role_kw in ("进攻", "主攻", "核心", "底仓") and any(ml_alloc.get(mid, 0) == 0 for mid in m_ids):
-            has_conflict = True
+            has_ml_conflict = True
             break
         if role_kw in ("减持", "规避", "回避") and any(ml_alloc.get(mid, 0) >= 6 for mid in m_ids):
-            has_conflict = True
+            has_ml_conflict = True
             break
 
-    if not has_conflict:
-        return clean_stance
-
-    alloc_bits = [f"{ml}({ml_alloc[ml]}%)" for ml in ranked_mls[:3]]
-    if indep_alloc > 0:
-        alloc_bits.append(f"独立对冲({indep_alloc}%)")
-    zero_mls = [ml for ml in ("M1", "M2", "M3", "M4", "M5") if ml_alloc[ml] == 0]
-    truth_clause = f"实配重心{'/'.join(alloc_bits)}" + (f"、{'/'.join(zero_mls[:2])}暂0%观望" if zero_mls else "")
-    repaired = re.sub(
-        r"M[1-5](?:\s*[/、与和]\s*M[1-5])*\s*为[^·|｜；;。]*(?:[、，,]\s*M[1-5][^·|｜；;。]*)?",
-        truth_clause,
-        clean_stance,
+    # (2) Missing ANY actual non-zero holding ticker from stance
+    upper_stance = clean_stance.upper()
+    missing_holding = any(
+        not re.search(rf"(?<![A-Z0-9]){re.escape(sym)}(?![A-Z0-9])", upper_stance)
+        for sym in nonzero_syms
     )
-    return repaired
+
+    # (3) Portraying ANY 0%-weight watch ticker as active holding/skeleton
+    zero_as_holding = False
+    for clause in re.split(r"[·|｜；;，,。]", clean_stance):
+        if not clause.strip():
+            continue
+        clause_u = clause.upper()
+        mentioned_zero = [
+            sym
+            for sym in zero_syms
+            if re.search(rf"(?<![A-Z0-9]){re.escape(sym)}(?![A-Z0-9])", clause_u)
+        ]
+        if mentioned_zero and _HOLDING_FRAME_RE.search(clause) and not _WATCH_QUALIFIER_RE.search(clause):
+            zero_as_holding = True
+            break
+
+    if has_ml_conflict or missing_holding or zero_as_holding:
+        return _build_ledger_aligned_stance(setups, mainlines=mainlines), True
+
+    return clean_stance, False
 
 
-def _sync_stance_with_setups(meta: Any, setups: list[Any], *, engine_mode: str, portfolio_pct: int | None) -> Any:
+def _sync_stance_with_setups(
+    meta: Any,
+    setups: list[Any],
+    *,
+    mainlines: list[MainlineItem] | None = None,
+    engine_mode: str,
+    portfolio_pct: int | None,
+) -> Any:
     if engine_mode not in ("deepseek", "gemini"):
         return meta
     total_alloc = int(round(sum(s.position_pct for s in setups if s.position_pct > 0)))
     if total_alloc > 0 or portfolio_pct == 0:
-        clean_stance = re.sub(r"^\d+%\s*(?:研究)?仓位\s*[·|｜:：-]\s*", "", meta.stance.strip()).strip()
-        clean_stance = _reconcile_stance_clause_with_allocations(clean_stance, setups)
-        return meta.model_copy(update={"stance": f"{total_alloc}% 仓位 · {clean_stance}"})
+        clean_stance = re.sub(r"^(?:当前配置\s*)?\d+%\s*(?:(?:研究)?仓位\s*[·|｜:：-]\s*)?", "", meta.stance.strip()).strip()
+        reconciled, overwritten = _reconcile_stance_clause_with_allocations(
+            clean_stance,
+            setups,
+            mainlines=mainlines,
+        )
+        if overwritten:
+            return meta.model_copy(update={"stance": reconciled})
+        return meta.model_copy(update={"stance": f"{total_alloc}% 仓位 · {reconciled}"})
     return meta
 
 
@@ -455,6 +573,7 @@ async def run_research_cycle(
             }
         ),
         initial_setups,
+        mainlines=evolved.mainlines,
         engine_mode=synthesis.engine_mode,
         portfolio_pct=synthesis.portfolio_pct,
     )
@@ -521,6 +640,7 @@ async def run_research_cycle(
                 }
             ),
             rebuilt_setups,
+            mainlines=audited_state.mainlines,
             engine_mode=synthesis.engine_mode,
             portfolio_pct=synthesis.portfolio_pct,
         )

@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import re
 from datetime import date, datetime, time, timezone
 from pathlib import Path
@@ -42,12 +41,14 @@ from src.storage import (
 
 logger = logging.getLogger(__name__)
 
-EVOLUTION_RULES_VERSION = "2.1"
+EVOLUTION_RULES_VERSION = "2.2"
 SCORING_BASIS = "first_published_per_day"
 MAX_LEDGER_ENTRIES = 260  # Legacy alias; display pagination cap only (NEVER truncates durable ledger)
 MAX_DISPLAY_LEDGER_ENTRIES = 260
 EVAL_HORIZON_SESSIONS = 3
 MAX_HOLD_SESSIONS = EVAL_HORIZON_SESSIONS  # Fixed horizon ensures schedule-invariant grading (H4)
+MIN_CALIBRATION_SAMPLES = 5
+FULL_CALIBRATION_SAMPLES = 15
 
 _DEFENSIVE_SYMS = frozenset({"XLE", "LMT", "XLP", "XLU", "TLT", "GLD"})
 _HIGH_RISK_CATS = frozenset({"equity_cloud_power", "equity_crypto"})
@@ -72,10 +73,10 @@ _ARCHETYPE_CAUTION_HINTS: dict[str, str] = {
 }
 
 BLENDED_RULE_NOTE = (
-    "混合口径(v2.1)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + "
-    "近20日3期因果回放(1x权重)；严格要求标的与基准起止交易日精确对齐（缺日超额置空），"
-    "触价退出按规则定价（普通触价按限价/止损价、跳空按开盘价、同日双触保守按止损计）并独立记录实际持有日数与固定3日收盘收益；"
-    "同日改判仅计首判样本，避免重复放大权重。"
+    "混合口径(v2.2)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + "
+    "近20日3期严格Bar N+1 Open因果回放(1x权重，禁Bar N收盘偷看)；严格要求标的与基准起止交易日精确对齐（缺日超额置空），"
+    "触价退出按规则定价（普通触价按限价/止损价、跳空按真实开盘价、同日双触保守按止损计 STOP_FIRST_AMBIGUOUS_BAR）并独立记录实际持有日数与固定3日收盘收益；"
+    "单战法样本<5门控归零、5..14线性收缩、>=15释放满额[-8,+8]权重；同日改判仅计首判样本，避免重复放大权重。"
 )
 
 
@@ -652,6 +653,24 @@ def _merge_cycle_calls(
     return out
 
 
+def _resolve_barrier_resolution_code(
+    barrier_outcome: str | None,
+    exit_price_rule: str,
+) -> str:
+    """Map deterministic barrier outcome + pricing rule to explicit causal adjudication code."""
+    if exit_price_rule == "gap_stop_open":
+        return "GAP_STOP_OPEN"
+    if exit_price_rule == "gap_target_open":
+        return "GAP_TARGET_OPEN"
+    if barrier_outcome == "both_hit_stop_first":
+        return "STOP_FIRST_AMBIGUOUS_BAR"
+    if barrier_outcome == "stop_hit":
+        return "STOP_HIT"
+    if barrier_outcome == "target_hit":
+        return "TARGET_HIT"
+    return "TIME_EXIT"
+
+
 def _simulate_barrier_exit_on_bar(
     *,
     entry_px: float,
@@ -714,7 +733,7 @@ def _simulate_barrier_exit_on_bar(
             "both_hit_stop_first",
             stop_val if has_hl else bar_close,
             "same_day_both_conservative_stop" if has_hl else "close_stop",
-            f"同日双触防守/目标位，保守按防守位 ${stop_val:.2f} 退出",
+            f"同日双触防守/目标位，保守按防守位 ${stop_val:.2f} 退出 [STOP_FIRST_AMBIGUOUS_BAR]",
         )
 
     if hit_stop:
@@ -1020,7 +1039,9 @@ def _grade_single_entry(
             "actual_hold_sessions": actual_hold_sessions,
             "first_hit_date": first_hit_date,
             "barrier_outcome": barrier_outcome,
+            "barrier_resolution": _resolve_barrier_resolution_code(barrier_outcome, exit_price_rule),
             "exit_price_rule": exit_price_rule,
+            "entry_basis": str(entry.get("entry_basis") or "live_signal"),
             "evaluated_date": eval_date,
             "exit_price": round(exit_px, 4),
             "return_pct": ret_pct,
@@ -1235,11 +1256,34 @@ def _run_causal_walkforward_replay(
 
         for t in range(start_idx, end_idx, horizon):
             rec_date = series.dates[t]
+            entry_idx = t + 1
+            entry_date = series.dates[entry_idx]
             eval_date = series.dates[t + horizon]
-            entry_px = series.closes[t]
-            exit_px = series.closes[t + horizon]
-            if not (entry_px and exit_px and math.isfinite(entry_px) and math.isfinite(exit_px) and entry_px > 0 and exit_px > 0):
+            signal_close = series.closes[t]
+            raw_exit_close = series.closes[t + horizon]
+            if not (
+                signal_close
+                and raw_exit_close
+                and math.isfinite(signal_close)
+                and math.isfinite(raw_exit_close)
+                and signal_close > 0
+                and raw_exit_close > 0
+            ):
                 continue
+
+            # Strict Bar N+1 Open causal entry: NEVER use Bar N close (`closes[t]`) as entry price.
+            rep_has_op = len(series.opens) == len(series.closes)
+            cand_next_open = series.opens[entry_idx] if (rep_has_op and entry_idx < len(series.opens)) else None
+            if cand_next_open is not None and math.isfinite(cand_next_open) and cand_next_open > 0:
+                entry_px = float(cand_next_open)
+                entry_basis = "next_open"
+            else:
+                fb_close = series.closes[entry_idx]
+                if fb_close is None or not math.isfinite(fb_close) or fb_close <= 0:
+                    continue
+                entry_px = float(fb_close)
+                entry_basis = "close_fallback"
+            exit_px = float(raw_exit_close)
 
             sub_ser = _truncated_series(series, t + 1)
             spy_cut = [i for i, d in enumerate(spy.dates) if d <= rec_date]
@@ -1260,7 +1304,7 @@ def _run_causal_walkforward_replay(
                 stance = "Spring扫损"
             elif is_clean_pivot_base(
                 prof,
-                (1.0 - float(entry_px) / float(sub_ser.high_52w)) * 100.0
+                (1.0 - float(signal_close) / float(sub_ser.high_52w)) * 100.0
                 if (sub_ser.high_52w is not None and float(sub_ser.high_52w) > 0)
                 else None,
             ):
@@ -1293,9 +1337,8 @@ def _run_causal_walkforward_replay(
             if pb_key is None:
                 continue
 
-            # v4.0: Align causal replay with live ATR barrier exits when OHLC & ATR14 are present
+            # v2.2: Strictly causal Bar N+1 Open barrier simulation (never inspects Bar N, never idealizes gaps)
             rep_has_hl = len(series.highs) == len(series.closes) and len(series.lows) == len(series.closes)
-            rep_has_op = len(series.opens) == len(series.closes)
             rep_hit_type: Literal["stop", "target"] | None = None
             rep_b_outcome: str = "time_exit"
             rep_exit_rule: str = "horizon_close"
@@ -1304,13 +1347,25 @@ def _run_causal_walkforward_replay(
             fixed_h_ret = round((float(series.closes[t + horizon]) / float(entry_px) - 1.0) * 100.0, 2)
             if kind == "setup_long" and rep_has_hl and prof.atr14 and prof.atr14 > 0:
                 atr_v = float(prof.atr14)
+                plan_atr_mult = 1.75 if (atr_v / float(signal_close)) >= 0.032 else 1.50
+                plan_stop = round(
+                    float(signal_close)
+                    - max(float(signal_close) * 0.032, min(float(signal_close) * 0.105, plan_atr_mult * atr_v)),
+                    4,
+                )
+                # If Bar N+1 gaps down directly below Bar N's stop invalidation before entry, skip untriggered long setup
+                # consistently with live pre-market gap-below-stop filtering (never beautify at ideal stop).
+                if entry_basis == "next_open" and entry_px <= plan_stop:
+                    continue
+
                 rep_atr_mult = 1.75 if (atr_v / float(entry_px)) >= 0.032 else 1.50
                 rep_stop = round(
                     float(entry_px) - max(float(entry_px) * 0.032, min(float(entry_px) * 0.105, rep_atr_mult * atr_v)),
                     4,
                 )
                 rep_tgt = round(float(entry_px) + max(float(entry_px) * 0.052, 2.5 * atr_v), 4)
-                for step_i in range(1, horizon + 1):
+                first_check_step = 1 if entry_basis == "next_open" else 2
+                for step_i in range(first_check_step, horizon + 1):
                     b_idx = t + step_i
                     b_hi = float(series.highs[b_idx])
                     b_lo = float(series.lows[b_idx])
@@ -1335,41 +1390,43 @@ def _run_causal_walkforward_replay(
                         eval_date = series.dates[b_idx]
                         break
 
+            rep_barrier_resolution = _resolve_barrier_resolution_code(rep_b_outcome, rep_exit_rule)
             ret_pct = round((exit_px / entry_px - 1.0) * 100.0, 2)
-            s0 = spy_by_date.get(rec_date)
+            # Align benchmark entry to Bar N+1 Open when entry_basis=='next_open' (or Bar N+1 Close on fallback)
+            s0 = (
+                spy_open_by_date.get(entry_date)
+                if entry_basis == "next_open" and entry_date in spy_open_by_date
+                else spy_by_date.get(entry_date)
+            )
             s1 = spy_by_date.get(eval_date)
             excess = round(ret_pct - ((s1 / s0 - 1.0) * 100.0), 2) if (s0 and s1 and s0 > 0) else None
-            bench_missing = [d for d, v in ((rec_date, s0), (eval_date, s1)) if not (v and v > 0)]
+            bench_missing = [d for d, v in ((entry_date, s0), (eval_date, s1)) if not (v and v > 0)]
 
-            # Executable next-available-price (bar t+1 open) benchmarked separately from bar-t close signal drift.
-            next_open_px: float | None = None
-            next_open_ret: float | None = None
-            next_open_excess: float | None = None
-            if len(series.opens) == len(series.closes) and (t + 1) < len(series.opens):
-                cand_open = series.opens[t + 1]
-                if cand_open is not None and math.isfinite(cand_open) and cand_open > 0:
-                    next_open_px = round(float(cand_open), 4)
-                    next_open_ret = round((exit_px / float(cand_open) - 1.0) * 100.0, 2)
-                    next_open_date = series.dates[t + 1]
-                    so0 = spy_open_by_date.get(next_open_date)
-                    if so0 and s1 and so0 > 0:
-                        next_open_excess = round(next_open_ret - ((s1 / so0 - 1.0) * 100.0), 2)
+            next_open_px: float | None = round(entry_px, 4) if entry_basis == "next_open" else None
+            next_open_ret: float | None = ret_pct if entry_basis == "next_open" else None
+            next_open_excess: float | None = excess if entry_basis == "next_open" else None
 
             outcome, _ = _classify_eval_outcome(kind, ret_pct, excess, barrier_hit_type=rep_hit_type)
+            entry_tag = "次日开盘" if entry_basis == "next_open" else "次日收盘回退"
             if rep_hit_type == "target":
-                rep_basis_note = f"因果回放(第{rep_actual_hold}日触达止盈) {ret_pct:+.2f}%"
+                rep_basis_note = f"因果回放({entry_tag}→第{rep_actual_hold}日触达止盈) {ret_pct:+.2f}%"
             elif rep_hit_type == "stop":
-                rep_basis_note = f"因果回放(第{rep_actual_hold}日触达止损) {ret_pct:+.2f}%"
+                amb_tag = " [STOP_FIRST_AMBIGUOUS_BAR]" if rep_barrier_resolution == "STOP_FIRST_AMBIGUOUS_BAR" else ""
+                rep_basis_note = f"因果回放({entry_tag}→第{rep_actual_hold}日触达止损{amb_tag}) {ret_pct:+.2f}%"
             else:
-                rep_basis_note = f"3日因果回放(t收→t+3收) {ret_pct:+.2f}%"
+                rep_basis_note = f"3日因果回放({entry_tag}→t+3收) {ret_pct:+.2f}%"
 
             records.append(
                 {
                     "recorded_date": rec_date,
+                    "entry_date": entry_date,
+                    "entry_basis": entry_basis,
+                    "signal_close_price": round(float(signal_close), 4),
                     "evaluated_date": eval_date,
                     "holding_sessions": horizon,
                     "actual_hold_sessions": rep_actual_hold,
                     "barrier_outcome": rep_b_outcome,
+                    "barrier_resolution": rep_barrier_resolution,
                     "exit_price_rule": rep_exit_rule,
                     "fixed_horizon_date": fixed_h_date,
                     "fixed_horizon_return_pct": fixed_h_ret,
@@ -1378,8 +1435,8 @@ def _run_causal_walkforward_replay(
                     "symbol": sym,
                     "label": f"{series.spec.name} ({stance})",
                     "stance": stance,
-                    "entry_price": round(float(entry_px), 2),
-                    "exit_price": round(float(exit_px), 2),
+                    "entry_price": round(float(entry_px), 4),
+                    "exit_price": round(float(exit_px), 4),
                     "return_pct": ret_pct,
                     "next_open_entry_price": next_open_px,
                     "next_open_return_pct": next_open_ret,
@@ -1392,7 +1449,6 @@ def _run_causal_walkforward_replay(
                     "rules_version": EVOLUTION_RULES_VERSION,
                     "note": (
                         rep_basis_note
-                        + (f" / 次日开盘入场 {next_open_ret:+.2f}%" if next_open_ret is not None else "")
                         + (f" (超额 {excess:+.2f}pp/{bench_sym})" if excess is not None else " (基准缺失)")
                     ),
                 }
@@ -1560,7 +1616,9 @@ def _compute_calibrations_and_summary(
                     avg_excess_pct=None,
                     benchmark_matched_samples=0,
                     score_adj=0,
-                    status_note="样本积累中（保持基准权重）",
+                    sample_gated=True,
+                    effective_weight=0.0,
+                    status_note="样本积累中（样本门控，保持基准权重）",
                 )
             )
             cal_map[pb_key] = 0
@@ -1579,6 +1637,8 @@ def _compute_calibrations_and_summary(
                 sum(float(e.get("return_pct") or 0.0) * w for e, w in bucket) / sum(w for _, w in bucket), 2
             )
             avoided = round(-avg_ret, 2)
+            veto_gated = n_raw < MIN_CALIBRATION_SAMPLES
+            veto_eff_w = 0.0 if veto_gated else round(min(1.0, n_raw / float(FULL_CALIBRATION_SAMPLES)), 4)
             note = (
                 f"成功排雷率 {save_rate:.0f}%（实盘N={n_live_pb}/回放N={n_replay_pb}）· "
                 f"否决后标的平均 {avg_ret:+.2f}%（维持一票否决硬门控）"
@@ -1597,6 +1657,8 @@ def _compute_calibrations_and_summary(
                         1 for e, _ in bucket if e.get("excess_vs_spy_pct") is not None
                     ),
                     score_adj=0,
+                    sample_gated=veto_gated,
+                    effective_weight=veto_eff_w,
                     status_note=note,
                 )
             )
@@ -1621,29 +1683,44 @@ def _compute_calibrations_and_summary(
                 else None
             )
 
-            eff_n = sum(w for _, w in bucket)
-            shrink = eff_n / (eff_n + 8.0)
-            # H5: Excess term contributes strictly 0 when benchmark is missing
+            # Phase 3 Sample Gate & Linear Shrinkage:
+            # - N < 5: sample_gated=True, effective_weight=0.0, score_adj=0 (blocks 2-4 trade noise)
+            # - 5 <= N < 15: linear shrinkage effective_weight = N / 15.0
+            # - N >= 15: full effective_weight = 1.0 releasing full [-8, +8] adjustment range
             excess_edge = max(-4.0, min(4.0, avg_ex)) * 1.15 if avg_ex is not None else 0.0
             raw_edge = ((win_rate / 100.0) - 0.50) * 11.0 + excess_edge
-            adj = int(round(max(-7.0, min(7.0, shrink * raw_edge))))
-            # v4.0: Prevent large replay N from drowning out sparse or net-losing live feedback
+            raw_clamped_adj = max(-8.0, min(8.0, raw_edge))
+
             live_wins_pb = sum(1 for e, _, is_live in bucket_tagged if is_live and e.get("outcome") == "WIN")
             live_losses_pb = sum(1 for e, _, is_live in bucket_tagged if is_live and e.get("outcome") == "LOSS")
             live_capped_note = ""
-            if n_live_pb < 5:
-                adj = max(-3, min(3, adj))
-            if n_live_pb >= 2 and live_losses_pb > live_wins_pb and adj > 0:
+
+            if n_raw < MIN_CALIBRATION_SAMPLES:
+                sample_gated = True
+                effective_weight = 0.0
                 adj = 0
-                live_capped_note = "（实盘净亏压制正加分）"
+            else:
+                sample_gated = False
+                effective_weight = round(min(1.0, n_raw / float(FULL_CALIBRATION_SAMPLES)), 4)
+                adj = int(round(max(-8.0, min(8.0, raw_clamped_adj * effective_weight))))
+                # v4.0: Prevent large replay N from drowning out sparse or net-losing live feedback
+                if n_live_pb < MIN_CALIBRATION_SAMPLES:
+                    adj = max(-3, min(3, adj))
+                if n_live_pb >= 2 and live_losses_pb > live_wins_pb and adj > 0:
+                    adj = 0
+                    live_capped_note = "（实盘净亏压制正加分）"
             cal_map[pb_key] = adj
 
             bench_clause = "（缺基准，超额项按0计）" if avg_ex is None else ""
             cohort_clause = f"[实盘N={n_live_pb}/回放N={n_replay_pb}]"
-            if adj >= 2:
-                status_note = f"近期正反馈验证{cohort_clause}，信任度自动 +{adj} 分{bench_clause}"
+            if sample_gated:
+                status_note = f"小样本门控{cohort_clause}（N={n_raw}<{MIN_CALIBRATION_SAMPLES}，保持基准权重0分）{bench_clause}"
+            elif adj >= 2:
+                shrink_clause = f"·收缩权重{effective_weight:.0%}" if effective_weight < 1.0 else ""
+                status_note = f"近期正反馈验证{cohort_clause}{shrink_clause}，信任度自动 +{adj} 分{bench_clause}"
             elif adj <= -2:
-                status_note = f"近期逆风失效偏多{cohort_clause}，信任度自动 {adj} 分降权{bench_clause}"
+                shrink_clause = f"·收缩权重{effective_weight:.0%}" if effective_weight < 1.0 else ""
+                status_note = f"近期逆风失效偏多{cohort_clause}{shrink_clause}，信任度自动 {adj} 分降权{bench_clause}"
             else:
                 status_note = f"表现中性{cohort_clause}，维持标准权重{live_capped_note}{bench_clause}"
 
@@ -1659,6 +1736,8 @@ def _compute_calibrations_and_summary(
                     avg_excess_pct=avg_ex,
                     benchmark_matched_samples=len(ex_vals),
                     score_adj=adj,
+                    sample_gated=sample_gated,
+                    effective_weight=effective_weight,
                     status_note=status_note,
                 )
             )
@@ -1751,7 +1830,10 @@ def _compute_calibrations_and_summary(
                     ),
                     first_hit_date=raw.get("first_hit_date"),
                     barrier_outcome=raw.get("barrier_outcome"),
+                    barrier_resolution=str(raw.get("barrier_resolution") or ""),
                     exit_price_rule=str(raw.get("exit_price_rule") or ""),
+                    entry_basis=str(raw.get("entry_basis") or ""),
+                    entry_date=raw.get("entry_date"),
                     fixed_horizon_date=raw.get("fixed_horizon_date"),
                     fixed_horizon_return_pct=raw.get("fixed_horizon_return_pct"),
                     benchmark_missing_dates=list(raw.get("benchmark_missing_dates") or []),
@@ -1799,11 +1881,11 @@ def _compute_calibrations_and_summary(
 
     replay_exec_note = (
         f"历史回放(N={len(replay_entries)})与实盘已结算(N={len(live_graded)})分列统计；"
-        "主口径衡量第t日收盘信号后3日收盘变化，"
+        "主口径严格按Bar N+1 Open次日开盘价因果入场（禁Bar N收盘偷看），"
         + (
             f"次日开盘可执行入场均值 {replay_backtest_stats.avg_next_open_return_pct:+.2f}%（样本 {replay_backtest_stats.next_open_samples}）。"
             if replay_backtest_stats.avg_next_open_return_pct is not None
-            else "当前行情缺次日开盘价，可执行入场口径待补。"
+            else "当前行情缺次日开盘价，已回退次日收盘入场。"
         )
     )
 

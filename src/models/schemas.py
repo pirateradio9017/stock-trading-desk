@@ -287,6 +287,7 @@ class WatchGate(_DeskModel):
 class MetaInfo(_DeskModel):
     updated_at: EtTimestampStr = Field(min_length=1, max_length=120)
     updated_at_short: EtTimestampStr = Field(min_length=1, max_length=40)
+    updatedAt: str = ""
     badge: str = Field(min_length=1)
     headline: str = Field(min_length=1)
     plain_guide: str = Field(min_length=1)
@@ -300,6 +301,12 @@ class MetaInfo(_DeskModel):
     market_brief: str = ""
     brief_session: MarketSession | None = None
     watch_gates: list[WatchGate] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def _ensure_updated_at_bridge_alias(self) -> MetaInfo:
+        if not self.updatedAt:
+            self.updatedAt = self.updated_at
+        return self
 
 
 EvidenceTraceability = Literal["current_cycle", "prior_cycle", "generic_quote_page", "unmatched"]
@@ -626,10 +633,12 @@ class ConvictionPillars(_DeskModel):
     valuation_quality: int = Field(default=0, ge=0, le=20)
     rr_structure: int = Field(default=0, ge=0, le=20)
     evolution_adj: int = Field(default=0, ge=-8, le=8)
+    raw_conviction_score: int | None = Field(default=None, ge=0, le=100)
+    cap_reasons: list[str] = Field(default_factory=list)
 
 
 class PlaybookCalibration(_DeskModel):
-    """Empirical rolling performance & Bayesian-shrunk conviction score adjustment per tactical archetype."""
+    """Empirical rolling performance & sample-gated Bayesian-shrunk conviction score adjustment per tactical archetype."""
 
     key: str = Field(min_length=1)
     label: str = Field(min_length=1)
@@ -641,6 +650,8 @@ class PlaybookCalibration(_DeskModel):
     avg_excess_pct: FiniteFloat | None = None
     benchmark_matched_samples: int = Field(default=0, ge=0)
     score_adj: int = Field(default=0, ge=-8, le=8)
+    sample_gated: bool = False
+    effective_weight: FiniteFloat = Field(default=1.0, ge=0.0, le=1.0)
     status_note: str = ""
 
 
@@ -671,7 +682,10 @@ class GradedCallItem(_DeskModel):
     holding_sessions: int | None = Field(default=None, ge=1)
     first_hit_date: IsoDateStr | None = None
     barrier_outcome: Literal["target_hit", "stop_hit", "both_hit_stop_first", "time_exit"] | None = None
+    barrier_resolution: str = ""
     exit_price_rule: str = ""
+    entry_basis: str = ""
+    entry_date: IsoDateStr | None = None
     fixed_horizon_date: IsoDateStr | None = None
     fixed_horizon_return_pct: FiniteFloat | None = None
     benchmark_missing_dates: list[IsoDateStr] = Field(default_factory=list)
@@ -698,7 +712,7 @@ class GradedCallItem(_DeskModel):
 class EvolutionSummary(_DeskModel):
     """Closed-loop review scorecard & self-evolving calibration state."""
 
-    rules_version: str = "2.1"
+    rules_version: str = "2.2"
     scoring_basis: str = "first_published_per_day"
     publish_batch_id: str = ""
     ledger_sha256: str = ""
@@ -765,6 +779,8 @@ class ResearchSetup(_DeskModel):
     risk_guide: ReferenceRiskGuide | None = None
     rank: int | None = Field(default=None, ge=1, le=25)
     conviction_score: int | None = Field(default=None, ge=0, le=100)
+    raw_conviction_score: int | None = Field(default=None, ge=0, le=100)
+    cap_reasons: list[str] = Field(default_factory=list)
     conviction_tier: Literal["A", "B", "C", "D"] | None = None
     conviction_label: str = ""
     pillars: ConvictionPillars | None = None
@@ -832,7 +848,7 @@ class VixTermSignal(_DeskModel):
     vix: FiniteFloat | None = None
     vix3m: FiniteFloat | None = None
     ratio: FiniteFloat | None = None
-    status: Literal["normal", "amber_inverted", "red_crisis", "pending"] = "pending"
+    status: Literal["normal", "amber_elevated", "amber_inverted", "red_crisis", "pending"] = "pending"
     label: str = "波动率期限待补"
     budget_cap_pct: int = Field(default=100, ge=0, le=100)
     signal_only_no_short_vix: Literal[True] = True

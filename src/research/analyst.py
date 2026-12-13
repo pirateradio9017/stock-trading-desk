@@ -40,7 +40,8 @@ from src.config import (
     load_settings,
 )
 from src.ingestion import IngestionBundle
-from src.ingestion.market_data import MarketSnapshot
+from src.ingestion.market_data import MarketSnapshot, _CATALYST_TICKER_CATALOG
+from src.ingestion.news_aggregator import keyword_matches_text
 from src.ingestion.primary_sources import format_sec_filing_evidence
 from src.models.schemas import (
     AnalyticsData,
@@ -633,6 +634,7 @@ _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "9": 110,
     "1": 120,
     "0": 130,
+    "12": 140,
 }
 
 
@@ -1113,6 +1115,26 @@ def build_research_context(
     for label, url in _collect_briefing_urls(bundle, priority_syms=quant_priority_syms):
         lines.append(f"  - {label}: {url}")
 
+    if prev_state is not None and (prev_state.setups or prev_state.mainlines):
+        nonzero_ledger = [
+            f"{st.symbol}({int(round(st.position_pct))}%)"
+            for st in prev_state.setups
+            if float(st.position_pct or 0.0) > 0
+        ]
+        total_prev_pct = int(round(sum(float(st.position_pct or 0.0) for st in prev_state.setups if float(st.position_pct or 0.0) > 0)))
+        zero_ml_watch: list[str] = []
+        for m in [ml for ml in prev_state.mainlines if ml.id in {"M1", "M2", "M3"}][:3]:
+            anchor = (m.anchor_sym or "").strip().upper()
+            trig = f"突破${m.accel:.2f}/防守${m.flip:.2f}" if (m.accel is not None and m.flip is not None) else "待放量确认"
+            zero_ml_watch.append(f"{m.id} {m.title}（锚点 {anchor} · {trig}）")
+        lines.append("\n=== 12. 实际非零持仓账本与 0% 仓位主线进攻盯盘焦点（写 meta.stance 必守 SSOT） ===")
+        lines.append(
+            f"  实际非零配置明细（总计 {total_prev_pct}%）: "
+            + (" + ".join(nonzero_ledger) if nonzero_ledger else "0% 全现金观望")
+        )
+        if zero_ml_watch:
+            lines.append("  0%仓位主线进攻盯盘焦点（M1–M3，禁误写为已建仓持仓骨架）: " + "；".join(zero_ml_watch))
+
     return _order_briefing_for_prefix_cache(
         "\n".join(lines),
         allow_structural_rebalance=bool(getattr(decision, "allow_structural_rebalance", True)),
@@ -1130,7 +1152,7 @@ _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科
    - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/折价/SEC(ETF禁捏造PE)；`catalyst_thesis`紧扣当下实时价与防守位。
 3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
 4. **字段契约**：
-   - `meta`：`badge`(时段+态势)、`headline`(当下核心异动，禁`NQ=F/GC=F/ASML.AS`裸代码)、`plain_guide`(首屏2-3句口语)、`market_brief`(必填3-4条编号当下增量，禁复述`plain_guide`)、`regime`/`stance`、`vix_note`/`tnx_note`/`btc_note`(极简短评不复述主数字)。
+   - `meta`：`badge`(时段+态势)、`headline`(当下核心异动，禁`NQ=F/GC=F/ASML.AS`裸代码)、`plain_guide`(首屏2-3句口语)、`market_brief`(必填3-4条编号当下增量，禁复述`plain_guide`)、`regime`/`stance`(须与实际非零持仓明细一致，0%观察股仅作主线进攻盯盘焦点，禁写成持仓骨架)、`vix_note`/`tnx_note`/`btc_note`(极简短评不复述主数字)。
    - `mainlines[]`：`score`(10-98)、`status`(当下实况)、`summary`(折叠层估值/同业/SEC补充，不复述`plain`)、`reasoning`必填`hypothesis`/`confirmation`/`invalidation`/`uncertainty`4子字段。
    - `candidates[]`：`tier_label`/`name`/`linked_to`/`rule`/`history_log`；`linkage[]`：`pair`/`corr`/`why`/`signal`；`macro_notes[]`：`feature`/`concern`/`plain`；`setup_picks[]`：`symbol`(仅美股/ETF禁期货指数)、`role_label`(不含百分比)。"""
 
@@ -2132,7 +2154,9 @@ def _extract_syms(stocks: str) -> list[str]:
 
 
 _AMBIGUOUS_TICKERS = frozenset({
-    "NET", "NOW", "S", "MP", "LEN", "ALL", "KEY", "ON", "LOW", "FAST", "COST", "AI", "IT", "CAN", "ARE", "OR", "DO",
+    "NET", "NOW", "S", "MP", "LEN", "ALL", "KEY", "ON", "LOW", "FAST", "COST",
+    "AI", "IT", "CAN", "ARE", "OR", "DO",
+    "APP", "ARM", "COR", "GD", "MS", "META", "CAT", "GE", "GS", "SE", "SO", "GO", "UP", "IN", "AT", "BY", "TO",
 })
 
 _COMPANY_ALIASES: dict[str, tuple[str, ...]] = {
@@ -2177,7 +2201,7 @@ _COMPANY_ALIASES: dict[str, tuple[str, ...]] = {
     "MSFT": ("microsoft", "微软"),
     "AMZN": ("amazon", "亚马逊"),
     "GOOGL": ("alphabet", "google", "谷歌"),
-    "META": ("meta platforms",),
+    "META": ("meta platforms", "扎克伯格", "脸书"),
     "TSLA": ("tesla", "特斯拉"),
     "LMT": ("lockheed", "洛克希德"),
     "RTX": ("raytheon", "雷神"),
@@ -2199,12 +2223,38 @@ _COMPANY_ALIASES: dict[str, tuple[str, ...]] = {
     "NEM": ("newmont", "纽蒙特"),
     "FCX": ("freeport", "自由港"),
     "MP": ("mp materials",),
+    "COR": ("cencora", "amerisourcebergen", "森科拉"),
+    "APP": ("applovin",),
+    "ADBE": ("adobe",),
+    "ORCL": ("oracle", "甲骨文"),
+    "SNPS": ("synopsys", "新思科技"),
+    "KMI": ("kinder morgan", "金德摩根"),
     "BTC-USD": ("bitcoin", "比特币"),
     "GC=F": ("gold", "黄金"),
     "CL=F": ("wti", "crude oil", "原油"),
     "BZ=F": ("brent", "布伦特"),
     "TLT": ("treasury", "美债", "长债"),
 }
+
+
+def _build_aligned_company_aliases() -> dict[str, tuple[str, ...]]:
+    """Align company aliases with _CATALYST_TICKER_CATALOG while excluding bare ambiguous tickers."""
+    merged: dict[str, list[str]] = {k: list(v) for k, v in _COMPANY_ALIASES.items()}
+    for sym, (_, _, cat_aliases) in _CATALYST_TICKER_CATALOG.items():
+        sym_u = sym.strip().upper()
+        bucket = merged.setdefault(sym_u, [])
+        for raw_al in cat_aliases:
+            al = raw_al.strip()
+            if not al:
+                continue
+            if al.isascii() and al.upper() in _AMBIGUOUS_TICKERS:
+                continue
+            if al.lower() not in {x.lower() for x in bucket}:
+                bucket.append(al)
+    return {k: tuple(v) for k, v in merged.items()}
+
+
+_ALIGNED_COMPANY_ALIASES: dict[str, tuple[str, ...]] = _build_aligned_company_aliases()
 
 _MACRO_DOMAIN_TERMS: tuple[str, ...] = (
     "fed", "fomc", "powell", "treasury", "yield", "inflation", "cpi", "pce", "ppi", "ism", "pmi",
@@ -2216,25 +2266,29 @@ _MACRO_DOMAIN_TERMS: tuple[str, ...] = (
 
 
 def text_matches_company(text: str, members: set[str]) -> bool:
-    """Strictly check whether `text` references any member ticker/company without lowercase word collisions."""
+    """Strictly check whether `text` references any member ticker/company without word-boundary collisions."""
     raw = (text or "").strip()
     if not raw or not members:
         return False
-    low = raw.lower()
     for sym in members:
         sym_u = sym.strip().upper()
         if not sym_u:
             continue
-        aliases = _COMPANY_ALIASES.get(sym_u, ())
-        if any(alias in low for alias in aliases):
+        aliases = _ALIGNED_COMPANY_ALIASES.get(sym_u, ())
+        if any(keyword_matches_text(raw, alias) for alias in aliases):
+            return True
+        if sym_u == "META" and re.search(r"(?<![A-Za-z0-9])Meta(?=\s*[\u4e00-\u9fff])", raw):
             return True
         spec = SYMBOL_SPEC_MAP.get(sym_u)
         if spec:
             clean_name = re.sub(r"\s*ETF\b", "", spec.name, flags=re.I).strip()
-            if len(clean_name) >= 3 and clean_name.lower() in low:
+            skip_ascii_name = clean_name.isascii() and (
+                clean_name.upper() == sym_u or clean_name.upper() in _AMBIGUOUS_TICKERS
+            )
+            if len(clean_name) >= 3 and not skip_ascii_name and keyword_matches_text(raw, clean_name):
                 return True
         if sym_u in _AMBIGUOUS_TICKERS or len(sym_u) <= 1:
-            if re.search(rf"(?:\$|[\(（:]\s*){re.escape(sym_u)}(?:\s*[\)）]|(?![A-Za-z0-9]))", raw):
+            if re.search(rf"(?:\$|[\(（:]\s*|(?:NASDAQ|NYSE)\s*[:：]\s*){re.escape(sym_u)}(?:\s*[\)）]|(?![A-Za-z0-9]))", raw):
                 return True
         elif re.fullmatch(r"[A-Z]{2,6}", sym_u):
             # Case-sensitive uppercase ticker boundary prevents matching ordinary English words (e.g. 'net', 'now').
@@ -2433,9 +2487,11 @@ def draft_to_state_response(
     et_short = format_et_short(now_utc)
     cn_ts = now_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8")
 
+    updated_at_full = f"{et_short} · {decision.badge_suffix}"[:120]
     meta = MetaInfo(
-        updated_at=f"{et_short} · {decision.badge_suffix}"[:120],
+        updated_at=updated_at_full,
         updated_at_short=et_short,
+        updatedAt=updated_at_full,
         badge=draft.meta.badge,
         headline=draft.meta.headline,
         plain_guide=draft.meta.plain_guide,

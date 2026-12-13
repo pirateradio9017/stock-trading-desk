@@ -6,13 +6,13 @@ import asyncio
 import logging
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import quote as url_quote
 
 import httpx
-import numpy as np
 import pandas as pd
 from bs4 import BeautifulSoup, SoupStrainer
 
@@ -26,6 +26,7 @@ from src.config import (
     ECOSYSTEM_SYMBOLS,
     FEED_SOURCES,
     HTTP_USER_AGENT,
+    MACRO_REGIME_EXTRA_SYMBOLS,
     SCISSOR_SERIES,
     SYMBOL_NAME_MAP,
     THEMATIC_BASKET_SYMBOLS,
@@ -601,7 +602,10 @@ def _parse_equity_valuation(html: str, source_url: str, market_date: date) -> Eq
 
 
 async def _fetch_equity_valuations(
-    client: httpx.AsyncClient, market_date: date,
+    client: httpx.AsyncClient,
+    market_date: date,
+    *,
+    target_specs: Sequence[SymbolSpec] | None = None,
 ) -> dict[str, EquityValuation]:
     sem = asyncio.Semaphore(6)
     val_timeout = httpx.Timeout(connect=3.0, read=5.0, write=4.0, pool=4.0)
@@ -626,10 +630,13 @@ async def _fetch_equity_valuations(
             logger.debug("Forward P/E unavailable for %s: %s", spec.sym, exc)
             return spec.sym, None
 
+    pool = target_specs if target_specs is not None else ALL_SYMBOLS
     equities = [
-        spec for spec in ALL_SYMBOLS
+        spec for spec in pool
         if spec.category.startswith("equity_") and (spec.region == "US" or spec.sym == "ASML")
     ]
+    if not equities:
+        return {}
     results = await asyncio.gather(*(fetch(spec) for spec in equities))
     return {sym: valuation for sym, valuation in results if valuation is not None}
 
@@ -1090,6 +1097,7 @@ async def fetch_market_snapshot(
                 *BENCHMARK_SYMBOLS,
                 *AUXILIARY_BENCHMARK_SYMBOLS,
                 *ECOSYSTEM_SYMBOLS,
+                *MACRO_REGIME_EXTRA_SYMBOLS,
                 *THEMATIC_BASKET_SYMBOLS,
             )
         )
@@ -1178,6 +1186,7 @@ _EXTENDED_PRIORITY_SYMS: tuple[str, ...] = (
 
 # High-signal US catalyst aliases for open-universe breaking earnings / M&A / guidance discovery.
 _CATALYST_TICKER_CATALOG: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "COR": ("Cencora森科拉", "equity_healthcare", ("cencora", "amerisourcebergen")),
     "AI": ("C3.ai", "equity_software", ("c3.ai", "c3 ai")),
     "NTSK": ("Netskope", "equity_cyber", ("netskope", "ntsk")),
     "ORCL": ("甲骨文", "equity_software", ("甲骨文", "oracle", "orcl")),
@@ -1190,7 +1199,7 @@ _CATALYST_TICKER_CATALOG: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "QCOM": ("高通", "equity_ai", ("高通", "qualcomm", "qcom")),
     "AMAT": ("应用材料", "equity_semi", ("应用材料", "applied materials", "amat")),
     "LRCX": ("泛林集团", "equity_semi", ("泛林", "lam research", "lrcx")),
-    "KLAC": ("科磊", "equity_semi", ("科磊", "kla ", "klac")),
+    "KLAC": ("科磊", "equity_semi", ("科磊", "kla", "klac")),
     "MSFT": ("微软", "equity_tech", ("微软", "microsoft", "msft")),
     "GOOGL": ("谷歌", "equity_tech", ("谷歌", "alphabet", "googl")),
     "AMZN": ("亚马逊", "equity_tech", ("亚马逊", "amazon", "amzn")),
@@ -1509,15 +1518,17 @@ def discover_catalyst_symbols(
     """Identify breaking open-universe US catalyst tickers from news wires and top screeners."""
     if max_count <= 0:
         return []
+    from src.ingestion.news_aggregator import keyword_matches_text
+
     found: list[SymbolSpec] = []
     seen: set[str] = set(s.upper() for s in existing_syms)
-    blob_lower = "\n".join(wire_texts).lower()
+    blob = "\n".join(wire_texts)
 
     # 1) Curated high-signal company/ticker mentions in breaking news wires (e.g. C3.ai -> AI, Netskope -> NTSK)
     for sym, (cn_name, cat, aliases) in _CATALYST_TICKER_CATALOG.items():
         if sym in seen:
             continue
-        if any(alias in blob_lower for alias in aliases):
+        if any(keyword_matches_text(blob, alias) for alias in aliases):
             seen.add(sym)
             found.append(SymbolSpec(sym, cn_name, cat, region="US"))
             if len(found) >= max_count:
@@ -1609,6 +1620,29 @@ async def enrich_snapshot_with_catalysts(
                 for sp in specs
             )
         )
+        added_eq_specs = [
+            res.spec
+            for res in fetched
+            if res.quote is not None
+            and res.quote.price is not None
+            and res.quote.price > 0
+            and res.spec.category.startswith("equity_")
+            and res.spec.sym not in market.valuations
+        ]
+        if added_eq_specs:
+            try:
+                extra_vals = await asyncio.wait_for(
+                    _fetch_equity_valuations(
+                        client,
+                        ts_now.astimezone(TZ_ET).date(),
+                        target_specs=added_eq_specs,
+                    ),
+                    timeout=min(6.0, timeout_sec),
+                )
+                if extra_vals:
+                    market.valuations.update(extra_vals)
+            except Exception as exc:
+                logger.debug("Catalyst equity valuation enrichment skipped: %s", exc)
 
     added_syms: list[str] = []
     for res in fetched:

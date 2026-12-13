@@ -156,13 +156,22 @@ def evaluate_vix_term_signal(market: MarketSnapshot) -> VixTermSignal:
             label="红灯 · 期限深度倒挂/恐慌熔断",
             budget_cap_pct=30,
         )
-    if (ratio is not None and ratio >= 1.00) or (vix is not None and vix >= 22.0):
+    if ratio is not None and ratio >= 1.00:
         return VixTermSignal(
             vix=round(vix, 2) if vix is not None else None,
             vix3m=round(vix3m, 2) if vix3m is not None else None,
             ratio=ratio,
             status="amber_inverted",
             label="橙灯 · 期限倒挂/波动升温",
+            budget_cap_pct=50,
+        )
+    if vix is not None and vix >= 22.0:
+        return VixTermSignal(
+            vix=round(vix, 2) if vix is not None else None,
+            vix3m=round(vix3m, 2) if vix3m is not None else None,
+            ratio=ratio,
+            status="amber_elevated",
+            label="橙灯 · 波动升温（正斜率未倒挂）",
             budget_cap_pct=50,
         )
     return VixTermSignal(
