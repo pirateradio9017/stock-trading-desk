@@ -181,7 +181,8 @@ def test_v5_stance_reconciles_narrative_conflict_against_real_setup_weights() ->
         _make_setup("APP", "M5").model_copy(update={"position_pct": 4.0}),
     ]
     synced = _sync_stance_with_setups(meta, setups, engine_mode="deepseek", portfolio_pct=39)
-    assert synced.stance.startswith("39% 仓位 · ")
+    assert synced.stance.startswith("当前配置 39%（")
     assert "M1/M2为进攻底仓" not in synced.stance
+    assert "ANET 14%" in synced.stance
     assert "M1(14%)" in synced.stance
     assert "M2暂0%观望" in synced.stance or "M2" in synced.stance

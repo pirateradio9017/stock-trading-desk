@@ -9,7 +9,15 @@ from statistics import median
 from typing import Any, Literal
 from urllib.parse import quote as url_quote
 
-from src.config import ROTATION_THEMES, TZ_ET, get_us_trade_date, is_23h_trading_active
+from src.config import (
+    CASH_LIKE_ETFS,
+    ROTATION_THEMES,
+    SYMBOL_NAME_MAP,
+    TZ_ET,
+    get_us_trade_date,
+    is_23h_trading_active,
+    is_cash_like_etf,
+)
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
 from src.models.schemas import (
     AnchorReview,
@@ -282,6 +290,11 @@ def _watch_category(
     single_day_chase: bool = False,
 ) -> tuple[str, str]:
     sym = series.spec.sym
+    if is_cash_like_etf(sym, series.spec.category):
+        return (
+            "hedge",
+            "超短债现金流动性压舱工具（1–3M T-Bills），承担零回撤储备与机会成本管理，不套用股票波段形态。",
+        )
     is_high_risk = series.spec.category in _HIGH_RISK_CATEGORIES
     ice_veto = bool(quant_profile and quant_profile.ice_veto)
     ice_reason = "；".join(quant_profile.ice_veto_reasons) if (quant_profile and quant_profile.ice_veto_reasons) else ""
@@ -411,6 +424,14 @@ def _compute_scenario_levels(
     has_quality_val_cushion: bool,
 ) -> tuple[float | None, float | None, float | None, str, str]:
     """Compute strictly causal stop/target/RR levels, repairing breakout & Spring edge cases."""
+    if is_cash_like_etf(series.spec.sym, series.spec.category):
+        return (
+            None,
+            None,
+            None,
+            "现金流动性压舱",
+            "超短债现金替代工具（1–3M T-Bills），不套用股票波段止盈/止损与盈亏比模型，仅承担零回撤流动性储备。",
+        )
     if not price or price <= 0 or len(recent_closes) < 15:
         return (
             None,
@@ -769,7 +790,11 @@ def _compute_conviction(
     p5_rr = max(0, min(20, rr_pts + sup_pts + avwap_pts))
 
     pb_key = _playbook_key_for_setup(category, quant_profile, drawdown_52w_pct=drawdown_52w_pct)
-    evo_adj = max(-8, min(8, int((calibration_map or {}).get(pb_key, 0))))
+    evo_adj = (
+        0
+        if is_cash_like_etf(series.spec.sym, series.spec.category)
+        else max(-8, min(8, int((calibration_map or {}).get(pb_key, 0))))
+    )
 
     pillars = ConvictionPillars(
         macro_regime=p1_macro,
@@ -833,6 +858,12 @@ def _build_setup_action_plan(
     if price is None or price <= 0:
         return "等待有效报价", "暂无近期有效报价，等待行情恢复后再评估。"
 
+    if is_cash_like_etf(sym, spec_category):
+        return (
+            "现金驻留 · 流动性压舱",
+            "超短债现金替代工具（1–3M T-Bills），仅作未配置资金的流动性压舱与息差管理，不设股票波段止盈止损。",
+        )
+
     prec = 4 if price < 10 else 2
     fmt_p = lambda v: f"${v:.{prec}f}"
 
@@ -848,12 +879,28 @@ def _build_setup_action_plan(
             if (quant_profile and quant_profile.ice_veto and quant_profile.ice_veto_reasons)
             else "趋势或宏观盈亏比逆风"
         )
+        if quant_profile is not None and quant_profile.above_bbi is True:
+            if net_rr is not None and net_rr < 1.0:
+                return (
+                    "禁手回避 · 盈亏比/估值逆风",
+                    f"现价位于关键均线{bbi_ref}上方，但扣费净盈亏比仅 {net_rr:.2f}:1 且触发风控逆风（{veto_txt}）；须待回踩改善盈亏比（净R/R≥1.2）且估值/量能确认后再重评。",
+                )
+            return (
+                "禁手回避 · 风控逆风未解除",
+                f"现价虽位于关键均线{bbi_ref}上方，但触发风控/估值逆风（{veto_txt}）；须待逆风因子解除且量能与盈亏比改善后再重评。",
+            )
         return (
             "禁手回避 · 严禁左侧接刀",
             f"触发风控否决（{veto_txt}）；须待缩量止跌并放量收复关键均线{bbi_ref}后再重评。",
         )
 
     if tier == "C" or stop is None or target is None:
+        if quant_profile is not None and quant_profile.above_bbi is False and quant_profile.bbi:
+            bbi_str = f"BBI {fmt_p(quant_profile.bbi)}"
+            return (
+                f"均线下观望 · 待放量收复 {bbi_str}",
+                f"现价位于 {bbi_str} 下方，暂不左侧提前博弈；须待放量收复并站稳 {bbi_str}（量比≥1.15x）后再评估。",
+            )
         anchor_refs: list[str] = []
         if quant_profile and quant_profile.bbi:
             if stop is None or quant_profile.bbi > stop * 1.005:
@@ -929,9 +976,13 @@ def _validate_setup_llm_copy_against_valuation(
     if ret_1d_pct is not None and math.isfinite(ret_1d_pct) and ret_1d_pct <= -2.0:
         if re.search(r"逆市扛|逆势扛|逆市抗跌|逆势抗跌|逆市领跑|逆势领跑|逆市走强|逆势走强|强势领涨|逆市", s):
             return False, f"price_direction_inverted(1d={ret_1d_pct:+.1f}%)"
-    if above_bbi is True and re.search(r"BBI\s*下方|跌破\s*BBI|失守\s*BBI|位于\s*BBI\s*之下", s, flags=re.IGNORECASE):
+    if above_bbi is True and re.search(r"BBI\s*下方|跌破\s*BBI|失守\s*BBI|位于\s*BBI\s*之下|放量收复关键均线", s, flags=re.IGNORECASE):
         return False, "bbi_position_inverted(actual=above)"
-    if above_bbi is False and re.search(r"BBI\s*上方|站稳\s*BBI|站上\s*BBI|位于\s*BBI\s*之上", s, flags=re.IGNORECASE):
+    if above_bbi is False and re.search(
+        r"BBI\s*上方|站稳\s*(?:[\d.]+\s*)?BBI|站上\s*(?:[\d.]+\s*)?BBI|位于\s*BBI\s*之上|守(?:住|稳)?\s*(?:[\d.]+\s*)?BBI",
+        s,
+        flags=re.IGNORECASE,
+    ):
         return False, "bbi_position_inverted(actual=below)"
 
     # 1) Direction / historical discount grounding check (zero-tolerance: ANY disc < 0.0 bans 低估/折价/安全垫)
@@ -959,14 +1010,14 @@ def _validate_setup_llm_copy_against_valuation(
     if re.search(r"产业资本给的报价|并购封顶价|确定收购对价", s):
         return False, "unconfirmed_ma_pricing_claim"
 
-    # 2) Numeric P/E grounding check: any explicit 'XX.Xx PE / PE=XX.X / 远期PE' claim must match measured forward_pe within ±25%
+    # 2) Numeric P/E grounding check: any explicit 'XX.Xx PE / PE=XX.X / 远期PE / 预期PE' claim must match measured forward_pe within ±25%
     pe_matches = re.findall(
-        r"(\d+(?:\.\d+)?)\s*(?:x|X|倍)\s*(?:远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)",
+        r"(\d+(?:\.\d+)?)\s*(?:x|X|倍)\s*(?:预期\s*P/?E|远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)",
         s,
         flags=re.IGNORECASE,
     )
     pe_matches += re.findall(
-        r"(?:远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)\s*(?:约|为|仅|达|:|：|=|≈|~)?\s*(\d+(?:\.\d+)?)\s*(?:x|X|倍)?",
+        r"(?:预期\s*P/?E|远期\s*P/?E|动态\s*P/?E|前瞻\s*P/?E|P/?E|市盈率)\s*(?:约|为|仅|达|:|：|=|≈|~)?\s*(\d+(?:\.\d+)?)\s*(?:x|X|倍)?",
         s,
         flags=re.IGNORECASE,
     )
@@ -1024,6 +1075,9 @@ def _build_valuation_tag_and_score(
     if ah_chg is not None and ah_chg <= -6.0 and ah_session == "NIGHT_SESSION":
         pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
         return safe_llm_val_tag or f"23H夜盘重挫警示 ({pe_bit}夜盘跌{abs(ah_chg):.1f}% · 待盘前量能确认)", 30
+
+    if is_cash_like_etf(sym, series.spec.category):
+        return "现金流动性压舱锚 (超短债 T-Bills · 无波段盈亏比)", 75
 
     if is_crypto:
         return safe_llm_val_tag or "加密高波观察锚 (美元流动性映射 · 不配股票仓位)", 26
@@ -1183,6 +1237,153 @@ def _validate_extended_quote_for_session(
     return q.ahPrice, q.ahChg, ah_session, ah_ts, ah_trade_date, ah_source
 
 
+_ENTRY_ZONE_RANGE_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*[–—\-~～]\s*\$?(\d+(?:\.\d+)?)")
+_ENTRY_ZONE_PRICE_RE = re.compile(r"\$(\d+(?:\.\d+)?)")
+_HINT_PE_RE = re.compile(
+    r"(?:(\d+(?:\.\d+)?)\s*[xX倍]\s*(?:预期|远期|动态|前瞻)?\s*P/?E|(?:预期|远期|动态|前瞻)?\s*P/?E\s*[:：=约]?\s*(\d+(?:\.\d+)?)\s*[xX倍]?)",
+    flags=re.IGNORECASE,
+)
+_HINT_DISC_RE = re.compile(r"较(?:历史)?中位\s*(折价|溢价)\s*(\d+(?:\.\d+)?)%")
+_HINT_QUAL_RE = re.compile(r"(?:财报|SEC(?:\s*L1)?)\s*质量\s*([A-D])\s*级")
+_ZERO_POS_CATALYST_RE = re.compile(r"本批不占仓位|不占仓位|暂不配置|零仓位|0%\s*观望|严禁左侧|暂勿介入|暂不建仓")
+_STALE_LOW_RR_RE = re.compile(r"盈亏比\s*(\d+(?:\.\d+)?)\s*(?:偏低|不足)")
+
+
+def classify_setup_execution_status(
+    *,
+    symbol: str,
+    conviction_tier: str | None,
+    category: str | None,
+    ice_veto: bool = False,
+    price: float | None,
+    invalidation_price: float | None = None,
+    buy_zone_low: float | None = None,
+    buy_zone_high: float | None = None,
+    fly_overheat: bool = False,
+    fly_chase_wait: bool = False,
+    eps: float = 1e-9,
+) -> str:
+    """Deterministic setup execution-zone state machine with 1e-9 floating-point tolerance."""
+    if conviction_tier == "D" or category == "avoid" or ice_veto:
+        return "VETO_AVOID"
+    if (symbol or "").strip().upper() in CASH_LIKE_ETFS:
+        return "CASH_PARK_ACTIVE"
+    if price is not None and invalidation_price is not None and price <= invalidation_price + eps:
+        return "STOP_BREACHED"
+    if fly_overheat or fly_chase_wait:
+        return "ABOVE_ENTRY_ZONE_WAIT"
+    if price is not None and buy_zone_high is not None and price > buy_zone_high + eps:
+        return "ABOVE_ENTRY_ZONE_WAIT"
+    if (
+        price is not None
+        and buy_zone_low is not None
+        and (invalidation_price is None or price > invalidation_price + eps)
+        and price < buy_zone_low - eps
+    ):
+        return "BELOW_BUY_ZONE_ABOVE_STOP"
+    return "IN_ENTRY_ZONE"
+
+
+def _parse_buy_zone_bounds(
+    entry_zone: str,
+    *,
+    above_bbi: bool | None = None,
+) -> tuple[float | None, float | None]:
+    """Derive deterministic (buy_zone_low, buy_zone_high) from the rendered entry_zone string."""
+    ez = (entry_zone or "").strip()
+    if not ez:
+        return None, None
+    m_rng = _ENTRY_ZONE_RANGE_RE.search(ez)
+    if m_rng:
+        a, b = float(m_rng.group(1)), float(m_rng.group(2))
+        return min(a, b), max(a, b)
+    anchors = [float(x) for x in _ENTRY_ZONE_PRICE_RE.findall(ez)]
+    if not anchors:
+        return None, None
+    if "待放量收复" in ez or above_bbi is False:
+        return min(anchors), None
+    return min(anchors), max(anchors)
+
+
+def _backfill_valuation_from_hint(
+    valuation: SetupValuation,
+    hint: dict[str, Any] | None,
+    *,
+    is_equity: bool,
+    sec_clause: str = "",
+) -> SetupValuation:
+    """Backfill equity forward_pe / discount / quality from cross-desk bridge hints when Yahoo stats are absent."""
+    if not is_equity or valuation.forward_pe is not None or not hint:
+        return valuation
+
+    def _pos_float(raw: Any) -> float | None:
+        try:
+            v = float(raw)
+            return round(v, 2) if (math.isfinite(v) and v > 0) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _any_float(raw: Any) -> float | None:
+        try:
+            v = float(raw)
+            return round(v, 2) if math.isfinite(v) else None
+        except (TypeError, ValueError):
+            return None
+
+    pe = _pos_float(hint.get("forward_pe"))
+    ref_pe = _pos_float(hint.get("reference_forward_pe"))
+    disc = _any_float(hint.get("forward_pe_discount_pct"))
+    q_grade = str(hint.get("quality_grade") or "").strip().upper() or None
+    if q_grade not in ("A", "B", "C", "D"):
+        q_grade = None
+    tag_str = str(hint.get("valuation_tag") or "").strip()
+
+    if pe is None and tag_str:
+        m_pe = _HINT_PE_RE.search(tag_str)
+        if m_pe:
+            pe = _pos_float(m_pe.group(1) or m_pe.group(2))
+    if disc is None and tag_str:
+        m_disc = _HINT_DISC_RE.search(tag_str)
+        if m_disc:
+            mag = _pos_float(m_disc.group(2))
+            if mag is not None:
+                disc = -mag if m_disc.group(1) == "溢价" else mag
+    if q_grade is None and tag_str:
+        m_q = _HINT_QUAL_RE.search(tag_str)
+        if m_q:
+            q_grade = m_q.group(1)
+    if ref_pe is None and pe is not None and disc is not None:
+        denom = 1.0 - (disc / 100.0)
+        if denom > 0.05:
+            ref_pe = round(pe / denom, 2)
+
+    if pe is None:
+        return valuation
+
+    base_note = "跨台/本地估值映射回填（与卡片估值标签同源）。"
+    return valuation.model_copy(
+        update={
+            "forward_pe": pe,
+            "reference_forward_pe": ref_pe,
+            "forward_pe_discount_pct": disc,
+            "reference_observations": max(valuation.reference_observations, 1 if ref_pe is not None else 0),
+            "quality_grade": valuation.quality_grade or q_grade,
+            "roe_pct": valuation.roe_pct if valuation.roe_pct is not None else _any_float(hint.get("roe_pct")),
+            "fcf_to_assets_pct": (
+                valuation.fcf_to_assets_pct
+                if valuation.fcf_to_assets_pct is not None
+                else _any_float(hint.get("fcf_to_assets_pct"))
+            ),
+            "rev_yoy_pct": (
+                valuation.rev_yoy_pct
+                if valuation.rev_yoy_pct is not None
+                else _any_float(hint.get("rev_yoy_pct"))
+            ),
+            "note": base_note + sec_clause,
+        }
+    )
+
+
 def _setup(
     series: SymbolSeries,
     mainline_id: str,
@@ -1277,6 +1478,18 @@ def _setup(
             quality_grade=quality_grade,
             quality_as_of=quality_as_of,
         )
+
+    is_equity_for_val = series.spec.category.startswith("equity_") and not is_crypto_observation_only(
+        sym, series.spec.category
+    )
+    valuation = _backfill_valuation_from_hint(
+        valuation,
+        llm_hint,
+        is_equity=is_equity_for_val,
+        sec_clause=sec_clause,
+    )
+    forward_pe = valuation.forward_pe
+    discount = valuation.forward_pe_discount_pct
 
     smap = getattr(market, "series_map", None) or {}
     bench_series = smap.get("SPY")
@@ -1551,6 +1764,19 @@ def _setup(
             if not ok_th:
                 safe_hint_thesis = ""
     catalyst_note = safe_hint_thesis or summary
+    if (
+        quant_profile is not None
+        and quant_profile.above_bbi is False
+        and quant_profile.bbi is not None
+        and re.search(r"守(?:住|稳)?\s*(?:[\d.]+\s*)?BBI", catalyst_note, flags=re.IGNORECASE)
+    ):
+        prec_b = 4 if quant_profile.bbi < 10 else 2
+        catalyst_note = re.sub(
+            r"守(?:住|稳)?\s*(?:[\d.]+\s*)?BBI(?:\s*为观察前提)?",
+            f"待放量收复并站稳 BBI ${quant_profile.bbi:.{prec_b}f}",
+            catalyst_note,
+            flags=re.IGNORECASE,
+        )
     if live_stop_breach_alert and live_stop_breach_alert not in catalyst_note and "跌破" not in catalyst_note:
         catalyst_note = f"{live_stop_breach_alert} {catalyst_note}".strip()
     elif (
@@ -1564,11 +1790,24 @@ def _setup(
         prec_n = 4 if ah_price < 10 else 2
         catalyst_note = f"【23H夜盘实时 ${ah_price:.{prec_n}f} ({ah_chg:+.2f}%)】{catalyst_note}".strip()
 
-    # Compute explicit execution status & extended-hours chase risk preview when AH/Pre-market price deviates from regular zone
+    # Compute deterministic execution_status & extended-hours chase risk preview
     execution_status: str | None = None
     ext_risk_preview: dict[str, Any] | None = None
-    if has_price and price is not None and ah_price is not None and ah_price > 0:
-        if low is not None and ah_price <= low:
+    buy_zone_low, buy_zone_high = _parse_buy_zone_bounds(
+        entry_zone,
+        above_bbi=quant_profile.above_bbi if quant_profile is not None else None,
+    )
+    is_cash_etf = is_cash_like_etf(sym, series.spec.category)
+    if has_price and price is not None:
+        if (
+            not is_cash_etf
+            and conv_tier != "D"
+            and category != "avoid"
+            and ah_price is not None
+            and ah_price > 0
+            and low is not None
+            and ah_price <= low
+        ):
             execution_status = "STOP_BREACHED_INVALIDATED"
             prec_s = 4 if price < 10 else 2
             ext_risk_preview = {
@@ -1598,30 +1837,53 @@ def _setup(
                 f"扩展盘现价 ${ah_price:.{prec_s}f} 已跌破失效止损位 ${low:.{prec_s}f}，原多头计划失效；"
                 f"严禁盲目接刀，须待常规盘重新站回 ${low:.{prec_s}f} 上方并缩量企稳后再重评。"
             )
-        elif low is not None and upper is not None and ah_price > price * 1.005:
-            execution_status = "ABOVE_ENTRY_ZONE_WAIT"
-            chase_stop_pct = round(((ah_price - low) / ah_price) * 100.0, 2)
-            chase_rr = round((upper - ah_price) / (ah_price - low), 2) if (upper > ah_price and ah_price > low) else 0.0
-            eff_r = float(risk_guide.effective_risk_pct) if (risk_guide and risk_guide.effective_risk_pct) else None
-            max_safe_pos = round(eff_r / (chase_stop_pct / 100.0), 2) if (eff_r and chase_stop_pct > 0) else None
-            ext_risk_preview = {
-                "price": round(ah_price, 4),
-                "session": ah_session,
-                "status": execution_status,
-                "chase_stop_distance_pct": chase_stop_pct,
-                "chase_gross_rr": chase_rr,
-                "max_safe_position_pct_at_ext_price": max_safe_pos,
-                "note": f"扩展盘现价 ${ah_price:.2f} 高于常规参考价 ${price:.2f}，追价止损距扩大至 {chase_stop_pct:.2f}%，切勿直接沿用常规价仓位。",
-            }
         else:
-            execution_status = "IN_ENTRY_ZONE"
+            execution_status = classify_setup_execution_status(
+                symbol=sym,
+                conviction_tier=conv_tier,
+                category=category,
+                ice_veto=bool(quant_profile and quant_profile.ice_veto),
+                price=price,
+                invalidation_price=low,
+                buy_zone_low=buy_zone_low,
+                buy_zone_high=buy_zone_high,
+                fly_overheat=bool(quant_profile and (quant_profile.fly_overheat or quant_profile.fly_cmf_div)),
+                fly_chase_wait=bool(quant_profile and quant_profile.fly_chase_wait),
+            )
+            if (
+                execution_status not in {"VETO_AVOID", "CASH_PARK_ACTIVE", "STOP_BREACHED", "STOP_BREACHED_INVALIDATED"}
+                and ah_price is not None
+                and ah_price > 0
+                and low is not None
+                and upper is not None
+                and ah_price > price * 1.005
+            ):
+                execution_status = "ABOVE_ENTRY_ZONE_WAIT"
+                chase_stop_pct = round(((ah_price - low) / ah_price) * 100.0, 2)
+                chase_rr = round((upper - ah_price) / (ah_price - low), 2) if (upper > ah_price and ah_price > low) else 0.0
+                eff_r = float(risk_guide.effective_risk_pct) if (risk_guide and risk_guide.effective_risk_pct) else None
+                max_safe_pos = round(eff_r / (chase_stop_pct / 100.0), 2) if (eff_r and chase_stop_pct > 0) else None
+                ext_risk_preview = {
+                    "price": round(ah_price, 4),
+                    "session": ah_session,
+                    "status": execution_status,
+                    "chase_stop_distance_pct": chase_stop_pct,
+                    "chase_gross_rr": chase_rr,
+                    "max_safe_position_pct_at_ext_price": max_safe_pos,
+                    "note": f"扩展盘现价 ${ah_price:.2f} 高于常规参考价 ${price:.2f}，追价止损距扩大至 {chase_stop_pct:.2f}%，切勿直接沿用常规价仓位。",
+                }
 
     is_independent = mainline_id == "INDEPENDENT"
     resolved_ml_title = mainline_title if not is_independent else "独立相对强弱/防御标的（非M1–M5主线归属）"
+    resolved_name = (
+        SYMBOL_NAME_MAP.get(sym, series.spec.name)
+        if series.spec.name.strip().upper() == sym.upper()
+        else series.spec.name
+    )
 
     return ResearchSetup(
         symbol=sym,
-        name=series.spec.name,
+        name=resolved_name,
         mainline=mainline_id,
         mainline_binding_status="UNBOUND_STANDALONE" if is_independent else "BOUND",
         mainline_title=resolved_ml_title,
@@ -1791,7 +2053,8 @@ def _allocate_portfolio_positions(
         if (
             it.conviction_tier in ("A", "B")
             and it.category != "avoid"
-            and it.execution_status != "STOP_BREACHED_INVALIDATED"
+            and it.execution_status not in {"STOP_BREACHED", "STOP_BREACHED_INVALIDATED"}
+            and not is_cash_like_etf(it.symbol)
             and not vetoed
             and not is_cryp
             and rg_ok
@@ -1918,10 +2181,13 @@ def _allocate_portfolio_positions(
                 tone = "ochre"
             pos_label = f"{role} ({pct}%)"
         else:
-            if is_crypto_observation_only(it.symbol):
+            if is_cash_like_etf(it.symbol):
+                pos_label = "现金驻留 (不占风险预算)"
+                tone = "slate"
+            elif is_crypto_observation_only(it.symbol):
                 pos_label = "0% 观察风向标"
                 tone = "slate"
-            elif it.execution_status == "STOP_BREACHED_INVALIDATED":
+            elif it.execution_status in {"STOP_BREACHED", "STOP_BREACHED_INVALIDATED"}:
                 pos_label = "0% 破位失效"
                 tone = "terra"
             elif it.category == "avoid" or it.conviction_tier == "D":
@@ -1937,6 +2203,26 @@ def _allocate_portfolio_positions(
                 pos_label = f"{watch_role} (0%)" if "0%" not in watch_role else watch_role
                 tone = "slate"
 
+        final_catalyst_note = it.catalyst_note
+        if pct > 0:
+            eff_rr = (
+                upd_rg.net_reward_risk
+                if (upd_rg is not None and upd_rg.net_reward_risk is not None)
+                else it.reward_risk
+            )
+            has_zero_pos_conflict = bool(_ZERO_POS_CATALYST_RE.search(final_catalyst_note or ""))
+            rr_m = _STALE_LOW_RR_RE.search(final_catalyst_note or "")
+            has_stale_rr_conflict = bool(
+                rr_m and eff_rr is not None and abs(float(rr_m.group(1)) - float(eff_rr)) > 0.2
+            )
+            if has_zero_pos_conflict or has_stale_rr_conflict:
+                rr_str = f"扣费净盈亏比 {eff_rr:.2f}:1" if eff_rr is not None else "结构满足风控纪律"
+                clean_sum = (it.summary or "").strip().rstrip("。")
+                if clean_sum:
+                    final_catalyst_note = f"本批实配 {pct}%（{rr_str}），{clean_sum}。"
+                else:
+                    final_catalyst_note = f"本批实配 {pct}%（{rr_str}），按计划跟踪 {it.entry_zone}。"
+
         out.append(
             it.model_copy(
                 update={
@@ -1944,6 +2230,7 @@ def _allocate_portfolio_positions(
                     "position_label": pos_label,
                     "position_tone": tone,
                     "risk_guide": upd_rg,
+                    "catalyst_note": final_catalyst_note,
                 }
             )
         )
@@ -2029,11 +2316,7 @@ def build_setups(
         series = _security_series(market, sym)
         if series is None:
             continue
-        ml_label = (
-            "抗通胀与能源大宗对冲"
-            if (sym in {"XLE", "XOP", "GLD"} and not any(k in ml_titles.get(ml_id, "") for k in ("能源", "油", "大宗", "通胀")))
-            else ml_titles.get(ml_id, ml_id)
-        )
+        ml_label = ml_titles.get(ml_id, "")
         all_evaluated.append(
             _setup(
                 series,
@@ -2050,11 +2333,15 @@ def build_setups(
             )
         )
 
-    def _sort_key(item: ResearchSetup) -> tuple[int, int, float, str]:
+    def _sort_key(item: ResearchSetup) -> tuple[int, int, int, float, str]:
+        is_avoid = item.category == "avoid" or item.conviction_tier == "D"
+        is_cash = is_cash_like_etf(item.symbol)
+        # Track 0: non-avoid real stocks/sector ETFs; Track 1: cash-like ETF park; Track 2: avoid/veto cards
+        track = 2 if is_avoid else (1 if is_cash else 0)
         eligible_flag = 1 if (item.risk_guide and item.risk_guide.eligible) else 0
         score_val = item.conviction_score if item.conviction_score is not None else -1
         rr_val = item.reward_risk if item.reward_risk is not None else -1.0
-        return (-score_val, -eligible_flag, -rr_val, item.symbol)
+        return (track, -score_val, -eligible_flag, -rr_val, item.symbol)
 
     all_evaluated.sort(key=_sort_key)
 

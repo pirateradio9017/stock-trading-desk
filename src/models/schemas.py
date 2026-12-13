@@ -832,7 +832,7 @@ class VixTermSignal(_DeskModel):
     vix: FiniteFloat | None = None
     vix3m: FiniteFloat | None = None
     ratio: FiniteFloat | None = None
-    status: Literal["normal", "amber_inverted", "red_crisis", "pending"] = "pending"
+    status: Literal["normal", "amber_elevated", "amber_inverted", "red_crisis", "pending"] = "pending"
     label: str = "波动率期限待补"
     budget_cap_pct: int = Field(default=100, ge=0, le=100)
     signal_only_no_short_vix: Literal[True] = True

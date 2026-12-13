@@ -35,6 +35,7 @@ from src.config import (
     TZ_ET,
     get_market_close,
     get_market_session,
+    is_cash_like_etf,
 )
 from src.ingestion.market_data import MarketSnapshot, ScreenerMover, SymbolSeries
 from src.models.schemas import (
@@ -1043,6 +1044,21 @@ def compute_symbol_quant_profile(
     else:
         profile.signal_action = "中性跟踪"
 
+    # Cash-like ultra-short Treasury ETFs (BIL/SGOV/SHV/USFR/TBIL) live on an isolated track:
+    # disable all equity swing patterns, overheat flags, stock volume-price vetoes, and playbook tags.
+    if is_cash_like_etf(sym, series.spec.category):
+        profile.vcp_squeeze = False
+        profile.pocket_pivot = False
+        profile.liquidity_sweep_bull = False
+        profile.fly_overheat = False
+        profile.fly_cmf_div = False
+        profile.fly_chase_wait = False
+        profile.ice_veto = False
+        profile.ice_veto_reasons = []
+        profile.playbook_tags = []
+        profile.signal_action = "现金流动性压舱"
+        return profile
+
     # 6. Blacklist & Liquidity Diagnostics (aligned with quant-research-desk risk_gate.py)
     cat = series.spec.category
     if is_crypto_observation_only(sym, cat):
@@ -1121,6 +1137,20 @@ def compute_reference_risk_guide(
 ) -> ReferenceRiskGuide:
     """Compute deterministic non-AI research discipline sizing reference (macro-budget + ATR scaled)."""
     net_rr = compute_net_reward_risk(price, stop, target, roundtrip_cost_bps=roundtrip_cost_bps)
+
+    if is_cash_like_etf(series.spec.sym, series.spec.category):
+        return ReferenceRiskGuide(
+            eligible=False,
+            effective_risk_pct=0.0,
+            risk_cap_notional_pct=0.0,
+            allocated_notional_pct=0.0,
+            suggested_notional_pct=0.0,
+            implied_risk_pct=0.0,
+            net_reward_risk=None,
+            est_cost_bps=roundtrip_cost_bps,
+            vol_scaled=False,
+            note="超短债现金流动性压舱工具（1–3M T-Bills），不占用股票波段风险预算，亦不测算股票止盈止损。",
+        )
 
     if "CRYPTO_OBSERVE_ONLY" in profile.blacklist_flags:
         return ReferenceRiskGuide(

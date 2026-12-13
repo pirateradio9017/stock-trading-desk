@@ -27,7 +27,7 @@ from src.config import (
     get_market_session,
     load_settings,
 )
-from src.ingestion.fast_live import fetch_fast_live
+from src.ingestion.fast_live import extract_active_state_symbols, fetch_fast_live
 from src.ingestion.market_data import fetch_market_snapshot
 from src.ingestion.news_aggregator import fetch_aggregated_news
 from src.models.schemas import HealthResponse, LiveResponse, NewsResponse, StateResponse
@@ -384,10 +384,14 @@ def _news_entry_fresh(entry: _HotEntry, path: Path, ttl_sec: float) -> bool:
     return min(mem_age, _file_age_seconds(path)) <= ttl_sec
 
 
-async def _fetch_live_upstream(cached: LiveResponse | None) -> LiveResponse:
+async def _fetch_live_upstream(
+    cached: LiveResponse | None,
+    *,
+    extra_symbols: list[str] | None = None,
+) -> LiveResponse:
     """Refresh quotes within the live budget. Reserve the full fetch for a cold start."""
     try:
-        return await fetch_fast_live(cached=cached)
+        return await fetch_fast_live(cached=cached, extra_symbols=extra_symbols)
     except Exception as fast_exc:
         if cached is not None and cached.quotes:
             return cached
@@ -425,8 +429,10 @@ async def _get_or_refresh_live(
         if entry is not None and (not force or entry is not observed) and _live_entry_fresh(entry, ttl_sec):
             return entry, hit_layer
         cached_model: LiveResponse | None = entry.model if entry is not None else None
+        state_entry, _ = _get_hot_or_disk("state", data_dir / "state.json", StateResponse)
+        active_extra_syms = extract_active_state_symbols(state_entry.model if state_entry is not None else None)
         try:
-            fresh_live = await _fetch_live_upstream(cached_model)
+            fresh_live = await _fetch_live_upstream(cached_model, extra_symbols=active_extra_syms or None)
             is_unchanged_fallback = (
                 entry is not None
                 and cached_model is not None

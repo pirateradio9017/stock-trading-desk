@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote as url_quote
@@ -18,6 +20,7 @@ from src.config import (
     ECOSYSTEM_SYMBOLS,
     FEED_SOURCES,
     HTTP_USER_AGENT,
+    MACRO_REGIME_EXTRA_SYMBOLS,
     ROTATION_THEMES,
     SYMBOL_NAME_MAP,
     SYMBOL_SPEC_MAP,
@@ -29,6 +32,7 @@ from src.config import (
     format_utc_iso,
     get_market_session,
     get_us_trade_date,
+    is_cash_like_etf,
 )
 from src.ingestion.market_data import _parse_yahoo_chart
 from src.ingestion.session_rotation import (
@@ -83,6 +87,7 @@ CNBC_EQUITY_SYMBOLS: tuple[str, ...] = tuple(
             *EXTRA_SESSION_SYMBOLS,
             *(s.sym for s in ECOSYSTEM_SYMBOLS),
             *(s.sym for s in THEMATIC_BASKET_SYMBOLS),
+            *(s.sym for s in MACRO_REGIME_EXTRA_SYMBOLS if s.category.endswith("etf")),
         )
     )
 )
@@ -102,6 +107,7 @@ def _ordered_live_specs() -> list[SymbolSpec]:
         *BENCHMARK_SYMBOLS,
         *AUXILIARY_BENCHMARK_SYMBOLS,
         *ECOSYSTEM_SYMBOLS,
+        *MACRO_REGIME_EXTRA_SYMBOLS,
         *THEMATIC_BASKET_SYMBOLS,
     ):
         if spec.sym not in seen:
@@ -111,6 +117,70 @@ def _ordered_live_specs() -> list[SymbolSpec]:
 
 
 LIVE_SPECS: tuple[SymbolSpec, ...] = tuple(_ordered_live_specs())
+
+_LIVE_TICKER_RE = re.compile(r"^[A-Z0-9^][A-Z0-9.^=-]{0,11}$")
+
+
+def _extract_tickers_from_stocks_str(raw: str | None) -> list[str]:
+    out: list[str] = []
+    for chunk in re.split(r"[,，、;；|]", str(raw or "")):
+        sym = chunk.partition(":")[0].strip().upper()
+        if sym and _LIVE_TICKER_RE.fullmatch(sym) and sym not in out:
+            out.append(sym)
+    return out
+
+
+def extract_active_state_symbols(state: Any | None) -> list[str]:
+    """Extract all symbols appearing in setups, mainlines, and candidates so /api/live covers 100% of them."""
+    if state is None:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_sym: Any) -> None:
+        sym = str(raw_sym or "").strip().upper()
+        if sym and _LIVE_TICKER_RE.fullmatch(sym) and sym not in seen:
+            seen.add(sym)
+            out.append(sym)
+
+    is_dict = isinstance(state, dict)
+    setups = state.get("setups", []) if is_dict else (getattr(state, "setups", None) or [])
+    for s in setups:
+        _add(s.get("symbol") if isinstance(s, dict) else getattr(s, "symbol", None))
+
+    mainlines = state.get("mainlines", []) if is_dict else (getattr(state, "mainlines", None) or [])
+    for m in mainlines:
+        anchor = m.get("anchor_sym") if isinstance(m, dict) else getattr(m, "anchor_sym", None)
+        stocks = m.get("stocks") if isinstance(m, dict) else getattr(m, "stocks", None)
+        _add(anchor)
+        for tok in _extract_tickers_from_stocks_str(stocks):
+            _add(tok)
+
+    candidates = state.get("candidates", []) if is_dict else (getattr(state, "candidates", None) or [])
+    for c in candidates:
+        stocks = c.get("stocks") if isinstance(c, dict) else getattr(c, "stocks", None)
+        for tok in _extract_tickers_from_stocks_str(stocks):
+            _add(tok)
+
+    return out
+
+
+def build_live_specs(extra_symbols: Sequence[str] | None = None) -> tuple[SymbolSpec, ...]:
+    """Return canonical LIVE_SPECS merged with any dynamic symbols from active state setups/mainlines/candidates."""
+    out: list[SymbolSpec] = list(LIVE_SPECS)
+    seen: set[str] = {s.sym for s in out}
+    for raw in extra_symbols or ():
+        sym = str(raw or "").strip().upper()
+        if not sym or sym in seen or not _LIVE_TICKER_RE.fullmatch(sym):
+            continue
+        seen.add(sym)
+        known = SYMBOL_SPEC_MAP.get(sym)
+        if known is not None:
+            out.append(known)
+        else:
+            cat = "cash_etf" if is_cash_like_etf(sym) else "equity_catalyst"
+            out.append(SymbolSpec(sym, SYMBOL_NAME_MAP.get(sym, sym), cat, region="US"))
+    return tuple(out)
 
 
 def _nasdaq_print(row: dict, now: datetime) -> SessionPrint | None:
@@ -492,8 +562,26 @@ async def fetch_fast_live(
     cached: LiveResponse | None = None,
     now_utc: datetime | None = None,
     timeout_sec: float = 6.0,
+    extra_symbols: Sequence[str] | None = None,
 ) -> LiveResponse:
     """Fetch Nasdaq and CNBC concurrently, then spend the remaining budget on gaps."""
+    active_specs = build_live_specs(extra_symbols=extra_symbols)
+    active_spec_map = {spec.sym: spec for spec in active_specs}
+    active_cnbc_equities = tuple(
+        dict.fromkeys(
+            (
+                *CNBC_EQUITY_SYMBOLS,
+                *(
+                    spec.sym
+                    for spec in active_specs
+                    if not spec.sym.startswith("^")
+                    and "=" not in spec.sym
+                    and "." not in spec.sym
+                    and "-" not in spec.sym
+                ),
+            )
+        )
+    )
     ts_now = now_utc or datetime.now(timezone.utc)
     if ts_now.tzinfo is None:
         ts_now = ts_now.replace(tzinfo=timezone.utc)
@@ -550,12 +638,12 @@ async def fetch_fast_live(
                 return {}
 
         night_coro = (
-            bounded_dict(_fetch_yahoo_overnight_batch(client, CNBC_EQUITY_SYMBOLS, ts_now))
+            bounded_dict(_fetch_yahoo_overnight_batch(client, active_cnbc_equities, ts_now))
             if is_night
             else asyncio.sleep(0, result={})
         )
         equity_items, macro_items, nasdaq_prints, yahoo_night_prints = await asyncio.gather(
-            bounded(_fetch_cnbc_batch(client, CNBC_EQUITY_SYMBOLS, timeout_sec=min(3.0, timeout_sec))),
+            bounded(_fetch_cnbc_batch(client, active_cnbc_equities, timeout_sec=min(3.0, timeout_sec))),
             bounded(_fetch_cnbc_batch(client, CNBC_MACRO_SYMBOLS, timeout_sec=min(3.0, timeout_sec))),
             bounded(_fetch_nasdaq_batch(client, ts_now, market_session)),
             night_coro,
@@ -567,11 +655,11 @@ async def fetch_fast_live(
         for item in equity_items:
             raw_sym = str(item.get("symbol") or "").strip().upper()
             canon = CNBC_TO_CANONICAL.get(raw_sym, raw_sym)
-            if canon in SYMBOL_SPEC_MAP:
+            if canon in active_spec_map:
                 q = parse_cnbc_live_quote(
                     item,
                     canon,
-                    SYMBOL_NAME_MAP.get(canon, canon),
+                    active_spec_map[canon].name or SYMBOL_NAME_MAP.get(canon, canon),
                     now_iso,
                     is_premarket=is_premarket,
                     market_session=market_session,
@@ -621,13 +709,13 @@ async def fetch_fast_live(
                     and q.tsUtc >= stale_before):
                 edge_prints[q.sym] = SessionPrint(sym=q.sym, price=q.price, change=q.chg, trade_utc=q.tsUtc)
 
-        lagging = [SYMBOL_SPEC_MAP[s] for s in CNBC_EQUITY_SYMBOLS
-                   if s not in fetched_by_sym or fetched_by_sym[s].tsUtc < stale_before]
+        lagging = [active_spec_map[s] for s in active_cnbc_equities
+                   if s in active_spec_map and (s not in fetched_by_sym or fetched_by_sym[s].tsUtc < stale_before)]
         if market_session == "INTRADAY" and lagging:
             for q in await bounded(_fetch_yahoo_batch(client, lagging, ts_now)):
                 accept_yahoo(q)
 
-        missing_specs = [spec for spec in LIVE_SPECS if spec.sym not in fetched_by_sym]
+        missing_specs = [spec for spec in active_specs if spec.sym not in fetched_by_sym]
         if missing_specs and loop.time() < deadline:
             sem = asyncio.Semaphore(8)
             async def fill_gap(spec: SymbolSpec) -> None:
@@ -761,13 +849,13 @@ async def fetch_fast_live(
             )
         return q
 
-    live_sym_set = {spec.sym for spec in LIVE_SPECS}
+    live_sym_set = {spec.sym for spec in active_specs}
     quotes: list[QuoteItem] = []
-    for spec in LIVE_SPECS:
+    for spec in active_specs:
         fresh = fetched_by_sym.get(spec.sym)
         old = cached_by_sym.get(spec.sym)
         if (market_session == "INTRADAY" and fresh and old and old.price is not None
-                and spec.sym in CNBC_EQUITY_SYMBOLS and fresh.tsUtc < old.tsUtc <= now_iso):
+                and spec.sym in active_cnbc_equities and fresh.tsUtc < old.tsUtc <= now_iso):
             fresh = None
         if fresh is not None and fresh.price is not None:
             merged_chg = fresh.chg
@@ -776,7 +864,7 @@ async def fetch_fast_live(
                 exact_close = abs(fresh.price - old.price) <= max(0.01, old.price * 0.0005)
                 cnbc_rolled_off_hours = (
                     fresh.source == "cnbc_batch"
-                    and spec.sym in CNBC_EQUITY_SYMBOLS
+                    and spec.sym in active_cnbc_equities
                     and market_session in ("NIGHT_SESSION", "OFF_HOURS", "HOLIDAY", "PRE_MARKET")
                     and cnbc_status_by_sym.get(spec.sym, "") != "REG_MKT"
                 )

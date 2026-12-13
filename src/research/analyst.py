@@ -633,6 +633,7 @@ _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "9": 110,
     "1": 120,
     "0": 130,
+    "12": 140,
 }
 
 
@@ -1113,6 +1114,26 @@ def build_research_context(
     for label, url in _collect_briefing_urls(bundle, priority_syms=quant_priority_syms):
         lines.append(f"  - {label}: {url}")
 
+    if prev_state is not None and (prev_state.setups or prev_state.mainlines):
+        nonzero_ledger = [
+            f"{st.symbol}({int(round(st.position_pct))}%)"
+            for st in prev_state.setups
+            if float(st.position_pct or 0.0) > 0
+        ]
+        total_prev_pct = int(round(sum(float(st.position_pct or 0.0) for st in prev_state.setups if float(st.position_pct or 0.0) > 0)))
+        zero_ml_watch: list[str] = []
+        for m in [ml for ml in prev_state.mainlines if ml.id in {"M1", "M2", "M3"}][:3]:
+            anchor = (m.anchor_sym or "").strip().upper()
+            trig = f"突破${m.accel:.2f}/防守${m.flip:.2f}" if (m.accel is not None and m.flip is not None) else "待放量确认"
+            zero_ml_watch.append(f"{m.id} {m.title}（锚点 {anchor} · {trig}）")
+        lines.append("\n=== 12. 实际非零持仓账本与 0% 仓位主线进攻盯盘焦点（写 meta.stance 必守 SSOT） ===")
+        lines.append(
+            f"  实际非零配置明细（总计 {total_prev_pct}%）: "
+            + (" + ".join(nonzero_ledger) if nonzero_ledger else "0% 全现金观望")
+        )
+        if zero_ml_watch:
+            lines.append("  0%仓位主线进攻盯盘焦点（M1–M3，禁误写为已建仓持仓骨架）: " + "；".join(zero_ml_watch))
+
     return _order_briefing_for_prefix_cache(
         "\n".join(lines),
         allow_structural_rebalance=bool(getattr(decision, "allow_structural_rebalance", True)),
@@ -1130,7 +1151,7 @@ _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科
    - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/折价/SEC(ETF禁捏造PE)；`catalyst_thesis`紧扣当下实时价与防守位。
 3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
 4. **字段契约**：
-   - `meta`：`badge`(时段+态势)、`headline`(当下核心异动，禁`NQ=F/GC=F/ASML.AS`裸代码)、`plain_guide`(首屏2-3句口语)、`market_brief`(必填3-4条编号当下增量，禁复述`plain_guide`)、`regime`/`stance`、`vix_note`/`tnx_note`/`btc_note`(极简短评不复述主数字)。
+   - `meta`：`badge`(时段+态势)、`headline`(当下核心异动，禁`NQ=F/GC=F/ASML.AS`裸代码)、`plain_guide`(首屏2-3句口语)、`market_brief`(必填3-4条编号当下增量，禁复述`plain_guide`)、`regime`/`stance`(须与实际非零持仓明细一致，0%观察股仅作主线进攻盯盘焦点，禁写成持仓骨架)、`vix_note`/`tnx_note`/`btc_note`(极简短评不复述主数字)。
    - `mainlines[]`：`score`(10-98)、`status`(当下实况)、`summary`(折叠层估值/同业/SEC补充，不复述`plain`)、`reasoning`必填`hypothesis`/`confirmation`/`invalidation`/`uncertainty`4子字段。
    - `candidates[]`：`tier_label`/`name`/`linked_to`/`rule`/`history_log`；`linkage[]`：`pair`/`corr`/`why`/`signal`；`macro_notes[]`：`feature`/`concern`/`plain`；`setup_picks[]`：`symbol`(仅美股/ETF禁期货指数)、`role_label`(不含百分比)。"""
 
