@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import math
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,8 @@ from src.research.evolution import (
 from src.storage import commit_research_batch
 from src.research.macro_regime_signals import build_macro_regime_signals
 from src.research.quant_signals import (
+    compute_atr_ruler,
+    compute_symbol_quant_profile,
     evaluate_macro_environment,
 )
 from src.research.rotation import THEMES, overseas_watch, ranked_baskets, rotation_candidates
@@ -86,6 +89,153 @@ def _carry_forward_red_team_review(
     except ValueError:
         return None
     return None
+
+
+
+def resolve_tactical_ruler(
+    price: float | None,
+    raw_accel: float | None,
+    raw_flip: float | None,
+    *,
+    atr14: float | None = None,
+    r5: float | None = None,
+    series: Any = None,
+    quant_profile: Any = None,
+) -> tuple[float | None, float | None, bool]:
+    """Validate and per-side repair tactical accel/flip levels without wiping valid BBI/AVWAP supports."""
+    if price is None or isinstance(price, bool) or not math.isfinite(price) or price <= 0:
+        return None, None, False
+    px = float(price)
+    prec = 4 if px < 10 else 2
+    eff_atr = atr14 if atr14 is not None else (getattr(quant_profile, "atr14", None) if quant_profile is not None else None)
+    valid_atr = (
+        eff_atr is not None
+        and not isinstance(eff_atr, bool)
+        and math.isfinite(eff_atr)
+        and 0 < float(eff_atr) < px * 0.25
+    )
+    atr_val = float(eff_atr) if (valid_atr and eff_atr is not None) else None
+    atr_pct = (atr_val / px) if atr_val is not None else 0.04
+    fb_a, fb_f = compute_atr_ruler(px, atr14=atr_val, r5=r5)
+    if fb_a is None or fb_f is None:
+        return None, None, False
+    if atr_val is not None:
+        tight_band = max(px * 0.015, min(px * 0.13, 1.30 * atr_val))
+        fb_a = round(px + tight_band, prec)
+        fb_f = round(max(0.01, px - tight_band), prec)
+
+    max_up = min(0.135, max(0.105, 1.40 * atr_pct))
+    max_dn = min(0.150, max(0.110, 1.60 * atr_pct))
+    max_sp = min(0.220, max(0.205, 2.20 * atr_pct))
+    up_ceil, dn_floor = px * (1.0 + max_up), max(0.01, px * (1.0 - max_dn))
+    ra = float(raw_accel) if (raw_accel is not None and not isinstance(raw_accel, bool) and math.isfinite(raw_accel)) else None
+    rf = float(raw_flip) if (raw_flip is not None and not isinstance(raw_flip, bool) and math.isfinite(raw_flip)) else None
+    a_ok = ra is not None and (px < ra <= up_ceil)
+    f_ok = rf is not None and (dn_floor <= rf < px)
+    if ra is not None and rf is not None and rf >= ra:
+        a_ok = False
+        f_ok = False
+
+    if a_ok and ra is not None:
+        ca = round(ra, prec)
+    else:
+        w_lo = px * 1.015
+        pa: float | None = None
+        poc = getattr(quant_profile, "poc_90d", None) if quant_profile is not None else None
+        if poc is not None and math.isfinite(poc) and w_lo <= float(poc) <= up_ceil:
+            pa = float(poc)
+        if pa is None and series is not None:
+            cs = [float(v) for v in (getattr(series, "closes", None) or [])[-20:] if v is not None and math.isfinite(v) and w_lo <= float(v) <= up_ceil]
+            hs = [float(v) for v in (getattr(series, "highs", None) or [])[-15:] if v is not None and math.isfinite(v) and w_lo <= float(v) <= up_ceil]
+            pa = max(cs) if cs else (max(hs) if hs else None)
+        ca = round(pa if pa is not None else min(up_ceil, float(fb_a)), prec)
+
+    if f_ok and rf is not None:
+        cf = round(rf, prec)
+    else:
+        w_hi = min(px * 0.990, px - max(px * 0.015, (0.45 * atr_val) if atr_val is not None else px * 0.015))
+        sups = [
+            float(v)
+            for v in (getattr(quant_profile, "bbi", None), getattr(quant_profile, "avwap_low60", None))
+            if quant_profile is not None and v is not None and math.isfinite(v) and dn_floor <= float(v) <= w_hi
+        ]
+        cf = round(max(sups) if sups else max(dn_floor, float(fb_f)), prec)
+
+    if (ca - cf) > px * max_sp + 1e-6:
+        if (ca - px) >= (px - cf):
+            ca = round(min(ca, float(fb_a), max(px * 1.015, cf + px * max_sp)), prec)
+        else:
+            cf = round(max(cf, float(fb_f), min(px * 0.985, ca - px * max_sp)), prec)
+    if not (0 < cf < px < ca) or (ca - cf) < max(0.01, px * 0.004):
+        ca, cf = round(float(fb_a), prec), round(float(fb_f), prec)
+    tol = 0.0005 if px < 10 else 0.01
+    rep_flag = ra is None or rf is None or abs(ca - round(ra, prec)) >= tol or abs(cf - round(rf, prec)) >= tol
+    return ca, cf, rep_flag
+
+
+def _sync_directional_ruler_text(
+    text: str,
+    old_a: float | None,
+    old_f: float | None,
+    new_a: float | None,
+    new_f: float | None,
+) -> str:
+    out = str(text or "")
+    if old_a is not None and new_a is not None and math.isfinite(old_a) and math.isfinite(new_a) and abs(float(old_a) - float(new_a)) >= 0.05:
+        os_a, ns_a = f"{float(old_a):.2f}", f"{float(new_a):.2f}"
+        pat_a = "|".join(re.escape(x) for x in sorted({os_a, os_a.rstrip("0").rstrip(".")}, key=len, reverse=True) if x)
+        out = re.sub(rf"(突破|站上|站稳|上破|攻|破|冲击)(\s*\$?)(?:{pat_a})(?!\d)", rf"\g<1>\g<2>{ns_a}", out)
+    if old_f is not None and new_f is not None and math.isfinite(old_f) and math.isfinite(new_f) and abs(float(old_f) - float(new_f)) >= 0.05:
+        os_f, ns_f = f"{float(old_f):.2f}", f"{float(new_f):.2f}"
+        pat_f = "|".join(re.escape(x) for x in sorted({os_f, os_f.rstrip("0").rstrip(".")}, key=len, reverse=True) if x)
+        out = re.sub(rf"(守住?|跌破|失守|防守)(\s*\$?)(?:{pat_f})(?!\d)", rf"\g<1>\g<2>{ns_f}", out)
+    return out
+
+
+def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any) -> list[MainlineItem]:
+    """Deterministically enforce tactical accel/flip bounds and sync mainline trigger copy."""
+    if not mainlines or market is None or not hasattr(market, "get_quote"):
+        return mainlines
+    series_map = getattr(market, "series_map", None) or {}
+    fetched_at = getattr(market, "fetched_at_utc", None)
+    out: list[MainlineItem] = []
+    for m in mainlines:
+        if m.ruler_status in ("stale_unverified", "historical_unverified", "unverifiable"):
+            out.append(m)
+            continue
+        sym = str(m.anchor_sym or "").strip().upper()
+        q = market.get_quote(sym) if sym else None
+        px = float(q.price) if (q and q.price is not None and math.isfinite(q.price) and q.price > 0) else None
+        if px is None or m.accel is None or m.flip is None:
+            out.append(m)
+            continue
+        ser = series_map.get(sym)
+        prof = compute_symbol_quant_profile(ser, now_utc=fetched_at) if ser is not None else None
+        new_a, new_f, was_rep = resolve_tactical_ruler(
+            px, m.accel, m.flip, r5=getattr(q, "r5", None), series=ser, quant_profile=prof
+        )
+        if was_rep and new_a is not None and new_f is not None:
+            upd: dict[str, Any] = {
+                "accel": new_a,
+                "flip": new_f,
+                "action": _sync_directional_ruler_text(m.action, m.accel, m.flip, new_a, new_f),
+                "chain": _sync_directional_ruler_text(m.chain, m.accel, m.flip, new_a, new_f),
+                "watch_points": _sync_directional_ruler_text(m.watch_points, m.accel, m.flip, new_a, new_f),
+            }
+            if m.reasoning is not None:
+                rsn_upd: dict[str, str] = {}
+                for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
+                    rv = getattr(m.reasoning, rf_name, "")
+                    if isinstance(rv, str) and rv:
+                        nv = _sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f)
+                        if nv != rv:
+                            rsn_upd[rf_name] = nv
+                if rsn_upd:
+                    upd["reasoning"] = m.reasoning.model_copy(update=rsn_upd)
+            out.append(m.model_copy(update=upd))
+        else:
+            out.append(m)
+    return out
 
 
 def _build_meta_watch_gates(
@@ -634,11 +784,27 @@ def _reconcile_stance_clause_with_allocations(
     if has_ml_conflict or missing_holding or zero_as_holding:
         return _build_ledger_aligned_stance(setups, mainlines=mainlines), True
 
+    if mainlines:
+        core_mls = [m for m in mainlines if str(getattr(m, "id", "")).upper() in {"M1", "M2", "M3"}] or list(mainlines[:3])
+        w_bits = [
+            f"{m.id} {str(m.anchor_sym or '').strip().upper()} "
+            + (f"破${float(m.accel):.2f}/守${float(m.flip):.2f}" if (m.accel is not None and m.flip is not None) else "等放量突破")
+            for m in core_mls[:3]
+        ]
+        if w_bits:
+            cfoc = " / ".join(w_bits)
+            clean_stance = re.sub(r"((?:主线)?进攻盯盘\s*)[（(][^）)]*[）)]", lambda mo: f"{mo.group(1)}（{cfoc}）", clean_stance)
+            for m in core_mls[:3]:
+                anc = str(m.anchor_sym or "").strip().upper()
+                if anc and m.accel is not None:
+                    clean_stance = re.sub(rf"(\b{re.escape(anc)}\b[^/；;。，,\n]{{0,18}}?(?:破|突破)\s*\$?)\d+(?:\.\d+)?", rf"\g<1>{float(m.accel):.2f}", clean_stance)
+                if anc and m.flip is not None:
+                    clean_stance = re.sub(rf"(\b{re.escape(anc)}\b[^；;。，,\n]{{0,28}}?(?:守|防守)\s*\$?)\d+(?:\.\d+)?", rf"\g<1>{float(m.flip):.2f}", clean_stance)
     return clean_stance, False
 
 
 _STANCE_LEADING_ALLOC_RE = re.compile(
-    r"^(?:(?:当前|实际|目前|现有)?(?:配置|持仓|实配|总仓位?|研究仓位)\s*)?"
+    r"^(?:(?:当前|实际|目前|现有)?(?:非零)?(?:配置|持仓|实配|总仓位?|研究仓位)\s*)?"
     r"\d+(?:\.\d+)?\s*%\s*(?:(?:研究)?(?:总?仓位|持仓|配置))?\s*[·|｜:：\-—，,]*\s*"
 )
 _STANCE_ZERO_WATCH_RE = re.compile(r"0%\s*仓(?:位)?(?=(?:仅作|仅|观望|观察|盯盘|待))")
@@ -725,9 +891,14 @@ async def run_research_cycle(
         replay_entries=replay_entries,
     )
 
+    prompt_prev_state = (
+        prev_state.model_copy(update={"mainlines": _clamp_mainlines_tactical_rulers(prev_state.mainlines, bundle.market)})
+        if prev_state is not None
+        else None
+    )
     synthesis = await synthesize_research_state(
         bundle,
-        prev_state,
+        prompt_prev_state,
         governance,
         use_llm=use_llm,
         models=models,
@@ -749,6 +920,9 @@ async def run_research_cycle(
         history_note=synthesis.history_note,
         evolution_summary=pre_evolution,
     )
+    clamped_mls = _clamp_mainlines_tactical_rulers(evolved.mainlines, bundle.market)
+    if clamped_mls != evolved.mainlines:
+        evolved = evolved.model_copy(update={"mainlines": clamped_mls})
     ranks = ranked_baskets(bundle.market)
     use_llm_candidates = (
         synthesis.engine_mode in ("deepseek", "gemini")
@@ -984,11 +1158,20 @@ async def run_research_cycle(
                 "stale": False,
             }
 
-    meta_final = audited_state.meta.model_copy(
-        update={
-            "brief_session": bundle.market.live.marketSession,
-            "watch_gates": _build_meta_watch_gates(audited_state.mainlines, bundle.market),
-        }
+    final_mls = _clamp_mainlines_tactical_rulers(audited_state.mainlines, bundle.market)
+    if final_mls != audited_state.mainlines:
+        audited_state = audited_state.model_copy(update={"mainlines": final_mls})
+    meta_final = _sync_stance_with_setups(
+        audited_state.meta.model_copy(
+            update={
+                "brief_session": bundle.market.live.marketSession,
+                "watch_gates": _build_meta_watch_gates(audited_state.mainlines, bundle.market),
+            }
+        ),
+        audited_state.setups,
+        mainlines=audited_state.mainlines,
+        engine_mode=synthesis.engine_mode,
+        portfolio_pct=synthesis.portfolio_pct,
     )
     if red_team_review is not None:
         tag = "红队冷审(延续)" if carried_review else "红队冷审"
