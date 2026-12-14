@@ -18,6 +18,7 @@ from src.research.analyst import (
     build_deterministic_draft,
     build_research_context,
     run_red_team_verifier,
+    should_reuse_prev_llm_synthesis,
     synthesize_research_state,
 )
 from src.research.auditor import AuditCheck, AuditReport, audit_and_repair_state
@@ -917,6 +918,8 @@ async def run_research_cycle(
         evolution_summary=pre_evolution,
         fast_event_mode=fast_event_mode,
         event_context=event_context,
+        gate_path=target_path.parent / "llm_synthesis_gate.json",
+        persist_gate=persist,
     )
 
     if use_llm and prev_state is not None and synthesis.engine_mode == "deterministic_fallback":
@@ -1269,6 +1272,7 @@ __all__ = [
     "resolve_tactical_ruler",
     "run_research_cycle",
     "save_state",
+    "should_reuse_prev_llm_synthesis",
     "sync_directional_ruler_text",
     "synthesize_research_state",
 ]

@@ -122,29 +122,29 @@ class SchedulerConfig:
     """Tuning knobs for the always-on VPS daemon loops (23/5 trading + event-pulse aware)."""
 
     enabled: bool = False
-    live_active_sec: float = 10.0
-    live_night_sec: float = 20.0
+    live_active_sec: float = 6.0
+    live_night_sec: float = 12.0
     live_idle_sec: float = 90.0
     live_event_sec: float = 6.0
-    live_persist_sec: float = 60.0
-    news_active_sec: float = 60.0
-    news_night_sec: float = 60.0
+    live_persist_sec: float = 30.0
+    news_active_sec: float = 30.0
+    news_night_sec: float = 45.0
     news_idle_sec: float = 180.0
     news_event_sec: float = 12.0
-    research_active_min: int = 45
-    research_after_hours_min: int = 90
-    research_night_min: int = 90
+    research_active_min: int = 15
+    research_after_hours_min: int = 30
+    research_night_min: int = 30
     research_weekday_idle_min: int = 120
     research_idle_min: int = 360
     research_quiet_max_age_min: int = 720
     research_shock_min: int = 20
-    research_cooldown_min: int = 15
-    research_event_cooldown_min: int = 4
-    research_breaking_cooldown_min: int = 8
-    research_shock_delta_min: int = 6
+    research_cooldown_min: int = 8
+    research_event_cooldown_min: int = 3
+    research_breaking_cooldown_min: int = 5
+    research_shock_delta_min: int = 4
     research_retry_base_sec: int = 180
     research_retry_max_sec: int = 900
-    research_check_sec: float = 15.0
+    research_check_sec: float = 10.0
     publish_kv: bool = False
     use_llm: bool = True
 
@@ -152,29 +152,29 @@ class SchedulerConfig:
     def from_env(cls) -> SchedulerConfig:
         return cls(
             enabled=_env_bool("DESK_ENABLE_SCHEDULER", False),
-            live_active_sec=_env_float("DESK_LIVE_ACTIVE_SEC", 10.0, minimum=5.0),
-            live_night_sec=_env_float("DESK_LIVE_NIGHT_SEC", 20.0, minimum=8.0),
+            live_active_sec=_env_float("DESK_LIVE_ACTIVE_SEC", 6.0, minimum=5.0),
+            live_night_sec=_env_float("DESK_LIVE_NIGHT_SEC", 12.0, minimum=8.0),
             live_idle_sec=_env_float("DESK_LIVE_IDLE_SEC", 90.0, minimum=15.0),
             live_event_sec=_env_float("DESK_LIVE_EVENT_SEC", 6.0, minimum=5.0),
-            live_persist_sec=_env_float("DESK_LIVE_PERSIST_SEC", 60.0, minimum=10.0),
-            news_active_sec=_env_float("DESK_NEWS_ACTIVE_SEC", 60.0, minimum=20.0),
-            news_night_sec=_env_float("DESK_NEWS_NIGHT_SEC", 60.0, minimum=20.0),
+            live_persist_sec=_env_float("DESK_LIVE_PERSIST_SEC", 30.0, minimum=10.0),
+            news_active_sec=_env_float("DESK_NEWS_ACTIVE_SEC", 30.0, minimum=20.0),
+            news_night_sec=_env_float("DESK_NEWS_NIGHT_SEC", 45.0, minimum=20.0),
             news_idle_sec=_env_float("DESK_NEWS_IDLE_SEC", 180.0, minimum=30.0),
             news_event_sec=_env_float("DESK_NEWS_EVENT_SEC", 12.0, minimum=8.0),
-            research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 45, minimum=5),
-            research_after_hours_min=_env_int("DESK_RESEARCH_AFTER_HOURS_MIN", 90, minimum=15),
-            research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 90, minimum=10),
+            research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 15, minimum=5),
+            research_after_hours_min=_env_int("DESK_RESEARCH_AFTER_HOURS_MIN", 30, minimum=15),
+            research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 30, minimum=10),
             research_weekday_idle_min=_env_int("DESK_RESEARCH_WEEKDAY_IDLE_MIN", 120, minimum=15),
             research_idle_min=_env_int("DESK_RESEARCH_IDLE_MIN", 360, minimum=30),
             research_quiet_max_age_min=_env_int("DESK_RESEARCH_QUIET_MAX_AGE_MIN", 720, minimum=120),
             research_shock_min=_env_int("DESK_RESEARCH_SHOCK_MIN", 20, minimum=10),
-            research_cooldown_min=_env_int("DESK_RESEARCH_COOLDOWN_MIN", 15, minimum=1),
-            research_event_cooldown_min=_env_int("DESK_RESEARCH_EVENT_COOLDOWN_MIN", 4, minimum=2),
-            research_breaking_cooldown_min=_env_int("DESK_RESEARCH_BREAKING_COOLDOWN_MIN", 8, minimum=3),
-            research_shock_delta_min=_env_int("DESK_RESEARCH_SHOCK_DELTA_MIN", 6, minimum=3),
+            research_cooldown_min=_env_int("DESK_RESEARCH_COOLDOWN_MIN", 8, minimum=1),
+            research_event_cooldown_min=_env_int("DESK_RESEARCH_EVENT_COOLDOWN_MIN", 3, minimum=2),
+            research_breaking_cooldown_min=_env_int("DESK_RESEARCH_BREAKING_COOLDOWN_MIN", 5, minimum=3),
+            research_shock_delta_min=_env_int("DESK_RESEARCH_SHOCK_DELTA_MIN", 4, minimum=3),
             research_retry_base_sec=_env_int("DESK_RESEARCH_RETRY_BASE_SEC", 180, minimum=30),
             research_retry_max_sec=_env_int("DESK_RESEARCH_RETRY_MAX_SEC", 900, minimum=60),
-            research_check_sec=_env_float("DESK_RESEARCH_CHECK_SEC", 15.0, minimum=5.0),
+            research_check_sec=_env_float("DESK_RESEARCH_CHECK_SEC", 10.0, minimum=5.0),
             publish_kv=_env_bool("DESK_SCHEDULER_PUBLISH_KV", False),
             use_llm=_env_bool("DESK_SCHEDULER_USE_LLM", True),
         )
@@ -760,7 +760,7 @@ def evaluate_research_due(
         quiet_benchmarks_valid = (
             prev_benchmarks is not None or not status.benchmarks_seeded_only
         )
-        quiet_eligible = (not active) or (session == "PRE_MARKET" and et.hour < 8)
+        quiet_eligible = not active
         if quiet_eligible and quiet_benchmarks_valid and age_sec is not None and 0 <= age_sec < cfg.research_quiet_max_age_min * 60:
             can_eval, has_delta = _has_material_quiet_delta(live, news, eff_benchmarks, synced_utc)
             if can_eval and not has_delta:

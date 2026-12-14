@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import httpx
 from fastapi.testclient import TestClient
 
 from src.config import FEED_SOURCES, TZ_ET, format_cn_timestamp
@@ -212,7 +211,7 @@ def test_breaking_wire_trigger_catches_black_swan_and_ignores_noise() -> None:
     status = ResearchRuntimeStatus(last_started_at=synced)
 
     # 1) Reminders, daily digests, and domestic non-US news must NEVER trigger LLM runs.
-    now_noise = _et(2026, 12, 4, 8, 55, 0)  # 21:55 UTC+8 (10m after sync)
+    now_noise = _et(2026, 12, 4, 8, 52, 0)  # 21:52 UTC+8 (7m after sync, inside 15m cadence)
     noise_news = NewsResponse(
         updatedAt=format_cn_timestamp(now_noise),
         count=3,
@@ -243,7 +242,7 @@ def test_breaking_wire_trigger_catches_black_swan_and_ignores_noise() -> None:
                 summary="内部通知",
                 tag="美股快讯",
                 source="华尔街见闻",
-                pubDate="2026-12-04 21:52 UTC+8",
+                pubDate="2026-12-04 21:51 UTC+8",
                 link="https://wallstreetcn.com/livenews/12",
                 importance=2,
             ),
@@ -252,7 +251,7 @@ def test_breaking_wire_trigger_catches_black_swan_and_ignores_noise() -> None:
     assert evaluate_research_due(state, status, now_noise, cfg, news=noise_news).should_run is False
 
     # 2) Unplanned NVDA 10-Q delay shock (imp=2) DOES trigger breaking_wire_trigger immediately!
-    now_shock = _et(2026, 12, 4, 9, 0, 0)  # 22:00 UTC+8 (15m after sync, well inside 45m cadence)
+    now_shock = _et(2026, 12, 4, 8, 57, 0)  # 21:57 UTC+8 (12m after sync, inside 15m cadence & >=5m breaking cooldown)
     shock_news = NewsResponse(
         updatedAt=format_cn_timestamp(now_shock),
         count=1,
@@ -263,7 +262,7 @@ def test_breaking_wire_trigger_catches_black_swan_and_ignores_noise() -> None:
                 summary="美国媒体Semafor称，该公司料将推迟提交10-Q报告",
                 tag="M1 算力",
                 source="华尔街见闻",
-                pubDate="2026-12-04 21:59 UTC+8",
+                pubDate="2026-12-04 21:56 UTC+8",
                 link="https://wallstreetcn.com/livenews/3210722",
                 importance=2,
             )

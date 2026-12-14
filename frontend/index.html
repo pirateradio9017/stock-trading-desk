@@ -4911,13 +4911,15 @@
         );
         const isWkndClosed = sess === "OFF_HOURS" && isUsWeekendClosedNow(new Date(now));
         const liveInterval = pulseMode
-          ? 6000
+          ? 5000
           : (["INTRADAY", "PRE_MARKET"].includes(sess)
-            ? 8000
-            : (["NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 15000 : (isWkndClosed ? 90000 : 25000)));
-        const stateInterval = pulseMode ? 12000 : 45000;
-        const newsInterval = pulseMode ? 12000 : (STORE.activeTab === "news" ? 45000 : 60000);
-        const healthInterval = pulseMode ? 10000 : 30000;
+            ? 6000
+            : (["NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 12000 : (isWkndClosed ? 90000 : 25000)));
+        const stateInterval = pulseMode
+          ? 8000
+          : (["PRE_MARKET", "INTRADAY", "NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 18000 : 45000);
+        const newsInterval = pulseMode ? 10000 : (STORE.activeTab === "news" ? 25000 : 35000);
+        const healthInterval = pulseMode ? 8000 : 15000;
         if (now - lastOkAt.live >= liveInterval) fetchLive(false);
         if (now - lastOkAt.state >= stateInterval) fetchState(false);
         if (now - lastOkAt.news >= newsInterval) fetchNews(false);
@@ -4931,10 +4933,10 @@
         const now = Date.now();
         if (now - lastResumeAt < 3000) return;
         lastResumeAt = now;
-        if (now - lastOkAt.live >= 15000) fetchLive(false);
-        if (now - lastOkAt.state >= 30000) fetchState(false);
-        if (now - lastOkAt.news >= 30000) fetchNews(false);
-        if (now - lastOkAt.health >= 20000) fetchHealth();
+        if (now - lastOkAt.live >= 6000) fetchLive(false);
+        if (now - lastOkAt.state >= 12000) fetchState(false);
+        if (now - lastOkAt.news >= 15000) fetchNews(false);
+        if (now - lastOkAt.health >= 10000) fetchHealth();
       }
       document.addEventListener("visibilitychange", onResume);
       window.addEventListener("pageshow", onResume);

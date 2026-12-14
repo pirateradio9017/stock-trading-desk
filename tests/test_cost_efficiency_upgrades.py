@@ -116,23 +116,23 @@ def test_deepseek_requests_stream_usage_and_logs_accounting(caplog) -> None:
     assert any("LLM usage engine=deepseek" in rec.message and "cache_hit=2800" in rec.message for rec in caplog.records)
 
 
-def test_after_hours_90m_cadence_quiet_skip_and_non_us_noise_filter() -> None:
+def test_after_hours_30m_cadence_quiet_skip_and_non_us_noise_filter() -> None:
     # Wed 2026-12-09 18:00 ET = 23:00 UTC (AFTER_HOURS, after post-close rebalance done)
     now_utc = datetime(2026, 12, 9, 23, 0, tzinfo=timezone.utc)
     cfg = SchedulerConfig(enabled=True)
-    assert cfg.research_after_hours_min == 90
+    assert cfg.research_after_hours_min == 30
 
     rebal_done_cn = datetime(2026, 12, 9, 21, 35, tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M UTC+8")
     from src.models.schemas import HistoryEntry
 
     done_hist = [HistoryEntry(time=rebal_done_cn, type="主线复盘", tone="sage", title="盘后复盘", detail="完成")]
-    # 55m old in AFTER_HOURS (< 90m) -> fresh (was 45m active before!)
-    st_55m = _minimal_state(now_utc - timedelta(minutes=55)).model_copy(update={"history": done_hist})
-    dec_55 = evaluate_research_due(st_55m, ResearchRuntimeStatus(), now_utc, cfg)
-    assert dec_55.should_run is False and dec_55.reason == "fresh"
+    # 20m old in AFTER_HOURS (< 30m) -> fresh
+    st_20m = _minimal_state(now_utc - timedelta(minutes=20)).model_copy(update={"history": done_hist})
+    dec_20 = evaluate_research_due(st_20m, ResearchRuntimeStatus(), now_utc, cfg)
+    assert dec_20.should_run is False and dec_20.reason == "fresh"
 
-    # 95m old in AFTER_HOURS with flat benchmarks + A-share routine importance=2 wire -> quiet skip!
-    st_95m = _minimal_state(now_utc - timedelta(minutes=95)).model_copy(update={"history": done_hist})
+    # 35m old in AFTER_HOURS with flat benchmarks + A-share routine importance=2 wire -> quiet skip!
+    st_35m = _minimal_state(now_utc - timedelta(minutes=35)).model_copy(update={"history": done_hist})
     status = ResearchRuntimeStatus(last_benchmarks={"NQ=F": 21000.0, "ES=F": 6000.0, "^TNX": 4.20, "^VIX": 16.0})
     ts_iso = now_utc.isoformat()
     flat_live = LiveResponse(
@@ -162,12 +162,12 @@ def test_after_hours_90m_cadence_quiet_skip_and_non_us_noise_filter() -> None:
             )
         ],
     )
-    dec_skip = evaluate_research_due(st_95m, status, now_utc, cfg, live=flat_live, news=a_share_noise)
+    dec_skip = evaluate_research_due(st_35m, status, now_utc, cfg, live=flat_live, news=a_share_noise)
     assert dec_skip.should_run is False and dec_skip.reason == "idle_no_material_delta"
 
-    # Without live benchmarks (cannot evaluate quiet skip), 95m in AFTER_HOURS runs with after_hours_90m_due
-    dec_run = evaluate_research_due(st_95m, ResearchRuntimeStatus(), now_utc, cfg)
-    assert dec_run.should_run is True and dec_run.reason == "after_hours_90m_due"
+    # Without live benchmarks (cannot evaluate quiet skip), 35m in AFTER_HOURS runs with after_hours_30m_due
+    dec_run = evaluate_research_due(st_35m, ResearchRuntimeStatus(), now_utc, cfg)
+    assert dec_run.should_run is True and dec_run.reason == "after_hours_30m_due"
 
 
 def test_routine_run_defers_for_imminent_night_session_open() -> None:
@@ -239,12 +239,13 @@ def test_collect_briefing_urls_caps_valuation_bloat_while_reconcile_keeps_full_s
     assert any("SYM0" in u for _, u in brief_urls)
 
 
-def test_early_premarket_quiet_skip_and_prefix_cache_ordering() -> None:
-    """Verify early pre-market (<08:00 ET) skips flat cycles while preserving >=08:00 ET cadence and static prefix cache."""
-    # 1) Early pre-market 05:30 ET (10:30 UTC) with 65m old state and flat quotes -> quiet skip
+def test_early_premarket_15m_cadence_and_prefix_cache_ordering() -> None:
+    """Verify full PRE_MARKET (04:00-09:30 ET) runs 15m deterministic quant refresh (LLM spend gated by fingerprint)."""
+    # 1) Early pre-market 05:30 ET (10:30 UTC) with 20m old state and flat quotes -> still runs active_15m_due!
     now_early_pm = datetime(2026, 12, 9, 10, 30, tzinfo=timezone.utc)
     cfg = SchedulerConfig(enabled=True)
-    st_65m = _minimal_state(now_early_pm - timedelta(minutes=65))
+    assert cfg.research_active_min == 15
+    st_20m = _minimal_state(now_early_pm - timedelta(minutes=20))
     status = ResearchRuntimeStatus(last_benchmarks={"NQ=F": 21000.0, "ES=F": 6000.0, "^TNX": 4.20, "^VIX": 16.0})
     flat_live = LiveResponse(
         updatedAt=now_early_pm.isoformat(),
@@ -259,10 +260,10 @@ def test_early_premarket_quiet_skip_and_prefix_cache_ordering() -> None:
         ],
     )
     empty_news = NewsResponse(updatedAt="2026-12-09 18:30 UTC+8", count=0, items=[])
-    dec_early_flat = evaluate_research_due(st_65m, status, now_early_pm, cfg, live=flat_live, news=empty_news)
-    assert dec_early_flat.should_run is False and dec_early_flat.reason == "idle_no_material_delta"
+    dec_early_flat = evaluate_research_due(st_20m, status, now_early_pm, cfg, live=flat_live, news=empty_news)
+    assert dec_early_flat.should_run is True and dec_early_flat.reason == "active_15m_due"
 
-    # Early pre-market with >=0.35% NQ futures delta wakes immediately on regular cadence
+    # Early pre-market with >=0.35% NQ futures delta also triggers active_15m_due
     moved_live = flat_live.model_copy(
         update={
             "quotes": [
@@ -271,14 +272,14 @@ def test_early_premarket_quiet_skip_and_prefix_cache_ordering() -> None:
             ]
         }
     )
-    dec_early_move = evaluate_research_due(st_65m, status, now_early_pm, cfg, live=moved_live, news=empty_news)
-    assert dec_early_move.should_run is True and dec_early_move.reason == "active_45m_due"
+    dec_early_move = evaluate_research_due(st_20m, status, now_early_pm, cfg, live=moved_live, news=empty_news)
+    assert dec_early_move.should_run is True and dec_early_move.reason == "active_15m_due"
 
-    # Late pre-market 08:45 ET (13:45 UTC) runs active cadence unconditionally even if benchmarks are flat
+    # Late pre-market 08:45 ET (13:45 UTC) runs active 15m cadence unconditionally even if benchmarks are flat
     now_late_pm = datetime(2026, 12, 9, 13, 45, tzinfo=timezone.utc)
-    st_late_65m = _minimal_state(now_late_pm - timedelta(minutes=65))
-    dec_late_flat = evaluate_research_due(st_late_65m, status, now_late_pm, cfg, live=flat_live, news=empty_news)
-    assert dec_late_flat.should_run is True and dec_late_flat.reason == "active_45m_due"
+    st_late_20m = _minimal_state(now_late_pm - timedelta(minutes=20))
+    dec_late_flat = evaluate_research_due(st_late_20m, status, now_late_pm, cfg, live=flat_live, news=empty_news)
+    assert dec_late_flat.should_run is True and dec_late_flat.reason == "active_15m_due"
 
     # 2) Prefix cache ordering: static sections precede dynamic Section 1 timestamp across consecutive ticks
     from test_research import _make_test_bundle

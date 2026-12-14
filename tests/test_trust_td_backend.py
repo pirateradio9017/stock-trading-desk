@@ -16,7 +16,6 @@ from fastapi.testclient import TestClient
 
 from scripts import deploy_worker
 from src.config import SymbolSpec
-from src.ingestion.fast_live import fetch_fast_live
 from src.ingestion.market_data import (
     MarketSnapshot,
     SymbolSeries,
@@ -45,8 +44,7 @@ from src.models.schemas import (
     StateResponse,
 )
 from src.pipeline import _write_snapshot
-from src.research import ResearchResult, _build_meta_watch_gates, analyst, run_research_cycle
-from src.research.auditor import audit_and_repair_state
+from src.research import _build_meta_watch_gates, analyst
 from src.research.evolution import (
     _compute_calibrations_and_summary,
     enrich_fixed_horizon_returns,
@@ -58,7 +56,7 @@ from src.research.setups import (
     _setup,
     _validate_extended_quote_for_session,
 )
-from src.research.state_machine import _resolve_ruler_levels, evaluate_governance_window
+from src.research.state_machine import _resolve_ruler_levels
 from src.scheduler import (
     ResearchRuntimeStatus,
     SchedulerConfig,
@@ -319,7 +317,7 @@ def test_p0_3_quiet_wake_tags_ssot_and_m1_compute_wakes_after_hours() -> None:
     status = ResearchRuntimeStatus(last_benchmarks={"NQ=F": 21000.0, "ES=F": 6000.0})
     dec = evaluate_research_due(st, status, now_utc, cfg, live=flat_live, news=m1_news)
     assert dec.should_run is True
-    assert dec.reason == "after_hours_90m_due"
+    assert dec.reason == "after_hours_30m_due"
 
     # P2-4: Evening before Christmas holiday (Thu 2026-12-24 20:55 ET -> Fri 2026-12-25 is holiday) must NOT defer for night_session_open
     pre_holiday_utc = datetime(2026, 12, 25, 1, 55, tzinfo=timezone.utc)  # 2026-12-24 20:55 ET

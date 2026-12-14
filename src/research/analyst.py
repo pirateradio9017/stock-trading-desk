@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import httpx
 import logging
@@ -12,6 +13,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from statistics import mean, median
 from typing import Any, Literal
 
@@ -42,8 +44,9 @@ from src.config import (
 )
 from src.ingestion import IngestionBundle
 from src.ingestion.market_data import MarketSnapshot, _CATALYST_TICKER_CATALOG
-from src.ingestion.news_aggregator import keyword_matches_text
+from src.ingestion.news_aggregator import US_MATERIAL_WAKE_TAGS, keyword_matches_text
 from src.ingestion.primary_sources import format_sec_filing_evidence
+from src.storage import atomic_write_json_file
 from src.models.schemas import (
     AnalyticsData,
     CalendarEvent,
@@ -2753,6 +2756,496 @@ def _resolve_deepseek_attempt_plan(
     ]
 
 
+# ---------------------------------------------------------------------------
+# Semantic Synthesis Fingerprint Gate (0-Token Narrative Reuse + Full Quant Refresh)
+# ---------------------------------------------------------------------------
+
+_LLM_GATE_FILENAME = "llm_synthesis_gate.json"
+_LLM_GATE_BENCHMARK_RULES: tuple[tuple[str, Literal["pct", "abs"], float], ...] = (
+    ("NQ=F", "pct", 0.35),
+    ("ES=F", "pct", 0.30),
+    ("^TNX", "abs", 0.03),
+    ("^VIX", "abs", 0.45),
+    ("GC=F", "pct", 0.60),
+    ("CL=F", "pct", 0.60),
+    ("BTC-USD", "pct", 1.20),
+)
+_FP_NEWS_EXCLUDE_RE = re.compile(
+    r"(^提醒[：:]|将公布|你需要了解|早报|晚报|要闻汇总|市场速览|盘前必读|早间要闻|午间要闻|晚间要闻|"
+    r"旧闻重刊|旧闻重发|回顾|复盘|预告|A股|沪指|深成指|创业板|北证50|港股|招商银行|腾讯向员工)",
+    re.IGNORECASE,
+)
+_FP_US_MACRO_RE = re.compile(
+    r"(?:美国|美联储).{0,24}(?:非农|失业率|平均每小时工资|时薪|CPI|PCE|PPI|ISM|PMI|GDP|零售销售|初请失业金|ADP|JOLTS|密歇根|消费者信心|通胀预期|利率决议)"
+    r".{0,40}(?:预期|前值|基点|bp|降息|加息|维持利率)",
+    re.IGNORECASE,
+)
+_FP_US_SUBJECT_RE = re.compile(
+    r"(美股|纳指|纳斯达克|标普|道指|美债|美联储|联储|鲍威尔|白宫|财政部|英伟达|NVDA|台积电|TSM|博通|AVGO|"
+    r"美光|MU|AMD|ASML|苹果|AAPL|微软|MSFT|谷歌|GOOGL|亚马逊|AMZN|META|特斯拉|TSLA|OpenAI|甲骨文|ORCL|"
+    r"黄金|原油|比特币|BTC)",
+    re.IGNORECASE,
+)
+_FP_CN_TS_RE = re.compile(r"^(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?")
+
+
+def _env_gate_int(name: str, default: int, *, minimum: int = 5) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def _resolve_llm_gate_path(gate_path: Path | None = None) -> Path:
+    return gate_path if gate_path is not None else (load_settings().data_dir / _LLM_GATE_FILENAME)
+
+
+def _load_llm_gate_record(gate_path: Path | None = None) -> dict[str, Any] | None:
+    path = _resolve_llm_gate_path(gate_path)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_news_pub_utc(item: Any) -> datetime | None:
+    pub_dt = getattr(item, "pub_dt_utc", None)
+    if isinstance(pub_dt, datetime):
+        return pub_dt.astimezone(timezone.utc) if pub_dt.tzinfo else pub_dt.replace(tzinfo=timezone.utc)
+    raw = str(getattr(item, "pub_date_cn", "") or getattr(item, "pubDate", "") or "").strip()
+    m = _FP_CN_TS_RE.match(raw)
+    if not m:
+        return None
+    try:
+        dt_cn = datetime(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6) or 0),
+            tzinfo=TZ_CN,
+        )
+        return dt_cn.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _extract_llm_gate_snapshot(bundle: IngestionBundle) -> dict[str, Any]:
+    """Capture deterministic market fingerprint (benchmarks, top-4 themes, session leader) for LLM reuse gating."""
+    market = bundle.market
+    session = str(getattr(market.live, "marketSession", "") or "").strip()
+    benchmarks: dict[str, float] = {}
+    for sym, _, _ in _LLM_GATE_BENCHMARK_RULES:
+        q = market.get_quote(sym)
+        if q is not None and q.price is not None and math.isfinite(q.price) and q.price > 0:
+            benchmarks[sym] = round(float(q.price), 6)
+
+    ranks = ranked_baskets(market)
+    top4_themes = [str(r["name"]) for r in ranks[:4] if r.get("name")]
+
+    sig = getattr(market.live, "session_rotation", None)
+    session_top_theme: dict[str, Any] | None = None
+    if sig is not None and getattr(sig, "themes", None):
+        lead = sig.themes[0]
+        session_top_theme = {
+            "name": str(lead.name),
+            "change": round(float(lead.change), 4),
+        }
+
+    fp_payload = json.dumps(
+        {
+            "session": session,
+            "benchmarks": {k: round(v, 4) for k, v in sorted(benchmarks.items())},
+            "top4_themes": sorted(top4_themes),
+            "session_top_theme": session_top_theme,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    fingerprint = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:16]
+    return {
+        "session": session,
+        "benchmarks": benchmarks,
+        "top4_themes": top4_themes,
+        "session_top_theme": session_top_theme,
+        "fingerprint": fingerprint,
+    }
+
+
+def _save_llm_gate_record(
+    bundle: IngestionBundle,
+    *,
+    engine_mode: str,
+    model_used: str,
+    portfolio_pct: int | None,
+    setup_hints: dict[str, dict[str, Any]] | None,
+    gate_path: Path | None = None,
+) -> Path | None:
+    path = _resolve_llm_gate_path(gate_path)
+    snap = _extract_llm_gate_snapshot(bundle)
+    base_model = model_used.split("+fp-cache", 1)[0].strip() or model_used
+    record: dict[str, Any] = {
+        "last_llm_utc": bundle.fetched_at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "engine_mode": engine_mode,
+        "model_used": base_model,
+        "portfolio_pct": portfolio_pct,
+        "setup_hints": setup_hints or {},
+        **snap,
+    }
+    try:
+        return atomic_write_json_file(path, record)
+    except Exception as exc:
+        logger.warning("Failed to persist LLM synthesis gate %s: %s", path, exc)
+        return None
+
+
+def _llm_heartbeat_minutes(session: str) -> int:
+    if session in {"PRE_MARKET", "INTRADAY"}:
+        return _env_gate_int("DESK_LLM_HEARTBEAT_ACTIVE_MIN", 45, minimum=5)
+    if session in {"NIGHT_SESSION", "AFTER_HOURS"}:
+        return _env_gate_int("DESK_LLM_HEARTBEAT_NIGHT_MIN", 90, minimum=10)
+    return _env_gate_int("DESK_LLM_HEARTBEAT_IDLE_MIN", 180, minimum=15)
+
+
+def should_reuse_prev_llm_synthesis(
+    bundle: IngestionBundle,
+    prev_state: StateResponse | None,
+    decision: GovernanceDecision,
+    *,
+    sharp_shift: bool = False,
+    fast_event_mode: bool = False,
+    event_context: str = "",
+    gate_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Decide whether to reuse `prev_state`'s audited LLM narrative skeleton (0 LLM tokens).
+
+    Returns `(True, reason)` ONLY when market structure, cross-asset benchmarks, top-4 themes,
+    session leader, and material US news have not shifted meaningfully since the last real LLM
+    call and the session heartbeat has not expired. Downstream deterministic quant recalculation
+    (rulers, rankings, setups, stance reconciliation, 6-dim audit) still runs in full.
+    """
+    if prev_state is None:
+        return False, "no_prev_state"
+    if len(prev_state.mainlines) < 5 or len(prev_state.candidates) < 6:
+        return False, "incomplete_prev_state"
+
+    if fast_event_mode or bool((event_context or "").strip()):
+        return False, "fast_event_mode"
+
+    if sharp_shift:
+        return False, "sharp_shift"
+
+    if (
+        decision.window in {"REBALANCE_WINDOW", "POST_CLOSE_SETTLE"}
+        or bool(getattr(decision, "allow_rebalance", False))
+        or bool(getattr(decision, "allow_structural_rebalance", False))
+    ):
+        return False, f"governance_window:{decision.window}"
+
+    cur_session = str(getattr(bundle.market.live, "marketSession", "") or "").strip()
+    prev_session = str(getattr(prev_state.meta, "brief_session", "") or "").strip()
+    if prev_session != cur_session:
+        return False, f"session_switched:{prev_session or 'NONE'}->{cur_session or 'NONE'}"
+
+    gate_record = _load_llm_gate_record(gate_path)
+    if not gate_record:
+        return False, "no_llm_gate_record"
+
+    last_llm_utc = _parse_utc_iso(str(gate_record.get("last_llm_utc") or ""))
+    if last_llm_utc is None:
+        return False, "invalid_llm_gate_timestamp"
+
+    now_utc = bundle.fetched_at_utc.astimezone(timezone.utc)
+    elapsed_min = (now_utc - last_llm_utc).total_seconds() / 60.0
+    heartbeat_min = _llm_heartbeat_minutes(cur_session)
+    if elapsed_min < -5.0 or elapsed_min >= heartbeat_min:
+        return False, f"heartbeat_expired:{elapsed_min:.1f}m>={heartbeat_min}m"
+
+    snap = _extract_llm_gate_snapshot(bundle)
+
+    # (g1) Benchmark displacement check
+    prev_benchmarks = gate_record.get("benchmarks")
+    cur_benchmarks = snap["benchmarks"]
+    if isinstance(prev_benchmarks, dict):
+        for sym, mode, thresh in _LLM_GATE_BENCHMARK_RULES:
+            prev_raw = prev_benchmarks.get(sym)
+            cur_px = cur_benchmarks.get(sym)
+            if prev_raw is None or cur_px is None:
+                continue
+            try:
+                prev_px = float(prev_raw)
+            except (TypeError, ValueError):
+                continue
+            if prev_px <= 0 or not math.isfinite(prev_px):
+                continue
+            diff = cur_px - prev_px
+            if mode == "abs":
+                if abs(diff) >= thresh:
+                    return False, f"benchmark_move:{sym}({diff:+.3f})"
+            else:
+                pct = (diff / prev_px) * 100.0
+                if abs(pct) >= thresh:
+                    return False, f"benchmark_move:{sym}({pct:+.2f}%)"
+
+    # (g2) ranked_baskets top-4 theme set change OR session_rotation leader flip (>= 0.8% spread)
+    prev_top4 = gate_record.get("top4_themes")
+    cur_top4 = snap["top4_themes"]
+    if isinstance(prev_top4, list) and prev_top4 and cur_top4:
+        if set(str(x) for x in prev_top4[:4]) != set(cur_top4[:4]):
+            return False, "ranked_baskets_top4_changed"
+
+    sig = getattr(bundle.market.live, "session_rotation", None)
+    prev_sig_top = gate_record.get("session_top_theme")
+    cur_sig_top = snap["session_top_theme"]
+    if cur_sig_top is not None:
+        cur_lead_name = str(cur_sig_top.get("name") or "")
+        cur_lead_chg = float(cur_sig_top.get("change") or 0.0)
+        if isinstance(prev_sig_top, dict) and prev_sig_top.get("name"):
+            prev_lead_name = str(prev_sig_top.get("name") or "")
+            if cur_lead_name and prev_lead_name and cur_lead_name != prev_lead_name:
+                prev_now_chg: float | None = None
+                if sig is not None and getattr(sig, "themes", None):
+                    for t in sig.themes:
+                        if str(t.name) == prev_lead_name:
+                            prev_now_chg = float(t.change)
+                            break
+                ref_chg = prev_now_chg if prev_now_chg is not None else float(prev_sig_top.get("change") or 0.0)
+                if abs(cur_lead_chg - ref_chg) >= 0.8:
+                    return False, f"session_leader_flipped:{prev_lead_name}->{cur_lead_name}({cur_lead_chg - ref_chg:+.2f}%)"
+        elif abs(cur_lead_chg) >= 0.8:
+            return False, f"session_leader_emerged:{cur_lead_name}({cur_lead_chg:+.2f}%)"
+
+    # (g3) New importance >= 2 US-relevant material news since last real LLM call
+    news_pool = list(getattr(bundle.news, "research_items", None) or ())
+    if not news_pool and getattr(bundle.news, "response", None) is not None:
+        news_pool = list(getattr(bundle.news.response, "items", None) or ())
+    for item in news_pool[:40]:
+        imp = int(getattr(item, "importance", 1) or 1)
+        if imp < 2:
+            continue
+        title = str(getattr(item, "title", "") or "").strip()
+        summary = str(getattr(item, "summary", "") or "").strip()
+        if not title or _FP_NEWS_EXCLUDE_RE.search(title):
+            continue
+        tag = str(getattr(item, "tag", "") or "").strip()
+        combined = f"{title} {summary}"
+        is_us_relevant = (
+            imp >= 3
+            or tag in US_MATERIAL_WAKE_TAGS
+            or bool(_FP_US_SUBJECT_RE.search(combined))
+            or bool(_FP_US_MACRO_RE.search(combined))
+        )
+        if not is_us_relevant:
+            continue
+        pub_utc = _parse_news_pub_utc(item)
+        if pub_utc is not None and last_llm_utc + timedelta(seconds=30) < pub_utc <= now_utc + timedelta(minutes=5):
+            return False, f"new_material_news:{title[:32]}"
+
+    return True, f"fp_cache_reuse:age={elapsed_min:.1f}m/{heartbeat_min}m;fp={snap['fingerprint']}"
+
+
+def _build_reused_synthesis_output(
+    bundle: IngestionBundle,
+    prev_state: StateResponse,
+    decision: GovernanceDecision,
+    *,
+    gate_record: dict[str, Any] | None,
+    fallback_engine: Literal["gemini", "deepseek"],
+    fallback_model: str,
+) -> SynthesisOutput:
+    """Build a 0-token SynthesisOutput reusing prev_state's audited narrative skeleton with live quant anchors."""
+    now_utc = bundle.fetched_at_utc
+    market = bundle.market
+    et_short = format_et_short(now_utc)
+    updated_at_full = f"{et_short} · {decision.badge_suffix}"[:120]
+
+    q_vix = market.get_quote("^VIX")
+    q_tnx = market.get_quote("^TNX")
+    q_tlt = market.get_quote("TLT")
+    q_btc = market.get_quote("BTC-USD")
+    vix_p = q_vix.price if q_vix else None
+
+    meta_updates: dict[str, Any] = {
+        "updated_at": updated_at_full,
+        "updated_at_short": et_short,
+        "updatedAt": updated_at_full,
+        "self_review": "待六维自审校验",
+        "brief_session": market.live.marketSession,
+    }
+    if q_vix is not None and q_vix.price is not None:
+        meta_updates["vix_note"] = (
+            f"近20日 {_fmt_pct(q_vix.r20)}，{'避险溢价偏高' if (vix_p or 0) >= 20 else '波动相对可控'}"
+        )
+    if q_tnx is not None and q_tnx.price is not None:
+        meta_updates["tnx_note"] = (
+            f"近5日 {_fmt_pct(q_tnx.r5)}，长债ETF {_fmt_pct(q_tlt.r5 if q_tlt else None)}"
+        )
+    if q_btc is not None and q_btc.price is not None:
+        meta_updates["btc_note"] = f"日 {_fmt_pct(q_btc.chg)}，近20日 {_fmt_pct(q_btc.r20)}"
+
+    refreshed_meta = prev_state.meta.model_copy(update=meta_updates)
+
+    refreshed_mainlines: list[MainlineItem] = []
+    for m in prev_state.mainlines[:5]:
+        anchor = (m.anchor_sym or "").strip()
+        q_anchor = market.get_quote(anchor) if anchor else None
+        a_price = q_anchor.price if (q_anchor and q_anchor.price is not None and q_anchor.price > 0) else None
+        anchor_series = market.series_map.get(anchor) if anchor else None
+        anchor_profile = (
+            compute_symbol_quant_profile(anchor_series, now_utc=market.fetched_at_utc)
+            if anchor_series is not None
+            else None
+        )
+        upd: dict[str, Any] = {}
+        if a_price is not None:
+            new_a, new_f, repaired = resolve_tactical_ruler(
+                a_price,
+                m.accel,
+                m.flip,
+                r5=q_anchor.r5 if q_anchor else None,
+                series=anchor_series,
+                quant_profile=anchor_profile,
+            )
+            upd["accel"] = new_a
+            upd["flip"] = new_f
+            upd["ruler_status"] = "anchored" if (new_a is not None and new_f is not None) else "unverifiable"
+            upd["ruler_as_of"] = q_anchor.tsUtc if (q_anchor and upd["ruler_status"] == "anchored") else None
+            upd["ruler_source"] = (
+                f"{q_anchor.source} 现价 {a_price:.2f}"
+                if (q_anchor and upd["ruler_status"] == "anchored")
+                else "本轮缺失现价，价位不可验证"
+            )
+            if repaired and new_a is not None and new_f is not None:
+                upd["action"] = sync_directional_ruler_text(m.action, m.accel, m.flip, new_a, new_f)
+                upd["chain"] = sync_directional_ruler_text(m.chain, m.accel, m.flip, new_a, new_f)
+                upd["watch_points"] = sync_directional_ruler_text(m.watch_points, m.accel, m.flip, new_a, new_f)
+                if m.reasoning is not None:
+                    rsn_upd: dict[str, Any] = {}
+                    for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
+                        rv = getattr(m.reasoning, rf_name, "")
+                        if isinstance(rv, str) and rv:
+                            nv = sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f)
+                            if nv != rv:
+                                rsn_upd[rf_name] = nv
+                    if rsn_upd:
+                        upd["reasoning"] = m.reasoning.model_copy(update=rsn_upd)
+
+        live_spark = market.symbol_sparks.get(anchor) if anchor else None
+        if live_spark and len(live_spark) == 11:
+            upd["spark"] = [round(float(x), 2) for x in live_spark]
+        if anchor_profile is not None and anchor_series is not None and len(anchor_series.closes) >= 5:
+            upd["technicals"] = anchor_profile.to_schema()
+        base_rsn = upd.get("reasoning", m.reasoning)
+        if base_rsn is not None and anchor:
+            upd["reasoning"] = base_rsn.model_copy(
+                update={
+                    "evidence": _mainline_evidence(
+                        anchor,
+                        m.source_url,
+                        bundle,
+                        m.stocks,
+                        mainline_context=f"{m.title} {upd.get('chain', m.chain)} {m.plain} {m.summary}",
+                    )
+                }
+            )
+        refreshed_mainlines.append(m.model_copy(update=upd) if upd else m)
+
+    prev_macro_by_id = {mc.chain_id: mc for mc in prev_state.macro}
+    refreshed_macro: list[MacroDimItem] = []
+    for proxy in bundle.primary.macro_proxies:
+        prev_mc = prev_macro_by_id.get(proxy.chain_id)
+        if prev_mc is not None:
+            refreshed_macro.append(
+                proxy.model_copy(
+                    update={
+                        "concern": prev_mc.concern or proxy.concern,
+                        "plain": prev_mc.plain or proxy.plain,
+                    }
+                )
+            )
+        else:
+            refreshed_macro.append(proxy)
+    if not refreshed_macro:
+        refreshed_macro = list(prev_state.macro)
+
+    refreshed_calendar = list(bundle.primary.calendar_events) if bundle.primary.calendar_events else list(prev_state.calendar)
+    refreshed_analytics = AnalyticsData(
+        sparkLabels=_ensure_spark_labels(market),
+        rotationAssets=_ensure_rotation_assets(market),
+        corrLabels=list(market.corr_labels) if len(market.corr_labels) == 6 else list(CORR_LABELS),
+        corrMatrix=[list(row) for row in market.corr_matrix],
+        corrSamples=[list(row) for row in market.corr_samples],
+        linkageTrend=market.linkage_trend,
+    )
+
+    draft_state = prev_state.model_copy(
+        update={
+            "serverSyncedAt": format_cn_timestamp(now_utc),
+            "meta": refreshed_meta,
+            "mainlines": refreshed_mainlines,
+            "macro": refreshed_macro,
+            "calendar": refreshed_calendar,
+            "analytics": refreshed_analytics,
+        }
+    )
+
+    raw_engine = str((gate_record or {}).get("engine_mode") or "").strip().lower()
+    eff_engine: Literal["gemini", "deepseek"] = (
+        raw_engine if raw_engine in ("deepseek", "gemini") else fallback_engine  # type: ignore[assignment]
+    )
+    raw_model = str((gate_record or {}).get("model_used") or "").strip() or fallback_model
+    base_model = raw_model.split("+fp-cache", 1)[0].strip() or fallback_model
+    eff_model = f"{base_model}+fp-cache"
+
+    cached_hints = (gate_record or {}).get("setup_hints")
+    eff_hints: dict[str, dict[str, Any]] | None = None
+    if isinstance(cached_hints, dict) and cached_hints:
+        eff_hints = {str(k).upper(): dict(v) for k, v in cached_hints.items() if isinstance(v, dict)}
+    elif prev_state.setups:
+        rebuilt: dict[str, dict[str, Any]] = {}
+        for st in prev_state.setups:
+            sym = str(getattr(st, "symbol", "") or "").strip().upper()
+            if not sym:
+                continue
+            rebuilt[sym] = {
+                "role_label": str(getattr(st, "position_label", "") or "").strip(),
+                "alloc_pct": int(round(float(getattr(st, "position_pct", 0.0) or 0.0))),
+                "valuation_tag": str(getattr(st, "valuation_tag", "") or "").strip(),
+                "catalyst_thesis": str(getattr(st, "catalyst_note", "") or "").strip(),
+            }
+        eff_hints = rebuilt or None
+
+    cached_port = (gate_record or {}).get("portfolio_pct")
+    if isinstance(cached_port, (int, float)) and not isinstance(cached_port, bool):
+        eff_port: int | None = int(round(float(cached_port)))
+    elif prev_state.setups:
+        eff_port = int(round(sum(float(st.position_pct or 0.0) for st in prev_state.setups if float(st.position_pct or 0.0) > 0)))
+    else:
+        eff_port = None
+
+    if prev_state.history:
+        h0 = prev_state.history[0]
+        hist_note = (h0.title, h0.detail, h0.lesson)
+    else:
+        hist_note = ("", "", "")
+
+    return SynthesisOutput(
+        draft_state=draft_state,
+        history_note=hist_note,
+        engine_mode=eff_engine,
+        model_used=eff_model,
+        portfolio_pct=eff_port,
+        setup_hints=eff_hints,
+    )
+
+
 async def synthesize_research_state(
     bundle: IngestionBundle,
     prev_state: StateResponse | None,
@@ -2764,6 +3257,8 @@ async def synthesize_research_state(
     evolution_summary: EvolutionSummary | None = None,
     fast_event_mode: bool = False,
     event_context: str = "",
+    gate_path: Path | None = None,
+    persist_gate: bool = True,
 ) -> SynthesisOutput:
     """Synthesize grounded research state via Gemini SDK, with deterministic quantitative fallback."""
     settings = load_settings()
@@ -2802,6 +3297,27 @@ async def synthesize_research_state(
     else:
         attempts = ds_attempts + gm_attempts
     if use_llm and attempts:
+        reuse_ok, reuse_reason = should_reuse_prev_llm_synthesis(
+            bundle,
+            prev_state,
+            decision,
+            sharp_shift=sharp_shift,
+            fast_event_mode=fast_event_mode,
+            event_context=event_context,
+            gate_path=gate_path,
+        )
+        if reuse_ok and prev_state is not None:
+            logger.info("Semantic synthesis fingerprint gate hit (%s); skipping external LLM call (0 tokens)", reuse_reason)
+            gate_record = _load_llm_gate_record(gate_path)
+            fallback_eng = "gemini" if attempts[0][0] == "gemini" else "deepseek"
+            return _build_reused_synthesis_output(
+                bundle,
+                prev_state,
+                decision,
+                gate_record=gate_record,
+                fallback_engine=fallback_eng,
+                fallback_model=attempts[0][1],
+            )
         briefing = build_research_context(
             bundle,
             prev_state,
@@ -2848,6 +3364,15 @@ async def synthesize_research_state(
                     for p in (draft.setup_picks or [])
                     if p.symbol and p.symbol.strip()
                 }
+                if persist_gate:
+                    _save_llm_gate_record(
+                        bundle,
+                        engine_mode=engine,
+                        model_used=model_name,
+                        portfolio_pct=draft.meta.portfolio_pct,
+                        setup_hints=setup_hints or None,
+                        gate_path=gate_path,
+                    )
                 return SynthesisOutput(
                     draft_state=draft_state,
                     history_note=(
