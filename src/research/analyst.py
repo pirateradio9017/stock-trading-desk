@@ -69,6 +69,8 @@ from src.research.quant_signals import (
     evaluate_macro_environment,
     filter_quality_movers,
     format_quant_briefing_lines,
+    resolve_tactical_ruler,
+    sync_directional_ruler_text,
 )
 from src.research.rotation import ranked_baskets
 from src.research.setups import build_anchor_reviews
@@ -130,8 +132,8 @@ class _DraftMainline(BaseModel):
     chain: str = Field(description="4步深度二阶因果传导链，严格用 ' | ' 分隔：第1步写当下最新实时夜盘/盘前/盘中、突发消息面或亚欧盘增量事实与精确价位反差（若与昨盘后反转须点明） | 第2步写跨市场或上下游同业二阶印证 | 第3步写企业预算迁移、资金轮动或宏观利率约束的底层机制 | 第4步落脚到核心标的赔率安全垫与关键防守/突破位")
     stocks: str = Field(description="3-4组 'SYM:生态位与最新盘面注记'，英文逗号分隔（括号内严禁使用英文逗号），首位必须与 anchor_sym 一致且所有 SYM 存在于 Briefing 实测列表；示例：'VST:核电基荷首选(夜盘实时$133.29), GEV:电网变压器龙头(盘前$814.60), NBIS:纯血AI云(夜盘回升$100.63)'")
     anchor_sym: str = Field(description="核心锚定标的代码，必须来自给定行情列表")
-    accel: float | None = Field(default=None, description="向上突破/加速确认位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 flip；缺失现价时填 null）")
-    flip: float | None = Field(default=None, description="逻辑证伪/防守翻转位（正数，须在 anchor_sym 现价附近 0.80x-1.25x，且不等于 accel；缺失现价时填 null）")
+    accel: float | None = Field(default=None, description="向上突破/加速确认位（正数，须位于 anchor_sym 现价上方近端战术区间 +1.5%–+12%/+13%，明确禁填偏离超 13.5% 的远端 90 日 POC，且不等于 flip；缺失现价时填 null）")
+    flip: float | None = Field(default=None, description="逻辑证伪/防守翻转位（正数，须位于 anchor_sym 现价下方近端战术区间 -1.5%–-12%/-13%，优先锚定近端 BBI/AVWAP 支撑，且不等于 accel；缺失现价时填 null）")
     plain: str = Field(description="首屏粗体一针见血判断（两句以内）：紧扣此刻正在发生的夜盘/盘前/盘中、亚欧或突发消息面最鲜活的真实例证与反差说话，直接讲透为什么这条链当下占优、变盘或必须规避，严禁复读昨晚旧闻或套话")
     summary: str = Field(description="折叠层补充证据与估值/同业分化对比（两到三句）：补充同链条成员估值折价、52周回撤、SEC公告或前期演变细节，不重复 plain")
     watch_points: str = Field(description="定制化盯盘节点，用 ' | ' 分隔具体事件时点/资金迁移观察与关键结构位（如'周四10:00 ET参议院直播听证 | 亚盘芯片溢价能否延续至美股盘前 | TSM $358防守位'），严禁五张卡机械套用'1. 过X需量比≥1.15x'模板")
@@ -1125,7 +1127,23 @@ def build_research_context(
         zero_ml_watch: list[str] = []
         for m in [ml for ml in prev_state.mainlines if ml.id in {"M1", "M2", "M3"}][:3]:
             anchor = (m.anchor_sym or "").strip().upper()
-            trig = f"突破${m.accel:.2f}/防守${m.flip:.2f}" if (m.accel is not None and m.flip is not None) else "待放量确认"
+            cln_a, cln_f = m.accel, m.flip
+            q_m = market.get_quote(anchor) if anchor else None
+            px_m = float(q_m.price) if (q_m and q_m.price is not None and math.isfinite(q_m.price) and q_m.price > 0) else None
+            if px_m is not None and m.ruler_status not in ("stale_unverified", "historical_unverified", "unverifiable"):
+                ser_m = market.series_map.get(anchor)
+                prof_m = compute_symbol_quant_profile(ser_m, now_utc=market.fetched_at_utc) if ser_m is not None else None
+                ra_m, rf_m, _ = resolve_tactical_ruler(
+                    px_m,
+                    m.accel,
+                    m.flip,
+                    r5=q_m.r5 if q_m else None,
+                    series=ser_m,
+                    quant_profile=prof_m,
+                )
+                if ra_m is not None and rf_m is not None:
+                    cln_a, cln_f = ra_m, rf_m
+            trig = f"突破${cln_a:.2f}/防守${cln_f:.2f}" if (cln_a is not None and cln_f is not None) else "待放量确认"
             zero_ml_watch.append(f"{m.id} {m.title}（锚点 {anchor} · {trig}）")
         lines.append("\n=== 12. 实际非零持仓账本与 0% 仓位主线进攻盯盘焦点（写 meta.stance 必守 SSOT） ===")
         lines.append(
@@ -2521,27 +2539,29 @@ def draft_to_state_response(
             if anchor_series
             else None
         )
-        accel: float | None = float(dm.accel) if (dm.accel is not None and math.isfinite(dm.accel)) else None
-        flip: float | None = float(dm.flip) if (dm.flip is not None and math.isfinite(dm.flip)) else None
+        raw_accel: float | None = float(dm.accel) if (dm.accel is not None and math.isfinite(dm.accel)) else None
+        raw_flip: float | None = float(dm.flip) if (dm.flip is not None and math.isfinite(dm.flip)) else None
+        action_txt = dm.action
+        chain_txt = dm.chain
+        watch_txt = dm.watch_points
+        reasoning_kwargs = dm.reasoning.model_dump() if (anchor == dm.anchor_sym and dm.reasoning) else {}
         if a_price is not None:
-            invalid_ruler = (
-                accel is None
-                or flip is None
-                or accel <= 0
-                or flip <= 0
-                or flip >= a_price
-                or accel <= a_price
-                or flip >= accel
-                or flip < a_price * 0.55
-                or accel > a_price * 1.45
-                or (accel - flip) < max(0.01, a_price * 0.005)
+            accel, flip, repaired = resolve_tactical_ruler(
+                a_price,
+                raw_accel,
+                raw_flip,
+                r5=q_anchor.r5 if q_anchor else None,
+                series=anchor_series,
+                quant_profile=anchor_profile,
             )
-            if invalid_ruler:
-                accel, flip = _calc_ruler(
-                    a_price,
-                    q_anchor.r5 if q_anchor else None,
-                    atr14=anchor_profile.atr14 if anchor_profile else None,
-                )
+            if repaired and accel is not None and flip is not None:
+                action_txt = sync_directional_ruler_text(action_txt, raw_accel, raw_flip, accel, flip)
+                chain_txt = sync_directional_ruler_text(chain_txt, raw_accel, raw_flip, accel, flip)
+                watch_txt = sync_directional_ruler_text(watch_txt, raw_accel, raw_flip, accel, flip)
+                for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
+                    rv = reasoning_kwargs.get(rf_name)
+                    if isinstance(rv, str) and rv:
+                        reasoning_kwargs[rf_name] = sync_directional_ruler_text(rv, raw_accel, raw_flip, accel, flip)
             ruler_status = "anchored" if (accel is not None and flip is not None) else "unverifiable"
             ruler_as_of = q_anchor.tsUtc if (q_anchor and ruler_status == "anchored") else None
             ruler_source = f"{q_anchor.source} 现价 {a_price:.2f}" if (q_anchor and ruler_status == "anchored") else "本轮缺失现价，价位不可验证"
@@ -2560,32 +2580,32 @@ def draft_to_state_response(
             MainlineItem(
                 id=f"M{idx}",
                 title=dm.title,
-                action=dm.action,
+                action=action_txt,
                 action_tone=dm.action_tone,
                 first_seen=et_today,
                 score=int(max(10, min(98, dm.score))),
                 status=f"[First_seen: {et_today} | Score: {int(dm.score)}] {dm.status}",
-                chain=dm.chain,
+                chain=chain_txt,
                 stocks=dm.stocks,
                 anchor_sym=anchor,
-                accel=round(accel, 2) if accel is not None else None,
-                flip=round(flip, 2) if flip is not None else None,
+                accel=accel,
+                flip=flip,
                 ruler_status=ruler_status,
                 ruler_as_of=ruler_as_of,
                 ruler_source=ruler_source,
                 spark=[round(float(x), 2) for x in spark],
                 plain=dm.plain,
                 summary=dm.summary,
-                watch_points=dm.watch_points,
+                watch_points=watch_txt,
                 source_url=dm.source_url,
                 reasoning=MainlineReasoning(
-                    **(dm.reasoning.model_dump() if anchor == dm.anchor_sym and dm.reasoning else {}),
+                    **reasoning_kwargs,
                     evidence=_mainline_evidence(
                         anchor,
                         dm.source_url,
                         bundle,
                         dm.stocks,
-                        mainline_context=f"{dm.title} {dm.chain} {dm.plain} {dm.summary}",
+                        mainline_context=f"{dm.title} {chain_txt} {dm.plain} {dm.summary}",
                     ),
                 ),
                 technicals=(

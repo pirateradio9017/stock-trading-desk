@@ -855,3 +855,189 @@ def test_v403_sync_stance_deduplicates_leading_alloc_prefix_and_normalizes_zero_
     doubled = meta.model_copy(update={"stance": f"8% 仓位 · 实际持仓8%：{meta.stance}"})
     synced_twice = _sync_stance_with_setups(doubled, setups, engine_mode="deepseek", portfolio_pct=8)
     assert synced_twice.stance == synced.stance
+
+
+# ---------------------------------------------------------------------------
+# v4.0.5: Tactical ruler SSOT, MU per-side repair, zero false-positive & retirement gate
+# ---------------------------------------------------------------------------
+
+
+def test_v405_mu_tactical_ruler_per_side_repair_and_full_copy_gate_sync() -> None:
+    from src.config import SYMBOL_SPEC_MAP
+    from src.ingestion.market_data import QuoteItem, SymbolSeries
+    from src.models.schemas import WatchGate
+    from src.research.quant_signals import (
+        SymbolQuantProfile,
+        format_quant_briefing_lines,
+        resolve_tactical_ruler,
+        sync_directional_ruler_text,
+        tactical_ruler_max_up_pct,
+    )
+
+    # 1) Direct SSOT per-side repair on live MU case
+    # price=756.75, atr14=65.56, bbi=714.94, avwap_low60=694.59, poc_90d=929.64, recent 20d closes include 778.31
+    mu_dates = [f"2026-09-{d:02d}" for d in range(1, 31)] + [f"2026-10-{d:02d}" for d in range(1, 31)] + [f"2026-11-{d:02d}" for d in range(1, 31)]
+    # First 70 bars cluster around 929.64 with heavy volume so 90d POC sits near 929.64; last 20 bars peak at 778.31 & close at 756.75
+    mu_closes = [929.64] * 70 + [742.0, 748.5, 755.0, 761.0, 768.5, 774.2, 778.31, 772.0, 766.5, 760.0, 752.0, 746.0, 749.5, 753.0, 758.0, 762.5, 764.0, 760.2, 758.1, 756.75]
+    mu_highs = [940.0] * 70 + [c + 20.0 for c in mu_closes[70:]]
+    mu_lows = [920.0] * 70 + [c - 20.0 for c in mu_closes[70:]]
+    mu_opens = [929.0] * 70 + list(mu_closes[70:])
+    mu_vols = [50_000_000.0] * 70 + [12_000_000.0] * 20
+
+    now_utc = _et(2026, 12, 14, 11, 0)
+    mu_quote = QuoteItem(
+        sym="MU",
+        name="美光科技",
+        price=756.75,
+        chg=1.25,
+        r5=2.4,
+        r20=-12.0,
+        source="yahoo_v8",
+        tsUtc=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    mu_series = SymbolSeries(
+        spec=SYMBOL_SPEC_MAP["MU"],
+        dates=mu_dates,
+        closes=mu_closes,
+        quote=mu_quote,
+        high_52w=940.0,
+        opens=mu_opens,
+        highs=mu_highs,
+        lows=mu_lows,
+        volumes=mu_vols,
+    )
+    mu_profile = SymbolQuantProfile(
+        sym="MU",
+        atr14=65.56,
+        atr_pct=round((65.56 / 756.75) * 100.0, 2),
+        bbi=714.94,
+        above_bbi=True,
+        avwap_low60=694.59,
+        poc_90d=929.64,
+        overhead_supply_pct=62.0,
+    )
+
+    ca, cf, repaired = resolve_tactical_ruler(
+        756.75,
+        929.64,
+        714.94,
+        series=mu_series,
+        quant_profile=mu_profile,
+    )
+    assert repaired is True
+    assert cf == 714.94  # Valid BBI flip must NEVER be wiped out
+    assert ca == 778.31  # Remote 929.64 repaired to near-term 20d high 778.31
+    assert (ca - cf) / 756.75 <= 0.10
+
+    # Verify tactical_ruler_max_up_pct & briefing remote POC warning tag
+    assert abs(tactical_ruler_max_up_pct(65.56 / 756.75) - min(0.135, max(0.105, 1.40 * (65.56 / 756.75)))) < 1e-9
+
+    # 2) sync_directional_ruler_text replaces trigger price while preserving factual 90d POC mention
+    raw_copy = "突破929.64加仓，防守714.94；上方90日POC $929.64 仅作中期阻力参考"
+    synced_copy = sync_directional_ruler_text(raw_copy, 929.64, 714.94, 778.31, 714.94)
+    assert "突破778.31加仓" in synced_copy
+    assert "突破929.64加仓" not in synced_copy
+    assert "90日POC $929.64" in synced_copy
+    assert "防守714.94" in synced_copy
+
+    # 3) Full audit_and_repair_state + _sync_stance_with_setups clears stale 929.64 across stance/action/chain/watch_gates
+    bundle = _make_test_bundle(now_utc)
+    bundle.market.series_map["MU"] = mu_series
+    bundle.market.live.quotes = [q for q in bundle.market.live.quotes if q.sym != "MU"] + [mu_quote]
+
+    brief_lines = format_quant_briefing_lines(bundle.market, symbols=("MU",))
+    mu_brief = next(line for line in brief_lines if line.strip().startswith("MU:"))
+    assert "远端POC" in mu_brief and "[中期阻力·禁填accel]" in mu_brief
+
+    gov = evaluate_governance_window(now_utc, has_prev_state=False)
+    det_state = draft_to_state_response(build_deterministic_draft(bundle, None, gov), bundle, gov)
+    mls = list(det_state.mainlines)
+    mls[1] = mls[1].model_copy(
+        update={
+            "id": "M2",
+            "anchor_sym": "MU",
+            "stocks": "MU:美光科技, NVDA:英伟达",
+            "accel": 929.64,
+            "flip": 714.94,
+            "ruler_status": "anchored",
+            "action": "突破929.64加仓 · 守住714.94防守",
+            "chain": "HBM需求高增 | 韩台存储共振 | 突破$929.64确认加速并防守$714.94",
+            "watch_points": "盯紧突破929.64放量与守住714.94承接",
+        }
+    )
+    stale_state = det_state.model_copy(
+        update={
+            "mainlines": mls,
+            "meta": det_state.meta.model_copy(
+                update={
+                    "stance": "8% 仓位 · LMT 4% + TLT 3% + META 1% · 主线进攻盯盘（M1 NVDA 破$150.00/守$130.00 / M2 MU 破$929.64/守$714.94 / M3 TSM 破$200.00/守$180.00）",
+                    "watch_gates": [
+                        WatchGate(symbol="MU", op="hold_above", level=714.94),
+                        WatchGate(symbol="MU", op="break_above", level=929.64),
+                    ],
+                }
+            ),
+        }
+    )
+
+    audited, report = audit_and_repair_state(stale_state, bundle, engine_mode="deepseek", model_used="mock")
+    assert report.passed is True
+    m2_audited = audited.mainlines[1]
+    assert m2_audited.accel == 778.31
+    assert m2_audited.flip == 714.94
+    assert "929.64" not in m2_audited.action and "778.31" in m2_audited.action and "714.94" in m2_audited.action
+    assert "929.64" not in m2_audited.chain and "778.31" in m2_audited.chain and "714.94" in m2_audited.chain
+
+    mu_gates = [g for g in audited.meta.watch_gates if g.symbol == "MU"]
+    assert all(abs(g.level - 929.64) > 1e-6 for g in audited.meta.watch_gates)
+    assert any(g.op == "break_above" and g.level == 778.31 for g in mu_gates)
+    assert any(g.op == "hold_above" and g.level == 714.94 for g in mu_gates)
+
+    setups = [
+        _make_setup("LMT", "M4", 4.0),
+        _make_setup("TLT", "INDEPENDENT", 3.0),
+        _make_setup("META", "M1", 1.0),
+        _make_setup("MU", "M2", 0.0),
+    ]
+    synced_meta = _sync_stance_with_setups(
+        audited.meta,
+        setups,
+        mainlines=audited.mainlines,
+        engine_mode="deepseek",
+        portfolio_pct=8,
+    )
+    assert "929.64" not in synced_meta.stance
+    assert "M2 MU 破$778.31/守$714.94" in synced_meta.stance
+    assert all(abs(g.level - 929.64) > 1e-6 for g in synced_meta.watch_gates)
+
+
+def test_v405_tactical_ruler_zero_false_positives_on_avgo_and_cohr() -> None:
+    from src.research.quant_signals import resolve_tactical_ruler
+
+    avgo_a, avgo_f, avgo_rep = resolve_tactical_ruler(350.80, 357.51, 326.23)
+    assert avgo_rep is False
+    assert (avgo_a, avgo_f) == (357.51, 326.23)
+
+    cohr_a, cohr_f, cohr_rep = resolve_tactical_ruler(255.83, 269.06, 239.34)
+    assert cohr_rep is False
+    assert (cohr_a, cohr_f) == (269.06, 239.34)
+
+
+def test_v405_legacy_scattered_ruler_paths_retired_and_wired_to_ssot() -> None:
+    for rel_path in (
+        "src/research/analyst.py",
+        "src/research/state_machine.py",
+        "src/research/auditor.py",
+    ):
+        src_text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert "* 1.45" not in src_text, f"Legacy '* 1.45' remains in {rel_path}"
+        assert "* 0.55" not in src_text, f"Legacy '* 0.55' remains in {rel_path}"
+        assert "a > price * 1.4" not in src_text, f"Legacy 'a > price * 1.4' remains in {rel_path}"
+        assert "f < price * 0.6" not in src_text, f"Legacy 'f < price * 0.6' remains in {rel_path}"
+        assert "resolve_tactical_ruler" in src_text, f"SSOT resolve_tactical_ruler not wired in {rel_path}"
+
+    init_text = (REPO_ROOT / "src/research/__init__.py").read_text(encoding="utf-8")
+    assert "def resolve_tactical_ruler(" not in init_text
+    assert "def _sync_directional_ruler_text(" not in init_text
+    assert "from src.research.quant_signals import" in init_text
+

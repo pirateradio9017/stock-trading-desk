@@ -39,7 +39,7 @@ from src.models.schemas import (
     RulerStatus,
     StateResponse,
 )
-from src.research.quant_signals import compute_atr_ruler, compute_symbol_quant_profile
+from src.research.quant_signals import compute_symbol_quant_profile, resolve_tactical_ruler
 from src.storage import atomic_write_json_file, resolve_committed_artifact_path
 
 logger = logging.getLogger(__name__)
@@ -505,19 +505,20 @@ def _resolve_ruler_levels(
 
     if price is not None and is_fresh:
         s = market.series_map.get(anchor_sym)
-        atr14 = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc).atr14 if s is not None else None
-        fb_a, fb_f = compute_atr_ruler(price, atr14=atr14, r5=q.r5 if q else None)
-        if fb_a is None or fb_f is None:
+        prof = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc) if s is not None else None
+        res_a, res_f, _ = resolve_tactical_ruler(
+            price,
+            accel,
+            flip,
+            r5=q.r5 if q else None,
+            series=s,
+            quant_profile=prof,
+        )
+        if res_a is None or res_f is None:
             return None, None, "unverifiable", None, "本轮缺失现价，价位不可验证"
-        if a <= price or a > price * 1.4:
-            a = fb_a
-        if f <= 0 or f >= price or f < price * 0.6:
-            f = fb_f
-        if a <= f or (a - f) < max(0.01, price * 0.005):
-            a, f = fb_a, fb_f
         return (
-            round(a, 2),
-            round(f, 2),
+            res_a,
+            res_f,
             "anchored",
             q.tsUtc if q else None,
             f"{q.source} 现价 {price:.2f}" if q else f"实测现价 {price:.2f}",

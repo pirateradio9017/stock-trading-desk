@@ -27,12 +27,14 @@ from src.models.schemas import (
     MainlineItem,
     ResearchEvidence,
     StateResponse,
+    WatchGate,
 )
 from src.research.analyst import is_macro_relevant_to_mainline, text_matches_company
 from src.research.quant_signals import (
-    compute_atr_ruler,
     compute_symbol_quant_profile,
     evaluate_quant_guard,
+    resolve_tactical_ruler,
+    sync_directional_ruler_text,
 )
 
 _GOOGLE_DATE_RE = re.compile(r"Date\s*\(", re.IGNORECASE)
@@ -1170,33 +1172,42 @@ def audit_and_repair_state(
         )
         if q_has_price and q_is_fresh and q is not None:
             price = float(q.price)
-            out_of_band = (
-                raw_accel is None
-                or raw_flip is None
-                or raw_accel <= 0
-                or raw_flip <= 0
-                or raw_flip >= price
-                or raw_accel <= price
-                or raw_flip >= raw_accel
-                or (raw_accel - raw_flip) < max(0.01, price * 0.004)
-                or raw_accel < price * 0.55
-                or raw_accel > price * 1.45
-                or raw_flip < price * 0.55
-                or raw_flip > price * 1.45
+            anchor_series = bundle.market.series_map.get(m.anchor_sym)
+            anchor_prof = (
+                compute_symbol_quant_profile(anchor_series, now_utc=bundle.market.fetched_at_utc)
+                if anchor_series
+                else None
             )
-            if out_of_band:
-                anchor_series = bundle.market.series_map.get(m.anchor_sym)
-                atr14 = (
-                    compute_symbol_quant_profile(anchor_series, now_utc=bundle.market.fetched_at_utc).atr14
-                    if anchor_series
-                    else None
-                )
-                rep_accel, rep_flip = compute_atr_ruler(price, atr14=atr14, r5=q.r5)
+            rep_accel, rep_flip, was_repaired = resolve_tactical_ruler(
+                price,
+                raw_accel,
+                raw_flip,
+                r5=q.r5,
+                series=anchor_series,
+                quant_profile=anchor_prof,
+            )
+            if was_repaired and rep_accel is not None and rep_flip is not None:
                 updates["accel"] = rep_accel
                 updates["flip"] = rep_flip
+                for txt_field in ("action", "chain", "watch_points"):
+                    cur_txt = str(updates.get(txt_field, getattr(m, txt_field, "")) or "")
+                    if cur_txt:
+                        new_txt = sync_directional_ruler_text(cur_txt, raw_accel, raw_flip, rep_accel, rep_flip)
+                        if new_txt != cur_txt:
+                            updates[txt_field] = new_txt
+                if m.reasoning is not None:
+                    rsn_upd: dict[str, str] = {}
+                    for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
+                        rv = getattr(m.reasoning, rf_name, "")
+                        if isinstance(rv, str) and rv:
+                            nv = sync_directional_ruler_text(rv, raw_accel, raw_flip, rep_accel, rep_flip)
+                            if nv != rv:
+                                rsn_upd[rf_name] = nv
+                    if rsn_upd:
+                        updates["reasoning"] = m.reasoning.model_copy(update=rsn_upd)
                 ruler_repaired = True
                 repairs.append(
-                    f"M{idx}({m.anchor_sym}): 纠偏幻觉价位 ({raw_accel}/{raw_flip} -> {updates['accel']}/{updates['flip']} @现价 {price:.2f})"
+                    f"M{idx}({m.anchor_sym}): 纠偏战术标尺 ({raw_accel}/{raw_flip} -> {updates['accel']}/{updates['flip']} @现价 {price:.2f})"
                 )
             updates["ruler_status"] = "anchored"
             updates["ruler_as_of"] = q.tsUtc
@@ -1579,6 +1590,32 @@ def audit_and_repair_state(
     eff_updated_at = meta_updates.get("updated_at", state.meta.updated_at)
     if state.meta.updatedAt != eff_updated_at:
         meta_updates["updatedAt"] = eff_updated_at
+
+    if ruler_repaired or state.meta.watch_gates:
+        synced_gates: list[WatchGate] = []
+        seen_gates: set[tuple[str, str]] = set()
+        for ml in repaired_mainlines[:5]:
+            if ml.ruler_status != "anchored" or ml.flip is None or ml.accel is None:
+                continue
+            sym = (ml.anchor_sym or "").strip().upper()
+            if not sym:
+                continue
+            q_g = bundle.market.get_quote(sym)
+            px_g = float(q_g.price) if (q_g and q_g.price is not None and q_g.price > 0) else None
+            if px_g is not None and not (0 < ml.flip < px_g < ml.accel):
+                continue
+            if not (0 < ml.flip < ml.accel):
+                continue
+            if (sym, "hold_above") not in seen_gates:
+                synced_gates.append(WatchGate(symbol=sym, op="hold_above", level=round(float(ml.flip), 4)))
+                seen_gates.add((sym, "hold_above"))
+            if (sym, "break_above") not in seen_gates:
+                synced_gates.append(WatchGate(symbol=sym, op="break_above", level=round(float(ml.accel), 4)))
+                seen_gates.add((sym, "break_above"))
+            if len(synced_gates) >= 10:
+                break
+        if synced_gates != list(state.meta.watch_gates):
+            meta_updates["watch_gates"] = synced_gates[:10]
 
     repaired_state = state.model_copy(
         update={

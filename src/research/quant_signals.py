@@ -1083,7 +1083,7 @@ def compute_atr_ruler(
 
     precision = 4 if price < 10 else 2
     if atr14 is not None and math.isfinite(atr14) and 0 < atr14 < price * 0.25:
-        band = max(price * 0.015, min(price * 0.18, 1.5 * atr14))
+        band = max(price * 0.015, min(price * 0.13, 1.30 * atr14))
         accel = round(price + band, precision)
         flip = round(max(0.01, price - band), precision)
     else:
@@ -1097,6 +1097,117 @@ def compute_atr_ruler(
         accel = round(price + step, precision)
         flip = round(max(0.01, price - step), precision)
     return accel, flip
+
+
+def tactical_ruler_max_up_pct(atr_pct: float) -> float:
+    """Return max tactical upside deviation (decimal ratio) allowed for accel relative to live price."""
+    eff_pct = float(atr_pct) if (not isinstance(atr_pct, bool) and math.isfinite(atr_pct) and atr_pct > 0) else 0.04
+    return min(0.135, max(0.105, 1.40 * eff_pct))
+
+
+def resolve_tactical_ruler(
+    price: float | None,
+    raw_accel: float | None,
+    raw_flip: float | None,
+    *,
+    atr14: float | None = None,
+    r5: float | None = None,
+    series: Any = None,
+    quant_profile: Any = None,
+) -> tuple[float | None, float | None, bool]:
+    """Validate and per-side repair tactical accel/flip levels without wiping valid BBI/AVWAP supports."""
+    if price is None or isinstance(price, bool) or not math.isfinite(price) or price <= 0:
+        return None, None, False
+    px = float(price)
+    prec = 4 if px < 10 else 2
+    eff_atr = atr14 if atr14 is not None else (getattr(quant_profile, "atr14", None) if quant_profile is not None else None)
+    valid_atr = (
+        eff_atr is not None
+        and not isinstance(eff_atr, bool)
+        and math.isfinite(eff_atr)
+        and 0 < float(eff_atr) < px * 0.25
+    )
+    atr_val = float(eff_atr) if (valid_atr and eff_atr is not None) else None
+    atr_pct = (atr_val / px) if atr_val is not None else 0.04
+    fb_a, fb_f = compute_atr_ruler(px, atr14=atr_val, r5=r5)
+    if fb_a is None or fb_f is None:
+        return None, None, False
+
+    max_up = tactical_ruler_max_up_pct(atr_pct)
+    max_dn = min(0.150, max(0.110, 1.60 * atr_pct))
+    max_sp = min(0.220, max(0.205, 2.20 * atr_pct))
+    up_ceil, dn_floor = px * (1.0 + max_up), max(0.01, px * (1.0 - max_dn))
+    ra = float(raw_accel) if (raw_accel is not None and not isinstance(raw_accel, bool) and math.isfinite(raw_accel)) else None
+    rf = float(raw_flip) if (raw_flip is not None and not isinstance(raw_flip, bool) and math.isfinite(raw_flip)) else None
+    a_ok = ra is not None and (px < ra <= up_ceil)
+    f_ok = rf is not None and (dn_floor <= rf < px)
+    if ra is not None and rf is not None and rf >= ra:
+        a_ok = False
+        f_ok = False
+
+    if a_ok and ra is not None:
+        ca = round(ra, prec)
+    else:
+        w_lo = px * 1.015
+        pa: float | None = None
+        poc = getattr(quant_profile, "poc_90d", None) if quant_profile is not None else None
+        if poc is not None and math.isfinite(poc) and w_lo <= float(poc) <= up_ceil:
+            pa = float(poc)
+        if pa is None and series is not None:
+            cs = [
+                float(v)
+                for v in (getattr(series, "closes", None) or [])[-20:]
+                if v is not None and math.isfinite(v) and w_lo <= float(v) <= up_ceil
+            ]
+            hs = [
+                float(v)
+                for v in (getattr(series, "highs", None) or [])[-15:]
+                if v is not None and math.isfinite(v) and w_lo <= float(v) <= up_ceil
+            ]
+            pa = max(cs) if cs else (max(hs) if hs else None)
+        ca = round(pa if pa is not None else min(up_ceil, float(fb_a)), prec)
+
+    if f_ok and rf is not None:
+        cf = round(rf, prec)
+    else:
+        w_hi = min(px * 0.990, px - max(px * 0.015, (0.45 * atr_val) if atr_val is not None else px * 0.015))
+        sups = [
+            float(v)
+            for v in (getattr(quant_profile, "bbi", None), getattr(quant_profile, "avwap_low60", None))
+            if quant_profile is not None and v is not None and math.isfinite(v) and dn_floor <= float(v) <= w_hi
+        ]
+        cf = round(max(sups) if sups else max(dn_floor, float(fb_f)), prec)
+
+    if (ca - cf) > px * max_sp + 1e-6:
+        if (ca - px) >= (px - cf):
+            ca = round(min(ca, float(fb_a), max(px * 1.015, cf + px * max_sp)), prec)
+        else:
+            cf = round(max(cf, float(fb_f), min(px * 0.985, ca - px * max_sp)), prec)
+    if not (0 < cf < px < ca) or (ca - cf) < max(0.01, px * 0.004):
+        ca, cf = round(float(fb_a), prec), round(float(fb_f), prec)
+    tol = 0.0005 if px < 10 else 0.01
+    rep_flag = ra is None or rf is None or abs(ca - round(ra, prec)) >= tol or abs(cf - round(rf, prec)) >= tol
+    return ca, cf, rep_flag
+
+
+def sync_directional_ruler_text(
+    text: str,
+    old_a: float | None,
+    old_f: float | None,
+    new_a: float | None,
+    new_f: float | None,
+) -> str:
+    """Sync directional trigger prices in narrative copy while preserving factual POC/support references."""
+    out = str(text or "")
+    if old_a is not None and new_a is not None and math.isfinite(old_a) and math.isfinite(new_a) and abs(float(old_a) - float(new_a)) >= 0.05:
+        os_a, ns_a = f"{float(old_a):.2f}", f"{float(new_a):.2f}"
+        pat_a = "|".join(re.escape(x) for x in sorted({os_a, os_a.rstrip("0").rstrip(".")}, key=len, reverse=True) if x)
+        out = re.sub(rf"(突破|站上|站稳|上破|攻|破|冲击)(\s*\$?)(?:{pat_a})(?!\d)", rf"\g<1>\g<2>{ns_a}", out)
+    if old_f is not None and new_f is not None and math.isfinite(old_f) and math.isfinite(new_f) and abs(float(old_f) - float(new_f)) >= 0.05:
+        os_f, ns_f = f"{float(old_f):.2f}", f"{float(new_f):.2f}"
+        pat_f = "|".join(re.escape(x) for x in sorted({os_f, os_f.rstrip("0").rstrip(".")}, key=len, reverse=True) if x)
+        out = re.sub(rf"(守住?|跌破|失守|防守)(\s*\$?)(?:{pat_f})(?!\d)", rf"\g<1>\g<2>{ns_f}", out)
+    return out
 
 
 def compute_net_reward_risk(
@@ -1762,7 +1873,20 @@ def format_quant_briefing_lines(
                 cost_bits.append(f"AVWAP{p.avwap_low60}")
             if p.poc_90d is not None:
                 ov = f"/套{p.overhead_supply_pct:.0f}%" if p.overhead_supply_pct is not None else ""
-                cost_bits.append(f"POC{p.poc_90d}{ov}")
+                price_now = float(s.quote.price)
+                atr_pct_dec = (
+                    float(p.atr14) / price_now
+                    if (price_now > 0 and p.atr14 is not None and math.isfinite(p.atr14) and 0 < float(p.atr14) < price_now * 0.25)
+                    else (
+                        float(p.atr_pct) / 100.0
+                        if (p.atr_pct is not None and math.isfinite(p.atr_pct) and p.atr_pct > 0)
+                        else 0.04
+                    )
+                )
+                if price_now > 0 and p.poc_90d > price_now * (1.0 + tactical_ruler_max_up_pct(atr_pct_dec)):
+                    cost_bits.append(f"远端POC{p.poc_90d}{ov}[中期阻力·禁填accel]")
+                else:
+                    cost_bits.append(f"POC{p.poc_90d}{ov}")
             parts.append(" ".join(cost_bits))
         if p.ice_veto:
             parts.append(f"【量价否决: {'；'.join(p.ice_veto_reasons)}】")
