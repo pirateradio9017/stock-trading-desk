@@ -38,6 +38,7 @@ from src.config import (
     is_us_trading_day,
     is_us_weekend_closed,
     load_settings,
+    normalize_cohr_cn_name,
 )
 from src.ingestion import IngestionBundle
 from src.ingestion.market_data import MarketSnapshot, _CATALYST_TICKER_CATALOG
@@ -263,6 +264,7 @@ def _sanitize_internal_enums(text: str | None) -> str:
             return _cn
 
         s = pattern.sub(_repl, s)
+    s = normalize_cohr_cn_name(s)
     return re.sub(r"[ \t]{2,}", " ", s).strip()
 
 
@@ -1168,7 +1170,7 @@ _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科
    - `mainlines`(严格5条`M1..M5`)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时新主线须≥2高流动性共振、锚点≥$5无量价否决，高波题材未站稳BBI禁重仓。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`。
    - `candidates`(严格6条`C1..C6`)：C1–C4≥4席正向替补(禁抄M1–M5锚点；并购最多1席仅`watch`非C1)；C5–C6≤2席`demote`(连跌超3日清退)；每条≥2代码。`upgrade`(`sage`)仅限`r5≥+2.5%`且`r20≥+6.0%`(20D负或并购禁`upgrade`)；`watch`(`ochre`)写突破条件；`demote`(`terra`)写翻转前提。
    - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/折价/SEC(ETF禁捏造PE)；`catalyst_thesis`紧扣当下实时价与防守位。
-3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
+3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；COHR 中文简称统一用“高意”（勿用“相干公司”）；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
 4. **字段契约**：
    - `meta`：`badge`(时段+态势)、`headline`(当下核心异动，禁`NQ=F/GC=F/ASML.AS`裸代码)、`plain_guide`(首屏2-3句口语)、`market_brief`(必填3-4条编号当下增量，禁复述`plain_guide`)、`regime`/`stance`(须与实际非零持仓明细一致，0%观察股仅作主线进攻盯盘焦点，禁写成持仓骨架)、`vix_note`/`tnx_note`/`btc_note`(极简短评不复述主数字)。
    - `mainlines[]`：`score`(10-98)、`status`(当下实况)、`summary`(折叠层估值/同业/SEC补充，不复述`plain`)、`reasoning`必填`hypothesis`/`confirmation`/`invalidation`/`uncertainty`4子字段。
@@ -2188,7 +2190,7 @@ _COMPANY_ALIASES: dict[str, tuple[str, ...]] = {
     "MRVL": ("marvell", "迈威尔"),
     "ANET": ("arista",),
     "LITE": ("lumentum",),
-    "COHR": ("coherent", "相干"),
+    "COHR": ("coherent", "高意", "相干公司", "相干光电", "美国相干", "相干集团"),
     "AMD": ("advanced micro devices", "超威半导体"),
     "SNOW": ("snowflake",),
     "CRM": ("salesforce",),
@@ -3107,8 +3109,8 @@ async def run_red_team_verifier(
                 reviewer_engine=reviewer_engine,
                 reviewer_model=reviewer_model,
                 verdict=draft.verdict,
-                summary=draft.summary,
-                challenges=draft.challenges[:5],
+                summary=normalize_cohr_cn_name(draft.summary),
+                challenges=[normalize_cohr_cn_name(c) for c in draft.challenges[:5]],
                 as_of=bundle.fetched_at_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8"),
             )
         except Exception as exc:

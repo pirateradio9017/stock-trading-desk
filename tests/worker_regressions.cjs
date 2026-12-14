@@ -1385,6 +1385,7 @@ process.on('beforeExit', () => {
     vm.runInContext([
       'const SESSION_ENUM_REPL = ' + mSessEnum[1] + ';',
       extractFn('stripSystemBoilerplate'),
+      extractFn('normalizeCohrCnName'),
       extractFn('humanizeCopy'),
     ].join('\n'), feHumanizeCtx);
     assert.equal(
@@ -1708,6 +1709,15 @@ process.on('beforeExit', () => {
     vm.runInContext(mCopy[0], copyCtx);
     assert.ok(copyCtx.humanizeCopy('韩国KOSPI大涨2%').includes('KOSPI'), '韩国KOSPI must not lose KOSPI');
     assert.ok(copyCtx.humanizeCopy('KOSPI大涨2%').includes('韩股'), 'Bare KOSPI should translate to 韩股');
+    assert.equal(copyCtx.normalizeCohrCnName('相干公司是 5 日动量第一'), '高意是 5 日动量第一');
+    assert.equal(copyCtx.normalizeCohrCnName('美国相干/相干集团/相干光电'), '高意/高意/高意');
+    assert.equal(copyCtx.normalizeCohrCnName('COHR（相干）与相干(COHR)及相干 COHR'), 'COHR（高意）与高意(COHR)及高意 COHR');
+    assert.equal(copyCtx.normalizeCohrCnName('COHR:相干, LITE:光模块'), 'COHR:高意, LITE:光模块');
+    assert.equal(copyCtx.normalizeCohrCnName('两者毫不相干，与相干光通信和相干模块无关'), '两者毫不相干，与相干光通信和相干模块无关');
+    assert.equal(copyCtx.normalizeCohrCnName('COHR 相干光通信'), 'COHR 相干光通信');
+    const liveSyms = vm.runInContext('LIVE_SYMBOLS', ctx);
+    const cohrEntry = liveSyms.find(([s]) => s === 'COHR');
+    assert.ok(cohrEntry && cohrEntry[0] === 'COHR' && cohrEntry[1] === '高意');
 
     const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');
     const tdSpaJsMatch = tdSpaJsRaw.match(/const\s+INDEX_HTML\s*=\s*("[\s\S]*");\s*\nexport\s+default\s+INDEX_HTML;\s*$/)

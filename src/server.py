@@ -26,6 +26,7 @@ from src.config import (
     format_utc_iso,
     get_market_session,
     load_settings,
+    normalize_cohr_payload,
 )
 from src.ingestion.fast_live import extract_active_state_symbols, fetch_fast_live
 from src.ingestion.market_data import fetch_market_snapshot
@@ -223,7 +224,7 @@ def _file_mtime_utc_iso(path: Path) -> str | None:
 
 
 def _serialize_model(model: Any) -> bytes:
-    payload = model.model_dump(mode="json")
+    payload = normalize_cohr_payload(model.model_dump(mode="json"))
     return json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 

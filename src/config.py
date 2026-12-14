@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -194,7 +195,7 @@ ROTATION_THEMES = {
 }
 
 THEMATIC_BASKET_SYMBOLS: tuple[SymbolSpec, ...] = (
-    SymbolSpec("COHR", "相干公司", "equity_optical"),
+    SymbolSpec("COHR", "高意", "equity_optical"),
     SymbolSpec("XHB", "住宅建筑 ETF", "sector_etf"),
     SymbolSpec("KBE", "银行 ETF", "sector_etf"),
     SymbolSpec("XOP", "油气勘探 ETF", "sector_etf"),
@@ -1110,3 +1111,36 @@ def resolve_research_schedule(
     if session in {"NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
         return ScheduleSlotDecision(True, False, session, window, "active_us_hourly")
     return ScheduleSlotDecision(False, False, session, window, "off_hours_skip")
+
+
+_COHR_CORP_ALIAS_RE = re.compile(r"(?:相干公司|美国相干|相干集团|相干光电)")
+_COHR_PAREN_AFTER_RE = re.compile(r"(\bCOHR\s*[（(]\s*)相干(\s*[）)])", re.IGNORECASE)
+_COHR_PAREN_BEFORE_RE = re.compile(r"(?<![毫不互])相干(\s*[（(]\s*COHR\s*[）)])", re.IGNORECASE)
+_COHR_BEFORE_ADJ_RE = re.compile(r"(?<![毫不互])相干([\s·/-]*COHR\b)", re.IGNORECASE)
+_COHR_AFTER_ADJ_RE = re.compile(r"(\bCOHR(?:\s*[:：]\s*|\s*))相干(?![光模通激])", re.IGNORECASE)
+
+
+def normalize_cohr_cn_name(text: str | None) -> str:
+    """Normalize legacy COHR Chinese aliases to 高意 without touching idioms or optical terms."""
+    if not text:
+        return ""
+    s = str(text)
+    if "相干" not in s or s.startswith(("http://", "https://")):
+        return s
+    s = _COHR_CORP_ALIAS_RE.sub("高意", s)
+    s = _COHR_PAREN_AFTER_RE.sub(r"\1高意\2", s)
+    s = _COHR_PAREN_BEFORE_RE.sub(r"高意\1", s)
+    s = _COHR_BEFORE_ADJ_RE.sub(r"高意\1", s)
+    s = _COHR_AFTER_ADJ_RE.sub(r"\1高意", s)
+    return s
+
+
+def normalize_cohr_payload(obj: Any) -> Any:
+    """Recursively normalize COHR Chinese aliases across JSON-serializable payloads."""
+    if isinstance(obj, str):
+        return normalize_cohr_cn_name(obj)
+    if isinstance(obj, list):
+        return [normalize_cohr_payload(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: normalize_cohr_payload(v) for k, v in obj.items()}
+    return obj

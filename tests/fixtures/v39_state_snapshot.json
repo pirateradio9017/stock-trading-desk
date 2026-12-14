@@ -1220,7 +1220,7 @@
       },
       {
         "sym": "COHR",
-        "name": "相干公司",
+        "name": "高意",
         "group": "光通信",
         "r5": 4.72,
         "r20": 10.23
@@ -2695,7 +2695,7 @@
     },
     {
       "symbol": "COHR",
-      "name": "相干公司",
+      "name": "高意",
       "mainline": "M3",
       "mainline_binding_status": "BOUND",
       "category": "dip",

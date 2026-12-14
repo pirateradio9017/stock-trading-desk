@@ -1345,7 +1345,7 @@
         ASML: "阿斯麦", SMH: "半导体ETF", SOXX: "半导体ETF",
         XLE: "能源ETF", XLP: "必选消费", XLU: "公用事业", XLF: "金融ETF", ITB: "房屋建筑", DHI: "霍顿房屋",
         LMT: "洛克希德马丁", RTX: "雷神技术", AAPL: "苹果", MSTR: "微策略", COIN: "Coinbase", CRWV: "CoreWeave",
-        IREN: "IREN", NBIS: "Nebius", LITE: "Lumentum", COHR: "相干公司",
+        IREN: "IREN", NBIS: "Nebius", LITE: "Lumentum", COHR: "高意",
         VST: "Vistra电力", GEV: "GE Vernova", CEG: "Constellation核电",
         OKLO: "Oklo核电", SMR: "NuScale核电", CCJ: "Cameco铀业",
         SNOW: "Snowflake", CRM: "Salesforce", PLTR: "Palantir", NOW: "ServiceNow", DDOG: "Datadog", AI: "C3.ai", NTSK: "Netskope",
@@ -1446,9 +1446,20 @@
         [/(?<![A-Za-z0-9_])REBALANCE_WINDOW(?![A-Za-z0-9_])/gi, "盘后调仓窗口", ["调仓窗口"]],
       ];
 
+      function normalizeCohrCnName(val) {
+        const s = String(val || "");
+        if (!s.includes("相干") || /^https?:\/\//i.test(s)) return s;
+        return s
+          .replace(/(?:相干公司|美国相干|相干集团|相干光电)/g, "高意")
+          .replace(/(\bCOHR\s*[（(]\s*)相干(\s*[）)])/gi, "$1高意$2")
+          .replace(/(^|[^毫不互])相干(\s*[（(]\s*COHR\s*[）)])/gi, "$1高意$2")
+          .replace(/(^|[^毫不互])相干([\s·/-]*COHR\b)/gi, "$1高意$2")
+          .replace(/(\bCOHR(?:\s*[:：]\s*|\s*))相干(?![光模通激])/gi, "$1高意");
+      }
+
       function humanizeCopy(val) {
         if (val === null || val === undefined) return "";
-        let s = stripSystemBoilerplate(val)
+        let s = normalizeCohrCnName(stripSystemBoilerplate(val))
           .replace(/^\[First_seen:[^\]]*\]\s*/g, "")
           .replace(/[（(]\s*(?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|NIGHT_SESSION|OFF_HOURS|AFTER_HOURS|INTRADAY|HOLIDAY)\s*[）)]/g, "")
           .replace(/对应\s*[MC]\d(?:\/[MC]\d)*(?:\s*[，,、。])?/g, "")
@@ -1516,7 +1527,7 @@
         if (!STORE.live?.quotes?.length && STORE.state) {
           for (const s of (STORE.state.setups || [])) {
             if (s?.symbol && numOrNull(s.last_price) !== null) {
-              m[s.symbol] = { sym: s.symbol, name: s.name || ASSET_CN[s.symbol] || s.symbol, price: s.last_price, chg: null, tsUtc: s.as_of || "" };
+              m[s.symbol] = { sym: s.symbol, name: normalizeCohrCnName(s.name || ASSET_CN[s.symbol] || s.symbol), price: s.last_price, chg: null, tsUtc: s.as_of || "" };
             }
           }
           for (const mc of (STORE.state.macro || [])) {
@@ -1533,7 +1544,7 @@
             }
           }
         }
-        for (const q of (STORE.live?.quotes || [])) if (q?.sym) m[q.sym] = q;
+        for (const q of (STORE.live?.quotes || [])) if (q?.sym) m[q.sym] = (q.name && String(q.name).includes("相干")) ? { ...q, name: normalizeCohrCnName(q.name) } : q;
         return m;
       }
       function splitStockEntries(str) {
@@ -1553,9 +1564,9 @@
         return out;
       }
       function parseStocks(str) {
-        return splitStockEntries(str).map(p => {
+        return splitStockEntries(normalizeCohrCnName(str)).map(p => {
           const i = p.indexOf(":");
-          return i < 0 ? { sym: p, name: ASSET_CN[p] || p } : { sym: p.slice(0, i).trim(), name: p.slice(i + 1).trim() };
+          return i < 0 ? { sym: p, name: ASSET_CN[p] || p } : { sym: p.slice(0, i).trim(), name: normalizeCohrCnName(p.slice(i + 1).trim()) };
         });
       }
       function sessionCn(s) {
@@ -3286,13 +3297,13 @@
             const pe = numOrNull(row.valuation?.forward_pe);
             if (pe === null || pe <= 0) return [];
             return [{
-              idx, rank: row.rank || (idx + 1), sym: row.symbol, name: row.name || ASSET_CN[row.symbol] || "",
+              idx, rank: row.rank || (idx + 1), sym: row.symbol, name: normalizeCohrCnName(row.name || ASSET_CN[row.symbol] || ""),
               x: Math.abs(dd), y: pe, tier: fb.tier, score: fb.score,
               color: (SETUP_TONE[row.category] || SETUP_TONE.watch)[1],
             }];
           }
           return [{
-            idx, rank: row.rank || (idx + 1), sym: row.symbol, name: row.name || ASSET_CN[row.symbol] || "",
+            idx, rank: row.rank || (idx + 1), sym: row.symbol, name: normalizeCohrCnName(row.name || ASSET_CN[row.symbol] || ""),
             x: Math.abs(dd), y: fb.score, tier: fb.tier, score: fb.score,
             color: fb.tier === "A" ? "#2E6F5E" : fb.tier === "B" ? "#3E8470" : fb.tier === "D" ? "#B84A39" : "#666F69",
           }];

@@ -188,7 +188,7 @@ const LIVE_SYMBOLS = [
   ["PLTR", "Palantir"],
   ["DHI", "霍顿房屋"],
   ["RTX", "雷神技术"],
-  ["COHR", "相干公司"],
+  ["COHR", "高意"],
   ["XHB", "住宅建筑 ETF"],
   ["IONQ", "IonQ量子"],
   ["RGTI", "Rigetti量子"],

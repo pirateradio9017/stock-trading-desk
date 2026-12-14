@@ -281,7 +281,7 @@ def test_v4_candidates_dedup_and_lightweight_scout_bridge_cap(tmp_path: Path, mo
         MainlineItem(id="M5", title="云软件", action="规避", action_tone="terra", first_seen="2026-12-09", status="规避", summary="s", score=30, plain="p", chain="a|b|c", stocks="ADBE:锚, CRM:腿, NOW:腿", anchor_sym="ADBE", accel=210, flip=190, watch_points="w", source_url="https://x.com", spark=[100.0] * 11),
     ]
     llm_cands = [
-        CandidateItem(id="C1", name="光模块", tier="watch", tier_label="跟踪", tone="ochre", r5=-4.5, r20=2.3, linked_to="M1", stocks="LITE:光模块, COHR:相干", plain="p", rule="r", first_seen="2026-12-09"),
+        CandidateItem(id="C1", name="光模块", tier="watch", tier_label="跟踪", tone="ochre", r5=-4.5, r20=2.3, linked_to="M1", stocks="LITE:光模块, COHR:高意", plain="p", rule="r", first_seen="2026-12-09"),
         CandidateItem(id="C3", name="量子计算主题", tier="watch", tier_label="跟踪", tone="ochre", r5=3.0, r20=10.0, linked_to="M1", stocks="IONQ:量子锚, RGTI:超导, QUBT:弹性", plain="p", rule="r", first_seen="2026-12-09"),
         CandidateItem(id="C5", name="云软件克隆", tier="demote", tier_label="淘汰", tone="slate", r5=-8.0, r20=-16.0, linked_to="M5", stocks="ADBE:云, CRM:云, NOW:云", plain="p", rule="r", first_seen="2026-12-09"),
         CandidateItem(id="C6", name="网安克隆", tier="demote", tier_label="淘汰", tone="slate", r5=8.5, r20=21.5, linked_to="M4", stocks="PANW:网安, NET:网安, CRWD:网安", plain="p", rule="r", first_seen="2026-12-09"),
@@ -379,7 +379,7 @@ def test_v4_rotation_full_pool_backfills_zero_mainline_overlap() -> None:
 
     # 2) LLM path where 2 LLM seats collide with M4/M3 and must be replaced from deeper ranks (7-12+)
     llm_cands = [
-        CandidateItem(id="C1", name="光模块与高速互联", tier="upgrade", tier_label="晋升观察", tone="sage", r5=6.0, r20=14.0, linked_to="独立观察", stocks="COHR:相干, LITE:光模块", plain="p", rule="r", first_seen="2026-12-09"),
+        CandidateItem(id="C1", name="光模块与高速互联", tier="upgrade", tier_label="晋升观察", tone="sage", r5=6.0, r20=14.0, linked_to="独立观察", stocks="COHR:高意, LITE:光模块", plain="p", rule="r", first_seen="2026-12-09"),
         CandidateItem(id="C2", name="核电与先进核能", tier="upgrade", tier_label="晋升观察", tone="sage", r5=5.0, r20=12.0, linked_to="独立观察", stocks="CEG:核电, OKLO:核能, SMR:核能, CCJ:铀矿", plain="p", rule="r", first_seen="2026-12-09"),
         CandidateItem(id="C3", name="量子计算与加密安全", tier="watch", tier_label="继续观察", tone="ochre", r5=4.0, r20=10.0, linked_to="独立观察", stocks="IONQ:量子, RGTI:量子, QBTS:量子", plain="p", rule="r", first_seen="2026-12-09"),
         CandidateItem(id="C4", name="住宅建筑与开发", tier="watch", tier_label="继续观察", tone="ochre", r5=3.0, r20=8.0, linked_to="独立观察", stocks="ITB:住宅, XHB:住宅, DHI:住宅, LEN:住宅", plain="p", rule="r", first_seen="2026-12-09"),

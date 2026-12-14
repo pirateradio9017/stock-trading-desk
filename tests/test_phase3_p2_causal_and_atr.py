@@ -420,14 +420,14 @@ def test_task2_high_atr_leaders_preserve_anti_whipsaw_stop_and_target_expansion_
     # With BBI=248 (only 0.32x ATR away -> whipsaw trap) and AVWAP=227.5 (1.17x ATR away -> valid structural anchor)
     recent_cohr = [215.0 + i * 2.4 for i in range(19)] + [270.0]
     cohr_ser = SymbolSeries(
-        spec=SymbolSpec("COHR", "相干光电", "equity_optical", "US"),
+        spec=SymbolSpec("COHR", "高意", "equity_optical", "US"),
         dates=_trading_dates(21),
         closes=recent_cohr + [255.83],
         opens=recent_cohr + [252.0],
         highs=[c * 1.045 for c in recent_cohr + [255.83]],
         lows=[c * 0.955 for c in recent_cohr + [255.83]],
         high_52w=330.0,
-        quote=QuoteItem(sym="COHR", name="相干光电", price=255.83, chg=1.8, tsUtc="2026-12-11T21:00:00Z"),
+        quote=QuoteItem(sym="COHR", name="高意", price=255.83, chg=1.8, tsUtc="2026-12-11T21:00:00Z"),
     )
     qp_cohr = SymbolQuantProfile(
         sym="COHR",
@@ -623,7 +623,7 @@ def test_task2_v39_offline_replay_preserves_offensive_sharpness_on_core_leaders(
         "META": _mk_leader_ser("META", "Meta", "equity_tech", 687.34, 3.96),
         "AVGO": _mk_leader_ser("AVGO", "博通", "equity_ai", 350.80, 5.21),
         "MU": _mk_leader_ser("MU", "美光", "equity_ai", 756.75, 8.66),
-        "COHR": _mk_leader_ser("COHR", "相干光电", "equity_optical", 255.83, 9.44),
+        "COHR": _mk_leader_ser("COHR", "高意", "equity_optical", 255.83, 9.44),
     }
     mkt = _make_snapshot(smap)
     for sym, pe in (("COR", 18.0), ("META", 21.0), ("AVGO", 24.0), ("MU", 14.0), ("COHR", 22.0)):
