@@ -174,7 +174,7 @@ if [[ -f "${APP_DIR}/.env" ]]; then
   grep -qE '^DESK_RESEARCH_NIGHT_MIN=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_NIGHT_MIN=30' >> "${APP_DIR}/.env"
   sed -i -E 's/^DESK_RESEARCH_COOLDOWN_MIN=15[[:space:]]*$/DESK_RESEARCH_COOLDOWN_MIN=8/' "${APP_DIR}/.env"
   grep -qE '^DESK_RESEARCH_COOLDOWN_MIN=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_COOLDOWN_MIN=8' >> "${APP_DIR}/.env"
-  sed -i -E 's/^DESK_LIVE_ACTIVE_SEC=10[[:space:]]*$/DESK_LIVE_ACTIVE_SEC=6/' "${APP_DIR}/.env"
+  sed -i -E 's/^DESK_LIVE_ACTIVE_SEC=(20|10)[[:space:]]*$/DESK_LIVE_ACTIVE_SEC=6/' "${APP_DIR}/.env"
   grep -qE '^DESK_LIVE_ACTIVE_SEC=' "${APP_DIR}/.env" || echo 'DESK_LIVE_ACTIVE_SEC=6' >> "${APP_DIR}/.env"
   sed -i -E 's/^DESK_LIVE_NIGHT_SEC=20[[:space:]]*$/DESK_LIVE_NIGHT_SEC=12/' "${APP_DIR}/.env"
   grep -qE '^DESK_LIVE_NIGHT_SEC=' "${APP_DIR}/.env" || echo 'DESK_LIVE_NIGHT_SEC=12' >> "${APP_DIR}/.env"
