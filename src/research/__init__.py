@@ -638,17 +638,50 @@ def _sync_stance_watch_prices(clean_stance: str, mainlines: list[MainlineItem] |
     return clean_stance
 
 
+_STANCE_NON_TICKER_TOKENS = frozenset(
+    {
+        "M1", "M2", "M3", "M4", "M5",
+        "PE", "PB", "PS", "ROE", "ROA", "ROIC", "FCF",
+        "ATR", "POC", "BBI", "EMA", "SMA", "VWAP", "AVWAP", "RSI", "MACD", "VR", "IV", "HV", "RS", "RR",
+        "EPS", "CPI", "PCE", "GDP", "PMI", "NFP", "ISM", "ADP", "FOMC", "SEC", "FED",
+        "YOY", "QOQ", "MOM", "YTD", "MTD", "QTD", "CAGR",
+        "USD", "CNY", "ET", "UTC", "AI", "ETF", "CASH", "US", "TNX", "VIX", "DXY",
+    }
+)
+_STANCE_RISK_BUDGET_RE = re.compile(
+    r"(?:风险预算|目标仓位|仓位上限|上限|红线)[^，,；;。·|｜）)\n]{0,12}?\d+(?:\.\d+)?\s*%?(?:(?:研究)?总?仓位|总仓|持仓|配置)?"
+)
+_STANCE_TOTAL_ALLOC_PREFIX_RE = re.compile(
+    r"(?<![A-Z0-9])(?:(?:当前|实际|目前|现有|非零|合计|总计)(?:非零)?"
+    r"(?:(?:配置|持仓|实配|总?仓位|研究总?仓位)\s*)?"
+    r"(?:仅|共|合计|总计|为|约)?|"
+    r"(?:仅|共|合计|总计)\s*(?:配置|持仓|实配|总?仓位|研究总?仓位)|"
+    r"(?:总仓位|总仓|研究总?仓位)\s*(?:仅|共|合计|总计|为|约)?)\s*(\d+(?:\.\d+)?)\s*%"
+)
+_STANCE_TOTAL_ALLOC_SUFFIX_RE = re.compile(
+    r"(?<![A-Z0-9+\-.])(\d+(?:\.\d+)?)\s*%\s*(?:(?:研究)?总?仓位|总仓|持仓|配置)"
+)
+_STANCE_TOTAL_ALLOC_LEAD_BARE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%\s*(?:[·|｜:：\-—，,]|$)")
+_STANCE_SYM_PCT_RE = re.compile(
+    r"(?<![A-Z0-9.])([A-Z]{1,5}(?:\.[A-Z])?)\s*[（(]?\s*(\d+(?:\.\d+)?)\s*%\s*[）)]?"
+)
+_STANCE_WATCH_TRIGGER_PRICE_RE = re.compile(r"(?:破|突破|守|防守)\s*\$\d")
+_STANCE_PROMPT_ECHO_RE = re.compile(r"禁误写为|严禁误写|禁止误写")
+
+
 def _reconcile_stance_clause_with_allocations(
     clean_stance: str,
     setups: list[Any],
     mainlines: list[MainlineItem] | None = None,
+    *,
+    raw_stance: str = "",
 ) -> tuple[str, bool]:
     """Eliminate factual contradictions between LLM narrative stance and actual setup allocations.
 
     Returns (reconciled_text, overwritten_with_ssot_template).
     """
     ml_alloc: dict[str, int] = {f"M{i}": 0 for i in range(1, 6)}
-    indep_alloc = 0
+    nonzero_pct_map: dict[str, int] = {}
     nonzero_syms: list[str] = []
     zero_syms: list[str] = []
     for s in setups:
@@ -656,18 +689,16 @@ def _reconcile_stance_clause_with_allocations(
         pct = int(round(float(getattr(s, "position_pct", 0.0) or 0.0)))
         if pct > 0:
             if sym:
-                nonzero_syms.append(sym)
+                nonzero_pct_map[sym] = nonzero_pct_map.get(sym, 0) + pct
+                if sym not in nonzero_syms:
+                    nonzero_syms.append(sym)
             ml_id = str(getattr(s, "mainline", "") or "").upper()
             if ml_id in ml_alloc:
                 ml_alloc[ml_id] += pct
-            else:
-                indep_alloc += pct
         elif sym:
             zero_syms.append(sym)
 
-    ranked_mls = [ml for ml, pct in sorted(ml_alloc.items(), key=lambda kv: (-kv[1], kv[0])) if pct > 0]
-    if not ranked_mls and indep_alloc <= 0:
-        return _sync_stance_watch_prices(clean_stance, mainlines), False
+    total_alloc = sum(nonzero_pct_map.values())
 
     # (1) M-line narrative conflict (claiming 0% M-line is offensive base, or >=6% M-line is avoid)
     has_ml_conflict = False
@@ -703,15 +734,85 @@ def _reconcile_stance_clause_with_allocations(
             zero_as_holding = True
             break
 
-    if has_ml_conflict or missing_holding or zero_as_holding:
+    # (4) Explicit total allocation number mismatch in raw/clean stance (excluding risk budget mentions)
+    has_total_alloc_conflict = False
+    total_scan_text = _STANCE_RISK_BUDGET_RE.sub(" ", raw_stance or clean_stance)
+    for m_tot in _STANCE_TOTAL_ALLOC_PREFIX_RE.finditer(total_scan_text):
+        if int(round(float(m_tot.group(1)))) != total_alloc:
+            has_total_alloc_conflict = True
+            break
+    if not has_total_alloc_conflict:
+        m_lead_bare = _STANCE_TOTAL_ALLOC_LEAD_BARE_RE.match(total_scan_text)
+        if m_lead_bare and int(round(float(m_lead_bare.group(1)))) != total_alloc:
+            has_total_alloc_conflict = True
+    if not has_total_alloc_conflict:
+        for m_suf in _STANCE_TOTAL_ALLOC_SUFFIX_RE.finditer(total_scan_text):
+            claimed_tot = int(round(float(m_suf.group(1))))
+            left_ctx = total_scan_text[: m_suf.start()]
+            # Skip per-ticker allocations like "TLT 3%持仓" (validated by check (5))
+            if re.search(r"(?<![A-Z0-9])[A-Z]{1,5}\s*$", left_ctx):
+                continue
+            # Skip 0% watch mainline phrasing like "M1-M3半导体0%持仓观察"
+            clause_start = max(
+                left_ctx.rfind(ch) for ch in ("·", "|", "｜", "；", ";", "，", ",", "。")
+            ) + 1
+            clause_tail = total_scan_text[clause_start:]
+            clause_end_m = re.search(r"[·|｜；;，,。]", clause_tail)
+            clause_seg = clause_tail[: clause_end_m.start()] if clause_end_m else clause_tail
+            if claimed_tot == 0 and re.search(r"M[1-5]|主线|半导体|光模块", clause_seg) and _WATCH_QUALIFIER_RE.search(clause_seg):
+                continue
+            if claimed_tot != total_alloc:
+                has_total_alloc_conflict = True
+                break
+
+    # (5) Ghost dropped holdings & per-symbol weight drift check (unsigned SYM N% pairs)
+    has_symbol_alloc_conflict = False
+    for m_sym in _STANCE_SYM_PCT_RE.finditer(clean_stance):
+        tok = m_sym.group(1).upper()
+        if tok in _STANCE_NON_TICKER_TOKENS or re.fullmatch(r"M[1-5]", tok):
+            continue
+        claimed_pct = int(round(float(m_sym.group(2))))
+        actual_pct = nonzero_pct_map.get(tok, 0)
+        if claimed_pct > 0 and actual_pct != claimed_pct:
+            has_symbol_alloc_conflict = True
+            break
+        if claimed_pct == 0 and tok in nonzero_pct_map:
+            has_symbol_alloc_conflict = True
+            break
+
+    if (
+        has_ml_conflict
+        or missing_holding
+        or zero_as_holding
+        or has_total_alloc_conflict
+        or has_symbol_alloc_conflict
+    ):
         return _build_ledger_aligned_stance(setups, mainlines=mainlines), True
 
-    return _sync_stance_watch_prices(clean_stance, mainlines), False
+    # (6) Guarantee M1-M3 offensive watch trigger prices (破$/守$) when mainlines provide valid rulers
+    synced_stance = _sync_stance_watch_prices(clean_stance, mainlines)
+    if _STANCE_PROMPT_ECHO_RE.search(synced_stance):
+        return _build_ledger_aligned_stance(setups, mainlines=mainlines), True
+
+    has_m1_m3_triggers = bool(mainlines) and any(
+        str(getattr(m, "id", "") or "").upper() in {"M1", "M2", "M3"}
+        and (getattr(m, "accel", None) is not None or getattr(m, "flip", None) is not None)
+        for m in mainlines
+    )
+    if has_m1_m3_triggers and not _STANCE_WATCH_TRIGGER_PRICE_RE.search(synced_stance):
+        return _build_ledger_aligned_stance(setups, mainlines=mainlines), True
+
+    return synced_stance, False
 
 
 _STANCE_LEADING_ALLOC_RE = re.compile(
-    r"^(?:(?:当前|实际|目前|现有)?(?:非零)?(?:配置|持仓|实配|总仓位?|研究仓位)\s*)?"
-    r"\d+(?:\.\d+)?\s*%\s*(?:(?:研究)?(?:总?仓位|持仓|配置))?\s*[·|｜:：\-—，,]*\s*"
+    r"^(?:"
+    r"(?:(?:当前|实际|目前|现有|非零|仅|共|合计|总计)+(?:\s*(?:配置|持仓|实配|总?仓位|研究总?仓位))?(?:\s*(?:仅|共|合计|总计|为|约))?\s*"
+    r"|(?:配置|持仓|实配|总?仓位|研究总?仓位)\s*(?:仅|共|合计|总计|为|约)?\s*)"
+    r"\d+(?:\.\d+)?\s*%\s*(?:(?:研究)?(?:总?仓位|持仓|配置)\s*[·|｜:：\-—，,]*\s*|(?:[·|｜:：\-—，,]+|(?=[（(\sA-Z]|$))\s*)"
+    r"|\d+(?:\.\d+)?\s*%\s*(?:(?:研究)?(?:总?仓位|持仓|配置))\s*[·|｜:：\-—，,]*\s*"
+    r"|\d+(?:\.\d+)?\s*%\s*[·|｜:：\-—，,]+\s*"
+    r")"
 )
 _STANCE_ZERO_WATCH_RE = re.compile(r"0%\s*仓(?:位)?(?=(?:仅作|仅|观望|观察|盯盘|待))")
 
@@ -739,16 +840,20 @@ def _sync_stance_with_setups(
         return meta
     total_alloc = int(round(sum(s.position_pct for s in setups if s.position_pct > 0)))
     updates: dict[str, Any] = {}
-    if total_alloc > 0 or portfolio_pct == 0:
-        clean_stance = _strip_leading_stance_alloc_prefixes(meta.stance)
+    if total_alloc > 0 or portfolio_pct == 0 or bool(setups):
+        raw_stance = str(meta.stance or "")
+        clean_stance = _strip_leading_stance_alloc_prefixes(raw_stance)
         reconciled, overwritten = _reconcile_stance_clause_with_allocations(
             clean_stance,
             setups,
             mainlines=mainlines,
+            raw_stance=raw_stance,
         )
         reconciled = _STANCE_ZERO_WATCH_RE.sub("0% ", reconciled).strip()
         if overwritten:
             updates["stance"] = reconciled
+        elif raw_stance.strip().startswith(f"当前配置 {total_alloc}%（") and reconciled.startswith("（"):
+            updates["stance"] = f"当前配置 {total_alloc}%{reconciled}"
         else:
             updates["stance"] = f"{total_alloc}% 仓位 · {reconciled}" if reconciled else f"{total_alloc}% 仓位"
     if total_alloc > 0 or portfolio_pct == 0 or bool(setups):

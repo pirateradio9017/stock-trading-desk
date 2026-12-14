@@ -1041,3 +1041,192 @@ def test_v405_legacy_scattered_ruler_paths_retired_and_wired_to_ssot() -> None:
     assert "def _sync_directional_ruler_text(" not in init_text
     assert "from src.research.quant_signals import" in init_text
 
+
+# ---------------------------------------------------------------------------
+# v4.0.6: Stance dropped ghost holdings, total drift & M1-M3 trigger price guard
+# ---------------------------------------------------------------------------
+
+
+def test_v406_stance_blocks_dropped_ghost_holdings_total_drift_and_guarantees_watch_triggers() -> None:
+    from src.models.schemas import MainlineItem
+
+    def _make_ml(ml_id: str, title: str, anchor: str, accel: float, flip: float) -> MainlineItem:
+        return MainlineItem(
+            id=ml_id,
+            title=title,
+            action=f"破${accel:.2f}加仓 / 守${flip:.2f}防守",
+            action_tone="ochre",
+            first_seen="2026-12-01",
+            score=82,
+            status="核心观察",
+            chain=f"{anchor}核心主线链条",
+            stocks=f"{anchor}:{title}",
+            anchor_sym=anchor,
+            accel=accel,
+            flip=flip,
+            ruler_status="anchored",
+            spark=[flip, accel],
+            plain=f"{anchor}处于观察区间，等突破确认。",
+            summary=f"{anchor}为{ml_id}锚点标的。",
+            watch_points=f"盯紧{anchor}破${accel:.2f}放量",
+        )
+
+    mainlines = [
+        _make_ml("M1", "AI算力定制", "AVGO", 357.51, 326.23),
+        _make_ml("M2", "AI存储HBM", "MU", 778.31, 714.94),
+        _make_ml("M3", "光模块互联", "COHR", 269.06, 239.34),
+    ]
+    # Live 2026-12-14T04:18:22Z snapshot: LMT 4% + TLT 3% + META 1% = 8%; AVGO/MU/COHR = 0%; APP dropped from setups
+    setups = [
+        _make_setup("LMT", "M4", 4.0),
+        _make_setup("TLT", "INDEPENDENT", 3.0),
+        _make_setup("META", "INDEPENDENT", 1.0),
+        _make_setup("AVGO", "M1", 0.0),
+        _make_setup("MU", "M2", 0.0),
+        _make_setup("COHR", "M3", 0.0),
+    ]
+    base_meta = MetaInfo(
+        updated_at="12-14 04:18 UTC",
+        updated_at_short="12-14 04:18 UTC",
+        badge="盘前推演",
+        headline="测试导语",
+        plain_guide="当前仅配置 8% 仓位（LMT 4% + TLT 3% + META 1%），耐心盯盘。",
+        next_gate="12-14 09:30 ET 开盘",
+        regime="防御偏谨慎",
+        stance="实际非零仅9%：TLT 3%、LMT 4%、APP 1%、META 1%；M1-M3半导体主线仍为0%观察盯盘焦点，不视为已建仓骨架。",
+        vix_note="ok",
+        tnx_note="ok",
+        btc_note="ok",
+        self_review="ok",
+        market_brief="1) 测试一\n2) 测试二",
+    )
+
+    # 1) Live 04:18:22Z ghost holding (APP 1%) + total drift (9% vs 8%) + missing M1-M3 trigger prices
+    synced = _sync_stance_with_setups(
+        base_meta,
+        setups,
+        mainlines=mainlines,
+        engine_mode="deepseek",
+        portfolio_pct=8,
+    )
+    for forbidden in ("实际非零仅9%", "9%", "APP", "不视为已建仓骨架"):
+        assert forbidden not in synced.stance, f"Unexpected stale fragment {forbidden!r} in {synced.stance!r}"
+    for required in (
+        "8%",
+        "LMT 4%",
+        "TLT 3%",
+        "META 1%",
+        "主线进攻盯盘（M1 AVGO 破$357.51/守$326.23 / M2 MU 破$778.31/守$714.94 / M3 COHR 破$269.06/守$239.34）",
+    ):
+        assert required in synced.stance, f"Missing {required!r} in {synced.stance!r}"
+
+    # 2) Clean holdings (8%, no APP) but narrative-only M1-M3 copy lacking 破$/守$ triggers -> SSOT restores triggers
+    no_trigger_meta = base_meta.model_copy(
+        update={"stance": "实际非零仅8%：TLT 3%、LMT 4%、META 1%；M1-M3半导体主线仍为0%观察盯盘焦点，不视为已建仓骨架。"}
+    )
+    synced_no_trigger = _sync_stance_with_setups(
+        no_trigger_meta,
+        setups,
+        mainlines=mainlines,
+        engine_mode="deepseek",
+        portfolio_pct=8,
+    )
+    assert "不视为已建仓骨架" not in synced_no_trigger.stance
+    assert "主线进攻盯盘（M1 AVGO 破$357.51/守$326.23 / M2 MU 破$778.31/守$714.94 / M3 COHR 破$269.06/守$239.34）" in synced_no_trigger.stance
+
+    # 3) Single-stock weight drift (LMT 5% + TLT 3% vs real LMT 4% + TLT 3%) -> SSOT overwrite
+    drift_setups = [
+        _make_setup("LMT", "M4", 4.0),
+        _make_setup("TLT", "INDEPENDENT", 3.0),
+        _make_setup("AVGO", "M1", 0.0),
+    ]
+    drift_meta = base_meta.model_copy(
+        update={"stance": "当前非零7% · LMT 5% + TLT 3% · 主线进攻盯盘（M1 AVGO 破$357.51/守$326.23）"}
+    )
+    synced_drift = _sync_stance_with_setups(
+        drift_meta,
+        drift_setups,
+        mainlines=mainlines,
+        engine_mode="deepseek",
+        portfolio_pct=7,
+    )
+    assert "LMT 5%" not in synced_drift.stance
+    assert "7%" in synced_drift.stance and "LMT 4%" in synced_drift.stance and "TLT 3%" in synced_drift.stance
+
+    # 4) 0% full-cash state with dropped ghost holding APP 1% -> SSOT overwrite (no total_alloc==0 blind spot)
+    cash_setups = [
+        _make_setup("AVGO", "M1", 0.0),
+        _make_setup("MU", "M2", 0.0),
+        _make_setup("COHR", "M3", 0.0),
+    ]
+    cash_ghost_meta = base_meta.model_copy(
+        update={"stance": "0% 仓位 · APP 1% 轻仓试错 · M1 AVGO 破$357.51/守$326.23"}
+    )
+    synced_cash = _sync_stance_with_setups(
+        cash_ghost_meta,
+        cash_setups,
+        mainlines=mainlines,
+        engine_mode="deepseek",
+        portfolio_pct=0,
+    )
+    assert "APP" not in synced_cash.stance
+    assert "当前配置 0%（全现金观望）" in synced_cash.stance
+    assert "主线进攻盯盘（M1 AVGO 破$357.51/守$326.23 / M2 MU 破$778.31/守$714.94 / M3 COHR 破$269.06/守$239.34）" in synced_cash.stance
+
+    # 5) Verb-less leading prefixes with mainlines=None strip cleanly without SSOT overwrite or stripping ticker-led items
+    for prefix in (
+        "实际非零仅8%：",
+        "当前非零8% · ",
+        "非零持仓仅8%：",
+        "仅配置8%：",
+        "合计8%仓位：",
+        "",
+    ):
+        verbless_meta = base_meta.model_copy(
+            update={"stance": f"{prefix}TLT 3% + LMT 4% + META 1%"}
+        )
+        synced_verbless = _sync_stance_with_setups(
+            verbless_meta,
+            setups,
+            mainlines=None,
+            engine_mode="deepseek",
+            portfolio_pct=8,
+        )
+        assert synced_verbless.stance == "8% 仓位 · TLT 3% + LMT 4% + META 1%", f"Failed for prefix {prefix!r}: {synced_verbless.stance!r}"
+
+    # 6) Real holding misstated as 0% and system prompt echo ("禁误写为") both trigger SSOT overwrite; SSOT re-sync is idempotent
+    zeroed_holding_meta = base_meta.model_copy(
+        update={"stance": "8% 仓位 · LMT 0% + TLT 3% + META 1% · M1 AVGO 破$357.51/守$326.23"}
+    )
+    synced_zeroed = _sync_stance_with_setups(
+        zeroed_holding_meta,
+        setups,
+        mainlines=mainlines,
+        engine_mode="deepseek",
+        portfolio_pct=8,
+    )
+    assert "LMT 0%" not in synced_zeroed.stance and "LMT 4%" in synced_zeroed.stance
+
+    echo_meta = base_meta.model_copy(
+        update={"stance": "8% 仓位 · LMT 4% + TLT 3% + META 1%（禁误写为9%）· M1 AVGO 破$357.51/守$326.23"}
+    )
+    synced_echo = _sync_stance_with_setups(
+        echo_meta,
+        setups,
+        mainlines=mainlines,
+        engine_mode="deepseek",
+        portfolio_pct=8,
+    )
+    assert "禁误写为" not in synced_echo.stance
+    assert "主线进攻盯盘（M1 AVGO 破$357.51/守$326.23 / M2 MU 破$778.31/守$714.94 / M3 COHR 破$269.06/守$239.34）" in synced_echo.stance
+
+    resynced = _sync_stance_with_setups(
+        synced,
+        setups,
+        mainlines=mainlines,
+        engine_mode="deepseek",
+        portfolio_pct=8,
+    )
+    assert resynced.stance == synced.stance
+
+
