@@ -199,17 +199,24 @@
     }
     .stance-pos-chip b { color: var(--slate); font-weight: 700; font-family: var(--mono); }
     .stance-focus-row {
-      display: flex; align-items: baseline; gap: 6px; margin-top: 6.5px; padding-top: 6px;
+      display: flex; align-items: flex-start; gap: 6px; margin-top: 6.5px; padding-top: 6px;
       border-top: 1px dashed rgba(71, 98, 122, 0.18);
-      font-size: 12px; line-height: 1.56; color: #36424A; font-weight: 500;
+      font-size: 12px; line-height: 1.48; color: #36424A; font-weight: 500;
     }
     .stance-focus-row.is-solo { margin-top: 0; padding-top: 0; border-top: 0; }
     .stance-focus-tag {
-      flex: 0 0 auto; display: inline-block; padding: 1px 6px; border-radius: 5px;
+      flex: 0 0 auto; flex-shrink: 0; align-self: flex-start; display: inline-block; padding: 1px 6px; border-radius: 5px;
       background: rgba(71, 98, 122, 0.10); color: var(--slate);
       font-size: 10.5px; font-weight: 700; line-height: 1.45; white-space: nowrap;
     }
-    .stance-focus-text { min-width: 0; flex: 1 1 auto; overflow-wrap: break-word; }
+    .stance-focus-text {
+      min-width: 0; flex: 1 1 auto; overflow-wrap: break-word;
+      display: flex; flex-direction: column; gap: 3px;
+    }
+    .stance-focus-line {
+      min-width: 0; line-height: 1.48; font-variant-numeric: tabular-nums;
+      overflow-wrap: break-word;
+    }
     .stance-nowrap { white-space: nowrap; }
     .headline-full { margin-top: 6px; font-size: 13px; font-weight: 600; line-height: 1.6; color: #2C322F; }
 
@@ -1021,7 +1028,7 @@
       .judgment { font-size: 18px; }
       .stance-card { padding: 8.5px 10.5px; margin: 5px 0 9px; }
       .stance-total-pill, .stance-pos-chip { font-size: 11px; }
-      .stance-focus-row { font-size: 11.8px; line-height: 1.54; }
+      .stance-focus-row { font-size: 11.8px; line-height: 1.48; }
       .nav { padding: 4px; gap: 2px; }
       .tab-btn { padding: 7px 2px; font-size: 11px; letter-spacing: -0.02em; }
       .mom-row { grid-template-columns: 168px minmax(0, 1fr) 34px; gap: 8px; padding: 4px 3px; }
@@ -2400,14 +2407,17 @@
 
         if (!allocHtml && !focus) return "";
 
-        const focusRendered = focus
-          ? esc(focus).replace(
-              /(?:破|守)\s*\$\d+(?:\.\d+)?(?:\s*\/\s*(?:破|守)\s*\$\d+(?:\.\d+)?)?/g,
-              m => `<span class="stance-nowrap">${m}</span>`
-            )
+        const formatFocusLine = (line) => esc(line).replace(
+          /((?:破|守)\s*\$\d+(?:\.\d+)?)(?:\s*\/\s*((?:破|守)\s*\$\d+(?:\.\d+)?))?/g,
+          (_, first, second) => `<span class="stance-nowrap">${second ? `${first} / ${second}` : first}</span>`
+        );
+        const rawFocusLines = focus ? focus.split(/ \/ (?=M\d+\s)/).map(s => s.trim()).filter(Boolean) : [];
+        const focusLines = rawFocusLines.length > 0 ? rawFocusLines : (focus ? [focus] : []);
+        const focusRendered = focusLines.length > 0
+          ? focusLines.map(line => `<div class="stance-focus-line">${formatFocusLine(line)}</div>`).join("")
           : "";
         const focusHtml = focusRendered
-          ? `<div class="stance-focus-row${allocHtml ? "" : " is-solo"}"><span class="stance-focus-tag">${esc(focusTag)}</span><span class="stance-focus-text">${focusRendered}</span></div>`
+          ? `<div class="stance-focus-row${allocHtml ? "" : " is-solo"}"><span class="stance-focus-tag">${esc(focusTag)}</span><div class="stance-focus-text">${focusRendered}</div></div>`
           : "";
         return `<div class="stance-card">${allocHtml}${focusHtml}</div>`;
       }
