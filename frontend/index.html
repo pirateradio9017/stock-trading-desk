@@ -88,6 +88,7 @@
     .btn {
       appearance: none; border: 1px solid rgba(30,35,32,.11); background: var(--card); color: var(--ink);
       border-radius: 999px; padding: 6px 13px; font: 600 12px/1.3 var(--sans);
+      display: inline-flex; align-items: center; text-decoration: none;
       cursor: pointer; white-space: nowrap; transition: background .15s, border-color .15s;
       box-shadow: 0 1px 3px rgba(30,35,32,.04);
     }
@@ -811,6 +812,8 @@
     .q-chip.ok { background: var(--sage-bg); color: var(--sage); border-color: rgba(46,111,94,.22); }
     .q-chip.warn { background: var(--terra-bg); color: var(--terra); border-color: rgba(184,74,57,.28); font-weight: 700; }
     .q-chip.mid { background: var(--ochre-bg); color: var(--ochre); border-color: rgba(184,125,43,.25); }
+    a.q-chip { text-decoration: none; cursor: pointer; }
+    a.q-chip:hover { border-color: rgba(30,35,32,.25); color: var(--ink); }
 
     .alert-list { display: grid; gap: 6px; margin-top: 6px; }
     .alert-row {
@@ -1064,6 +1067,7 @@
           <h1>美股交易链观察</h1>
         </div>
         <div class="btn-row">
+          <a class="btn" href="https://stock-scout-desk.pirateradio9017.workers.dev/?market=US" target="_blank" rel="noopener" title="切换至中美股市筛选台（组合盾牌与单股深诊）">筛选台 ↗</a>
           <button type="button" class="btn" id="btnRefreshAll">刷新</button>
         </div>
       </div>
@@ -2459,7 +2463,8 @@
         const btcPct = btcP === null ? 50 : Math.max(15, Math.min(95, (btcP - 35000) / 85000 * 100));
 
         const auditOpen = el.querySelector('[data-drawer="audit"]')?.open;
-        const briefOpen = el.querySelector('[data-drawer="brief"]')?.open;
+        const prevBriefEl = el.querySelector('[data-drawer="brief"]');
+        const briefOpen = prevBriefEl ? Boolean(prevBriefEl.open) : (window.innerWidth <= 640 ? false : false);
 
         const judge = shortJudgment(meta);
         const fullHeadline = humanizeCopy(meta.headline || "").trim();
@@ -2972,6 +2977,7 @@
         const el = document.getElementById("mainlinesContainer");
         const rows = STORE.state?.mainlines || [];
         if (!rows.length) { el.innerHTML = ""; return; }
+        const openDetails = captureOpenDetails(el);
         const qm = quoteMap();
 
         el.innerHTML = rows.map(m => {
@@ -3121,13 +3127,14 @@
                 <div><strong>盯盘节点：</strong>${esc(watchTxt)}</div>
                 ${src ? `<span style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex-shrink:0;"><a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">一手源 ↗</a>${citeChipHtml}</span>` : ""}
               </div>
-              ${l3Blocks.length ? `<details class="quiet" style="margin-top:7px;">
+              ${l3Blocks.length ? `<details class="quiet" data-ml="${esc(m.id)}" style="margin-top:7px;">
                 <summary>展开补充对比、红队推演与技术诊断</summary>
                 <div class="drawer-body">${l3Blocks.join("")}</div>
               </details>` : ""}
             </article>
           `;
         }).join("");
+        restoreOpenDetails(openDetails, el);
         renderMainlineSessionPulse();
         requestAnimationFrame(() => refreshClamps(el));
       }
@@ -3435,6 +3442,7 @@
 
         const qm = quoteMap();
         const cardsEl = document.getElementById("setupCards");
+        const openDetails = captureOpenDetails(cardsEl);
         cardsEl.innerHTML = visible.length ? visible.map((row, idx) => {
           const v = row.valuation || {};
           const dd = numOrNull(row.drawdown_52w_pct);
@@ -3636,6 +3644,7 @@
                 <div class="setup-title-wrap">
                   <span class="setup-sym">${esc(row.symbol)}</span>
                   ${mlTagTxt ? `<span class="setup-ml-tag" title="${esc(mlTagTxt)}">${esc(mlTagTxt)}</span>` : ""}
+                  <a class="q-chip" href="https://stock-scout-desk.pirateradio9017.workers.dev/?sym=${encodeURIComponent(row.symbol)}&view=scout" target="_blank" rel="noopener" title="在筛选台打开单股K线、五柱体检与CIO三问">深诊 ↗</a>
                 </div>
                 <span class="pill ${toneCls(posTone)} setup-pos-pill">${esc(posLabel)}</span>
               </div>
@@ -3665,7 +3674,7 @@
                 <div class="ladder-track" style="--pin:${pinPct.toFixed(1)}%;"><div class="ladder-pin" style="left:${pinPct.toFixed(1)}%;"></div></div>
               </div>` : (isCashParkCard ? `<div class="muted" style="font-size:11.5px;padding:6px 8px;border-radius:8px;background:rgba(30,35,32,.04);">现金流动性压舱轨道 · 不适用股票波段止盈/止损与盈亏比模型</div>` : "")}
               ${catalystTxt ? `<div class="setup-catalyst">${esc(catalystTxt)}</div>` : ""}
-              <details class="quiet" style="padding-top:4px;border-top:1px solid rgba(30,35,32,.06);">
+              <details class="quiet" data-sym="${esc(row.symbol)}" style="padding-top:4px;border-top:1px solid rgba(30,35,32,.06);">
                 <summary>五维信任分 (${fb.tier}级 ${fb.score}分)${capSummaryPill} · SEC财报与风控纪律</summary>
                 <div class="setup-detail-body">
                   ${capBannerHtml}
@@ -3677,6 +3686,7 @@
             </article>
           `;
         }).join("") : '<div class="empty-box" style="grid-column:1/-1;">当前筛选下暂无观察标的，请点击「全部」查看完整排名。</div>';
+        restoreOpenDetails(openDetails, cardsEl);
         requestAnimationFrame(() => refreshClamps(cardsEl));
       }
 
@@ -4044,6 +4054,7 @@
         const rows = visibleCandidates();
         const qm = quoteMap();
         const el = document.getElementById("candidatesContainer");
+        const openDetails = captureOpenDetails(el);
         el.innerHTML = rows.length ? rows.map(c => {
           const stocksLabel = parseStocks(c.stocks).map(({ sym, name }) => {
             const eff = effectiveQuoteDisplay(qm[sym]);
@@ -4076,10 +4087,11 @@
                 <div class="cand-read clamp-3" data-clamp="clamp-3">${fmtHtml(c.plain)}</div>
                 <button type="button" class="expand-btn" data-expand hidden>展开</button>
               </div>
-              <details class="quiet cand-rule"><summary>考核规则与演进</summary><p style="margin:4px 0;">${fmtHtml(c.rule)}</p><p style="margin:0;">${esc(c.history_log || "")}</p></details>
+              <details class="quiet cand-rule" data-cand="${esc(c.id)}"><summary>考核规则与演进</summary><p style="margin:4px 0;">${fmtHtml(c.rule)}</p><p style="margin:0;">${esc(c.history_log || "")}</p></details>
             </article>
           `;
         }).join("") : '<div class="empty-box" style="grid-column:1/-1;">当前筛选下暂无候补方向</div>';
+        restoreOpenDetails(openDetails, el);
         patchCandidatesLive();
         renderCandidateCharts();
         requestAnimationFrame(() => refreshClamps(el));
@@ -4560,7 +4572,40 @@
         renderSvgLineChart("mlOverviewSvg", labels, series, "mainlineTrendLegend", "", 100, "overview");
       }
 
+      function detailsKeyFor(d) {
+        if (!d) return "";
+        if (d.id) return `id:${d.id}`;
+        if (d.dataset.drawer) return `drawer:${d.dataset.drawer}`;
+        if (d.dataset.sym) return `sym:${d.dataset.sym}`;
+        if (d.dataset.ml) return `ml:${d.dataset.ml}`;
+        if (d.dataset.cand) return `cand:${d.dataset.cand}`;
+        const card = d.closest("[data-setup-sym], [data-mainline-id], [data-cand-id]");
+        if (card?.dataset.setupSym) return `sym:${card.dataset.setupSym}`;
+        if (card?.dataset.mainlineId) return `ml:${card.dataset.mainlineId}`;
+        if (card?.dataset.candId) return `cand:${card.dataset.candId}`;
+        return "";
+      }
+
+      function captureOpenDetails(root = document) {
+        const openKeys = new Set();
+        if (!root || !root.querySelectorAll) return openKeys;
+        root.querySelectorAll("details[open]").forEach(d => {
+          const k = detailsKeyFor(d);
+          if (k) openKeys.add(k);
+        });
+        return openKeys;
+      }
+
+      function restoreOpenDetails(openKeys, root = document) {
+        if (!openKeys || !openKeys.size || !root || !root.querySelectorAll) return;
+        root.querySelectorAll("details").forEach(d => {
+          const k = detailsKeyFor(d);
+          if (k && openKeys.has(k)) d.open = true;
+        });
+      }
+
       function applyState() {
+        const openDetails = captureOpenDetails(document);
         renderBreakingPulseBanner();
         renderHero();
         renderQuoteRibbon();
@@ -4570,6 +4615,7 @@
         renderCandidates();
         renderLinkage();
         renderMacro();
+        restoreOpenDetails(openDetails, document);
         if (document.getElementById("mainlineTrend")?.open) renderOverviewTrend();
       }
 
@@ -4580,6 +4626,10 @@
       const lastOkAt = { state: 0, live: 0, news: 0, health: 0 };
       const staleRetryTimer = { state: null, live: null };
       const reqVer = { state: 0, live: 0, news: 0, health: 0 };
+      const etagCache = { state: "", live: "", news: "" };
+      let cacheSaveTimer = null;
+      let lastCacheSaveAt = 0;
+      const CACHE_SAVE_THROTTLE_MS = 25000;
 
       function loadCache() {
         try {
@@ -4591,9 +4641,29 @@
         } catch (_) {}
       }
       function saveCache() {
+        lastCacheSaveAt = Date.now();
         try {
-          localStorage.setItem(CACHE_KEY, JSON.stringify({ savedAt: Date.now(), state: STORE.state, live: STORE.live, news: STORE.news }));
+          localStorage.setItem(CACHE_KEY, JSON.stringify({ savedAt: lastCacheSaveAt, state: STORE.state, live: STORE.live, news: STORE.news }));
         } catch (_) {}
+      }
+      function scheduleSaveCache(immediate = false) {
+        if (immediate) {
+          if (cacheSaveTimer) { clearTimeout(cacheSaveTimer); cacheSaveTimer = null; }
+          saveCache();
+          return;
+        }
+        const elapsed = Date.now() - lastCacheSaveAt;
+        if (elapsed >= CACHE_SAVE_THROTTLE_MS) {
+          if (cacheSaveTimer) { clearTimeout(cacheSaveTimer); cacheSaveTimer = null; }
+          saveCache();
+          return;
+        }
+        if (!cacheSaveTimer) {
+          cacheSaveTimer = setTimeout(() => {
+            cacheSaveTimer = null;
+            saveCache();
+          }, CACHE_SAVE_THROTTLE_MS - elapsed);
+        }
       }
 
       async function fetchJson(key, path, force = false, timeoutMs = 14500) {
@@ -4613,8 +4683,19 @@
         try {
           const sep = path.includes("?") ? "&" : "?";
           const url = force ? `${path}${sep}force=1` : path;
-          const resp = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+          const hasEtagSlot = Object.prototype.hasOwnProperty.call(etagCache, key);
+          if (force && hasEtagSlot) etagCache[key] = "";
+          const fetchOpts = { cache: "no-store", signal: ctrl.signal };
+          if (!force && hasEtagSlot && etagCache[key] && STORE[key]) {
+            fetchOpts.headers = { "If-None-Match": etagCache[key] };
+          }
+          const resp = await fetch(url, fetchOpts);
+          if (resp.status === 304) {
+            return ver === reqVer[key] ? { skip: true, notModified: true } : { skip: true };
+          }
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const respEtag = resp.headers.get("ETag") || "";
+          if (respEtag && hasEtagSlot) etagCache[key] = respEtag;
           const cacheStatus = resp.headers.get("X-Desk-Cache") || "";
           const data = await resp.json();
           return ver === reqVer[key] ? { data, cacheStatus } : { skip: true };
@@ -4640,11 +4721,21 @@
         STORE.stateBusy = true; updateSyncPill();
         try {
           const r = await fetchJson("state", "/api/state", force, 14500);
+          if (r.notModified) {
+            STORE.stateSource = "network"; STORE.stateErr = "";
+            lastOkAt.state = Date.now();
+            return;
+          }
           if (r.skip) return;
           if (!r.data?.meta || !Array.isArray(r.data.mainlines)) throw new Error("数据格式异常");
+          if (!force && STORE.state && r.data?.serverSyncedAt && r.data.serverSyncedAt === STORE.state.serverSyncedAt) {
+            STORE.stateSource = "network"; STORE.stateErr = "";
+            lastOkAt.state = Date.now();
+            return;
+          }
           STORE.state = r.data; STORE.stateSource = "network"; STORE.stateErr = "";
           lastOkAt.state = Date.now();
-          saveCache(); applyState();
+          scheduleSaveCache(); applyState();
           if (/STALE|FALLBACK/i.test(r.cacheStatus || "")) scheduleStaleFollowup("state", fetchState);
         } catch (e) {
           if (inFlight.state) return;
@@ -4657,11 +4748,16 @@
         STORE.liveBusy = true; updateSyncPill();
         try {
           const r = await fetchJson("live", "/api/live", force, force ? 15000 : 14500);
+          if (r.notModified) {
+            STORE.liveSource = "network"; STORE.liveErr = "";
+            lastOkAt.live = Date.now();
+            return;
+          }
           if (r.skip) return;
           if (!Array.isArray(r.data?.quotes)) throw new Error("行情格式异常");
           STORE.live = r.data; STORE.liveSource = "network"; STORE.liveErr = "";
           lastOkAt.live = Date.now();
-          saveCache(); renderQuoteRibbon();
+          scheduleSaveCache(); renderQuoteRibbon();
           if (STORE.state) { patchHeroKpis(); patchMainlinesLive(); patchSetupsLive(); renderSessionRotation(); patchCandidatesLive(); }
           if (/STALE|FALLBACK/i.test(r.cacheStatus || "")) scheduleStaleFollowup("live", fetchLive);
         } catch (e) {
@@ -4675,9 +4771,13 @@
         STORE.newsBusy = true; renderNews();
         try {
           const r = await fetchJson("news", "/api/news?limit=25", force, 14500);
+          if (r.notModified) {
+            STORE.newsErr = ""; lastOkAt.news = Date.now();
+            return;
+          }
           if (r.skip) return;
           if (Array.isArray(r.data?.items)) {
-            STORE.news = r.data; STORE.newsErr = ""; lastOkAt.news = Date.now(); saveCache();
+            STORE.news = r.data; STORE.newsErr = ""; lastOkAt.news = Date.now(); scheduleSaveCache();
             if (STORE.state) renderMacro();
           }
         } catch (e) {
@@ -4938,7 +5038,11 @@
         if (now - lastOkAt.news >= 15000) fetchNews(false);
         if (now - lastOkAt.health >= 10000) fetchHealth();
       }
-      document.addEventListener("visibilitychange", onResume);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden && cacheSaveTimer) scheduleSaveCache(true);
+        onResume();
+      });
+      window.addEventListener("pagehide", () => { if (cacheSaveTimer) scheduleSaveCache(true); });
       window.addEventListener("pageshow", onResume);
       window.addEventListener("focus", onResume);
       window.addEventListener("online", () => refreshAll(false));

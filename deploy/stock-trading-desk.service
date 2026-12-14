@@ -9,13 +9,16 @@ User=stockdesk
 Group=stockdesk
 WorkingDirectory=/opt/stock-trading-desk/current
 Environment=XDG_CACHE_HOME=/tmp/stockdesk-cache
+Environment=MALLOC_ARENA_MAX=2
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
 EnvironmentFile=/opt/stock-trading-desk/.env
 ExecStart=/opt/stock-trading-desk/current/.venv/bin/python -m src.server
 Restart=always
 RestartSec=5
 TimeoutStopSec=20
-MemoryHigh=420M
-MemoryMax=512M
+MemoryHigh=360M
+MemoryMax=460M
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

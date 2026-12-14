@@ -57,7 +57,7 @@ jobs:
         if: github.event_name == 'push'
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Check whether VPS runtime or deploy files changed
         id: filter
@@ -65,18 +65,19 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            CHANGED="$(git diff --name-only HEAD~1 HEAD)"
-            if printf '%s\n' "${CHANGED}" | grep -Eq '^(src/|frontend/|deploy/|requirements(\.lock)?\.txt$|pyproject\.toml$)'; then
-              echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
-            else
-              echo "::notice::No VPS runtime/deploy files changed in this commit; skipping VPS deploy to protect 1.6 GiB host."
-              echo "should_deploy=false" >> "${GITHUB_OUTPUT}"
-            fi
           else
-            echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
+            BEFORE_SHA="${{ github.event.before }}"
+            if [ -n "${BEFORE_SHA}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --name-only "${BEFORE_SHA}" "${{ github.sha }}")"
+              if printf '%s\n' "${CHANGED}" | grep -Eq '^(src/|frontend/|deploy/|requirements(\.lock)?\.txt$|pyproject\.toml$)'; then
+                echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
+              else
+                echo "::notice::No VPS runtime/deploy files changed in push range ${BEFORE_SHA:0:7}..${GITHUB_SHA:0:7}; skipping VPS deploy to protect 1.6 GiB host."
+                echo "should_deploy=false" >> "${GITHUB_OUTPUT}"
+              fi
+            else
+              echo "should_deploy=true" >> "${GITHUB_OUTPUT}"
+            fi
           fi
 
       - name: Trigger restricted forced-command atomic deploy on VPS
@@ -90,8 +91,8 @@ jobs:
           SKIP_REFRESH_INPUT: ${{ inputs.skip_refresh }}
         run: |
           if [ -z "${VPS_HOST}" ] || [ -z "${VPS_SSH_KEY}" ] || [ -z "${VPS_KNOWN_HOSTS}" ]; then
-            echo "::notice::VPS_HOST / VPS_SSH_KEY / VPS_KNOWN_HOSTS secret not configured; skipping VPS auto-deploy."
-            exit 0
+            echo "::error::Missing required VPS deploy secrets; refusing silent exit-0 skip."
+            exit 1
           fi
 
           SSH_USER="${VPS_USER:-root}"
@@ -127,7 +128,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Check whether frontend, calendar, or worker files changed
         id: filter_worker
@@ -135,17 +136,18 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "should_deploy_worker=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            CHANGED="$(git diff --name-only HEAD~1 HEAD)"
-            if printf '%s\n' "${CHANGED}" | grep -Eq '^(frontend/|worker/|src/us_market_calendar\.json$|scripts/deploy_worker\.py$)'; then
-              echo "should_deploy_worker=true" >> "${GITHUB_OUTPUT}"
-            else
-              echo "should_deploy_worker=false" >> "${GITHUB_OUTPUT}"
-            fi
           else
-            echo "should_deploy_worker=true" >> "${GITHUB_OUTPUT}"
+            BEFORE_SHA="${{ github.event.before }}"
+            if [ -n "${BEFORE_SHA}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --name-only "${BEFORE_SHA}" "${{ github.sha }}")"
+              if printf '%s\n' "${CHANGED}" | grep -Eq '^(frontend/|worker/|src/us_market_calendar\.json$|scripts/deploy_worker\.py$)'; then
+                echo "should_deploy_worker=true" >> "${GITHUB_OUTPUT}"
+              else
+                echo "should_deploy_worker=false" >> "${GITHUB_OUTPUT}"
+              fi
+            else
+              echo "should_deploy_worker=true" >> "${GITHUB_OUTPUT}"
+            fi
           fi
 
       - name: Set up Python 3.12
@@ -155,7 +157,7 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Deploy Cloudflare Worker & SPA bundle (if secrets configured)
+      - name: Deploy Cloudflare Worker & SPA bundle
         if: steps.filter_worker.outputs.should_deploy_worker == 'true'
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -163,8 +165,8 @@ jobs:
           CF_DISABLE_CRON: "true"
         run: |
           if [ -z "${CF_ACCOUNT_ID}" ] || [ -z "${CF_API_TOKEN}" ]; then
-            echo "::notice::CF_ACCOUNT_ID / CF_API_TOKEN secret not configured; skipping Cloudflare Worker auto-deploy."
-            exit 0
+            echo "::error::Missing required Cloudflare Worker deploy secrets (CF_ACCOUNT_ID / CF_API_TOKEN); refusing silent exit-0 skip."
+            exit 1
           fi
           pip install --disable-pip-version-check httpx>=0.28
           python scripts/deploy_worker.py --no-data

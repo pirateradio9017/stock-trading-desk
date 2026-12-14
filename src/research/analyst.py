@@ -2288,6 +2288,84 @@ _MACRO_DOMAIN_TERMS: tuple[str, ...] = (
 )
 
 
+_CN_ANNOUNCEMENT_PREFIX_RE = re.compile(r"^([\u4e00-\u9fffA-Za-z0-9·]{2,10})[：:]")
+_GENERIC_CN_TITLE_PREFIXES: frozenset[str] = frozenset({
+    "快讯", "美股快讯", "突发", "重磅", "独家", "最新", "关注", "焦点", "速递",
+    "财联社", "华尔街见闻", "金十数据", "格隆汇", "智通财经", "市场消息", "消息人士",
+    "媒体", "分析", "评论", "观点", "解读", "前瞻", "研报", "纪要", "机构",
+})
+_MACRO_BENCHMARK_EXCLUDED_SYMS: frozenset[str] = frozenset({
+    "TLT", "GLD", "SLV", "SPY", "QQQ", "IWM", "DIA", "HYG", "LQD", "SOXX", "SMH",
+    "XLE", "XLF", "XLU", "XLP", "XBI", "IBB", "ITB", "XHB", "GDX", "KBE", "XOP",
+    "ITA", "BIL", "SGOV",
+})
+_EXTRA_CORPORATE_PROTAGONISTS: tuple[str, ...] = (
+    "oracle", "intel", "qualcomm", "netflix", "cisco", "ibm", "dell", "super micro", "smci",
+    "uber", "disney", "boeing", "walmart", "costco", "goldman sachs", "citigroup", "openai",
+    "anthropic", "spacex", "alibaba", "tencent", "bytedance", "huawei",
+    "甲骨文", "英特尔", "高通", "奈飞", "思科", "戴尔", "波音", "沃尔玛", "高盛",
+    "阿里巴巴", "腾讯", "字节跳动", "华为",
+)
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]|(?<![A-Z])(?<!Inc)(?<!Corp)(?<!Ltd)(?<!Co)\.\s+")
+
+
+def _text_matches_single_symbol(raw: str, sym_u: str) -> bool:
+    if not raw or not sym_u:
+        return False
+    aliases = _ALIGNED_COMPANY_ALIASES.get(sym_u, ())
+    if any(keyword_matches_text(raw, alias) for alias in aliases):
+        return True
+    if sym_u == "META" and re.search(r"(?<![A-Za-z0-9])Meta(?=\s*[\u4e00-\u9fff])", raw):
+        return True
+    spec = SYMBOL_SPEC_MAP.get(sym_u)
+    if spec:
+        clean_name = re.sub(r"\s*ETF\b", "", spec.name, flags=re.I).strip()
+        skip_ascii_name = clean_name.isascii() and (
+            clean_name.upper() == sym_u or clean_name.upper() in _AMBIGUOUS_TICKERS
+        )
+        if len(clean_name) >= 3 and not skip_ascii_name and keyword_matches_text(raw, clean_name):
+            return True
+    if sym_u in _AMBIGUOUS_TICKERS or len(sym_u) <= 1:
+        if re.search(rf"(?:\$|[\(（:]\s*|(?:NASDAQ|NYSE)\s*[:：]\s*){re.escape(sym_u)}(?:\s*[\)）]|(?![A-Za-z0-9]))", raw):
+            return True
+    elif re.fullmatch(r"[A-Z]{2,6}", sym_u):
+        # Case-sensitive uppercase ticker boundary prevents matching ordinary English words (e.g. 'net', 'now').
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(sym_u)}(?![A-Za-z0-9])", raw):
+            return True
+    return False
+
+
+def _is_corporate_protagonist_symbol(sym_u: str) -> bool:
+    if not sym_u or sym_u in _MACRO_BENCHMARK_EXCLUDED_SYMS:
+        return False
+    if sym_u.startswith("^") or any(ch in sym_u for ch in ("=", "-", ".")):
+        return False
+    spec = SYMBOL_SPEC_MAP.get(sym_u)
+    if spec is not None:
+        cat = (spec.category or "").lower()
+        if any(k in cat for k in ("etf", "macro", "index", "commodity", "crypto", "bond", "rate")):
+            return False
+    return True
+
+
+_CORPORATE_PROTAGONIST_SYMS: tuple[str, ...] = tuple(
+    sorted(s for s in (set(_ALIGNED_COMPANY_ALIASES) | set(SYMBOL_SPEC_MAP)) if _is_corporate_protagonist_symbol(s))
+)
+
+
+def _title_names_other_corporate_entity(clean_title: str, member_set: set[str]) -> bool:
+    for other_sym in _CORPORATE_PROTAGONIST_SYMS:
+        if other_sym in member_set:
+            continue
+        if _text_matches_single_symbol(clean_title, other_sym):
+            return True
+    for kw in _EXTRA_CORPORATE_PROTAGONISTS:
+        if keyword_matches_text(clean_title, kw):
+            if not any(_text_matches_single_symbol(kw, mem) for mem in member_set):
+                return True
+    return False
+
+
 def text_matches_company(text: str, members: set[str]) -> bool:
     """Strictly check whether `text` references any member ticker/company without word-boundary collisions."""
     raw = (text or "").strip()
@@ -2295,29 +2373,57 @@ def text_matches_company(text: str, members: set[str]) -> bool:
         return False
     for sym in members:
         sym_u = sym.strip().upper()
-        if not sym_u:
-            continue
-        aliases = _ALIGNED_COMPANY_ALIASES.get(sym_u, ())
-        if any(keyword_matches_text(raw, alias) for alias in aliases):
+        if sym_u and _text_matches_single_symbol(raw, sym_u):
             return True
-        if sym_u == "META" and re.search(r"(?<![A-Za-z0-9])Meta(?=\s*[\u4e00-\u9fff])", raw):
-            return True
-        spec = SYMBOL_SPEC_MAP.get(sym_u)
-        if spec:
-            clean_name = re.sub(r"\s*ETF\b", "", spec.name, flags=re.I).strip()
-            skip_ascii_name = clean_name.isascii() and (
-                clean_name.upper() == sym_u or clean_name.upper() in _AMBIGUOUS_TICKERS
-            )
-            if len(clean_name) >= 3 and not skip_ascii_name and keyword_matches_text(raw, clean_name):
-                return True
-        if sym_u in _AMBIGUOUS_TICKERS or len(sym_u) <= 1:
-            if re.search(rf"(?:\$|[\(（:]\s*|(?:NASDAQ|NYSE)\s*[:：]\s*){re.escape(sym_u)}(?:\s*[\)）]|(?![A-Za-z0-9]))", raw):
-                return True
-        elif re.fullmatch(r"[A-Z]{2,6}", sym_u):
-            # Case-sensitive uppercase ticker boundary prevents matching ordinary English words (e.g. 'net', 'now').
-            if re.search(rf"(?<![A-Za-z0-9]){re.escape(sym_u)}(?![A-Za-z0-9])", raw):
-                return True
     return False
+
+
+def find_primary_matched_company(
+    title: str,
+    summary: str,
+    members: set[str],
+    *,
+    preferred_anchor: str = "",
+) -> str | None:
+    """Return the exact primary member symbol matched by a news headline/lead, blocking cross-entity false positives."""
+    clean_title = (title or "").strip()
+    norm_members = sorted({s.strip().upper() for s in members if s and s.strip()})
+    if not clean_title or not norm_members:
+        return None
+    pref = (preferred_anchor or "").strip().upper()
+    ordered_members = [pref, *[s for s in norm_members if s != pref]] if pref in norm_members else norm_members
+    member_set = set(ordered_members)
+
+    # (a) Reject excluded roundup / A-share / HK headlines and Chinese A-share company announcement prefixes.
+    if _FP_NEWS_EXCLUDE_RE.search(clean_title):
+        return None
+    m_prefix = _CN_ANNOUNCEMENT_PREFIX_RE.match(clean_title)
+    if m_prefix:
+        prefix_subject = m_prefix.group(1).strip()
+        if (
+            re.search(r"[\u4e00-\u9fff]", prefix_subject)
+            and prefix_subject not in _GENERIC_CN_TITLE_PREFIXES
+            and not any(_text_matches_single_symbol(prefix_subject, sym_u) for sym_u in ordered_members)
+        ):
+            return None
+
+    # (b) Match headline first, prioritizing preferred_anchor if present, returning the true matched symbol.
+    for sym_u in ordered_members:
+        if _text_matches_single_symbol(clean_title, sym_u):
+            return sym_u
+
+    # (c) Only inspect summary[:100] first sentence when title does NOT name another non-member corporate protagonist.
+    clean_summary = (summary or "").strip()
+    if not clean_summary or _title_names_other_corporate_entity(clean_title, member_set):
+        return None
+    lead_chunk = clean_summary[:100]
+    first_sent = _SENTENCE_SPLIT_RE.split(lead_chunk, maxsplit=1)[0].strip()
+    if not first_sent:
+        return None
+    for sym_u in ordered_members:
+        if _text_matches_single_symbol(first_sent, sym_u):
+            return sym_u
+    return None
 
 
 def is_macro_relevant_to_mainline(text: str, tag: str, mainline_context: str) -> bool:
@@ -2441,8 +2547,17 @@ def _mainline_evidence(
             and "NVDA" in members
             and bool(re.search(r"data cent(?:er|re)|accelerator|GPU|networking|inference|Blackwell|Rubin", headline, re.I))
         )
-        direct_match = chip_release or text_matches_company(body_blob, members)
-        if direct_match:
+        matched_sym: str | None = None
+        if chip_release:
+            matched_sym = "NVDA"
+        elif not _FP_NEWS_EXCLUDE_RE.search(headline):
+            matched_sym = find_primary_matched_company(
+                report.title,
+                report.summary,
+                members,
+                preferred_anchor=anchor,
+            )
+        if matched_sym:
             evidence.append(ResearchEvidence(
                 kind="report",
                 text=report.title[:450],
@@ -2452,6 +2567,7 @@ def _mainline_evidence(
                 url_valid=True,
                 source_traceable="current_cycle",
                 claim_support="company_catalyst_supported",
+                matched_symbol=matched_sym,
                 inference_note=None,
             ))
             break
@@ -2560,13 +2676,13 @@ def draft_to_state_response(
                 quant_profile=anchor_profile,
             )
             if repaired and accel is not None and flip is not None:
-                action_txt = sync_directional_ruler_text(action_txt, raw_accel, raw_flip, accel, flip)
-                chain_txt = sync_directional_ruler_text(chain_txt, raw_accel, raw_flip, accel, flip)
-                watch_txt = sync_directional_ruler_text(watch_txt, raw_accel, raw_flip, accel, flip)
+                action_txt = sync_directional_ruler_text(action_txt, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
+                chain_txt = sync_directional_ruler_text(chain_txt, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
+                watch_txt = sync_directional_ruler_text(watch_txt, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
                 for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
                     rv = reasoning_kwargs.get(rf_name)
                     if isinstance(rv, str) and rv:
-                        reasoning_kwargs[rf_name] = sync_directional_ruler_text(rv, raw_accel, raw_flip, accel, flip)
+                        reasoning_kwargs[rf_name] = sync_directional_ruler_text(rv, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
             ruler_status = "anchored" if (accel is not None and flip is not None) else "unverifiable"
             ruler_as_of = q_anchor.tsUtc if (q_anchor and ruler_status == "anchored") else None
             ruler_source = f"{q_anchor.source} 现价 {a_price:.2f}" if (q_anchor and ruler_status == "anchored") else "本轮缺失现价，价位不可验证"
@@ -3092,9 +3208,21 @@ def _build_reused_synthesis_output(
 
     refreshed_meta = prev_state.meta.model_copy(update=meta_updates)
 
+    session_rot_chg: dict[str, float] = {}
+    rot_sig = getattr(market.live, "session_rotation", None)
+    if rot_sig is not None:
+        if getattr(rot_sig, "benchmark", None) is not None and math.isfinite(rot_sig.benchmark.change):
+            session_rot_chg[rot_sig.benchmark.sym.upper()] = float(rot_sig.benchmark.change)
+        for th in getattr(rot_sig, "themes", None) or ():
+            for mb in getattr(th, "members", None) or ():
+                if math.isfinite(mb.change):
+                    session_rot_chg[mb.sym.upper()] = float(mb.change)
+    cur_sess = str(getattr(market.live, "marketSession", "") or "").strip()
+
     refreshed_mainlines: list[MainlineItem] = []
     for m in prev_state.mainlines[:5]:
         anchor = (m.anchor_sym or "").strip()
+        anchor_u = anchor.upper()
         q_anchor = market.get_quote(anchor) if anchor else None
         a_price = q_anchor.price if (q_anchor and q_anchor.price is not None and q_anchor.price > 0) else None
         anchor_series = market.series_map.get(anchor) if anchor else None
@@ -3123,19 +3251,49 @@ def _build_reused_synthesis_output(
                 else "本轮缺失现价，价位不可验证"
             )
             if repaired and new_a is not None and new_f is not None:
-                upd["action"] = sync_directional_ruler_text(m.action, m.accel, m.flip, new_a, new_f)
-                upd["chain"] = sync_directional_ruler_text(m.chain, m.accel, m.flip, new_a, new_f)
-                upd["watch_points"] = sync_directional_ruler_text(m.watch_points, m.accel, m.flip, new_a, new_f)
+                upd["action"] = sync_directional_ruler_text(m.action, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
+                upd["chain"] = sync_directional_ruler_text(m.chain, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
+                upd["watch_points"] = sync_directional_ruler_text(m.watch_points, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
                 if m.reasoning is not None:
                     rsn_upd: dict[str, Any] = {}
                     for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
                         rv = getattr(m.reasoning, rf_name, "")
                         if isinstance(rv, str) and rv:
-                            nv = sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f)
+                            nv = sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
                             if nv != rv:
                                 rsn_upd[rf_name] = nv
                     if rsn_upd:
                         upd["reasoning"] = m.reasoning.model_copy(update=rsn_upd)
+
+        # Micro-refresh anchor's live session % change inside m.status during 0-token reuse.
+        live_anchor_chg: float | None = None
+        if anchor_u:
+            if cur_sess in {"PRE_MARKET", "NIGHT_SESSION", "AFTER_HOURS"}:
+                if anchor_u in session_rot_chg:
+                    live_anchor_chg = session_rot_chg[anchor_u]
+                elif q_anchor is not None and q_anchor.ahChg is not None and math.isfinite(q_anchor.ahChg):
+                    live_anchor_chg = float(q_anchor.ahChg)
+            elif cur_sess == "INTRADAY":
+                if q_anchor is not None and q_anchor.chg is not None and math.isfinite(q_anchor.chg):
+                    live_anchor_chg = float(q_anchor.chg)
+        if live_anchor_chg is not None and m.status:
+            labels: set[str] = {anchor_u}
+            spec_a = SYMBOL_SPEC_MAP.get(anchor_u)
+            if spec_a and spec_a.name:
+                cn_clean = re.sub(r"\s*ETF\b", "", spec_a.name, flags=re.I).strip()
+                if len(cn_clean) >= 2:
+                    labels.add(cn_clean)
+            for al in _ALIGNED_COMPANY_ALIASES.get(anchor_u, ()):
+                if len(al) >= 2 and re.search(r"[\u4e00-\u9fff]", al):
+                    labels.add(al)
+            label_pat = "|".join(re.escape(x) for x in sorted(labels, key=len, reverse=True))
+            new_status = re.sub(
+                rf"((?:{label_pat})(?:\([^)）]{{1,12}}\))?(?:\s*(?:23H夜盘|夜盘|盘前|盘后|盘中))?\s*)([+-]\d+\.\d+%)",
+                lambda mt: f"{mt.group(1)}{live_anchor_chg:+.2f}%",
+                m.status,
+            )
+            if new_status != m.status:
+                upd["status"] = new_status
 
         live_spark = market.symbol_sparks.get(anchor) if anchor else None
         if live_spark and len(live_spark) == 11:

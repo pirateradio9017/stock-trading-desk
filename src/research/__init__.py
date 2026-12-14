@@ -120,16 +120,16 @@ def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any)
             upd: dict[str, Any] = {
                 "accel": new_a,
                 "flip": new_f,
-                "action": sync_directional_ruler_text(m.action, m.accel, m.flip, new_a, new_f),
-                "chain": sync_directional_ruler_text(m.chain, m.accel, m.flip, new_a, new_f),
-                "watch_points": sync_directional_ruler_text(m.watch_points, m.accel, m.flip, new_a, new_f),
+                "action": sync_directional_ruler_text(m.action, m.accel, m.flip, new_a, new_f, quant_profile=prof),
+                "chain": sync_directional_ruler_text(m.chain, m.accel, m.flip, new_a, new_f, quant_profile=prof),
+                "watch_points": sync_directional_ruler_text(m.watch_points, m.accel, m.flip, new_a, new_f, quant_profile=prof),
             }
             if m.reasoning is not None:
                 rsn_upd: dict[str, str] = {}
                 for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
                     rv = getattr(m.reasoning, rf_name, "")
                     if isinstance(rv, str) and rv:
-                        nv = sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f)
+                        nv = sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f, quant_profile=prof)
                         if nv != rv:
                             rsn_upd[rf_name] = nv
                 if rsn_upd:
@@ -829,6 +829,38 @@ def _strip_leading_stance_alloc_prefixes(raw_stance: str) -> str:
     return _STANCE_ZERO_WATCH_RE.sub("0% ", cleaned)
 
 
+_MAINLINE_ZERO_ACTION_RE = re.compile(r"^0%\s*(?:观察|观望|跟踪|回避)[，,、；;：:\s·]*")
+
+
+def _reconcile_mainline_actions_with_setups(
+    mainlines: list[MainlineItem],
+    setups: list[Any],
+) -> list[MainlineItem]:
+    """Reconcile mainline `action` text when bound setups carry positive allocation (`position_pct > 0`)."""
+    if not mainlines or not setups:
+        return mainlines
+    bound_by_ml: dict[str, float] = {}
+    for s in setups:
+        pos = float(getattr(s, "position_pct", 0.0) or 0.0)
+        ml_id = str(getattr(s, "mainline", "") or "").strip()
+        if pos > 0 and ml_id:
+            bound_by_ml[ml_id] = bound_by_ml.get(ml_id, 0.0) + pos
+    if not bound_by_ml:
+        return mainlines
+    out: list[MainlineItem] = []
+    for m in mainlines:
+        bound_pct = bound_by_ml.get(m.id, 0.0)
+        act = str(m.action or "").strip()
+        if bound_pct > 0 and _MAINLINE_ZERO_ACTION_RE.match(act):
+            pct_i = int(round(bound_pct))
+            rest = _MAINLINE_ZERO_ACTION_RE.sub("", act, count=1).strip()
+            new_act = f"已配{pct_i}%底仓跟踪，{rest}" if rest else f"已配{pct_i}%底仓跟踪"
+            out.append(m.model_copy(update={"action": new_act}))
+        else:
+            out.append(m)
+    return out
+
+
 def _sync_stance_with_setups(
     meta: Any,
     setups: list[Any],
@@ -994,6 +1026,9 @@ async def run_research_cycle(
         llm_setup_hints=eff_setup_hints,  # type: ignore[arg-type]
         target_portfolio_pct=synthesis.portfolio_pct,
     )
+    reconciled_mls = _reconcile_mainline_actions_with_setups(evolved.mainlines, initial_setups)
+    if reconciled_mls != evolved.mainlines:
+        evolved = evolved.model_copy(update={"mainlines": reconciled_mls})
     meta_pre_audit = _sync_stance_with_setups(
         evolved.meta.model_copy(
             update={
@@ -1066,6 +1101,9 @@ async def run_research_cycle(
             llm_setup_hints=eff_setup_hints,  # type: ignore[arg-type]
             target_portfolio_pct=synthesis.portfolio_pct,
         )
+        rebuilt_mls = _reconcile_mainline_actions_with_setups(audited_state.mainlines, rebuilt_setups)
+        if rebuilt_mls != audited_state.mainlines:
+            audited_state = audited_state.model_copy(update={"mainlines": rebuilt_mls})
         rebuilt_meta = _sync_stance_with_setups(
             audited_state.meta.model_copy(
                 update={
@@ -1173,6 +1211,7 @@ async def run_research_cycle(
             }
 
     final_mls = _clamp_mainlines_tactical_rulers(audited_state.mainlines, bundle.market)
+    final_mls = _reconcile_mainline_actions_with_setups(final_mls, audited_state.setups)
     if final_mls != audited_state.mainlines:
         audited_state = audited_state.model_copy(update={"mainlines": final_mls})
     meta_final = _sync_stance_with_setups(

@@ -212,16 +212,6 @@ def _infer_mainline_for_symbol(
         if sym_u in _roster(ml):
             return ml.id
 
-    # Match peer symbols sharing the same ROTATION_THEMES basket before falling back to title keywords.
-    peer_syms: set[str] = set()
-    for members in ROTATION_THEMES.values():
-        if sym_u in members:
-            peer_syms.update(m.upper() for m in members if m.upper() != sym_u)
-    if peer_syms:
-        for ml in mainlines:
-            if any(p in _roster(ml) for p in peer_syms):
-                return ml.id
-
     # Domain-coherent keyword mapping: NEVER merge unrelated sectors (e.g., quantum!=cyber, staples!=rates, defense!=gold)
     kw_map: list[tuple[tuple[str, ...], bool]] = [
         (("量子",), spec_category == "equity_quantum" or sym_u in {"IONQ", "RGTI", "QBTS", "QUBT", "ARQQ"}),
@@ -238,6 +228,28 @@ def _infer_mainline_for_symbol(
         (("军工", "国防", "防务", "航天", "航空"), spec_category in {"equity_defense", "equity_space_defense"} or sym_u in {"LMT", "RTX", "NOC", "GD", "ITA"}),
         (("加密", "比特币", "数字资产"), spec_category == "equity_crypto" or sym_u in {"COIN", "MSTR", "BTC-USD"}),
     ]
+
+    sym_matched_kws = [kws for kws, matched in kw_map if matched]
+    other_domain_kws = [kws for kws, matched in kw_map if not matched]
+
+    def _violates_domain_boundary(ml_title: str) -> bool:
+        if not sym_matched_kws:
+            return False
+        if any(any(k in ml_title for k in kws) for kws in sym_matched_kws):
+            return False
+        return any(any(k in ml_title for k in kws) for kws in other_domain_kws)
+
+    # Match peer symbols ONLY when the mainline's primary anchor is a peer AND title respects domain boundaries.
+    peer_syms: set[str] = set()
+    for members in ROTATION_THEMES.values():
+        if sym_u in members:
+            peer_syms.update(m.upper() for m in members if m.upper() != sym_u)
+    if peer_syms:
+        for ml in mainlines:
+            anchor_u = str(ml.anchor_sym or "").strip().upper()
+            if anchor_u in peer_syms and not _violates_domain_boundary(ml.title):
+                return ml.id
+
     for kws, matched in kw_map:
         if matched:
             for ml in mainlines:
@@ -896,6 +908,8 @@ def _build_setup_action_plan(
     suggested_pct: float | None,
     net_rr: float | None,
     drawdown_52w_pct: float | None = None,
+    mainline_accel: float | None = None,
+    ref_price: float | None = None,
 ) -> tuple[str, str]:
     """Generate concrete per-card entry zone and 3-step operating rule."""
     if price is None or price <= 0:
@@ -909,6 +923,21 @@ def _build_setup_action_plan(
 
     prec = 4 if price < 10 else 2
     fmt_p = lambda v: f"${v:.{prec}f}"
+
+    def _with_breakout_sync(ez: str, plan_txt: str) -> str:
+        eff_px = ref_price if (ref_price is not None and math.isfinite(ref_price) and ref_price > 0) else price
+        if (
+            mainline_accel is not None
+            and math.isfinite(mainline_accel)
+            and mainline_accel > 0
+            and eff_px is not None
+            and (ez.startswith("忌追高") or ez.startswith("耐心等待"))
+            and (mainline_accel * 0.965 <= eff_px <= mainline_accel * 1.005)
+        ):
+            clause = f"（若常规盘量比≥1.2x放量站稳 ${mainline_accel:.2f} 可右侧小仓跟进）"
+            if clause not in plan_txt:
+                return f"{plan_txt}{clause}"
+        return plan_txt
 
     if tier == "D":
         if is_crypto_observation_only(sym, spec_category):
@@ -958,14 +987,12 @@ def _build_setup_action_plan(
         else:
             ref_str = "近20日关键中枢"
         if quant_profile and (quant_profile.fly_overheat or quant_profile.fly_cmf_div or quant_profile.fly_chase_wait):
-            return (
-                f"忌追高 · 待回踩 {ref_str}",
-                f"短线偏离偏高忌追涨；须待缩量回踩 {ref_str} 企稳确认后再评估。",
-            )
-        return (
-            f"耐心等待 · 盯 {ref_str}",
-            f"待回踩 {ref_str} 缩量企稳，或放量突破（量比≥1.15x）再关注。",
-        )
+            ez_c = f"忌追高 · 待回踩 {ref_str}"
+            plan_c = f"短线偏离偏高忌追涨；须待缩量回踩 {ref_str} 企稳确认后再评估。"
+            return ez_c, _with_breakout_sync(ez_c, plan_c)
+        ez_w = f"耐心等待 · 盯 {ref_str}"
+        plan_w = f"待回踩 {ref_str} 缩量企稳，或放量突破（量比≥1.15x）再关注。"
+        return ez_w, _with_breakout_sync(ez_w, plan_w)
 
     # Tier A or B actionable discipline plan (no redundant stop/target/RR/position-cap repetition)
     support_anchors = [
@@ -986,7 +1013,8 @@ def _build_setup_action_plan(
     elif support_anchors:
         sup = max(stop * 1.005, max(support_anchors))
         z_lo, z_hi = min(sup, price), max(sup, price)
-        entry_zone = f"回踩承接 {fmt_p(z_lo)}–{fmt_p(z_hi)}"
+        zone_prefix = "企稳承接" if sup > price else "回踩承接"
+        entry_zone = f"{zone_prefix} {fmt_p(z_lo)}–{fmt_p(z_hi)}"
     else:
         z_lo = min(price * 0.995, max(stop * 1.01, price * 0.985))
         entry_zone = f"试错区间 {fmt_p(z_lo)}–{fmt_p(price)}"
@@ -996,7 +1024,7 @@ def _build_setup_action_plan(
         if (quant_profile and quant_profile.chandelier_22 and stop < quant_profile.chandelier_22 < target)
         else ""
     )
-    plan = f"{entry_zone}；有效跌破止损位无条件离场{chand_clause}。"
+    plan = _with_breakout_sync(entry_zone, f"{entry_zone}；有效跌破止损位无条件离场{chand_clause}。")
     return entry_zone, plan
 
 
@@ -1453,6 +1481,7 @@ def _setup(
     calibration_map: dict[str, int] | None = None,
     force_avoid_reason: str = "",
     llm_hint: dict[str, Any] | None = None,
+    mainline_accel: float | None = None,
 ) -> ResearchSetup:
     sym = series.spec.sym
     market_date = market.fetched_at_utc.astimezone(TZ_ET).date()
@@ -1801,6 +1830,8 @@ def _setup(
         suggested_pct=risk_guide.suggested_notional_pct if risk_guide else None,
         net_rr=net_rr,
         drawdown_52w_pct=drawdown,
+        mainline_accel=mainline_accel,
+        ref_price=ah_price if (ah_price is not None and ah_price > 0) else price,
     )
 
     val_tag, val_score = _build_valuation_tag_and_score(
@@ -2399,6 +2430,18 @@ def build_setups(
             candidate_symbols.append((sym_u, ml_id))
             seen_cand.add(sym_u)
 
+    top_anchor_accel: dict[str, float] = {}
+    for line in mainlines:
+        if (
+            line.id in {"M1", "M2", "M3"}
+            and line.anchor_sym
+            and line.accel is not None
+            and math.isfinite(line.accel)
+            and line.accel > 0
+            and line.ruler_status not in ("stale_unverified", "historical_unverified", "unverifiable")
+        ):
+            top_anchor_accel[line.anchor_sym.strip().upper()] = float(line.accel)
+
     all_evaluated: list[ResearchSetup] = []
     for sym, ml_id in candidate_symbols:
         series = _security_series(market, sym)
@@ -2418,6 +2461,7 @@ def build_setups(
                 calibration_map=calibration_map,
                 force_avoid_reason=force_avoid_map.get(sym, ""),
                 llm_hint=hints.get(sym),
+                mainline_accel=top_anchor_accel.get(sym.upper()),
             )
         )
 

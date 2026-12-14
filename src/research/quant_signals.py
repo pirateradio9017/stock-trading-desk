@@ -1190,23 +1190,64 @@ def resolve_tactical_ruler(
     return ca, cf, rep_flag
 
 
+def _ruler_suffix_matches_profile(suffix: str, new_val: float, quant_profile: Any) -> bool:
+    if not suffix or quant_profile is None or not math.isfinite(new_val) or new_val <= 0:
+        return False
+    tag = suffix.upper()
+    ref: float | None = None
+    if "POC" in tag or "筹码峰" in suffix:
+        ref = getattr(quant_profile, "poc_90d", None)
+    elif "BBI" in tag:
+        ref = getattr(quant_profile, "bbi", None)
+    elif "AVWAP" in tag:
+        ref = getattr(quant_profile, "avwap_low60", None)
+    if ref is None or not math.isfinite(ref) or float(ref) <= 0:
+        return False
+    return abs(float(new_val) - float(ref)) / max(float(ref), 1e-6) <= 0.0035
+
+
 def sync_directional_ruler_text(
     text: str,
     old_a: float | None,
     old_f: float | None,
     new_a: float | None,
     new_f: float | None,
+    *,
+    quant_profile: Any = None,
 ) -> str:
-    """Sync directional trigger prices in narrative copy while preserving factual POC/support references."""
+    """Sync directional trigger prices in narrative copy while stripping mismatched POC/BBI/AVWAP tags."""
     out = str(text or "")
+    suffix_pat = r"(\s*(?:90日|60日)?\s*(?:POC|筹码峰|BBI|AVWAP(?:60)?))?"
     if old_a is not None and new_a is not None and math.isfinite(old_a) and math.isfinite(new_a) and abs(float(old_a) - float(new_a)) >= 0.05:
         os_a, ns_a = f"{float(old_a):.2f}", f"{float(new_a):.2f}"
         pat_a = "|".join(re.escape(x) for x in sorted({os_a, os_a.rstrip("0").rstrip(".")}, key=len, reverse=True) if x)
-        out = re.sub(rf"(突破|站上|站稳|上破|攻|破|冲击)(\s*\$?)(?:{pat_a})(?!\d)", rf"\g<1>\g<2>{ns_a}", out)
+
+        def _rep_a(m: re.Match[str]) -> str:
+            suf = m.group(3) or ""
+            keep = suf if (suf and _ruler_suffix_matches_profile(suf, float(new_a), quant_profile)) else ""
+            return f"{m.group(1)}{m.group(2)}{ns_a}{keep}"
+
+        out = re.sub(
+            rf"(突破|站上|站稳|上破|攻|破|冲击)(\s*\$?)(?:{pat_a})(?!\d){suffix_pat}",
+            _rep_a,
+            out,
+            flags=re.IGNORECASE,
+        )
     if old_f is not None and new_f is not None and math.isfinite(old_f) and math.isfinite(new_f) and abs(float(old_f) - float(new_f)) >= 0.05:
         os_f, ns_f = f"{float(old_f):.2f}", f"{float(new_f):.2f}"
         pat_f = "|".join(re.escape(x) for x in sorted({os_f, os_f.rstrip("0").rstrip(".")}, key=len, reverse=True) if x)
-        out = re.sub(rf"(守住?|跌破|失守|防守)(\s*\$?)(?:{pat_f})(?!\d)", rf"\g<1>\g<2>{ns_f}", out)
+
+        def _rep_f(m: re.Match[str]) -> str:
+            suf = m.group(3) or ""
+            keep = suf if (suf and _ruler_suffix_matches_profile(suf, float(new_f), quant_profile)) else ""
+            return f"{m.group(1)}{m.group(2)}{ns_f}{keep}"
+
+        out = re.sub(
+            rf"(守住?|跌破|失守|防守)(\s*\$?)(?:{pat_f})(?!\d){suffix_pat}",
+            _rep_f,
+            out,
+            flags=re.IGNORECASE,
+        )
     return out
 
 

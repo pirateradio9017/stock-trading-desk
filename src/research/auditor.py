@@ -29,7 +29,7 @@ from src.models.schemas import (
     StateResponse,
     WatchGate,
 )
-from src.research.analyst import is_macro_relevant_to_mainline, text_matches_company
+from src.research.analyst import find_primary_matched_company, is_macro_relevant_to_mainline
 from src.research.quant_signals import (
     compute_symbol_quant_profile,
     evaluate_quant_guard,
@@ -545,6 +545,7 @@ def _build_current_source_index(bundle: IngestionBundle) -> dict[str, dict[str, 
                 "sym": str(e.get("sym") or "").upper(),
                 "event_date": raw_ev_d if _ISO_DATE_TOKEN_RE.match(raw_ev_d) else None,
                 "title": title,
+                "summary": summary,
                 "excerpt": summary.strip(),
                 "text": f"{title} {summary}",
                 "tag": "SEC",
@@ -557,6 +558,7 @@ def _build_current_source_index(bundle: IngestionBundle) -> dict[str, dict[str, 
                 "sym": "",
                 "event_date": ev_d,
                 "title": n.title,
+                "summary": n.summary,
                 "excerpt": n.summary,
                 "text": f"{n.title} {n.summary}",
                 "tag": n.tag,
@@ -620,7 +622,7 @@ def _fallback_url_for_anchor(anchor_sym: str, bundle: IngestionBundle) -> str:
         if f.sym.upper() == sym_u and _is_valid_http_url(f.url):
             return f.url
     for n in bundle.news.research_items:
-        if text_matches_company(f"{n.title} {n.summary}", {sym_u}) and _is_valid_http_url(n.link):
+        if find_primary_matched_company(n.title, n.summary, {sym_u}, preferred_anchor=sym_u) and _is_valid_http_url(n.link):
             return n.link
     return f"https://finance.yahoo.com/quote/{anchor_sym}"
 
@@ -703,14 +705,20 @@ def _evaluate_mainline_citation(
             )
 
         if kind in ("news", "edgar_stream"):
-            if text_matches_company(rec["text"], members):
+            matched_sym = find_primary_matched_company(
+                rec.get("title", ""),
+                rec.get("summary") or rec.get("excerpt") or rec.get("text", ""),
+                members,
+                preferred_anchor=m.anchor_sym,
+            )
+            if matched_sym:
                 num_ok, num_errs = _verify_claim_numbers_and_dates(claim_context, rec["text"], ev_date)
                 if num_ok is False:
                     return CitationAudit(
                         url_syntax_valid=True,
                         source_traceability="current_cycle_verified",
                         claim_support="unverified_relevance",
-                        matched_symbol=m.anchor_sym.upper(),
+                        matched_symbol=matched_sym,
                         matched_event_date=ev_date,
                         numeric_verified=False,
                         numeric_discrepancies=num_errs,
@@ -720,7 +728,7 @@ def _evaluate_mainline_citation(
                     url_syntax_valid=True,
                     source_traceability="current_cycle_verified",
                     claim_support="company_catalyst_supported",
-                    matched_symbol=m.anchor_sym.upper(),
+                    matched_symbol=matched_sym,
                     matched_event_date=ev_date,
                     numeric_verified=num_ok,
                     note="本轮采集正文提及主线核心标的，具备主题对应关系（媒体快讯仍建议复核一手原文）。",
@@ -834,8 +842,14 @@ def _audit_evidence_items(
                     support = "unverified_relevance"
                     note = f"SEC 公告主体 {rec['sym']} 与主线标的未直接匹配。"
             elif rec["kind"] in ("news", "edgar_stream"):
-                if text_matches_company(rec["text"], members):
-                    matched_sym = m.anchor_sym.upper()
+                matched_news_sym = find_primary_matched_company(
+                    rec.get("title", ""),
+                    rec.get("summary") or rec.get("excerpt") or rec.get("text", ""),
+                    members,
+                    preferred_anchor=m.anchor_sym,
+                )
+                if matched_news_sym:
+                    matched_sym = matched_news_sym
                     num_ok, num_errs = _verify_claim_numbers_and_dates(
                         f"{ev.text} {ev.as_of or ''}", rec["text"], ev_date, strict_missing_source_nums=bool(rec.get("excerpt"))
                     )
@@ -1192,7 +1206,7 @@ def audit_and_repair_state(
                 for txt_field in ("action", "chain", "watch_points"):
                     cur_txt = str(updates.get(txt_field, getattr(m, txt_field, "")) or "")
                     if cur_txt:
-                        new_txt = sync_directional_ruler_text(cur_txt, raw_accel, raw_flip, rep_accel, rep_flip)
+                        new_txt = sync_directional_ruler_text(cur_txt, raw_accel, raw_flip, rep_accel, rep_flip, quant_profile=anchor_prof)
                         if new_txt != cur_txt:
                             updates[txt_field] = new_txt
                 if m.reasoning is not None:
@@ -1200,7 +1214,7 @@ def audit_and_repair_state(
                     for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
                         rv = getattr(m.reasoning, rf_name, "")
                         if isinstance(rv, str) and rv:
-                            nv = sync_directional_ruler_text(rv, raw_accel, raw_flip, rep_accel, rep_flip)
+                            nv = sync_directional_ruler_text(rv, raw_accel, raw_flip, rep_accel, rep_flip, quant_profile=anchor_prof)
                             if nv != rv:
                                 rsn_upd[rf_name] = nv
                     if rsn_upd:
