@@ -19,7 +19,11 @@ from src.models.schemas import (
     SessionTheme,
     SetupValuation,
 )
-from src.research import _reconcile_mainline_actions_with_setups
+from src.research import (
+    _clamp_mainlines_tactical_rulers,
+    _reconcile_mainline_actions_with_setups,
+    _reconcile_stance_clause_with_allocations,
+)
 from src.research.analyst import (
     _build_reused_synthesis_output,
     build_deterministic_draft,
@@ -27,8 +31,12 @@ from src.research.analyst import (
     find_primary_matched_company,
 )
 from src.research.auditor import _audit_evidence_items, _build_current_source_index, _evaluate_mainline_citation
-from src.research.quant_signals import SymbolQuantProfile, sync_directional_ruler_text
-from src.research.setups import _build_setup_action_plan, _infer_mainline_for_symbol
+from src.research.quant_signals import (
+    SymbolQuantProfile,
+    strip_mismatched_indicator_price_tags,
+    sync_directional_ruler_text,
+)
+from src.research.setups import _build_setup_action_plan, _infer_mainline_for_symbol, _setup
 from src.research.state_machine import evaluate_governance_window
 from test_research import _make_test_bundle
 
@@ -415,3 +423,173 @@ def test_frontend_etag_ui_and_deploy_ci_fail_closed_hardening() -> None:
     assert "Missing required VPS deploy secrets; refusing silent exit-0 skip." in ci
     assert "skipping VPS auto-deploy" not in ci
     assert "skipping Cloudflare Worker auto-deploy" not in ci
+
+
+def test_reconcile_stance_bucket_alloc_conflict_rebuilds_all_independent_ledger() -> None:
+    def _indep_setup(sym: str, pct: float) -> ResearchSetup:
+        return ResearchSetup(
+            symbol=sym,
+            name=sym,
+            mainline="INDEPENDENT",
+            mainline_title="独立相对强弱/防御标的（非M1–M5主线归属）",
+            category="hedge",
+            category_label="防御对冲",
+            summary=f"{sym} 测试仓位",
+            valuation=SetupValuation(note="test"),
+            source_url=f"https://finance.yahoo.com/quote/{sym}/history/",
+            evidence_status="available",
+            scenario_note="基于测试锚点测算。",
+            position_pct=pct,
+        )
+
+    setups = [_indep_setup("LMT", 4.0), _indep_setup("TLT", 3.0), _indep_setup("META", 1.0)]
+    mainlines = [
+        _make_mainline("M1", "AI定制芯片", "AVGO", "AVGO:博通").model_copy(update={"accel": 357.51, "flip": 310.0}),
+        _make_mainline("M3", "光模块与光互联", "COHR", "COHR:相干").model_copy(update={"accel": 269.06, "flip": 235.0}),
+    ]
+    stale_stance = (
+        "当前配置 8%（LMT 4% + TLT 3% + META 1% · M4(4%)/独立(4%)）"
+        "· 主线进攻盯盘（M1 AVGO 破$357.51/守$310.00 / M3 COHR 破$269.06/守$235.00）"
+    )
+    reconciled, overwritten = _reconcile_stance_clause_with_allocations(
+        stale_stance,
+        setups,
+        mainlines=mainlines,
+    )
+    assert overwritten is True
+    assert "· 独立(8%)" in reconciled
+    assert "M4(4%)" not in reconciled
+    assert "独立(4%)" not in reconciled
+    assert reconciled.startswith("当前配置 8%（LMT 4% + TLT 3% + META 1% · 独立(8%)）")
+
+    # Non-parenthesized watch text ("M1-M3 0%持仓观察") with accurate 独立(8%) must NOT false-trigger conflict.
+    aligned_stance = (
+        "当前配置 8%（LMT 4% + TLT 3% + META 1% · 独立(8%)）· M1-M3 0%持仓观察"
+        "· 主线进攻盯盘（M1 AVGO 破$357.51/守$310.00 / M3 COHR 破$269.06/守$235.00）"
+    )
+    kept, kept_overwritten = _reconcile_stance_clause_with_allocations(
+        aligned_stance,
+        setups,
+        mainlines=mainlines,
+    )
+    assert kept_overwritten is False
+    assert "· 独立(8%)" in kept
+
+
+def test_strip_mismatched_poc_when_ruler_unchanged_and_in_setup_catalyst(monkeypatch: object) -> None:
+    import src.research as research_mod
+    import src.research.setups as setups_mod
+    from src.config import SymbolSpec
+    from src.ingestion.market_data import SymbolSeries
+    from src.models.schemas import QuoteItem
+
+    now_utc = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
+    bundle = _make_test_bundle(now_utc)
+
+    # 1) Mainline ruler unchanged (old_a == new_a == 269.06) + mismatched poc_90d=208.38 -> strip fake POC,
+    #    while AVGO with matched poc_90d=357.51 keeps "$357.51 POC" verbatim.
+    cohr_prof = SymbolQuantProfile(sym="COHR", bbi=235.0, above_bbi=True, poc_90d=208.38, avwap_low60=228.0)
+    avgo_prof = SymbolQuantProfile(sym="AVGO", bbi=320.0, above_bbi=True, poc_90d=357.51, avwap_low60=315.0)
+    prof_by_sym = {"COHR": cohr_prof, "AVGO": avgo_prof}
+
+    assert strip_mismatched_indicator_price_tags("站上$269.06 POC确认", cohr_prof) == "站上$269.06确认"
+    assert strip_mismatched_indicator_price_tags("站上$357.51 POC", avgo_prof) == "站上$357.51 POC"
+    assert sync_directional_ruler_text("站上$269.06 POC确认", 269.06, 235.0, 269.06, 235.0, quant_profile=cohr_prof) == "站上$269.06确认"
+    assert sync_directional_ruler_text("站上$357.51 POC", 357.51, 320.0, 357.51, 320.0, quant_profile=avgo_prof) == "站上$357.51 POC"
+
+    fake_market = SimpleNamespace(
+        series_map={"COHR": SimpleNamespace(spec=SimpleNamespace(sym="COHR")), "AVGO": SimpleNamespace(spec=SimpleNamespace(sym="AVGO"))},
+        fetched_at_utc=now_utc,
+        get_quote=lambda sym: SimpleNamespace(price={"COHR": 255.0, "AVGO": 345.0}.get(sym), r5=2.0),
+    )
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        research_mod,
+        "compute_symbol_quant_profile",
+        lambda ser, **kw: prof_by_sym[ser.spec.sym],
+    )
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        research_mod,
+        "resolve_tactical_ruler",
+        lambda px, a, f, **kw: (a, f, False),
+    )
+
+    m3_cohr = _make_mainline("M3", "光模块与光互联", "COHR", "COHR:相干").model_copy(
+        update={
+            "accel": 269.06,
+            "flip": 235.0,
+            "watch_points": "站上$269.06 POC确认右侧进攻，防守$235.00 BBI",
+            "plain": "光互联核心标尺：站上$269.06 POC确认趋势延续。",
+            "summary": "站上$269.06 POC确认加仓窗口",
+            "reasoning": MainlineReasoning(
+                hypothesis="光模块景气上行",
+                confirmation="站上$269.06 POC确认",
+                invalidation="跌破$235.00 BBI",
+                uncertainty="关税扰动",
+                evidence=[],
+            ),
+        }
+    )
+    m1_avgo = _make_mainline("M1", "AI定制芯片", "AVGO", "AVGO:博通").model_copy(
+        update={
+            "accel": 357.51,
+            "flip": 320.0,
+            "watch_points": "站上$357.51 POC放量确认，防守$320.00 BBI",
+        }
+    )
+    clamped = {m.id: m for m in _clamp_mainlines_tactical_rulers([m3_cohr, m1_avgo], fake_market)}
+    assert "站上$269.06确认" in clamped["M3"].watch_points
+    assert "$269.06 POC" not in clamped["M3"].watch_points
+    assert "防守$235.00 BBI" in clamped["M3"].watch_points
+    assert "站上$269.06确认" in clamped["M3"].plain
+    assert "站上$269.06确认" in clamped["M3"].summary
+    assert clamped["M3"].reasoning is not None
+    assert clamped["M3"].reasoning.confirmation == "站上$269.06确认"
+    assert "站上$357.51 POC" in clamped["M1"].watch_points
+
+    # 2) Setup catalyst_note end-to-end through _setup: strips COHR fake POC, preserves AVGO true POC.
+    avgo_series = bundle.market.series_map["AVGO"]
+    assert avgo_series.quote is not None
+    cohr_series = SymbolSeries(
+        spec=SymbolSpec(sym="COHR", name="相干公司", category="equity_optical", region="US"),
+        dates=list(avgo_series.dates),
+        closes=[255.0] * len(avgo_series.closes),
+        opens=[254.0] * len(avgo_series.closes),
+        highs=[257.0] * len(avgo_series.closes),
+        lows=[252.0] * len(avgo_series.closes),
+        volumes=[1_000_000.0] * len(avgo_series.closes),
+        quote=QuoteItem(
+            sym="COHR",
+            name="相干公司",
+            price=255.0,
+            chg=1.2,
+            r5=2.5,
+            r20=8.0,
+            source="yahoo_v8",
+            tsUtc=avgo_series.quote.tsUtc,
+        ),
+        high_52w=275.0,
+    )
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        setups_mod,
+        "compute_symbol_quant_profile",
+        lambda ser, **kw: prof_by_sym.get(ser.spec.sym, avgo_prof),
+    )
+
+    cohr_setup = _setup(
+        cohr_series,
+        "M3",
+        bundle.market,
+        mainline_title="M3 光模块与光互联",
+        llm_hint={"catalyst_thesis": "光模块景气延续，站上$269.06 POC确认右侧突破。"},
+    )
+    assert "站上$269.06确认" in cohr_setup.catalyst_note
+    assert "$269.06 POC" not in cohr_setup.catalyst_note
+
+    avgo_setup = _setup(
+        avgo_series,
+        "M1",
+        bundle.market,
+        mainline_title="M1 AI定制芯片",
+        llm_hint={"catalyst_thesis": "AI ASIC 订单上修，站上$357.51 POC。"},
+    )
+    assert "站上$357.51 POC" in avgo_setup.catalyst_note

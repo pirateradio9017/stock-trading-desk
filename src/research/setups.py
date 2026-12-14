@@ -36,6 +36,7 @@ from src.research.quant_signals import (
     compute_theme_rrg_map,
     is_clean_pivot_base,
     is_crypto_observation_only,
+    strip_mismatched_indicator_price_tags,
 )
 from src.research.state_machine import GovernanceDecision
 
@@ -1865,6 +1866,7 @@ def _setup(
             if not ok_th:
                 safe_hint_thesis = ""
     catalyst_note = safe_hint_thesis or summary
+    catalyst_note = strip_mismatched_indicator_price_tags(catalyst_note, quant_profile)
     if (
         quant_profile is not None
         and quant_profile.above_bbi is False

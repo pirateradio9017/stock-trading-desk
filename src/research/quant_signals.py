@@ -1190,9 +1190,9 @@ def resolve_tactical_ruler(
     return ca, cf, rep_flag
 
 
-def _ruler_suffix_matches_profile(suffix: str, new_val: float, quant_profile: Any) -> bool:
-    if not suffix or quant_profile is None or not math.isfinite(new_val) or new_val <= 0:
-        return False
+def _ruler_suffix_ref(suffix: str, quant_profile: Any) -> float | None:
+    if not suffix or quant_profile is None:
+        return None
     tag = suffix.upper()
     ref: float | None = None
     if "POC" in tag or "筹码峰" in suffix:
@@ -1201,9 +1201,48 @@ def _ruler_suffix_matches_profile(suffix: str, new_val: float, quant_profile: An
         ref = getattr(quant_profile, "bbi", None)
     elif "AVWAP" in tag:
         ref = getattr(quant_profile, "avwap_low60", None)
-    if ref is None or not math.isfinite(ref) or float(ref) <= 0:
+    if ref is None or isinstance(ref, bool) or not math.isfinite(ref) or float(ref) <= 0:
+        return None
+    return float(ref)
+
+
+def _ruler_suffix_matches_profile(suffix: str, new_val: float, quant_profile: Any) -> bool:
+    if not suffix or quant_profile is None or not math.isfinite(new_val) or new_val <= 0:
         return False
-    return abs(float(new_val) - float(ref)) / max(float(ref), 1e-6) <= 0.0035
+    ref = _ruler_suffix_ref(suffix, quant_profile)
+    if ref is None:
+        return False
+    return abs(float(new_val) - ref) / max(ref, 1e-6) <= 0.0035
+
+
+_INDICATOR_PRICE_TAG_RE = re.compile(
+    r"(\$\d+(?:\.\d+)?|(?<![A-Za-z0-9.\-])\d+(?:\.\d+)?)"
+    r"(\s*(?:90日|60日)?\s*(?:POC|筹码峰|BBI|AVWAP(?:60)?))"
+    r"(?![A-Za-z0-9])",
+    flags=re.IGNORECASE,
+)
+
+
+def strip_mismatched_indicator_price_tags(text: str, quant_profile: Any) -> str:
+    """Strip POC/BBI/AVWAP suffixes attached to prices disagreeing with measured quant_profile levels."""
+    out = str(text or "")
+    if not out or quant_profile is None:
+        return out
+
+    def _clean(m: re.Match[str]) -> str:
+        price_tok = m.group(1)
+        suf = m.group(2)
+        try:
+            val = float(price_tok.lstrip("$"))
+        except ValueError:
+            return m.group(0)
+        if _ruler_suffix_ref(suf, quant_profile) is None:
+            return m.group(0)
+        if _ruler_suffix_matches_profile(suf, val, quant_profile):
+            return m.group(0)
+        return price_tok
+
+    return _INDICATOR_PRICE_TAG_RE.sub(_clean, out)
 
 
 def sync_directional_ruler_text(
@@ -1248,6 +1287,8 @@ def sync_directional_ruler_text(
             out,
             flags=re.IGNORECASE,
         )
+    if quant_profile is not None:
+        out = strip_mismatched_indicator_price_tags(out, quant_profile)
     return out
 
 

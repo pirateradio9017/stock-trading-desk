@@ -37,6 +37,7 @@ from src.research.quant_signals import (
     compute_symbol_quant_profile,
     evaluate_macro_environment,
     resolve_tactical_ruler,
+    strip_mismatched_indicator_price_tags,
     sync_directional_ruler_text,
 )
 from src.research.rotation import THEMES, overseas_watch, ranked_baskets, rotation_candidates
@@ -116,27 +117,37 @@ def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any)
         new_a, new_f, was_rep = resolve_tactical_ruler(
             px, m.accel, m.flip, r5=getattr(q, "r5", None), series=ser, quant_profile=prof
         )
+        upd: dict[str, Any] = {}
         if was_rep and new_a is not None and new_f is not None:
-            upd: dict[str, Any] = {
-                "accel": new_a,
-                "flip": new_f,
-                "action": sync_directional_ruler_text(m.action, m.accel, m.flip, new_a, new_f, quant_profile=prof),
-                "chain": sync_directional_ruler_text(m.chain, m.accel, m.flip, new_a, new_f, quant_profile=prof),
-                "watch_points": sync_directional_ruler_text(m.watch_points, m.accel, m.flip, new_a, new_f, quant_profile=prof),
-            }
-            if m.reasoning is not None:
-                rsn_upd: dict[str, str] = {}
-                for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
-                    rv = getattr(m.reasoning, rf_name, "")
-                    if isinstance(rv, str) and rv:
-                        nv = sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f, quant_profile=prof)
-                        if nv != rv:
-                            rsn_upd[rf_name] = nv
-                if rsn_upd:
-                    upd["reasoning"] = m.reasoning.model_copy(update=rsn_upd)
-            out.append(m.model_copy(update=upd))
-        else:
-            out.append(m)
+            upd["accel"] = new_a
+            upd["flip"] = new_f
+            for field_name in ("action", "chain", "watch_points"):
+                val = getattr(m, field_name)
+                nv = sync_directional_ruler_text(val, m.accel, m.flip, new_a, new_f, quant_profile=prof)
+                if nv != val:
+                    upd[field_name] = nv
+        if prof is not None:
+            for field_name in ("action", "chain", "watch_points", "plain", "summary"):
+                val = upd.get(field_name, getattr(m, field_name))
+                if isinstance(val, str) and val:
+                    nv = strip_mismatched_indicator_price_tags(val, prof)
+                    if nv != val:
+                        upd[field_name] = nv
+        if m.reasoning is not None and ((was_rep and new_a is not None and new_f is not None) or prof is not None):
+            rsn_upd: dict[str, str] = {}
+            for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
+                rv = getattr(m.reasoning, rf_name, "")
+                if isinstance(rv, str) and rv:
+                    nv = (
+                        sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f, quant_profile=prof)
+                        if (was_rep and new_a is not None and new_f is not None)
+                        else strip_mismatched_indicator_price_tags(rv, prof)
+                    )
+                    if nv != rv:
+                        rsn_upd[rf_name] = nv
+            if rsn_upd:
+                upd["reasoning"] = m.reasoning.model_copy(update=rsn_upd)
+        out.append(m.model_copy(update=upd) if upd else m)
     return out
 
 
@@ -572,13 +583,10 @@ def _build_ledger_aligned_stance(
     if nonzero_items:
         holding_bits = [f"{sym} {pct}%" for pct, sym, _ in nonzero_items]
         ranked_mls = [ml for ml, pct in sorted(ml_alloc.items(), key=lambda kv: (-kv[1], kv[0])) if pct > 0]
-        if ranked_mls:
-            ml_bits = [f"{ml}({ml_alloc[ml]}%)" for ml in ranked_mls[:3]]
-            if indep_alloc > 0:
-                ml_bits.append(f"独立({indep_alloc}%)")
-            alloc_detail = " + ".join(holding_bits) + " · " + "/".join(ml_bits)
-        else:
-            alloc_detail = " + ".join(holding_bits)
+        ml_bits = [f"{ml}({ml_alloc[ml]}%)" for ml in ranked_mls[:3]]
+        if indep_alloc > 0:
+            ml_bits.append(f"独立({indep_alloc}%)")
+        alloc_detail = " + ".join(holding_bits) + (" · " + "/".join(ml_bits) if ml_bits else "")
     else:
         alloc_detail = "全现金观望"
 
@@ -666,6 +674,12 @@ _STANCE_TOTAL_ALLOC_LEAD_BARE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%\s*(?:[·
 _STANCE_SYM_PCT_RE = re.compile(
     r"(?<![A-Z0-9.])([A-Z]{1,5}(?:\.[A-Z])?)\s*[（(]?\s*(\d+(?:\.\d+)?)\s*%\s*[）)]?"
 )
+_STANCE_ML_BUCKET_PCT_RE = re.compile(
+    r"(?<![A-Z0-9])(M[1-5])\s*[（(]\s*(\d+(?:\.\d+)?)\s*%\s*[）)]"
+)
+_STANCE_INDEP_BUCKET_PCT_RE = re.compile(
+    r"独立\s*[（(]\s*(\d+(?:\.\d+)?)\s*%\s*[）)]"
+)
 _STANCE_WATCH_TRIGGER_PRICE_RE = re.compile(r"(?:破|突破|守|防守)\s*\$\d")
 _STANCE_PROMPT_ECHO_RE = re.compile(r"禁误写为|严禁误写|禁止误写")
 
@@ -700,6 +714,7 @@ def _reconcile_stance_clause_with_allocations(
             zero_syms.append(sym)
 
     total_alloc = sum(nonzero_pct_map.values())
+    indep_alloc = total_alloc - sum(ml_alloc.values())
 
     # (1) M-line narrative conflict (claiming 0% M-line is offensive base, or >=6% M-line is avoid)
     has_ml_conflict = False
@@ -781,12 +796,26 @@ def _reconcile_stance_clause_with_allocations(
             has_symbol_alloc_conflict = True
             break
 
+    # (5b) Mainline & independent bucket percentage reconciliation (e.g. M4(4%)/独立(4%) vs 独立(8%))
+    has_bucket_alloc_conflict = False
+    for m_bkt in _STANCE_ML_BUCKET_PCT_RE.finditer(clean_stance):
+        mid = m_bkt.group(1).upper()
+        if int(round(float(m_bkt.group(2)))) != ml_alloc.get(mid, 0):
+            has_bucket_alloc_conflict = True
+            break
+    if not has_bucket_alloc_conflict:
+        for m_ind in _STANCE_INDEP_BUCKET_PCT_RE.finditer(clean_stance):
+            if int(round(float(m_ind.group(1)))) != indep_alloc:
+                has_bucket_alloc_conflict = True
+                break
+
     if (
         has_ml_conflict
         or missing_holding
         or zero_as_holding
         or has_total_alloc_conflict
         or has_symbol_alloc_conflict
+        or has_bucket_alloc_conflict
     ):
         return _build_ledger_aligned_stance(setups, mainlines=mainlines), True
 
