@@ -145,10 +145,10 @@ def test_breadth_cap_solo_leader_1_of_4_e2e_caps_65_and_preserves_leader_setup(
         b,
         _make_series("AVGO", "博通", dates, _rising_closes(200.0, 240.0, n), r5=4.5, r20=14.0, ts_utc=ts_iso),
     )
-    # MRVL: unhealthy (below BBI, 5D -1.5% < SPY +1.0%)
+    # ANET: unhealthy (below BBI, 5D -1.5% < SPY +1.0%)
     _put_series(
         b,
-        _make_series("MRVL", "迈威尔科技", dates, _falling_closes(120.0, 92.0, n), r5=-1.5, r20=-8.0, ts_utc=ts_iso),
+        _make_series("ANET", "Arista网络", dates, _falling_closes(120.0, 92.0, n), r5=-1.5, r20=-8.0, ts_utc=ts_iso),
     )
     # AMD: triggers genuine Ice-God volume-price veto even though above BBI and positive 5D excess!
     amd_ser = _make_ice_veto_series("AMD", "超威半导体", dates, r5=5.0, ts_utc=ts_iso)
@@ -169,14 +169,14 @@ def test_breadth_cap_solo_leader_1_of_4_e2e_caps_65_and_preserves_leader_setup(
 
     dec = evaluate_governance_window(t0, has_prev_state=False)
     draft = analyst.build_deterministic_draft(b, None, dec)
-    # Make M2 the AVGO/MRVL/AMD/NVDA 4-stock mainline with inflated LLM score 74 & offensive sage tone
+    # Make M2 the AVGO/ANET/AMD/NVDA 4-stock mainline with inflated LLM score 74 & offensive sage tone
     m_list = list(draft.mainlines)
     m_list[1] = m_list[1].model_copy(
         update={
             "id": "M2",
             "title": "AI算力与定制ASIC链",
             "anchor_sym": "AVGO",
-            "stocks": "AVGO:ASIC主攻锚, MRVL:量价待补跟随腿, AMD:量价否决观察腿, NVDA:破位否决观察腿",
+            "stocks": "AVGO:ASIC主攻锚, ANET:量价待补跟随腿, AMD:量价否决观察腿, NVDA:破位否决观察腿",
             "score": 74,
             "action": "核心主攻 · ASIC订单加速",
             "action_tone": "sage",
@@ -220,7 +220,7 @@ def test_breadth_cap_solo_leader_1_of_4_e2e_caps_65_and_preserves_leader_setup(
     # Verify 5D excess > 0 (without ice_veto) rescues a below-BBI peer -> 2/4 removes cap & strips stale tag
     _put_series(
         b,
-        _make_series("MRVL", "迈威尔科技", dates, _falling_closes(120.0, 92.0, n), r5=3.5, r20=-2.0, ts_utc=ts_iso),
+        _make_series("ANET", "Arista网络", dates, _falling_closes(120.0, 92.0, n), r5=3.5, r20=-2.0, ts_utc=ts_iso),
     )
     br_recovered = evaluate_mainline_breadth(avgo_ml, b.market)
     assert br_recovered.healthy_count == 2 and br_recovered.total_count == 4
@@ -246,7 +246,7 @@ def test_breadth_cap_zero_healthy_caps_40_and_flags_rebalance_elimination(
         b,
         _make_series("SPY", "标普500 ETF", dates, _rising_closes(580.0, 600.0, n), r5=1.5, r20=3.0, ts_utc=ts_iso, category="etf"),
     )
-    for sym, cn in (("AVGO", "博通"), ("MRVL", "迈威尔科技"), ("NVDA", "英伟达")):
+    for sym, cn in (("AVGO", "博通"), ("ANET", "Arista网络"), ("NVDA", "英伟达")):
         _put_series(
             b,
             _make_series(sym, cn, dates, _falling_closes(200.0, 150.0, n), r5=-2.5, r20=-10.0, ts_utc=ts_iso),
@@ -267,7 +267,7 @@ def test_breadth_cap_zero_healthy_caps_40_and_flags_rebalance_elimination(
             "id": "M2",
             "title": "半导体弱势板块",
             "anchor_sym": "AVGO",
-            "stocks": "AVGO:博通, MRVL:迈威尔, AMD:超威, NVDA:英伟达",
+            "stocks": "AVGO:博通, ANET:Arista网络, AMD:超威, NVDA:英伟达",
             "score": 72,
             "action": "核心主攻 · 半导体反弹",
             "action_tone": "sage",

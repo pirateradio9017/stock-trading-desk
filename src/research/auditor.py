@@ -167,6 +167,40 @@ def _split_top_level_stock_pairs(norm_stocks: str) -> list[str]:
     return parts
 
 
+_SYM_TO_ROTATION_THEME: dict[str, str] = {
+    sym.upper(): theme_name
+    for theme_name, members in ROTATION_THEMES.items()
+    for sym in members
+}
+_ISOLATED_THEME_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "光模块与高速互联": ("光模块", "光通信", "高速互联", "光互联", "CPO"),
+}
+_BROAD_OR_CROSS_MARKET_REF_SYMS: frozenset[str] = frozenset(
+    {
+        "SPY", "QQQ", "SOXX", "SMH", "GLD", "TLT", "XLE", "XLU", "XLF", "XLP",
+        "ITB", "XHB", "XBI", "IBB", "GDX", "KBE", "XOP", "BTC-USD",
+    }
+)
+_FOREIGN_TEXT_CONTRAST_RE = re.compile(r"相较|相比|对比|而非|拖累|跑赢|强于|弱于|落后于|反观")
+_CROSS_MARKET_UPSTREAM_REF_SYMS: frozenset[str] = frozenset({"TSM", "ASML"})
+
+
+def _mainline_domain_excluded_syms(anchor_sym: str, title: str) -> set[str]:
+    """Return tickers from isolated rotation themes that must not bleed into an unrelated mainline's stocks."""
+    anc_u = (anchor_sym or "").strip().upper()
+    title_s = (title or "").strip()
+    anc_theme = _SYM_TO_ROTATION_THEME.get(anc_u)
+    excluded: set[str] = set()
+    for iso_theme, kws in _ISOLATED_THEME_KEYWORDS.items():
+        if anc_theme == iso_theme or any(k in title_s for k in kws):
+            continue
+        for sym in ROTATION_THEMES.get(iso_theme, ()):
+            s_u = sym.upper()
+            if s_u != anc_u:
+                excluded.add(s_u)
+    return excluded
+
+
 def _sanitize_stocks_pairs(
     raw_stocks: str,
     *,
@@ -174,9 +208,11 @@ def _sanitize_stocks_pairs(
     allowed_syms: set[str],
     bundle: IngestionBundle,
     fallback_pair: str = "QQQ:纳指100 ETF, SPY:标普500 ETF",
+    domain_exclude_syms: set[str] | None = None,
 ) -> tuple[str, list[str], bool]:
-    """Filter unauthorized/hallucinated tickers out of `SYM:Role` strings and backfill peers if <2 pairs remain."""
+    """Filter unauthorized/hallucinated/cross-domain tickers out of `SYM:Role` strings and backfill peers if <2 pairs remain."""
     norm = _normalize_stocks_separators(raw_stocks)
+    excluded = {s.upper() for s in (domain_exclude_syms or ())}
     kept: list[str] = []
     kept_syms: set[str] = set()
     dropped: list[str] = []
@@ -186,7 +222,7 @@ def _sanitize_stocks_pairs(
         sym_u = part.split(":", 1)[0].strip().upper()
         if not sym_u or sym_u in kept_syms:
             continue
-        if sym_u not in allowed_syms:
+        if sym_u not in allowed_syms or sym_u in excluded:
             dropped.append(sym_u)
             continue
         kept_syms.add(sym_u)
@@ -195,7 +231,7 @@ def _sanitize_stocks_pairs(
     changed = bool(dropped) or (norm != (raw_stocks or "").strip())
     if len(kept) < 2:
         anc_u = (anchor_sym or "").strip().upper()
-        if anc_u and anc_u in allowed_syms and anc_u not in kept_syms:
+        if anc_u and anc_u in allowed_syms and anc_u not in excluded and anc_u not in kept_syms:
             q_anc = bundle.market.get_quote(anc_u)
             anc_name = (q_anc.name if q_anc and q_anc.name else SYMBOL_NAME_MAP.get(anc_u, anc_u))
             kept.insert(0, f"{anc_u}:{anc_name}")
@@ -206,7 +242,7 @@ def _sanitize_stocks_pairs(
                 if anc_u in members:
                     for peer in members:
                         p_u = peer.upper()
-                        if p_u not in kept_syms and p_u in allowed_syms:
+                        if p_u not in kept_syms and p_u in allowed_syms and p_u not in excluded:
                             q_p = bundle.market.get_quote(p_u)
                             p_name = (q_p.name if q_p and q_p.name else SYMBOL_NAME_MAP.get(p_u, p_u))
                             kept.append(f"{p_u}:{p_name}")
@@ -220,13 +256,191 @@ def _sanitize_stocks_pairs(
             for fb_chunk in fallback_pair.split(","):
                 fb_clean = fb_chunk.strip()
                 fb_sym = fb_clean.split(":", 1)[0].strip().upper()
-                if fb_sym and fb_sym not in kept_syms:
+                if fb_sym and fb_sym not in kept_syms and fb_sym not in excluded:
                     kept.append(fb_clean)
                     kept_syms.add(fb_sym)
                     changed = True
                     if len(kept) >= 2:
                         break
     return ", ".join(kept), dropped, changed
+
+
+def _sym_text_aliases(sym: str) -> tuple[str, ...]:
+    s_u = sym.upper()
+    aliases: list[str] = [s_u]
+    cn = SYMBOL_NAME_MAP.get(s_u, "")
+    if cn:
+        aliases.append(cn)
+        for suffix in ("科技", "集团", "控股", "半导体", "网络", "公司"):
+            if cn.endswith(suffix) and len(cn) - len(suffix) >= 2:
+                aliases.append(cn[: -len(suffix)])
+    return tuple(dict.fromkeys(a for a in aliases if a))
+
+
+def _text_mentions_any_sym(text: str, syms: set[str]) -> bool:
+    for sym in syms:
+        for tok in _sym_text_aliases(sym):
+            if tok.isascii():
+                if re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", text, re.IGNORECASE):
+                    return True
+            elif tok in text:
+                return True
+    return False
+
+
+def _scrub_foreign_tickers_in_segment(
+    text: str,
+    foreign_syms: set[str],
+    own_syms: set[str],
+    *,
+    allow_contrast_clause: bool = False,
+) -> str:
+    if not text or not foreign_syms or not _text_mentions_any_sym(text, foreign_syms):
+        return text
+
+    out = text
+    # Pass 1: strip slash/enumeration attachments (e.g. 'AMD/MRVL' -> 'AMD', 'MRVL/AMD' -> 'AMD')
+    for sym in sorted(foreign_syms):
+        for tok in _sym_text_aliases(sym):
+            esc = re.escape(tok)
+            if tok.isascii():
+                tok_pat = rf"(?<![A-Za-z0-9]){esc}(?![A-Za-z0-9])"
+            else:
+                tok_pat = esc
+            paren_opt = r"(?:\([^)]{0,24}\)|（[^）]{0,24}）)?"
+            out = re.sub(rf"(?:[/、]|与|和|及)\s*{tok_pat}{paren_opt}", "", out, flags=re.IGNORECASE)
+            out = re.sub(rf"{tok_pat}{paren_opt}\s*(?:[/、]|与|和|及)", "", out, flags=re.IGNORECASE)
+            # Pass 2: strip leading foreign catalyst clause joined by '叠加' (e.g. 'MRVL派息稳治理叠加AMD...')
+            out = re.sub(
+                rf"(?:^|(?<=[，；。]))[^，；。|]*?{tok_pat}[^，；。|]*?叠加\s*",
+                "",
+                out,
+                flags=re.IGNORECASE,
+            )
+
+    # Pass 3: drop standalone clauses that mention foreign_syms without mentioning any own_sym
+    if _text_mentions_any_sym(out, foreign_syms):
+        parts = re.split(r"([，；。])", out)
+        rebuilt: list[str] = []
+        i = 0
+        while i < len(parts):
+            seg = parts[i]
+            delim = parts[i + 1] if i + 1 < len(parts) else ""
+            i += 2
+            s_strip = seg.strip()
+            if not s_strip:
+                continue
+            has_foreign = _text_mentions_any_sym(s_strip, foreign_syms)
+            has_own = _text_mentions_any_sym(s_strip, own_syms)
+            if has_foreign and not has_own:
+                if allow_contrast_clause and _FOREIGN_TEXT_CONTRAST_RE.search(s_strip):
+                    rebuilt.append(s_strip + delim)
+                continue
+            rebuilt.append(s_strip + delim)
+        out = "".join(rebuilt)
+
+    out = re.sub(r"[，；、]{2,}", "，", out)
+    out = re.sub(r"^[，；、/\s]+", "", out)
+    out = re.sub(r"[，；、/\s]+$", "", out)
+    return out.strip()
+
+
+def _scrub_cross_mainline_leaked_tickers(
+    mainlines: list[MainlineItem],
+) -> tuple[list[MainlineItem], list[str]]:
+    """Remove foreign tickers owned by other domain mainlines from action/chain/watch/reasoning text."""
+    repairs: list[str] = []
+    if not mainlines:
+        return mainlines, repairs
+
+    own_sets: list[set[str]] = []
+    for m in mainlines:
+        syms = {s.upper() for s in _extract_syms_any_sep(m.stocks)}
+        if m.anchor_sym:
+            syms.add(m.anchor_sym.strip().upper())
+        own_sets.append(syms)
+
+    cleaned_list: list[MainlineItem] = []
+    for idx, m in enumerate(mainlines):
+        own = own_sets[idx]
+        anc_u = (m.anchor_sym or "").strip().upper()
+        anc_theme = _SYM_TO_ROTATION_THEME.get(anc_u)
+        foreign: set[str] = set()
+        # Any ticker actively owned by ANOTHER mainline AND belonging to a different rotation theme
+        for j, other_syms in enumerate(own_sets):
+            if j == idx:
+                continue
+            for sym in other_syms:
+                if sym in own or sym in _BROAD_OR_CROSS_MARKET_REF_SYMS:
+                    continue
+                spec = SYMBOL_SPEC_MAP.get(sym)
+                if spec is not None and not spec.category.startswith("equity_"):
+                    continue
+                sym_theme = _SYM_TO_ROTATION_THEME.get(sym)
+                if sym_theme and sym_theme != anc_theme:
+                    foreign.add(sym)
+        # Also block isolated-theme tickers (e.g., MRVL/COHR/LITE) from leaking into unrelated mainlines
+        foreign.update(_mainline_domain_excluded_syms(anc_u, m.title) - own)
+
+        if not foreign:
+            cleaned_list.append(m)
+            continue
+
+        upd: dict[str, Any] = {}
+        for f_name, allow_contrast, fallback_txt in (
+            ("action", False, f"紧盯 {anc_u} 关键位，按信号纪律执行"),
+            ("watch_points", False, f"重点观察 {anc_u} 加速位与证伪位得失及成交配合。"),
+            ("plain", True, m.plain),
+            ("summary", True, m.summary),
+        ):
+            orig = str(getattr(m, f_name, "") or "")
+            scrubbed = _scrub_foreign_tickers_in_segment(
+                orig, foreign, own, allow_contrast_clause=allow_contrast
+            )
+            if scrubbed != orig:
+                upd[f_name] = scrubbed or fallback_txt
+                repairs.append(f"{m.id}.{f_name}: 清除跨主线串台标的({','.join(sorted(foreign))})")
+
+        # Chain: scrub step 0/2/3 with full foreign set; keep upstream TSM/ASML cross-market proof in step 1
+        orig_chain = str(m.chain or "")
+        steps = _split_chain_steps(orig_chain)
+        if steps:
+            new_steps: list[str] = []
+            chain_changed = False
+            for s_idx, step in enumerate(steps):
+                step_foreign = (
+                    foreign - _CROSS_MARKET_UPSTREAM_REF_SYMS
+                    if s_idx == 1
+                    else foreign
+                )
+                s_clean = _scrub_foreign_tickers_in_segment(
+                    step, step_foreign, own, allow_contrast_clause=(s_idx == 1)
+                )
+                if s_clean != step:
+                    chain_changed = True
+                new_steps.append(s_clean or step)
+            if chain_changed:
+                upd["chain"] = " | ".join(new_steps)
+                repairs.append(f"{m.id}.chain: 清除跨主线串台标的({','.join(sorted(foreign))})")
+
+        if m.reasoning is not None:
+            r_upd: dict[str, Any] = {}
+            for rf in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
+                rv = str(getattr(m.reasoning, rf, "") or "")
+                if not rv:
+                    continue
+                rc = _scrub_foreign_tickers_in_segment(
+                    rv, foreign, own, allow_contrast_clause=(rf in ("hypothesis", "uncertainty"))
+                )
+                if rc != rv and rc:
+                    r_upd[rf] = rc
+            if r_upd:
+                upd["reasoning"] = m.reasoning.model_copy(update=r_upd)
+                repairs.append(f"{m.id}.reasoning: 清除跨主线串台标的({','.join(sorted(foreign))})")
+
+        cleaned_list.append(m.model_copy(update=upd) if upd else m)
+
+    return cleaned_list, repairs
 
 
 def _audit_mainline_price_and_bbi_facts(
@@ -1434,12 +1648,13 @@ def audit_and_repair_state(
             chain_repaired = True
             repairs.append(f"M{idx}: 补全因果链至3步")
 
-        # Normalize stocks separators, drop hallucinated/unverified tickers, and require >= 2 SYM:Name pairs
+        # Normalize stocks separators, drop hallucinated/unverified/cross-domain tickers, and require >= 2 SYM:Name pairs
         cleaned_stocks, dropped_syms, stocks_changed = _sanitize_stocks_pairs(
             m.stocks,
             anchor_sym=m.anchor_sym,
             allowed_syms=allowed_story_syms,
             bundle=bundle,
+            domain_exclude_syms=_mainline_domain_excluded_syms(m.anchor_sym, m.title),
         )
         if stocks_changed and cleaned_stocks != m.stocks:
             updates["stocks"] = cleaned_stocks
@@ -1683,6 +1898,10 @@ def audit_and_repair_state(
             repairs.extend(fact_repairs)
 
         repaired_mainlines.append(m.model_copy(update=updates) if updates else m)
+
+    repaired_mainlines, leak_repairs = _scrub_cross_mainline_leaked_tickers(repaired_mainlines)
+    if leak_repairs:
+        repairs.extend(leak_repairs)
 
     # --- Candidate consistency, quote-binding & epistemic lint ---
     repaired_candidates: list[CandidateItem] = []

@@ -441,3 +441,72 @@ def test_mrvl_belongs_to_optical_interconnect_group_not_asic():
     )
     assert _infer_mainline_for_symbol("MRVL", "equity_optical", [m_asic], {}) == "INDEPENDENT"
     assert _infer_mainline_for_symbol("MRVL", "equity_optical", [m_asic, m_optical], {}) == "M2"
+
+
+def test_auditor_blocks_mrvl_in_asic_stocks_and_scrubs_m2_text_leakage():
+    from src.models.schemas import MainlineReasoning
+    from src.research.auditor import (
+        _mainline_domain_excluded_syms,
+        _scrub_cross_mainline_leaked_tickers,
+    )
+
+    assert "MRVL" in _mainline_domain_excluded_syms("AVGO", "定制ASIC与硬核半导体深V修复")
+    assert "MRVL" not in _mainline_domain_excluded_syms("COHR", "光模块与高速互联领跑")
+
+    m2_dirty = MainlineItem(
+        id="M2",
+        title="定制ASIC与硬核半导体深V修复",
+        score=87,
+        status="盘中强势",
+        action="持AVGO底仓，AMD/MRVL回踩BBI分批，不追盘中高点",
+        action_tone="sage",
+        anchor_sym="AVGO",
+        accel=366.17,
+        flip=336.34,
+        stocks="AVGO:ASIC主攻锚, AMD:放量修复腿, ASML:设备确认腿",
+        chain="MRVL派息稳治理叠加AMD盘中+4.83%与NVDA+1.68% | 阿斯麦欧股+4.14%与台积电+3.48%同步印证设备端 | 资金偏好ASIC与设备而非GPU单腿 | AVGO守340.09冲366.17，AMD守433.22",
+        plain="AVGO与AMD领涨修复。",
+        summary="ASIC估值安全垫充足。",
+        watch_points="盯AVGO与AMD/MRVL关键位",
+        source_url="https://example.com",
+        spark=[100.0] * 11,
+        first_seen="2026-12-16",
+        reasoning=MainlineReasoning(
+            hypothesis="ASIC与设备共振",
+            confirmation="AMD收复BBI与ASML站回1309，MRVL+4.09%VCP结构完好",
+            invalidation="AVGO跌破336.34",
+            uncertainty="盘中量能持续性",
+        ),
+    )
+    m3_optical = m2_dirty.model_copy(
+        update={
+            "id": "M3",
+            "title": "光模块与高速互联领跑",
+            "anchor_sym": "COHR",
+            "action": "持有COHR/LITE，MRVL回踩承接",
+            "stocks": "COHR:高意光模块主攻锚, LITE:高速互联高波腿, MRVL:互联芯片腿",
+            "chain": "光模块需求续超预期叠加LITE与MRVL盘中同涨3-4% | 台积电台股+1.00%印证算力基建 | 资金超配高速互联 | COHR守246.01",
+            "watch_points": "盯COHR、LITE与MRVL放量",
+            "reasoning": MainlineReasoning(
+                hypothesis="光互联领跑",
+                confirmation="LITE站BBI上方+3.92%、MRVL VCP结构+4.03%共振",
+                invalidation="COHR跌破244.52",
+                uncertainty="并购套利波动",
+            ),
+        }
+    )
+
+    cleaned, repairs = _scrub_cross_mainline_leaked_tickers([m2_dirty, m3_optical])
+    m2_clean, m3_clean = cleaned
+    assert "MRVL" not in m2_clean.action
+    assert m2_clean.action == "持AVGO底仓，AMD回踩BBI分批，不追盘中高点"
+    assert "MRVL" not in m2_clean.chain
+    assert m2_clean.chain.startswith("AMD盘中+4.83%与NVDA+1.68% | 阿斯麦欧股+4.14%与台积电+3.48%同步印证设备端")
+    assert "MRVL" not in m2_clean.watch_points
+    assert m2_clean.reasoning is not None and "MRVL" not in m2_clean.reasoning.confirmation
+    assert m2_clean.reasoning.confirmation == "AMD收复BBI与ASML站回1309"
+    # M3 optical retains MRVL intact
+    assert "MRVL" in m3_clean.action
+    assert "MRVL" in m3_clean.chain
+    assert m3_clean.reasoning is not None and "MRVL" in m3_clean.reasoning.confirmation
+    assert any("M2.action" in r for r in repairs)
