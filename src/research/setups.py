@@ -16,6 +16,7 @@ from src.config import (
     TZ_ET,
     get_us_trade_date,
     is_23h_trading_active,
+    is_bond_hedge_etf,
     is_cash_like_etf,
 )
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
@@ -40,7 +41,23 @@ from src.research.quant_signals import (
 )
 from src.research.state_machine import GovernanceDecision
 
-_DEFENSIVE_REFERENCES = {"XLE", "LMT", "XLP", "XLU", "TLT", "GLD"}
+_DEFENSIVE_REFERENCES = {"XLE", "LMT", "XLP", "XLU", "TLT", "GLD", "SHY", "IEF", "AGG"}
+_PEER_MEDIAN_PREFIXED_RE = re.compile(r"(?:较|对|相对|比)\s*同业(?:估值|P/?E|市盈率)?中位数?")
+_PEER_MEDIAN_BARE_RE = re.compile(r"同业(?:估值|P/?E|市盈率)?中位数?")
+
+
+def sanitize_peer_median_misattribution(text: str) -> str:
+    """Normalize misleading '同业中位' phrasing to '较近5期中位' when reference is own historical snapshots."""
+    if not text or "同业" not in text:
+        return text
+    out = _PEER_MEDIAN_PREFIXED_RE.sub("较近5期中位", text)
+    out = _PEER_MEDIAN_BARE_RE.sub("较近5期中位", out)
+    return out
+
+
+def _is_own_history_valuation(valuation: SetupValuation) -> bool:
+    note = valuation.note or ""
+    return ("同一公司" in note) or ("历史快照中位数" in note) or ("自身" in note and "中位" in note)
 _HIGH_RISK_CATEGORIES = {"equity_cloud_power", "equity_crypto"}
 _BROAD_BENCHMARK_EXCLUDES = {"^GSPC", "^IXIC", "SPY", "HYG", "LQD"}
 _CATEGORY_LABELS = {
@@ -127,7 +144,6 @@ _CORE_MUST_CONSIDER: tuple[tuple[str, str], ...] = (
     ("PANW", "M2"),
     ("NET", "M2"),
     ("VST", "M4"),
-    ("GEV", "M4"),
     ("CEG", "M4"),
     ("SNOW", "M4"),
     ("NBIS", "M4"),
@@ -205,6 +221,7 @@ def _infer_mainline_for_symbol(
     spec_category: str,
     mainlines: list[MainlineItem],
     ownership: dict[str, str],
+    candidates: list[CandidateItem] | None = None,
 ) -> str:
     sym_u = symbol.upper()
     if sym_u in ownership:
@@ -212,6 +229,12 @@ def _infer_mainline_for_symbol(
     for ml in mainlines:
         if sym_u in _roster(ml):
             return ml.id
+    # Explicit candidate-pool symbol absent from every mainline roster MUST remain standalone (never misbound by keyword)
+    if candidates:
+        for cand in candidates:
+            for entry in _split_stock_entries(cand.stocks):
+                if entry.partition(":")[0].strip().upper() == sym_u:
+                    return "INDEPENDENT"
 
     # Domain-coherent keyword mapping: NEVER merge unrelated sectors (e.g., quantum!=cyber, staples!=rates, defense!=gold)
     kw_map: list[tuple[tuple[str, ...], bool]] = [
@@ -223,7 +246,8 @@ def _infer_mainline_for_symbol(
         (("算力", "芯片", "GPU", "ASIC", "半导体"), (spec_category == "equity_ai" and sym_u not in {"MU", "WDC", "STX", "SNDK", "TSM", "MRVL"}) or sym_u in {"SOXX", "SMH", "NVDA", "AVGO", "AMD", "ANET", "ARM", "QCOM"}),
         (("大型科技", "科技巨头", "硬件终端", "平台生态", "苹果"), spec_category == "equity_tech" or sym_u in {"AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"}),
         (("软件", "云计算", "SaaS", "AI应用"), spec_category == "equity_software" or sym_u in {"SNOW", "CRM", "NOW", "DDOG", "PLTR", "ADBE", "ORCL", "APP"}),
-        (("电力", "新云", "电网", "核电", "公用事业", "基建"), spec_category in {"equity_cloud_power", "equity_power"} or sym_u in {"XLU", "VST", "CEG", "GEV", "VRT", "OKLO", "SMR", "CCJ"}),
+        (("电力", "电网", "核电", "公用事业", "发电", "燃气轮机"), spec_category == "equity_power" or sym_u in {"XLU", "VST", "CEG", "GEV", "VRT", "OKLO", "SMR", "CCJ"}),
+        (("新云", "云算力", "AI云", "算力云"), spec_category == "equity_cloud_power" or sym_u in {"NBIS", "CRWV", "IREN"}),
         (("消费", "必需消费", "零售"), sym_u in {"XLP", "WMT", "COST", "PG", "KO"}),
         (("医药", "生物医药", "创新药", "生科", "医疗"), spec_category == "equity_biotech" or sym_u in {"LLY", "IBB", "XBI", "MRNA", "UNH", "JNJ", "EW"}),
         (("利率", "美债", "长债", "地产", "住房", "建筑", "银行", "金融"), spec_category in {"equity_housing", "equity_financial"} or sym_u in {"TLT", "ITB", "XHB", "XLF", "KBE"}),
@@ -310,6 +334,13 @@ def _watch_category(
         return (
             "hedge",
             "超短债现金流动性压舱工具（1–3M T-Bills），承担零回撤储备与机会成本管理，不套用股票波段形态。",
+        )
+    if sym in {"SHY", "IEF", "IEI", "VGSH", "SCHO", "TIP", "BND"} or (
+        is_bond_hedge_etf(sym, series.spec.category) and sym != "TLT"
+    ):
+        return (
+            "hedge",
+            "美债利率对冲工具（短/中久期国债 ETF），承担组合低波缓冲与避险防御，不归入股票右侧主升。",
         )
     is_high_risk = series.spec.category in _HIGH_RISK_CATEGORIES
     ice_veto = bool(quant_profile and quant_profile.ice_veto)
@@ -1187,21 +1218,27 @@ def _build_valuation_tag_and_score(
     tnx_yield: float | None,
     llm_val_tag: str = "",
     ah_session: str | None = None,
+    pe_jump_anomaly: bool = False,
 ) -> tuple[str, int]:
     """Build grounded institutional valuation tag + 0-96 valuation/quality cushion score."""
     sym = series.spec.sym
     is_crypto = is_crypto_observation_only(sym, series.spec.category)
-    is_equity = series.spec.category.startswith("equity_") and not is_crypto
+    is_bond_etf = is_bond_hedge_etf(sym, series.spec.category)
+    is_equity = series.spec.category.startswith("equity_") and not is_crypto and not is_bond_etf
     pe = valuation.forward_pe
     disc = valuation.forward_pe_discount_pct
     q_grade = valuation.quality_grade
     roe = valuation.roe_pct
     rev = valuation.rev_yoy_pct
     ice_veto = bool(quant_profile and quant_profile.ice_veto)
+    own_hist = _is_own_history_valuation(valuation)
+    jump_flagged = bool(pe_jump_anomaly or ("口径波动" in (valuation.note or "")))
 
     # Gate LLM valuation_tag BEFORE all early-return branches (AH crash, crypto, avoid, ETFs, equities)
     safe_llm_val_tag = (llm_val_tag or "").strip()
     if safe_llm_val_tag:
+        if own_hist:
+            safe_llm_val_tag = sanitize_peer_median_misattribution(safe_llm_val_tag)
         ok_tag, _ = _validate_setup_llm_copy_against_valuation(
             safe_llm_val_tag, valuation, is_equity=is_equity
         )
@@ -1236,12 +1273,16 @@ def _build_valuation_tag_and_score(
             return safe_llm_val_tag or "北美电力公用底仓 (数据中心用电防御锚)", 77
         if sym == "TLT":
             return safe_llm_val_tag or "长久期利率对冲锚 (20Y+美债波动工具)", 70
+        if sym == "SHY":
+            return safe_llm_val_tag or "短久期美债避险锚 (1-3Y美债 ETF · 低波现金替代)", 75
+        if sym == "IEF":
+            return safe_llm_val_tag or "中久期美债对冲锚 (7-10Y美债 ETF · 利率波动缓冲)", 73
         return safe_llm_val_tag or f"行业趋势配置工具 ({series.spec.name})", score
 
     score = 68
     if pe is not None:
         if 3.0 <= pe <= 16.0:
-            score = 86
+            score = 80 if jump_flagged else 86
         elif pe <= 24.0:
             score = 82
         elif pe <= 35.0:
@@ -1251,9 +1292,9 @@ def _build_valuation_tag_and_score(
         else:
             score = 60
     if disc is not None:
-        if disc >= 30.0:
+        if disc >= 30.0 and not jump_flagged:
             score += 6
-        elif disc >= 15.0:
+        elif disc >= 15.0 and not jump_flagged:
             score += 4
         elif disc < -15.0:
             score -= 6
@@ -1267,16 +1308,19 @@ def _build_valuation_tag_and_score(
         score -= 9
     if rev is not None and rev >= 25.0:
         score += 3
-    score = max(35, min(95, score))
+    score = max(35, min(82 if jump_flagged else 95, score))
 
-    if safe_llm_val_tag:
+    if safe_llm_val_tag and not jump_flagged:
         return safe_llm_val_tag, score
 
     bits: list[str] = []
     if pe is not None:
         bits.append(f"{pe:.1f}x 远期PE")
-    if disc is not None and abs(disc) >= 8.0:
-        bits.append(f"较中位{'折价' if disc > 0 else '溢价'}{abs(disc):.0f}%")
+    if jump_flagged:
+        bits.append("快照口径波动待核")
+    elif disc is not None and abs(disc) >= 8.0:
+        mid_lbl = "较近5期中位" if own_hist else "较中位"
+        bits.append(f"{mid_lbl}{'折价' if disc > 0 else '溢价'}{abs(disc):.0f}%")
     if q_grade in ("A", "B"):
         bits.append(f"SEC质量{q_grade}级")
     elif rev is not None and rev >= 20.0:
@@ -1286,7 +1330,9 @@ def _build_valuation_tag_and_score(
     elif drawdown is not None and drawdown >= 25.0:
         bits.append(f"距高点-{drawdown:.0f}%")
 
-    if pe is not None and pe <= 18.0 and disc is not None and disc >= 15.0:
+    if jump_flagged:
+        head = "估值口径波动待核"
+    elif pe is not None and pe <= 18.0 and disc is not None and disc >= 15.0:
         head = "深度低估安全垫"
     elif pe is not None and pe <= 26.0 and (disc is None or disc >= 0.0):
         head = "低估安全垫"
@@ -1623,11 +1669,41 @@ def _setup(
     fund_data = valuations_map.get(sym)
     forward_pe: float | None = None
     discount: float | None = None
+    pe_jump_anomaly = False
+    jump_note = ""
     if fund_data is not None:
         forward_pe = fund_data.forward_pe
         count = len(fund_data.historical_forward_pe)
         reference = round(median(fund_data.historical_forward_pe), 2) if count >= 3 else None
         discount = round(100 * (1 - forward_pe / reference), 2) if forward_pe and reference else None
+        if forward_pe is not None and forward_pe > 0 and fund_data.historical_forward_pe:
+            prev_snapshot_pe = fund_data.historical_forward_pe[0]
+            if prev_snapshot_pe and prev_snapshot_pe > 0:
+                step_jump = abs(forward_pe - prev_snapshot_pe) / prev_snapshot_pe
+                if step_jump > 0.40:
+                    has_recent_earnings = False
+                    if fund_data.earnings_day:
+                        try:
+                            e_day = date.fromisoformat(str(fund_data.earnings_day)[:10])
+                            has_recent_earnings = abs((market_date - e_day).days) <= 7
+                        except ValueError:
+                            has_recent_earnings = False
+                    has_split_event = False
+                    if len(series.closes) >= 2 and len(series.adj_closes) == len(series.closes):
+                        c_prev, c_cur = series.closes[-2], series.closes[-1]
+                        a_prev, a_cur = series.adj_closes[-2], series.adj_closes[-1]
+                        if c_prev > 0 and c_cur > 0 and a_prev > 0 and a_cur > 0:
+                            raw_ratio = c_cur / c_prev
+                            adj_ratio = a_cur / a_prev
+                            if adj_ratio > 0 and abs(raw_ratio / adj_ratio - 1.0) > 0.25:
+                                has_split_event = True
+                    if not has_recent_earnings and not has_split_event:
+                        pe_jump_anomaly = True
+                        jump_pct = ((forward_pe / prev_snapshot_pe) - 1.0) * 100.0
+                        jump_note = (
+                            f" 口径波动提示：当期远期PE({forward_pe:.1f}x)较上一快照({prev_snapshot_pe:.1f}x)"
+                            f"单次跳变 {jump_pct:+.1f}%（无近期财报/拆股事件），暂停低估满分加分。"
+                        )
         base_note = (
             f"Yahoo Finance 同一公司最近 {count} 个有效历史快照中位数。估值差随盈利预期变化。"
             if discount is not None
@@ -1638,7 +1714,7 @@ def _setup(
             reference_forward_pe=reference,
             forward_pe_discount_pct=discount,
             reference_observations=count,
-            note=base_note + sec_clause,
+            note=base_note + jump_note + sec_clause,
             source_url=fund_data.source_url,
             roe_pct=roe_pct,
             fcf_to_assets_pct=fcf_assets_pct,
@@ -1649,7 +1725,7 @@ def _setup(
     else:
         base_note = (
             "暂未取得可用的预期市盈率。"
-            if series.spec.category.startswith("equity_")
+            if series.spec.category.startswith("equity_") and not is_bond_hedge_etf(sym, series.spec.category)
             else "ETF 用于价格与趋势结构观察，无单一公司预期市盈率。"
         )
         valuation = SetupValuation(
@@ -1663,8 +1739,10 @@ def _setup(
         )
 
     local_forward_pe = fund_data.forward_pe if (fund_data is not None and fund_data.forward_pe is not None) else None
-    is_equity_for_val = series.spec.category.startswith("equity_") and not is_crypto_observation_only(
-        sym, series.spec.category
+    is_equity_for_val = (
+        series.spec.category.startswith("equity_")
+        and not is_crypto_observation_only(sym, series.spec.category)
+        and not is_bond_hedge_etf(sym, series.spec.category)
     )
     valuation = _backfill_valuation_from_hint(
         valuation,
@@ -1704,7 +1782,7 @@ def _setup(
         q.r5 if has_price else None,
         q.r20 if has_price else None,
         forward_pe=forward_pe,
-        pe_discount_pct=discount,
+        pe_discount_pct=None if pe_jump_anomaly else discount,
         reward_risk=prelim_ratio,
         tnx_yield=tnx_yield,
         quant_profile=quant_profile,
@@ -1733,6 +1811,7 @@ def _setup(
 
     has_quality_val_cushion = (
         category != "avoid"
+        and not pe_jump_anomaly
         and series.spec.category not in _HIGH_RISK_CATEGORIES
         and drawdown is not None
         and drawdown >= 25
@@ -1958,6 +2037,7 @@ def _setup(
         tnx_yield=tnx_yield,
         llm_val_tag=hint_val_tag,
         ah_session=ah_session,
+        pe_jump_anomaly=pe_jump_anomaly,
     )
 
     safe_hint_thesis = hint_thesis
@@ -1971,8 +2051,7 @@ def _setup(
             ok_th, _ = _validate_setup_llm_copy_against_valuation(
                 safe_hint_thesis,
                 valuation,
-                is_equity=series.spec.category.startswith("equity_")
-                and not is_crypto_observation_only(sym, series.spec.category),
+                is_equity=is_equity_for_val,
                 ret_1d_pct=q.chg if (has_price and q is not None) else None,
                 above_bbi=quant_profile.above_bbi if quant_profile is not None else None,
                 last_price=price,
@@ -1981,6 +2060,10 @@ def _setup(
             )
             if not ok_th:
                 safe_hint_thesis = ""
+    if _is_own_history_valuation(valuation):
+        val_tag = sanitize_peer_median_misattribution(val_tag)
+        summary = sanitize_peer_median_misattribution(summary)
+        safe_hint_thesis = sanitize_peer_median_misattribution(safe_hint_thesis)
     catalyst_note = safe_hint_thesis or summary
     catalyst_note = strip_mismatched_indicator_price_tags(catalyst_note, quant_profile)
     if (
@@ -2110,11 +2193,18 @@ def _setup(
 
     is_independent = mainline_id == "INDEPENDENT"
     resolved_ml_title = mainline_title if not is_independent else "独立相对强弱/防御标的（非M1–M5主线归属）"
-    resolved_name = (
-        SYMBOL_NAME_MAP.get(sym, series.spec.name)
-        if series.spec.name.strip().upper() == sym.upper()
-        else series.spec.name
+    raw_hint_name = str(hint.get("name_zh") or hint.get("cn_name") or hint.get("name") or "").strip()
+    hint_is_code_only = bool(
+        not raw_hint_name
+        or raw_hint_name.upper() == sym.upper()
+        or re.fullmatch(r"[A-Z0-9.^=-]{1,10}", raw_hint_name)
     )
+    if not hint_is_code_only:
+        resolved_name = raw_hint_name
+    elif series.spec.name.strip().upper() == sym.upper():
+        resolved_name = SYMBOL_NAME_MAP.get(sym, series.spec.name)
+    else:
+        resolved_name = series.spec.name
 
     return ResearchSetup(
         symbol=sym,
@@ -2515,7 +2605,7 @@ def build_setups(
 
     for sym_h in hints:
         if sym_h not in seen_cand and _security_series(market, sym_h) is not None:
-            ml_id = _infer_mainline_for_symbol(sym_h, smap[sym_h].spec.category, mainlines, ownership)
+            ml_id = _infer_mainline_for_symbol(sym_h, smap[sym_h].spec.category, mainlines, ownership, candidates=candidates)
             candidate_symbols.append((sym_h, ml_id))
             seen_cand.add(sym_h)
 
@@ -2530,14 +2620,18 @@ def build_setups(
         for entry in _split_stock_entries(cand.stocks):
             sym_c = entry.partition(":")[0].strip().upper()
             if sym_c and sym_c not in seen_cand and _security_series(market, sym_c) is not None:
-                ml_id = _infer_mainline_for_symbol(sym_c, smap[sym_c].spec.category, mainlines, ownership)
+                ml_id = _infer_mainline_for_symbol(sym_c, smap[sym_c].spec.category, mainlines, ownership, candidates=candidates)
                 candidate_symbols.append((sym_c, ml_id))
                 seen_cand.add(sym_c)
 
     for sym, default_ml in _CORE_MUST_CONSIDER:
         if sym not in seen_cand and _security_series(market, sym) is not None:
             fb_ml = default_ml if default_ml in valid_mainline_ids else (mainlines[0].id if mainlines else "M1")
-            ml_id = _infer_mainline_for_symbol(sym, smap[sym].spec.category, mainlines, ownership) if sym in smap else fb_ml
+            ml_id = (
+                _infer_mainline_for_symbol(sym, smap[sym].spec.category, mainlines, ownership, candidates=candidates)
+                if sym in smap
+                else fb_ml
+            )
             candidate_symbols.append((sym, ml_id))
             seen_cand.add(sym)
 
@@ -2546,7 +2640,7 @@ def build_setups(
         if series.spec.category == "equity_catalyst":
             continue
         if sym_u not in seen_cand and _security_series(market, sym_u) is not None:
-            ml_id = _infer_mainline_for_symbol(sym_u, series.spec.category, mainlines, ownership)
+            ml_id = _infer_mainline_for_symbol(sym_u, series.spec.category, mainlines, ownership, candidates=candidates)
             candidate_symbols.append((sym_u, ml_id))
             seen_cand.add(sym_u)
 

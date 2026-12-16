@@ -38,6 +38,8 @@ from src.config import (
     get_market_close,
     get_market_session,
     get_us_trade_date,
+    is_bond_hedge_etf,
+    is_cash_like_etf,
     is_us_trading_day,
 )
 from src.ingestion.session_rotation import (
@@ -1686,8 +1688,12 @@ async def enrich_snapshot_with_catalysts(
         sym_u = (raw_sym or "").strip().upper()
         if sym_u and sym_u not in existing_syms and all(sp.sym != sym_u for sp in pinned_specs):
             cat_meta = _CATALYST_TICKER_CATALOG.get(sym_u)
-            cn_label = cat_meta[0] if cat_meta else sym_u
-            cat_label = cat_meta[1] if cat_meta else "equity_catalyst"
+            cn_label = cat_meta[0] if cat_meta else SYMBOL_NAME_MAP.get(sym_u, sym_u)
+            cat_label = (
+                cat_meta[1]
+                if cat_meta
+                else ("cash_etf" if is_cash_like_etf(sym_u) else ("rates_etf" if is_bond_hedge_etf(sym_u) else "equity_catalyst"))
+            )
             pinned_specs.append(SymbolSpec(sym_u, cn_label, cat_label, region="US"))
     discovered = (
         discover_catalyst_symbols(

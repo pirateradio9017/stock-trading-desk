@@ -154,7 +154,8 @@ process.on('beforeExit', () => {
   assert.equal(news.items.find((item) => item.event_id === 'wscn-2').pubDate, '2023-11-15 06:13 UTC+8');
   assert.equal(news.items.find((item) => item.event_id === 'wscn-3').pubDate, '发布时间未提供');
   assert.equal(ctx.classifyNewsTag('智利铜矿工会Copper Workers Federation呼吁恢复铜冶炼'), '能源大宗');
-  assert.notEqual(ctx.classifyNewsTag('法国Caisse基础设施部门暂停发债'), 'M1 算力');
+  assert.notEqual(ctx.classifyNewsTag('法国Caisse基础设施部门暂停发债'), 'AI与算力');
+  assert.notEqual(ctx.classifyNewsTag('以色列国防军称在边境地区发动打击'), '并购监管');
   assert.equal(ctx.classifyNewsTag('比特币升破6万美元关口'), '加密联动');
 
   const nowSec = Math.floor(Date.now() / 1000) - 60;
@@ -965,8 +966,8 @@ process.on('beforeExit', () => {
       curmktstatus: 'PRE_MKT',
       ExtendedMktQuote: { type: 'PRE_MKT', last: '9,235.00', change_pct: '+10,161.11%', last_time: '2026-12-03T05:22:40.000-0500' },
     }, tNow, 'PRE_MARKET'), null, 'Corrupt >3.5x extended stub tick must be rejected');
-    assert.equal(ctx.classifyNewsTag('美股量子计算概念股盘前上涨，IonQ涨超9%，D-Wave涨超7%'), 'M1 算力');
-    assert.equal(ctx.classifyNewsTag('美股网络安全公司盘前普涨，Cloudflare涨近10%，派拓网络涨超7%'), 'M1 算力');
+    assert.equal(ctx.classifyNewsTag('美股量子计算概念股盘前上涨，IonQ涨超9%，D-Wave涨超7%'), 'AI与算力');
+    assert.equal(ctx.classifyNewsTag('美股网络安全公司盘前普涨，Cloudflare涨近10%，派拓网络涨超7%'), 'AI与算力');
   }
 
   // 16. H1: Partial rotation-only refresh must NEVER advance batch updatedAt/updatedAtEt; only updated quotes gain ahTsUtc; legacy cache remains readable

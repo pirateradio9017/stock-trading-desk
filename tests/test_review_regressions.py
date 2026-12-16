@@ -279,11 +279,11 @@ def test_news_word_boundaries_priority_backfill_and_ordering():
     from datetime import timedelta
     from src.ingestion.news_aggregator import RawWireItem, _classify_tag, build_chinese_news_response
     assert _classify_tag('智利铜矿工会Copper Workers Federation呼吁恢复铜冶炼') == '能源大宗'
-    assert _classify_tag('法国Caisse基础设施部门暂停发债') != 'M1 算力'
+    assert _classify_tag('法国Caisse基础设施部门暂停发债') != 'AI与算力'
     assert _classify_tag('比特币升破6万美元关口') == '加密联动'
     now = datetime(2026, 11, 27, 4, 0, tzinfo=timezone.utc)
     rel = [
-        RawWireItem(f'r{i}', f'美股英伟达财报跟踪测试标题{i}', '摘要内容足够长', 'M1 算力', '华尔街见闻', 'L1_WIRE_ZH', 'zh',
+        RawWireItem(f'r{i}', f'美股英伟达财报跟踪测试标题{i}', '摘要内容足够长', 'AI与算力', '华尔街见闻', 'L1_WIRE_ZH', 'zh',
                     now - timedelta(minutes=i * 5), f'2026-11-27 11:{55 - i:02d} UTC+8', f'https://wallstreetcn.com/r{i}', 100)
         for i in range(12)
     ]
@@ -562,12 +562,10 @@ def test_pipeline_workflow_yaml_and_stdlib_schedule_step():
     from pathlib import Path
     import yaml
     from src.config import (
-        SCHEDULE_ACTIVE_HALF_HOUR_CRON,
         SCHEDULE_ACTIVE_ODD_CRON,
         SCHEDULE_BASELINE_CRON,
         SCHEDULE_CROSS_MARKET_CRON,
         SCHEDULE_REBALANCE_CRON,
-        SCHEDULE_SESSION_20M_CRON,
         resolve_research_schedule,
     )
 
@@ -633,7 +631,7 @@ def test_cross_timezone_quote_freshness_and_noise_filter():
     selected = select_research_wires(wires, now_utc)
     selected_links = {w.link for w in selected}
     assert selected_links == {'https://wallstreetcn.com/g1', 'https://wallstreetcn.com/g2'}
-    assert _classify_tag('SK海力士大涨带动芯片股走强') == 'M1 算力'
+    assert _classify_tag('SK海力士大涨带动芯片股走强') == 'AI与算力'
     assert _classify_tag('中国商务部顺延镓锗锑出口禁令暂停期') == '并购监管'
     from pydantic import ValidationError
     from src.research.analyst import _DraftMeta

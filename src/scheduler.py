@@ -410,7 +410,7 @@ def _is_breaking_wire_item(item: Any) -> bool:
         return False
     combined = f"{title} {summary}"
     if imp >= 3:
-        return tag in {"宏观利率", "M1 算力", "电力基建", "能源大宗", "并购监管", "加密联动", "全市场宏观"} or bool(
+        return tag in {"宏观利率", "AI与算力", "电力基建", "能源大宗", "并购监管", "加密联动", "全市场宏观"} or bool(
             _US_SHOCK_SUBJECT_RE.search(combined)
         )
     if imp >= 2:

@@ -272,8 +272,38 @@ def _sanitize_internal_enums(text: str | None) -> str:
     return re.sub(r"[ \t]{2,}", " ", s).strip()
 
 
+def sanitize_assumed_holding_phrasing(text: str) -> str:
+    """Rewrite wording that falsely implies the user already holds a live brokerage position."""
+    if not text:
+        return text
+    out = text
+    out = re.sub(r"已为持仓\s*(\d+(?:\.\d+)?%)", r"模型参考仓位 \1", out)
+    out = re.sub(r"已为持仓", "模型参考轻仓", out)
+    out = re.sub(r"(?<![机构基金外资北向主力空])(?:已持仓|已建仓)\s*(\d+(?:\.\d+)?%)", r"模型参考仓位 \1", out)
+    out = re.sub(r"(?<![机构基金外资北向主力空])(?:已持仓|已建仓)", "模型参考轻仓", out)
+    out = re.sub(r"就继续拿|继续拿", "可继续跟踪", out)
+    out = re.sub(r"盘中继续持有|盘中持有观察|持有观察|继续持有", "盘中顺势观察", out)
+    out = re.sub(r"顺势持有", "继续跟踪", out)
+    out = re.sub(
+        r"(?:^|(?<=[，；。·|\s]))持有\s*([A-Z]{2,5}(?:\s*/\s*[A-Z]{2,5})*\s*\d+(?:\.\d+)?%)",
+        r"参考轻仓 \1",
+        out,
+    )
+    out = re.sub(
+        r"(?:^|(?<=[，；。·|\s]))持有\s*([A-Z]{2,5}(?:\s*/\s*[A-Z]{2,5})*)",
+        r"参考关注 \1",
+        out,
+    )
+    out = re.sub(
+        r"(?:^|(?<=[，；。·|\s]))持([A-Z]{2,5})底仓",
+        r"参考\1底仓",
+        out,
+    )
+    return out
+
+
 def _sanitize_draft_display_texts(draft: ResearchDraft) -> None:
-    """Clean leaked internal enum identifiers across all user-facing ResearchDraft text fields."""
+    """Clean leaked internal enum identifiers and assumed-holding phrasing across ResearchDraft text fields."""
     for field_name in (
         "badge",
         "headline",
@@ -286,18 +316,30 @@ def _sanitize_draft_display_texts(draft: ResearchDraft) -> None:
         "tnx_note",
         "btc_note",
     ):
-        setattr(draft.meta, field_name, _sanitize_internal_enums(getattr(draft.meta, field_name, "")))
+        cleaned = _sanitize_internal_enums(getattr(draft.meta, field_name, ""))
+        if field_name in ("headline", "plain_guide", "market_brief", "stance"):
+            cleaned = sanitize_assumed_holding_phrasing(cleaned)
+        setattr(draft.meta, field_name, cleaned)
 
     for dm in draft.mainlines:
         for field_name in ("title", "action", "status", "chain", "stocks", "plain", "summary", "watch_points"):
-            setattr(dm, field_name, _sanitize_internal_enums(getattr(dm, field_name, "")))
+            cleaned = _sanitize_internal_enums(getattr(dm, field_name, ""))
+            if field_name in ("status", "action", "plain", "summary", "watch_points", "chain"):
+                cleaned = sanitize_assumed_holding_phrasing(cleaned)
+            setattr(dm, field_name, cleaned)
         if dm.reasoning is not None:
             for field_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
-                setattr(dm.reasoning, field_name, _sanitize_internal_enums(getattr(dm.reasoning, field_name, "")))
+                cleaned = sanitize_assumed_holding_phrasing(
+                    _sanitize_internal_enums(getattr(dm.reasoning, field_name, ""))
+                )
+                setattr(dm.reasoning, field_name, cleaned)
 
     for dc in draft.candidates:
         for field_name in ("tier_label", "name", "linked_to", "stocks", "plain", "rule", "history_log"):
-            setattr(dc, field_name, _sanitize_internal_enums(getattr(dc, field_name, "")))
+            cleaned = _sanitize_internal_enums(getattr(dc, field_name, ""))
+            if field_name in ("plain", "rule"):
+                cleaned = sanitize_assumed_holding_phrasing(cleaned)
+            setattr(dc, field_name, cleaned)
 
     for dl in draft.linkage:
         for field_name in ("pair", "corr", "why", "signal"):
@@ -312,7 +354,10 @@ def _sanitize_draft_display_texts(draft: ResearchDraft) -> None:
 
     for sp in draft.setup_picks or []:
         for field_name in ("role_label", "valuation_tag", "catalyst_thesis"):
-            setattr(sp, field_name, _sanitize_internal_enums(getattr(sp, field_name, "")))
+            cleaned = _sanitize_internal_enums(getattr(sp, field_name, ""))
+            if field_name == "catalyst_thesis":
+                cleaned = sanitize_assumed_holding_phrasing(cleaned)
+            setattr(sp, field_name, cleaned)
 
 
 def _fmt_num(val: float | None, digits: int = 2, suffix: str = "") -> str:
@@ -1067,7 +1112,7 @@ def build_research_context(
         reference = median(samples) if len(samples) >= 3 else None
         val_info = (
             f" PE={current_pe:.1f}x"
-            + (f"(中{reference:.1f}/N{len(samples)})" if reference is not None else "")
+            + (f"(自身近{len(samples)}期中位{reference:.1f})" if reference is not None else "")
             if current_pe is not None else ""
         )
         ah_note = f" | {ext_notes[q.sym]}" if q.sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision, q.ahSession)
@@ -1244,8 +1289,8 @@ _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科
    - 捕捉极化分化、夜盘反转与宏观分母脉冲；`chain`用` | `分隔4步(每步25-45字)：①增量事实反差；②跨市场/期指印证；③资金迁徙机制；④估值安全垫与防守/突破位。
    - `mainlines`(严格5条`M1..M5`，必须按`score`严格降序排列、`M1`分最高)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时须淘汰`score<45`或连续量价否决的弱势旧主线，从正向候补/强势轮动主题中晋升≥2股高流动性共振新主线（锚点≥$5无量价否决，高波题材未站稳BBI禁重仓），严禁20~30分回避线长期占席。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`；成分股须按轮动主题归组（`MRVL`归属光模块/高速互联随`LITE`/`COHR`，禁混入ASIC线）。
    - `candidates`(严格6条`C1..C6`)：C1–C4≥4席正向替补(禁抄M1–M5锚点；并购最多1席仅`watch`非C1)；C5–C6≤2席`demote`(连跌超3日清退)；每条≥2代码。`upgrade`(`sage`)仅限`r5≥+2.5%`且`r20≥+6.0%`(20D负或并购禁`upgrade`)；`watch`(`ochre`)写突破条件；`demote`(`terra`)写翻转前提。
-   - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/折价/SEC(ETF禁捏造PE)；`catalyst_thesis`紧扣当下实时价与防守位。
-3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；系统未对接实盘，所有非零权重仅为模型参考配置，严禁写“已持仓/已为持仓/已建仓/继续拿”或假定用户已买入；COHR 中文简称统一用“高意”（勿用“相干公司”）；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
+   - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/自身近5期中位折价/SEC(ETF禁捏造PE，严禁将自身近5期历史快照中位误写为“同业中位”)；`catalyst_thesis`紧扣当下实时价与防守位。
+3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；系统未对接实盘，所有非零权重仅为模型参考配置，严禁写“已持仓/已为持仓/已建仓/继续拿/盘中持有观察/持有观察/继续持有”或假定用户已买入；COHR 中文简称统一用“高意”（勿用“相干公司”）；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
 4. **字段契约**：
    - `meta`：`badge`(时段+态势)、`headline`(当下核心异动，禁`NQ=F/GC=F/ASML.AS`裸代码)、`plain_guide`(首屏2-3句口语)、`market_brief`(必填3-4条编号当下增量，禁复述`plain_guide`)、`regime`/`stance`(须与模型建议非零配置明细一致，禁写成实盘已持仓，0%观察股仅作主线进攻盯盘焦点)、`vix_note`/`tnx_note`/`btc_note`(极简短评不复述主数字)。
    - `mainlines[]`：`score`(10-98)、`status`(当下实况)、`summary`(折叠层估值/同业/SEC补充，不复述`plain`)、`reasoning`必填`hypothesis`/`confirmation`/`invalidation`/`uncertainty`4子字段。

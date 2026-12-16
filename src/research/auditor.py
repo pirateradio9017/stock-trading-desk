@@ -32,7 +32,12 @@ from src.models.schemas import (
     StateResponse,
     WatchGate,
 )
-from src.research.analyst import find_primary_matched_company, is_macro_relevant_to_mainline
+from src.research.analyst import (
+    find_primary_matched_company,
+    is_macro_relevant_to_mainline,
+    sanitize_assumed_holding_phrasing as _sanitize_assumed_holding_phrasing,
+)
+from src.research.setups import sanitize_peer_median_misattribution
 from src.research.quant_signals import (
     compute_symbol_quant_profile,
     evaluate_quant_guard,
@@ -345,35 +350,6 @@ def _scrub_foreign_tickers_in_segment(
     return out.strip()
 
 
-def _sanitize_assumed_holding_phrasing(text: str) -> str:
-    """Rewrite wording that falsely implies the user already holds a live brokerage position."""
-    if not text:
-        return text
-    out = text
-    out = re.sub(r"已为持仓\s*(\d+(?:\.\d+)?%)", r"模型参考仓位 \1", out)
-    out = re.sub(r"已为持仓", "模型参考轻仓", out)
-    out = re.sub(r"(?<![机构基金外资北向主力空])(?:已持仓|已建仓)\s*(\d+(?:\.\d+)?%)", r"模型参考仓位 \1", out)
-    out = re.sub(r"(?<![机构基金外资北向主力空])(?:已持仓|已建仓)", "模型参考轻仓", out)
-    out = re.sub(r"就继续拿|继续拿", "可继续跟踪", out)
-    out = re.sub(r"继续持有|顺势持有", "继续跟踪", out)
-    out = re.sub(
-        r"(?:^|(?<=[，；。·|\s]))持有\s*([A-Z]{2,5}(?:\s*/\s*[A-Z]{2,5})*\s*\d+(?:\.\d+)?%)",
-        r"参考轻仓 \1",
-        out,
-    )
-    out = re.sub(
-        r"(?:^|(?<=[，；。·|\s]))持有\s*([A-Z]{2,5}(?:\s*/\s*[A-Z]{2,5})*)",
-        r"参考关注 \1",
-        out,
-    )
-    out = re.sub(
-        r"(?:^|(?<=[，；。·|\s]))持([A-Z]{2,5})底仓",
-        r"参考\1底仓",
-        out,
-    )
-    return out
-
-
 def _scrub_cross_mainline_leaked_tickers(
     mainlines: list[MainlineItem],
 ) -> tuple[list[MainlineItem], list[str]]:
@@ -664,6 +640,8 @@ _TRUSTED_SOURCE_DOMAINS: tuple[str, ...] = (
     "federalreserve.gov",
     "bls.gov",
     "bea.gov",
+    "census.gov",
+    "philadelphiafed.org",
     "ismworld.org",
     "finance.yahoo.com",
     "wallstreetcn.com",
@@ -1430,6 +1408,13 @@ _UNVERIFIED_CAUSAL_CLAIM_RE = re.compile(r"(拉翻|拖垮|倒逼|血洗|直接�
 def _match_official_calendar_url(ev: CalendarEvent) -> tuple[str | None, str]:
     """Match an event to its specific official agency schedule URL; never misassign FOMC to unrelated events."""
     blob = f"{ev.title} {ev.tag} {ev.desc}".lower()
+    if any(k in blob for k in ("philly fed", "philadelphia fed", "费城联储")):
+        return (
+            "https://www.philadelphiafed.org/surveys-and-data/regional-economic-analysis/manufacturing-business-outlook-survey",
+            "匹配费城联储制造业指数官方页面",
+        )
+    if any(k in blob for k in ("retail sales", "零售销售", "census")):
+        return "https://www.census.gov/retail/index.html", "匹配美国普查局 Census 零售销售官方页面"
     if any(k in blob for k in ("fomc", "美联储", "fed ", "利率决议", "powell", "鲍威尔", "褐皮书", "点阵图")):
         return "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm", "匹配美联储 FOMC 官方日程"
     if any(k in blob for k in ("cpi", "ppi", "非农", "就业", "失业", "jolts", "payroll", "bls")):
@@ -1921,6 +1906,14 @@ def audit_and_repair_state(
                     updates[f_name] = fixed
                     repairs.append(f"M{idx}.{f_name}: 将假定实盘持仓措辞修正为模型参考跟踪口径")
 
+        for f_name in ("chain", "summary", "plain"):
+            val = updates.get(f_name, getattr(m, f_name, ""))
+            if val:
+                fixed = sanitize_peer_median_misattribution(val)
+                if fixed != val:
+                    updates[f_name] = fixed
+                    repairs.append(f"M{idx}.{f_name}: 规范化自身历史快照中位口径（禁止误称同业中位）")
+
         if bundle.market.live.marketSession == "INTRADAY":
             for f_name in ("chain", "watch_points"):
                 val = updates.get(f_name, getattr(m, f_name, ""))
@@ -1977,6 +1970,13 @@ def audit_and_repair_state(
                 plain_txt,
             )
             repairs.append(f"C{idx}.plain: 将不可观测资金抽血断言改写为客观相对强弱")
+        for f_name in ("plain", "rule"):
+            c_val = str(updates.get(f_name, getattr(c, f_name, "")) or "")
+            if c_val:
+                c_fixed = _sanitize_assumed_holding_phrasing(c_val)
+                if c_fixed != c_val:
+                    updates[f_name] = c_fixed
+                    repairs.append(f"C{idx}.{f_name}: 将假定实盘持仓措辞修正为模型参考跟踪口径")
         # Normalize candidate stocks separators & scrub hallucinated/unverified tickers before quote calibration
         cleaned_c_stocks, dropped_c_syms, c_stocks_changed = _sanitize_stocks_pairs(
             updates.get("stocks", c.stocks),
@@ -2068,7 +2068,24 @@ def audit_and_repair_state(
     # --- Calendar URL check (preserve unverified URLs with audit note; never force unrelated events to FOMC) ---
     repaired_calendar: list[CalendarEvent] = []
     for idx, ev in enumerate(state.calendar):
-        if _is_trusted_url(ev.source_url, verified_urls):
+        ev_blob_low = f"{ev.title} {ev.desc}".lower()
+        exact_agency_override = any(
+            k in ev_blob_low for k in ("retail sales", "零售销售", "philly fed", "philadelphia fed", "费城联储")
+        )
+        matched_url, match_reason = _match_official_calendar_url(ev)
+        if exact_agency_override and matched_url and ev.source_url.rstrip("/") != matched_url.rstrip("/"):
+            repaired_calendar.append(
+                ev.model_copy(
+                    update={
+                        "source_url": matched_url,
+                        "url_audit_status": "matched_official",
+                        "url_audit_note": f"校准为官方发布机构页面（{match_reason}）",
+                    }
+                )
+            )
+            url_repaired = True
+            repairs.append(f"calendar[{idx}]: 按发布机构校准官方链接 ({match_reason})")
+        elif _is_trusted_url(ev.source_url, verified_urls):
             repaired_calendar.append(
                 ev.model_copy(
                     update={
@@ -2078,7 +2095,6 @@ def audit_and_repair_state(
                 )
             )
         else:
-            matched_url, match_reason = _match_official_calendar_url(ev)
             if matched_url:
                 repaired_calendar.append(
                     ev.model_copy(
@@ -2166,7 +2182,7 @@ def audit_and_repair_state(
         if cleaned != val:
             meta_updates[f_name] = cleaned
 
-    for f_name in ("headline", "plain_guide", "market_brief"):
+    for f_name in ("headline", "plain_guide", "market_brief", "stance"):
         val = meta_updates.get(f_name, getattr(state.meta, f_name, ""))
         if val:
             fixed = _sanitize_assumed_holding_phrasing(val)
@@ -2244,6 +2260,28 @@ def audit_and_repair_state(
         if synced_gates != list(state.meta.watch_gates):
             meta_updates["watch_gates"] = synced_gates[:10]
 
+    repaired_setups = []
+    for st in state.setups:
+        st_upd: dict[str, Any] = {}
+        val_note = str(getattr(st.valuation, "note", "") or "")
+        is_own_hist = ("同一公司" in val_note) or ("历史快照中位数" in val_note) or ("自身" in val_note and "中位" in val_note)
+        if is_own_hist:
+            for sf in ("valuation_tag", "summary", "catalyst_note"):
+                sval = str(getattr(st, sf, "") or "")
+                if sval:
+                    sfixed = sanitize_peer_median_misattribution(sval)
+                    if sfixed != sval:
+                        st_upd[sf] = sfixed
+                        repairs.append(f"setup.{st.symbol}.{sf}: 规范化自身历史快照中位口径（禁止误称同业中位）")
+        for sf in ("summary", "action_plan", "catalyst_note"):
+            sval = str(st_upd.get(sf, getattr(st, sf, "")) or "")
+            if sval:
+                sfixed = _sanitize_assumed_holding_phrasing(sval)
+                if sfixed != sval:
+                    st_upd[sf] = sfixed
+                    repairs.append(f"setup.{st.symbol}.{sf}: 将假定实盘持仓措辞修正为模型参考跟踪口径")
+        repaired_setups.append(st.model_copy(update=st_upd) if st_upd else st)
+
     repaired_state = state.model_copy(
         update={
             "meta": state.meta.model_copy(update=meta_updates) if meta_updates else state.meta,
@@ -2253,6 +2291,7 @@ def audit_and_repair_state(
             "calendar": repaired_calendar,
             "history": repaired_history,
             "analytics": analytics,
+            "setups": repaired_setups,
         }
     )
 

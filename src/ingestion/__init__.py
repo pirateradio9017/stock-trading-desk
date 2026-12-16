@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
 import math
 import re
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from src.config import SYMBOL_SPEC_MAP, TZ_ET, format_utc_iso, get_market_close, is_us_trading_day
 from src.ingestion.market_data import (
@@ -19,6 +20,45 @@ from src.ingestion.primary_sources import PrimarySignals, fetch_primary_signals
 from src.models.schemas import LiveResponse, NewsResponse, QuoteItem
 
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_APAC_SUFFIX_RE = re.compile(r"\.(?:TW|KS|KQ|SS|SZ|HK|T)$", re.IGNORECASE)
+_EU_SUFFIX_RE = re.compile(r"\.(?:AS|DE|PA|L|SW|MI|MC)$", re.IGNORECASE)
+_APAC_INDEX_SYMS = frozenset({"^N225", "^KS11", "^TWII", "^HSI"})
+_EU_INDEX_SYMS = frozenset({"^GDAXI", "^STOXX50E"})
+_TZ_TOKYO = ZoneInfo("Asia/Tokyo")
+_TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
+_TZ_BERLIN = ZoneInfo("Europe/Berlin")
+_TZ_LONDON = ZoneInfo("Europe/London")
+
+
+def _is_non_us_regional_closed(sym_u: str, region: str, now_utc: datetime) -> bool:
+    """Return True when a non-US APAC/EU cash index or equity's home exchange is currently closed."""
+    if sym_u == "ASML":
+        # US-listed Nasdaq ADR trades on regular US cash hours.
+        return False
+    is_apac = region == "APAC" or sym_u in _APAC_INDEX_SYMS or bool(_APAC_SUFFIX_RE.search(sym_u))
+    if is_apac:
+        tz = (
+            _TZ_TOKYO
+            if (sym_u in {"^N225", "^KS11"} or sym_u.endswith((".T", ".KS", ".KQ")))
+            else _TZ_SHANGHAI
+        )
+        local_dt = now_utc.astimezone(tz)
+        if local_dt.weekday() >= 5:
+            return True
+        close_t = time(15, 35) if tz is _TZ_TOKYO else time(16, 5)
+        return not (time(9, 0) <= local_dt.time() < close_t)
+
+    is_eu = region == "EU" or sym_u in _EU_INDEX_SYMS or bool(_EU_SUFFIX_RE.search(sym_u))
+    if is_eu:
+        tz = _TZ_LONDON if sym_u.endswith(".L") else _TZ_BERLIN
+        local_dt = now_utc.astimezone(tz)
+        if local_dt.weekday() >= 5:
+            return True
+        open_t = time(8, 0) if tz is _TZ_LONDON else time(9, 0)
+        close_t = time(16, 35) if tz is _TZ_LONDON else time(17, 35)
+        return not (open_t <= local_dt.time() < close_t)
+
+    return False
 
 
 def _latest_expected_us_close_day(now_utc: datetime) -> date:
@@ -77,6 +117,10 @@ def classify_quote_freshness(
             return False, False, f"日期格式无效({stamp})"
         gap_days = (et_today - q_day).days
         if market_session == "INTRADAY":
+            if _is_non_us_regional_closed(sym_u, region, utc_now):
+                if -1 <= gap_days <= 4:
+                    return True, False, "休市沿用收盘报价"
+                return False, False, f"报价日期过时({stamp}，距今 {gap_days} 天)"
             if gap_days == 0:
                 return True, False, f"当日交易日口径({stamp})"
             return False, False, f"盘中时段仅有前日日期级报价({stamp})"
@@ -111,6 +155,10 @@ def classify_quote_freshness(
     if market_session == "INTRADAY":
         if age_sec <= 1800:
             return True, True, "盘中实时成交"
+        if _is_non_us_regional_closed(sym_u, region, utc_now):
+            if age_sec <= 4.5 * 86400:
+                return True, True, "休市沿用收盘报价"
+            return False, True, f"报价时间过时({stamp}，距今 {age_sec / 86400:.1f} 天)"
         return False, True, f"盘中报价陈旧({int(age_sec // 60)}分钟前)"
 
     if market_session == "NIGHT_SESSION":

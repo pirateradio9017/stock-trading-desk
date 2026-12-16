@@ -2145,11 +2145,11 @@ const GLOBAL_OVERRIDE_RE = /(美股|纳指|标普|美联储|英伟达|台积电|
 function classifyNewsTag(text) {
   const t = String(text || "");
   if (/(比特币|以太坊|加密|(?<![a-z0-9])(bitcoin|btc|crypto|coinbase|mstr)(?![a-z0-9]))/i.test(t)) return "加密联动";
-  if (/(英伟达|博通|美光|西部数据|希捷|迈威尔|芯片|半导体|算力|量子计算|量子概念|后量子|网络安全|网安|零信任|派拓|飞塔|台积电|海力士|三星电子|晶圆|光刻机|光模块|存储芯片|(?<![a-z0-9])(nvidia|nvda|avgo|amd|mu|micron|wdc|stx|mrvl|marvell|anet|arista|gpu|ai|openai|tsm|tsmc|2330|asml|lumentum|cohr|hbm|hbm3e|hbm4|dram|cowos|ionq|rgti|rigetti|qbts|qubt|arqq|arqit|laes|sealsq|pqc|crwd|crowdstrike|panw|zscaler|cloudflare|ftnt|fortinet|sentinelone|snowflake|snow|salesforce|crm|c3\.ai|netskope|ntsk|palantir|pltr)(?![a-z0-9]))/i.test(t)) return "M1 算力";
+  if (/(英伟达|博通|美光|西部数据|希捷|迈威尔|芯片|半导体|算力|量子计算|量子概念|后量子|网络安全|网安|零信任|派拓|飞塔|台积电|海力士|三星电子|晶圆|光刻机|光模块|存储芯片|(?<![a-z0-9])(nvidia|nvda|avgo|amd|mu|micron|wdc|stx|mrvl|marvell|anet|arista|gpu|ai|openai|tsm|tsmc|2330|asml|lumentum|cohr|hbm|hbm3e|hbm4|dram|cowos|ionq|rgti|rigetti|qbts|qubt|arqq|arqit|laes|sealsq|pqc|crwd|crowdstrike|panw|zscaler|cloudflare|ftnt|fortinet|sentinelone|snowflake|snow|salesforce|crm|c3\.ai|netskope|ntsk|palantir|pltr)(?![a-z0-9]))/i.test(t)) return "AI与算力";
   if (/(原油|布伦特|炼油|裂解价差|霍尔木兹|天然气|黄金|金矿|白银|铜矿|铜价|稀土|大宗商品|(?<![a-z0-9])(wti|opec|gdx)(?![a-z0-9]))/i.test(t)) return "能源大宗";
   if (/(电力|核电|小型模块化|铀矿|电网|数据中心|公用事业|燃气轮机|变压器|变电|(?<![a-z0-9])(iren|nebius|nbis|coreweave|crwv|vistra|vst|vernova|gev|constellation|ceg|oklo|nuscale|cameco|ccj)(?![a-z0-9]))/i.test(t)) return "电力基建";
   if (/(美联储|鲍威尔|欧央行|日央行|植田|降息|加息|通胀|通胀预期|非农|失业率|平均每小时工资|时薪|薪资|私营部门就业|制造业就业|劳动力参与率|密歇根|消费者信心|消费者预期|消费者现况|零售销售|耐用品|初请失业金|美债|国债收益率|收益率|日元|美元指数|按揭利率|新屋开工|成屋销售|(?<![a-z0-9])(fed|fomc|ecb|boj|cpi|pce|ppi|ism|pmi|adp|gdp|jpy)(?![a-z0-9]))/i.test(t)) return "宏观利率";
-  if (/(反垄断|关税|制裁|出口管制|出口禁令|商务部|参议院|国会|禁令|镓|锗|锑|301调查|并购|换股|股权摊薄|增发|裁决|听证|军工|国防|商业航天|导弹|防务|(?<![a-z0-9])(sec|8-k|425|c-span|lmt|rtx|rklb|asts|ktos)(?![a-z0-9]))/i.test(t)) return "并购监管";
+  if (/(反垄断|关税|制裁|出口管制|出口禁令|商务部|参议院|国会|禁令|镓|锗|锑|301调查|并购|换股|股权摊薄|增发|裁决|听证|商业航天|导弹|防务|(?<![a-z0-9])(sec|8-k|425|c-span|lmt|rtx|rklb|asts|ktos)(?![a-z0-9]))/i.test(t)) return "并购监管";
   if (/(日经|东证|韩股|韩国股市|韩国央行|韩元|台股|台湾加权|欧股|欧洲股市|欧元区|德国dax|法国cac|英国富时|英国央行|港股|恒生科技|恒生|恒指|亚太股市|亚太|新兴市场|标普期货|标普500指数期货|纳指期货|纳斯达克期货|纳斯达克100指数期货|道指期货|美股期货|(?<![a-z0-9])kospi(?![a-z0-9]))/i.test(t)) return "全市场宏观";
   return "美股快讯";
 }

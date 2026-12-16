@@ -310,21 +310,92 @@ THEMATIC_BASKET_SYMBOLS: tuple[SymbolSpec, ...] = (
 )
 
 CASH_LIKE_ETFS: frozenset[str] = frozenset({"BIL", "SGOV", "SHV", "USFR", "TBIL"})
+TREASURY_HEDGE_ETFS: frozenset[str] = frozenset({"SHY", "IEF", "TLT", "AGG", "IEI", "VGSH", "SCHO", "TIP", "BND"})
 
 EXTRA_SYMBOL_NAMES: dict[str, str] = {
     "AMT": "美国电塔",
     "BIP": "布鲁克菲尔德基建",
     "COR": "Cencora森科拉",
+    "BIIB": "百健",
     "SGOV": "0-3月短债现金 ETF",
     "SHV": "短债现金 ETF",
     "USFR": "浮息短债现金 ETF",
     "TBIL": "3月美债现金 ETF",
+    "SHY": "1-3年美债 ETF",
+    "IEF": "7-10年美债 ETF",
+    "IEI": "3-7年美债 ETF",
+    "VGSH": "1-3年短债 ETF",
+    "SCHO": "短债 ETF",
+    "TIP": "通胀保值债 ETF",
+    "BND": "全债市 ETF",
+    "UNH": "联合健康",
+    "JNJ": "强生",
+    "ABBV": "艾伯维",
+    "AMGN": "安进",
+    "GILD": "吉利德",
+    "VRTX": "福泰制药",
+    "REGN": "再生元",
+    "BMY": "百时美施贵宝",
+    "PFE": "辉瑞",
+    "MRK": "默沙东",
+    "TMO": "赛默飞",
+    "ISRG": "直觉外科",
+    "WMT": "沃尔玛",
+    "COST": "开市客",
+    "PG": "宝洁",
+    "KO": "可口可乐",
+    "PEP": "百事",
+    "HD": "家得宝",
+    "LOW": "劳氏",
+    "V": "Visa",
+    "MA": "万事达",
+    "BRK.B": "伯克希尔B",
+    "GS": "高盛",
+    "WFC": "富国银行",
+    "C": "花旗",
+    "BLK": "贝莱德",
+    "SCHW": "嘉信理财",
+    "CAT": "卡特彼勒",
+    "DE": "迪尔",
+    "HON": "霍尼韦尔",
+    "GE": "GE航空",
+    "BA": "波音",
+    "UNP": "联合太平洋",
+    "NEE": "新纪元能源",
+    "SO": "南方电力",
+    "DUK": "杜克能源",
+    "LIN": "林德",
+    "SLV": "白银 ETF",
+    "USO": "原油 ETF",
+    "IWM": "罗素2000 ETF",
+    "DIA": "道指 ETF",
+    "VOO": "标普500 ETF",
+    "VTI": "全美股市 ETF",
+    "SCHD": "红利 ETF",
+    "XLK": "科技 ETF",
+    "XLV": "医疗保健 ETF",
+    "XLI": "工业 ETF",
+    "XLY": "可选消费 ETF",
+    "XLB": "原材料 ETF",
+    "XLRE": "房地产 ETF",
+    "XLC": "通信服务 ETF",
+    "KRE": "区域银行 ETF",
+    "IGV": "软件 ETF",
+    "HACK": "网安 ETF",
+    "URA": "铀矿 ETF",
+    "NLR": "核电 ETF",
+    "ITA": "航空航天军工 ETF",
 }
 
 
 def is_cash_like_etf(symbol: str, category: str = "") -> bool:
     """Single source of truth for ultra-short Treasury cash-like ETFs."""
     return (symbol or "").strip().upper() in CASH_LIKE_ETFS or (category or "").strip().lower() == "cash_etf"
+
+
+def is_bond_hedge_etf(symbol: str, category: str = "") -> bool:
+    """Single source of truth for short/medium/long-duration Treasury & bond hedge ETFs."""
+    return (symbol or "").strip().upper() in TREASURY_HEDGE_ETFS or (category or "").strip().lower() == "rates_etf"
 
 
 CORE_SYMBOL_MAP: dict[str, SymbolSpec] = {s.sym: s for s in CORE_SYMBOLS}

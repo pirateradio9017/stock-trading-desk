@@ -32,6 +32,7 @@ from src.config import (
     format_utc_iso,
     get_market_session,
     get_us_trade_date,
+    is_bond_hedge_etf,
     is_cash_like_etf,
 )
 from src.ingestion.market_data import _parse_yahoo_chart
@@ -150,7 +151,7 @@ def extract_active_state_symbols(state: Any | None) -> list[str]:
 
     def _add_known_only(raw_sym: Any) -> None:
         sym = str(raw_sym or "").strip().upper()
-        if sym and (sym in SYMBOL_SPEC_MAP or is_cash_like_etf(sym)):
+        if sym and (sym in SYMBOL_SPEC_MAP or is_cash_like_etf(sym) or is_bond_hedge_etf(sym)):
             _add(sym)
 
     mainlines = state.get("mainlines", []) if is_dict else (getattr(state, "mainlines", None) or [])
@@ -183,7 +184,7 @@ def build_live_specs(extra_symbols: Sequence[str] | None = None) -> tuple[Symbol
         if known is not None:
             out.append(known)
         else:
-            cat = "cash_etf" if is_cash_like_etf(sym) else "equity_catalyst"
+            cat = "cash_etf" if is_cash_like_etf(sym) else ("rates_etf" if is_bond_hedge_etf(sym) else "equity_catalyst")
             out.append(SymbolSpec(sym, SYMBOL_NAME_MAP.get(sym, sym), cat, region="US"))
     return tuple(out)
 
@@ -759,7 +760,9 @@ async def fetch_fast_live(
         if cached is not None and cached.quotes:
             from src.ingestion import annotate_live_quote_freshness
 
-            return annotate_live_quote_freshness(cached, ts_now)
+            pruned_quotes = [q for q in cached.quotes if q.sym in active_spec_map] or list(cached.quotes)
+            pruned_cached = cached.model_copy(update={"quotes": pruned_quotes, "count": len(pruned_quotes)})
+            return annotate_live_quote_freshness(pruned_cached, ts_now)
         raise RuntimeError("Fast live upstream returned 0 quotes")
 
     reusable_rotation: SessionRotation | None = None
@@ -854,7 +857,6 @@ async def fetch_fast_live(
             )
         return q
 
-    live_sym_set = {spec.sym for spec in active_specs}
     quotes: list[QuoteItem] = []
     for spec in active_specs:
         fresh = fetched_by_sym.get(spec.sym)
@@ -896,10 +898,6 @@ async def fetch_fast_live(
                     tsUtc=now_iso,
                 )
             )
-
-    for sym, old in cached_by_sym.items():
-        if sym not in live_sym_set:
-            quotes.append(_apply_extended_session(old))
 
     now_cn = format_cn_timestamp(ts_now)
     now_et = format_et_short(ts_now)

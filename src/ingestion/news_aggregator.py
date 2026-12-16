@@ -72,7 +72,7 @@ def keyword_matches_text(text: str, keyword: str, *, case_sensitive: bool = Fals
 
 _TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("加密联动", ("比特币", "bitcoin", "btc", "以太坊", "加密", "crypto", "coinbase", "mstr")),
-    ("M1 算力", (
+    ("AI与算力", (
         "英伟达", "nvidia", "nvda", "博通", "avgo", "amd", "美光", "micron", "西部数据", "wdc", "希捷", "stx",
         "迈威尔", "marvell", "mrvl", "arista", "anet", "芯片", "半导体", "算力", "gpu", "asic",
         "量子计算", "量子概念", "后量子", "pqc", "ionq", "rigetti", "rgti", "d-wave", "qbts", "qubt", "arqit", "sealsq",
@@ -91,7 +91,7 @@ _TAG_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "密歇根", "消费者信心", "消费者预期", "消费者现况", "成屋销售", "新屋销售", "新屋开工",
         "美债", "国债收益率", "收益率", "日元", "美元指数", "按揭利率", "房贷利率",
     )),
-    ("并购监管", ("sec", "8-k", "425", "反垄断", "关税", "制裁", "出口管制", "出口禁令", "商务部", "参议院", "众议院", "国会", "质询", "禁令", "镓", "锗", "锑", "301调查", "并购", "收购", "换股", "摊薄", "裁决", "听证会", "军工", "国防", "商业航天", "rocket lab", "rklb", "asts")),
+    ("并购监管", ("sec", "8-k", "425", "反垄断", "关税", "制裁", "出口管制", "出口禁令", "商务部", "参议院", "众议院", "国会", "质询", "禁令", "镓", "锗", "锑", "301调查", "并购", "收购", "换股", "摊薄", "裁决", "听证会", "商业航天", "rocket lab", "rklb", "asts")),
     ("全市场宏观", (
         "日经", "东证", "kospi", "韩股", "韩国股市", "韩国央行", "韩元", "台股", "台湾加权",
         "欧股", "欧洲股市", "欧元区", "德国dax", "法国cac", "英国富时", "英国央行",
@@ -105,7 +105,7 @@ _COMPILED_TAG_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 ALL_NEWS_TAGS: frozenset[str] = frozenset({tag for tag, _ in _TAG_RULES} | {"美股快讯"})
 # Canonical US-material tags shared with scheduler quiet-skip wake filter (must stay a strict subset of ALL_NEWS_TAGS).
 US_MATERIAL_WAKE_TAGS: frozenset[str] = frozenset(
-    {"宏观利率", "M1 算力", "电力基建", "能源大宗", "并购监管", "全市场宏观"}
+    {"宏观利率", "AI与算力", "电力基建", "能源大宗", "并购监管", "全市场宏观"}
 )
 _BOILERPLATE_TITLE_RE = re.compile(
     r"(^提醒[：:]\s*日内请重点关注|^华尔街见闻早餐|"
@@ -383,6 +383,130 @@ def _stat_sub_signature(title: str) -> tuple[str, ...]:
     return tuple(tok for tok in _STAT_DISTINCT_TOKENS if tok in t)
 
 
+_EIA_BURST_RE = re.compile(
+    r"(?:美国.*)?EIA(?:\s*(?:原油|汽油|精炼油|俄克拉荷马|库欣|精炼厂|战略石油|每周|当周|天然气|库存|产量|进口|出口))",
+    re.IGNORECASE,
+)
+_API_BURST_RE = re.compile(
+    r"(?:美国.*)?API(?:\s*(?:原油|汽油|精炼油|库欣|库存))",
+    re.IGNORECASE,
+)
+_GENERIC_AGENCY_BURST_PREFIXES: tuple[str, ...] = (
+    "费城联储",
+    "纽约联储",
+    "标普全球",
+    "红皮书",
+    "MBA",
+    "CFTC",
+    "贝克休斯",
+)
+_EIA_API_PREFIX_STRIP_RE = re.compile(
+    r"^美国(?:至\d+月\d+日当周|当周|每周)?\s*(?:EIA|API)\s*",
+    re.IGNORECASE,
+)
+
+
+def _same_minute_macro_agency(title: str) -> tuple[str, int] | None:
+    """Return (agency_key, min_group_size_to_fold) if headline belongs to a bursty macro release family."""
+    t = (title or "").strip()
+    if not t:
+        return None
+    if _EIA_BURST_RE.search(t):
+        return "EIA", 2
+    if _API_BURST_RE.search(t):
+        return "API", 2
+    for agency in _GENERIC_AGENCY_BURST_PREFIXES:
+        if agency in t:
+            return agency, 4
+    return None
+
+
+def _macro_burst_primary_rank(item: RawWireItem, agency: str) -> tuple[int, int, int]:
+    """Lower rank tuple means higher priority to act as the representative folded headline."""
+    t = item.title or ""
+    if agency in ("EIA", "API"):
+        if "原油库存" in t and not any(k in t for k in ("库欣", "俄克拉荷马", "战略石油", "SPR")):
+            prio = 0
+        elif "汽油库存" in t or "精炼油库存" in t:
+            prio = 1
+        elif "库欣" in t or "俄克拉荷马" in t:
+            prio = 2
+        else:
+            prio = 3
+    else:
+        prio = 0 if ("指数" in t or "总" in t or "主" in t) else 1
+    return (prio, -int(item.importance), -int(item.score))
+
+
+def _compact_burst_subclause(title: str, agency: str) -> str:
+    s = (title or "").strip()
+    if agency in ("EIA", "API"):
+        s = _EIA_API_PREFIX_STRIP_RE.sub("", s).strip()
+    # Keep concise figure clause before verbose expectations if long
+    parts = re.split(r"[，,；;]", s, maxsplit=1)
+    head = parts[0].strip() if parts else s
+    return _truncate_text(head or s, 32)
+
+
+def _fold_same_minute_macro_bursts(items: list[RawWireItem]) -> list[RawWireItem]:
+    """Fold same-minute multi-line macro agency releases (e.g. EIA weekly inventory burst) into 1 primary wire."""
+    if len(items) < 2:
+        return items
+
+    buckets: dict[tuple[str, str, str], tuple[int, list[int]]] = {}
+    for idx, item in enumerate(items):
+        if item.pub_dt_utc is None:
+            continue
+        agency_info = _same_minute_macro_agency(item.title)
+        if agency_info is None:
+            continue
+        agency, min_size = agency_info
+        minute_key = item.pub_dt_utc.strftime("%Y-%m-%d %H:%M")
+        bkey = (minute_key, item.source, agency)
+        if bkey not in buckets:
+            buckets[bkey] = (min_size, [idx])
+        else:
+            buckets[bkey][1].append(idx)
+
+    replaced_by_idx: dict[int, RawWireItem] = {}
+    dropped_indices: set[int] = set()
+    for (_, _, agency), (min_size, idxs) in buckets.items():
+        if len(idxs) < min_size:
+            continue
+        group = [items[i] for i in idxs]
+        primary = min(group, key=lambda it: _macro_burst_primary_rank(it, agency))
+        primary_idx = next(i for i in idxs if items[i] is primary)
+        siblings = [it for it in group if it is not primary]
+        sub_clauses = [_compact_burst_subclause(it.title, agency) for it in siblings]
+        sub_clauses = [c for c in sub_clauses if c]
+        summary_base = (primary.summary or primary.title).strip().rstrip("。")
+        if sub_clauses:
+            folded_note = f"同分折叠共{len(group)}条{agency}分项：{'；'.join(sub_clauses[:4])}"
+            merged_summary = _truncate_text(f"{summary_base}。{folded_note}", 250)
+        else:
+            merged_summary = _truncate_text(summary_base, 250)
+        max_imp = max(it.importance for it in group)
+        max_score = max(it.score for it in group)
+        replaced_by_idx[primary_idx] = replace(
+            primary,
+            summary=merged_summary,
+            importance=max_imp,
+            score=max_score,
+        )
+        for i in idxs:
+            if i != primary_idx:
+                dropped_indices.add(i)
+
+    if not dropped_indices:
+        return items
+    out: list[RawWireItem] = []
+    for idx, item in enumerate(items):
+        if idx in dropped_indices:
+            continue
+        out.append(replaced_by_idx.get(idx, item))
+    return out
+
+
 def deduplicate_wire_items(items: list[RawWireItem]) -> list[RawWireItem]:
     """Cluster near-duplicate stories across wires and assign deterministic `event_id`."""
     # Prefer dated Chinese wires, then higher importance/stronger source and later publication.
@@ -428,6 +552,7 @@ def deduplicate_wire_items(items: list[RawWireItem]) -> list[RawWireItem]:
         clusters.append((norm, sh, replace(item, event_id=event_id), is_stat, stat_sig))
 
     deduped = [entry[2] for entry in clusters]
+    deduped = _fold_same_minute_macro_bursts(deduped)
     deduped.sort(key=lambda x: x.pub_dt_utc or _EARLIEST_UTC, reverse=True)
     return deduped
 

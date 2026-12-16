@@ -288,6 +288,11 @@ def load_scout_us_bridge(
                 "alloc_pct": 0.0,
                 "observation_only": True,
             }
+            raw_bridge_name = str(
+                item.get("name_zh") or item.get("cn_name") or item.get("name") or ""
+            ).strip()
+            if raw_bridge_name and raw_bridge_name.upper() != sym:
+                row_hint["name"] = raw_bridge_name[:32]
             for opt_k in (
                 "forward_pe",
                 "reference_forward_pe",

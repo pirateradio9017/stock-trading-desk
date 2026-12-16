@@ -1292,8 +1292,12 @@ _USD_MACRO_NAME_MAP: tuple[tuple[str, str, str, str], ...] = (
     ("cpi m/m", "美国 CPI 环比", "核心通胀", "https://www.bls.gov/schedule/news_release/cpi.htm"),
     ("cpi y/y", "美国 CPI 同比", "核心通胀", "https://www.bls.gov/schedule/news_release/cpi.htm"),
     ("ppi m/m", "美国 PPI 生产者物价环比", "上游通胀", "https://www.bls.gov/schedule/news_release/ppi.htm"),
-    ("core retail sales", "美国核心零售销售", "消费韧性", "https://www.bea.gov/news/schedule"),
-    ("retail sales m/m", "美国零售销售环比", "消费韧性", "https://www.bea.gov/news/schedule"),
+    ("core retail sales", "美国核心零售销售", "消费韧性", "https://www.census.gov/retail/index.html"),
+    ("retail sales m/m", "美国零售销售环比", "消费韧性", "https://www.census.gov/retail/index.html"),
+    ("retail sales", "美国零售销售", "消费韧性", "https://www.census.gov/retail/index.html"),
+    ("philly fed manufacturing index", "费城联储制造业指数", "制造业景气", "https://www.philadelphiafed.org/surveys-and-data/regional-economic-analysis/manufacturing-business-outlook-survey"),
+    ("philadelphia fed", "费城联储制造业指数", "制造业景气", "https://www.philadelphiafed.org/surveys-and-data/regional-economic-analysis/manufacturing-business-outlook-survey"),
+    ("philly fed", "费城联储制造业指数", "制造业景气", "https://www.philadelphiafed.org/surveys-and-data/regional-economic-analysis/manufacturing-business-outlook-survey"),
     ("prelim gdp", "美国 GDP 修正值", "经济增长", "https://www.bea.gov/news/schedule"),
     ("advance gdp", "美国 GDP 初值", "经济增长", "https://www.bea.gov/news/schedule"),
     ("final gdp", "美国 GDP 终值", "经济增长", "https://www.bea.gov/news/schedule"),
@@ -1411,6 +1415,10 @@ def _is_trackable_us_equity(
     if not s or not _US_EQUITY_SYM_RE.fullmatch(s):
         return False
     if s in CASH_LIKE_ETFS:
+        return False
+    from src.config import is_bond_hedge_etf
+
+    if is_bond_hedge_etf(s):
         return False
     resolved_spec = spec or SYMBOL_SPEC_MAP.get(s)
     if resolved_spec is not None:

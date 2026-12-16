@@ -259,9 +259,9 @@ def test_p0_2_directional_ruler_enforces_bracketing_and_order() -> None:
 
 
 def test_p0_3_quiet_wake_tags_ssot_and_m1_compute_wakes_after_hours() -> None:
-    """P0-3: _QUIET_WAKE_TAGS is a strict subset of news_aggregator tags and wakes on M1 算力 news."""
+    """P0-3: _QUIET_WAKE_TAGS is a strict subset of news_aggregator tags and wakes on AI与算力 news."""
     assert US_MATERIAL_WAKE_TAGS.issubset(ALL_NEWS_TAGS)
-    assert "M1 算力" in US_MATERIAL_WAKE_TAGS
+    assert "AI与算力" in US_MATERIAL_WAKE_TAGS
     for ghost in ("地缘政策", "美股财报", "算力芯片"):
         assert ghost not in US_MATERIAL_WAKE_TAGS
 
@@ -308,7 +308,7 @@ def test_p0_3_quiet_wake_tags_ssot_and_m1_compute_wakes_after_hours() -> None:
                 title="光刻机出口审批突发收紧影响晶圆代工排产",
                 pubDate=(now_utc - timedelta(minutes=10)).astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M UTC+8"),
                 source="华尔街见闻",
-                tag="M1 算力",
+                tag="AI与算力",
                 link="https://wallstreetcn.com/live/global",
                 importance=2,
             )
