@@ -3787,13 +3787,18 @@ async def synthesize_research_state(
                     if p.symbol and p.symbol.strip()
                 }
                 if persist_gate:
+                    gate_mainlines = (
+                        prev_state.mainlines
+                        if (prev_state is not None and not decision.allow_structural_rebalance)
+                        else draft_state.mainlines
+                    )
                     _save_llm_gate_record(
                         bundle,
                         engine_mode=engine,
                         model_used=model_name,
                         portfolio_pct=draft.meta.portfolio_pct,
                         setup_hints=setup_hints or None,
-                        mainlines=draft_state.mainlines,
+                        mainlines=gate_mainlines,
                         gate_path=gate_path,
                     )
                 return SynthesisOutput(

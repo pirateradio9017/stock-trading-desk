@@ -20,9 +20,15 @@ from src.models.schemas import (
     MainlineReasoning,
     ResearchEvidence,
 )
-from src.research import _merge_setup_hints_preserving_bridge_guard
+from src.research import (
+    _merge_setup_hints_preserving_bridge_guard,
+    _normalize_mainlines_rank_order,
+    should_reuse_prev_llm_synthesis,
+)
 from src.research.analyst import (
+    _build_reused_synthesis_output,
     _collect_briefing_urls,
+    _llm_heartbeat_minutes,
     _reconcile_draft_source_urls,
     find_primary_matched_company,
 )
@@ -296,3 +302,239 @@ def test_frontend_stage3_buy_band_exec_pill_ext_risk_and_mini_ruler() -> None:
     assert "ml-mini-ruler" in html
     assert "data-ml-ruler-sym" in html
     assert "INITIAL_FOCUS_SYM" in html
+
+
+def _make_rank_ml(mid: str, anchor: str, score: int) -> MainlineItem:
+    return MainlineItem(
+        id=mid,
+        title=f"主线-{anchor}",
+        action="核心观察",
+        action_tone="sage" if score >= 60 else "terra",
+        first_seen="2026-12-16",
+        score=score,
+        status=f"{anchor} 实时跟踪",
+        chain="催化 | 资金 | 印证 | 价位",
+        stocks=f"{anchor}:{anchor}龙头, SPY:标普",
+        anchor_sym=anchor,
+        accel=110.0,
+        flip=90.0,
+        ruler_status="anchored",
+        spark=[100.0] * 11,
+        plain=f"{anchor} 主线观察",
+        summary=f"{anchor} 主线摘要",
+        watch_points=f"盯紧 {anchor}",
+        source_url="https://finance.yahoo.com/quote/" + anchor,
+    )
+
+
+def _make_rank_cand(cid: str, linked_to: str) -> CandidateItem:
+    return CandidateItem(
+        id=cid,
+        tier="watch",
+        tier_label="强化跟踪",
+        tone="ochre",
+        name=f"候补-{cid}",
+        linked_to=linked_to,
+        stocks="GEV:GE Vernova, VST:Vistra",
+        r5=1.5,
+        r20=4.2,
+        plain="候补观察",
+        rule="放量突破前高升级",
+        first_seen="2026-12-16",
+        history_log="2026-12-16 纳入",
+    )
+
+
+def test_mainline_rank_order_hysteresis_and_candidate_linked_to_sync() -> None:
+    # (1) Lock window: M1=68(AVGO)/M2=90(MU)/M3=74(COHR)/M4=24(GDX)/M5=30(ORCL)
+    #     must hysteresis-bubble into M1=90(MU)/M2=74(COHR)/M3=68(AVGO)/M4=30(ORCL)/M5=24(GDX)
+    #     and atomically remap candidates.linked_to without chained overwrite.
+    inverted_mls = [
+        _make_rank_ml("M1", "AVGO", 68),
+        _make_rank_ml("M2", "MU", 90),
+        _make_rank_ml("M3", "COHR", 74),
+        _make_rank_ml("M4", "GDX", 24),
+        _make_rank_ml("M5", "ORCL", 30),
+    ]
+    cands = [
+        _make_rank_cand("C1", "M1"),
+        _make_rank_cand("C2", "M2 潜在替代"),
+        _make_rank_cand("C3", "M1/M2"),
+        _make_rank_cand("C4", "M3"),
+        _make_rank_cand("C5", "M4"),
+        _make_rank_cand("C6", "M5"),
+    ]
+    out_mls, out_cands = _normalize_mainlines_rank_order(
+        inverted_mls,
+        cands,
+        allow_structural_rebalance=False,
+        hysteresis_margin=5,
+    )
+    assert [(m.id, m.anchor_sym, m.score) for m in out_mls] == [
+        ("M1", "MU", 90),
+        ("M2", "COHR", 74),
+        ("M3", "AVGO", 68),
+        ("M4", "ORCL", 30),
+        ("M5", "GDX", 24),
+    ]
+    assert [c.linked_to for c in out_cands] == [
+        "M3",
+        "M1 潜在替代",
+        "M3/M1",
+        "M2",
+        "M5",
+        "M4",
+    ]
+
+    # (2) Lock window: <5pt spread (72 vs 74) MUST NOT jitter
+    close_mls = [
+        _make_rank_ml("M1", "AVGO", 72),
+        _make_rank_ml("M2", "MU", 74),
+        _make_rank_ml("M3", "COHR", 71),
+        _make_rank_ml("M4", "ORCL", 70),
+        _make_rank_ml("M5", "GDX", 69),
+    ]
+    kept_mls, kept_cands = _normalize_mainlines_rank_order(
+        close_mls,
+        cands[:2],
+        allow_structural_rebalance=False,
+        hysteresis_margin=5,
+    )
+    assert [(m.id, m.anchor_sym, m.score) for m in kept_mls] == [
+        ("M1", "AVGO", 72),
+        ("M2", "MU", 74),
+        ("M3", "COHR", 71),
+        ("M4", "ORCL", 70),
+        ("M5", "GDX", 69),
+    ]
+    assert [c.linked_to for c in kept_cands] == ["M1", "M2 潜在替代"]
+
+    # (3) Rebalance window: strictly descending by score
+    rebal_mls, _ = _normalize_mainlines_rank_order(
+        close_mls,
+        cands[:2],
+        allow_structural_rebalance=True,
+    )
+    assert [(m.id, m.anchor_sym, m.score) for m in rebal_mls] == [
+        ("M1", "MU", 74),
+        ("M2", "AVGO", 72),
+        ("M3", "COHR", 71),
+        ("M4", "ORCL", 70),
+        ("M5", "GDX", 69),
+    ]
+
+
+def test_fp_cache_broken_by_score_inversion_build_sha_and_anchor_move(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import json
+    from src.research.state_machine import evaluate_governance_window
+    from test_llm_fingerprint_gate import (
+        _make_calm_intraday_bundle,
+        _seed_initial_cycle,
+        _set_quote_price,
+    )
+
+    monkeypatch.delenv("DESK_LLM_HEARTBEAT_ACTIVE_MIN", raising=False)
+    monkeypatch.delenv("DESK_LLM_HEARTBEAT_NIGHT_MIN", raising=False)
+    assert _llm_heartbeat_minutes("INTRADAY") == 25
+    assert _llm_heartbeat_minutes("PRE_MARKET") == 25
+    assert _llm_heartbeat_minutes("NIGHT_SESSION") == 45
+    assert _llm_heartbeat_minutes("AFTER_HOURS") == 45
+
+    t0 = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
+    _, res0, _ = _seed_initial_cycle(tmp_path, monkeypatch, t0)
+    gate_path = tmp_path / "llm_synthesis_gate.json"
+    gate_data = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert gate_data["build_sha"] == resolve_build_sha()
+    assert isinstance(gate_data.get("anchor_prices"), dict) and len(gate_data["anchor_prices"]) >= 1
+
+    t15 = t0 + timedelta(minutes=15)
+    dec15 = evaluate_governance_window(t15, has_prev_state=True)
+    prev_state = res0.state
+
+    # Baseline calm 15m tick reuses fp-cache
+    ok_base, reason_base = should_reuse_prev_llm_synthesis(
+        _make_calm_intraday_bundle(t15),
+        prev_state,
+        dec15,
+        gate_path=gate_path,
+    )
+    assert ok_base is True and reason_base.startswith("fp_cache_reuse:")
+
+    # (a) Score inversion (>= 5 pts) breaks fp-cache
+    inv_mls = list(prev_state.mainlines)
+    inv_mls[0] = inv_mls[0].model_copy(update={"score": 68})
+    inv_mls[1] = inv_mls[1].model_copy(update={"score": 90})
+    inverted_state = prev_state.model_copy(update={"mainlines": inv_mls})
+    ok_inv, reason_inv = should_reuse_prev_llm_synthesis(
+        _make_calm_intraday_bundle(t15),
+        inverted_state,
+        dec15,
+        gate_path=gate_path,
+    )
+    assert ok_inv is False and reason_inv == "mainline_score_inversion"
+
+    # (b) build_sha change breaks fp-cache
+    orig_gate_text = gate_path.read_text(encoding="utf-8")
+    stale_gate = dict(gate_data, build_sha="deadbeef0000")
+    gate_path.write_text(json.dumps(stale_gate, ensure_ascii=False), encoding="utf-8")
+    ok_sha, reason_sha = should_reuse_prev_llm_synthesis(
+        _make_calm_intraday_bundle(t15),
+        prev_state,
+        dec15,
+        gate_path=gate_path,
+    )
+    assert ok_sha is False and reason_sha == "build_sha_changed"
+    gate_path.write_text(orig_gate_text, encoding="utf-8")
+
+    # (c) Anchor move >= 2.5% breaks fp-cache while +2.0% still reuses
+    bench_syms = {"NQ=F", "ES=F", "^TNX", "^VIX", "GC=F", "CL=F", "BTC-USD"}
+    target_idx, target_ml = next(
+        ((i, m) for i, m in enumerate(prev_state.mainlines) if m.anchor_sym not in bench_syms),
+        (0, prev_state.mainlines[0]),
+    )
+    sym = target_ml.anchor_sym
+    base_px = float(gate_data["anchor_prices"][sym])
+    # Widen tactical ruler so ruler crossing doesn't mask anchor_move check
+    wide_mls = list(prev_state.mainlines)
+    wide_mls[target_idx] = target_ml.model_copy(
+        update={"accel": round(base_px * 1.15, 2), "flip": round(base_px * 0.85, 2)}
+    )
+    wide_state = prev_state.model_copy(update={"mainlines": wide_mls})
+
+    b_20 = _make_calm_intraday_bundle(t15)
+    _set_quote_price(b_20, sym, round(base_px * 1.02, 4))
+    ok_20, _ = should_reuse_prev_llm_synthesis(b_20, wide_state, dec15, gate_path=gate_path)
+    assert ok_20 is True
+
+    b_26 = _make_calm_intraday_bundle(t15)
+    _set_quote_price(b_26, sym, round(base_px * 1.026, 4))
+    ok_26, reason_26 = should_reuse_prev_llm_synthesis(b_26, wide_state, dec15, gate_path=gate_path)
+    assert ok_26 is False and reason_26 == f"anchor_move:{sym}"
+
+    # (d) Constituent stock % micro-refresh inside _build_reused_synthesis_output
+    b_ref = _make_calm_intraday_bundle(t15)
+    _set_quote_price(b_ref, "NVDA", 150.0, chg=2.35)
+    _set_quote_price(b_ref, "AVGO", 220.0, chg=-1.45)
+    m_const = prev_state.mainlines[0].model_copy(
+        update={
+            "anchor_sym": "NVDA",
+            "stocks": "NVDA:英伟达, AVGO:博通",
+            "status": "英伟达盘中 +0.10% 领涨，博通 AVGO +0.20% 跟进",
+        }
+    )
+    const_state = prev_state.model_copy(update={"mainlines": [m_const, *prev_state.mainlines[1:]]})
+    reused = _build_reused_synthesis_output(
+        b_ref,
+        const_state,
+        dec15,
+        gate_record=gate_data,
+        fallback_engine="deepseek",
+        fallback_model="deepseek-flash",
+    )
+    st_txt = reused.draft_state.mainlines[0].status
+    assert "+2.35%" in st_txt
+    assert "-1.45%" in st_txt
+    assert "+0.10%" not in st_txt and "+0.20%" not in st_txt
