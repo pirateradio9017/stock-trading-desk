@@ -323,22 +323,52 @@ def _parse_yahoo_chart(
                 bar_tz = ZoneInfo("Europe/Berlin")
             else:
                 bar_tz = timezone.utc
+    rmp = _finite_or_none(meta.get("regularMarketPrice"))
+    rmt = meta.get("regularMarketTime")
+    rmt_date: str | None = None
+    if isinstance(rmt, (int, float)) and rmt > 0:
+        try:
+            rmt_date = datetime.fromtimestamp(int(rmt), tz=timezone.utc).astimezone(bar_tz).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            rmt_date = None
     for idx, (ts, close_val) in enumerate(zip(timestamps, raw_closes)):
+        dt_local = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(bar_tz)
+        d_str = dt_local.strftime("%Y-%m-%d")
         c = _finite_or_none(close_val)
+        synthesized_tail = False
         if c is None or c <= 0:
-            continue
+            if (
+                idx == len(timestamps) - 1
+                and rmp is not None
+                and rmp > 0
+                and rmt_date is not None
+                and rmt_date == d_str
+            ):
+                c = rmp
+                synthesized_tail = True
+            else:
+                continue
         o = _finite_or_none(raw_opens[idx]) if idx < len(raw_opens) else None
         h = _finite_or_none(raw_highs[idx]) if idx < len(raw_highs) else None
         lo = _finite_or_none(raw_lows[idx]) if idx < len(raw_lows) else None
         v = _finite_or_none(raw_volumes[idx]) if idx < len(raw_volumes) else None
+        if synthesized_tail:
+            if o is None or o <= 0:
+                o = _finite_or_none(meta.get("regularMarketOpen"))
+            if h is None or h <= 0:
+                h = _finite_or_none(meta.get("regularMarketDayHigh"))
+            if lo is None or lo <= 0:
+                lo = _finite_or_none(meta.get("regularMarketDayLow"))
+            if v is None or v <= 0:
+                v_meta = _finite_or_none(meta.get("regularMarketVolume"))
+                if v_meta is not None and v_meta >= 0:
+                    v = v_meta
         ac = _finite_or_none(raw_adj_closes[idx]) if idx < len(raw_adj_closes) else None
-        ac_eff = ac if (ac is not None and ac > 0) else None
+        ac_eff = ac if (ac is not None and ac > 0) else (c if (synthesized_tail and has_adj) else None)
         o_eff = o if (o is not None and o > 0) else c
         h_eff = max(h if (h is not None and h > 0) else c, o_eff, c)
         l_eff = min(lo if (lo is not None and lo > 0) else c, o_eff, c)
         v_eff = v if (v is not None and v >= 0) else 0.0
-        dt_local = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(bar_tz)
-        d_str = dt_local.strftime("%Y-%m-%d")
         seen_bars[d_str] = (o_eff, h_eff, l_eff, c, v_eff, ac_eff)
 
     all_adj_valid = has_adj and all(v[5] is not None for v in seen_bars.values())

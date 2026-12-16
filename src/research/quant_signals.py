@@ -1223,10 +1223,20 @@ _INDICATOR_PRICE_TAG_RE = re.compile(
 )
 
 
-def strip_mismatched_indicator_price_tags(text: str, quant_profile: Any) -> str:
-    """Strip POC/BBI/AVWAP suffixes attached to prices disagreeing with measured quant_profile levels."""
+def strip_mismatched_indicator_price_tags(
+    text: str,
+    quant_profile: Any,
+    *,
+    peer_profiles: dict[str, Any] | None = None,
+) -> str:
+    """Strip POC/BBI/AVWAP suffixes attached to prices disagreeing with measured quant_profile (or peer_profiles) levels."""
     out = str(text or "")
-    if not out or quant_profile is None:
+    profiles = [
+        p
+        for p in (quant_profile, *(peer_profiles.values() if peer_profiles else ()))
+        if p is not None
+    ]
+    if not out or not profiles:
         return out
 
     def _clean(m: re.Match[str]) -> str:
@@ -1236,9 +1246,9 @@ def strip_mismatched_indicator_price_tags(text: str, quant_profile: Any) -> str:
             val = float(price_tok.lstrip("$"))
         except ValueError:
             return m.group(0)
-        if _ruler_suffix_ref(suf, quant_profile) is None:
+        if not any(_ruler_suffix_ref(suf, p) is not None for p in profiles):
             return m.group(0)
-        if _ruler_suffix_matches_profile(suf, val, quant_profile):
+        if any(_ruler_suffix_matches_profile(suf, val, p) for p in profiles):
             return m.group(0)
         return price_tok
 
@@ -1253,6 +1263,7 @@ def sync_directional_ruler_text(
     new_f: float | None,
     *,
     quant_profile: Any = None,
+    peer_profiles: dict[str, Any] | None = None,
 ) -> str:
     """Sync directional trigger prices in narrative copy while stripping mismatched POC/BBI/AVWAP tags."""
     out = str(text or "")
@@ -1287,8 +1298,8 @@ def sync_directional_ruler_text(
             out,
             flags=re.IGNORECASE,
         )
-    if quant_profile is not None:
-        out = strip_mismatched_indicator_price_tags(out, quant_profile)
+    if quant_profile is not None or peer_profiles:
+        out = strip_mismatched_indicator_price_tags(out, quant_profile, peer_profiles=peer_profiles)
     return out
 
 

@@ -114,6 +114,14 @@ def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any)
             continue
         ser = series_map.get(sym)
         prof = compute_symbol_quant_profile(ser, now_utc=fetched_at) if ser is not None else None
+        peer_profs: dict[str, Any] = {}
+        for psym in _parse_syms_from_stocks_field(m.stocks):
+            if psym != sym and psym not in peer_profs:
+                pser = series_map.get(psym)
+                if pser is not None:
+                    pprof = compute_symbol_quant_profile(pser, now_utc=fetched_at)
+                    if pprof is not None:
+                        peer_profs[psym] = pprof
         new_a, new_f, was_rep = resolve_tactical_ruler(
             px, m.accel, m.flip, r5=getattr(q, "r5", None), series=ser, quant_profile=prof
         )
@@ -123,14 +131,22 @@ def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any)
             upd["flip"] = new_f
             for field_name in ("action", "chain", "watch_points"):
                 val = getattr(m, field_name)
-                nv = sync_directional_ruler_text(val, m.accel, m.flip, new_a, new_f, quant_profile=prof)
+                nv = sync_directional_ruler_text(
+                    val,
+                    m.accel,
+                    m.flip,
+                    new_a,
+                    new_f,
+                    quant_profile=prof,
+                    peer_profiles=peer_profs or None,
+                )
                 if nv != val:
                     upd[field_name] = nv
         if prof is not None:
             for field_name in ("action", "chain", "watch_points", "plain", "summary"):
                 val = upd.get(field_name, getattr(m, field_name))
                 if isinstance(val, str) and val:
-                    nv = strip_mismatched_indicator_price_tags(val, prof)
+                    nv = strip_mismatched_indicator_price_tags(val, prof, peer_profiles=peer_profs or None)
                     if nv != val:
                         upd[field_name] = nv
         if m.reasoning is not None and ((was_rep and new_a is not None and new_f is not None) or prof is not None):
@@ -139,9 +155,17 @@ def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any)
                 rv = getattr(m.reasoning, rf_name, "")
                 if isinstance(rv, str) and rv:
                     nv = (
-                        sync_directional_ruler_text(rv, m.accel, m.flip, new_a, new_f, quant_profile=prof)
+                        sync_directional_ruler_text(
+                            rv,
+                            m.accel,
+                            m.flip,
+                            new_a,
+                            new_f,
+                            quant_profile=prof,
+                            peer_profiles=peer_profs or None,
+                        )
                         if (was_rep and new_a is not None and new_f is not None)
-                        else strip_mismatched_indicator_price_tags(rv, prof)
+                        else strip_mismatched_indicator_price_tags(rv, prof, peer_profiles=peer_profs or None)
                     )
                     if nv != rv:
                         rsn_upd[rf_name] = nv
@@ -240,6 +264,7 @@ def load_scout_us_bridge(
                 "catalyst_thesis": str(item.get("catalyst_thesis") or item.get("short_call") or "").strip()[:140],
                 "valuation_tag": str(item.get("valuation_tag") or "").strip()[:48],
                 "alloc_pct": 0.0,
+                "observation_only": True,
             }
             for opt_k in (
                 "forward_pe",
@@ -672,7 +697,7 @@ _STANCE_TOTAL_ALLOC_SUFFIX_RE = re.compile(
 )
 _STANCE_TOTAL_ALLOC_LEAD_BARE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%\s*(?:[·|｜:：\-—，,]|$)")
 _STANCE_SYM_PCT_RE = re.compile(
-    r"(?<![A-Z0-9.])([A-Z]{1,5}(?:\.[A-Z])?)\s*[（(]?\s*(\d+(?:\.\d+)?)\s*%\s*[）)]?"
+    r"(?<![A-Z0-9.])([A-Z]{1,5}(?:\.[A-Z])?)\s*[（(]?(?![+\-])\s*(?<![+\-])(\d+(?:\.\d+)?)\s*%\s*[）)]?"
 )
 _STANCE_ML_BUCKET_PCT_RE = re.compile(
     r"(?<![A-Z0-9])(M[1-5])\s*[（(]\s*(\d+(?:\.\d+)?)\s*%\s*[）)]"

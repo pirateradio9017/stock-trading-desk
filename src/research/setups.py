@@ -1029,6 +1029,23 @@ def _build_setup_action_plan(
     return entry_zone, plan
 
 
+_EXT_HOURS_CHG_CLAIM_RE = re.compile(
+    r"(?:23H)?(?:盘前|盘后|夜盘|扩展盘)"
+    r"(?:[^，,。；;\n%]{0,18}?)"
+    r"(?:(大涨|暴涨|飙升|拉升|反弹|上涨|走高|涨|大跌|暴跌|重挫|跳水|下挫|下跌|回落|走弱|跌)\s*([+\-])?|([+\-]))"
+    r"\s*(\d+(?:\.\d+)?)\s*%",
+    flags=re.IGNORECASE,
+)
+_EXT_NEG_VERBS = frozenset({"大跌", "暴跌", "重挫", "跳水", "下挫", "下跌", "回落", "走弱", "跌"})
+_HOLD_PRICE_CLAIM_RE = re.compile(
+    r"(?:守住?|站稳)\s*(?:(?:BBI|POC|AVWAP\d*|支撑位?|防守位?|关键位?)\s*)?\$\s*(\d+(?:\.\d+)?)",
+    flags=re.IGNORECASE,
+)
+_HOLD_CONDITIONAL_PREFIX_RE = re.compile(
+    r"(?:待|需|须|若|如果|除非|等待|收复并?|重新|未能|未|难以?|不能|无法|只要|能否)\s*$"
+)
+
+
 def _validate_setup_llm_copy_against_valuation(
     text: str,
     valuation: SetupValuation | None,
@@ -1036,18 +1053,66 @@ def _validate_setup_llm_copy_against_valuation(
     is_equity: bool = True,
     ret_1d_pct: float | None = None,
     above_bbi: bool | None = None,
+    last_price: float | None = None,
+    ah_price: float | None = None,
+    ah_chg: float | None = None,
 ) -> tuple[bool, str]:
-    """Reject LLM setup copy (valuation_tag / catalyst_thesis) that fabricates P/E, inverts discount, 1D move, or BBI."""
+    """Reject LLM setup copy (valuation_tag / catalyst_thesis) that fabricates P/E, inverts discount, 1D/AH move, price level, or BBI."""
     s = (text or "").strip()
     if not s:
         return True, ""
     pe = valuation.forward_pe if valuation is not None else None
     disc = valuation.forward_pe_discount_pct if valuation is not None else None
 
-    # 0) Live 1D price action & BBI factual consistency checks
+    # 0) Live 1D price action, extended-hours %, explicit hold levels, & BBI factual consistency checks
     if ret_1d_pct is not None and math.isfinite(ret_1d_pct) and ret_1d_pct <= -2.0:
         if re.search(r"逆市扛|逆势扛|逆市抗跌|逆势抗跌|逆市领跑|逆势领跑|逆市走强|逆势走强|强势领涨|逆市", s):
             return False, f"price_direction_inverted(1d={ret_1d_pct:+.1f}%)"
+
+    eff_ah_chg: float | None = None
+    if ah_chg is not None and math.isfinite(ah_chg):
+        eff_ah_chg = float(ah_chg)
+    elif (
+        ah_price is not None
+        and last_price is not None
+        and math.isfinite(ah_price)
+        and math.isfinite(last_price)
+        and ah_price > 0
+        and last_price > 0
+    ):
+        eff_ah_chg = ((float(ah_price) / float(last_price)) - 1.0) * 100.0
+    if eff_ah_chg is not None:
+        for m_ext in _EXT_HOURS_CHG_CLAIM_RE.finditer(s):
+            dir_verb = m_ext.group(1) or ""
+            sign_tok = m_ext.group(2) or m_ext.group(3) or ""
+            try:
+                mag = float(m_ext.group(4))
+            except ValueError:
+                continue
+            claimed_ext = -mag if (sign_tok == "-" or (not sign_tok and dir_verb in _EXT_NEG_VERBS)) else mag
+            if abs(claimed_ext - eff_ah_chg) > 0.35:
+                return False, f"ext_chg_mismatch(claimed={claimed_ext:+.2f}%,actual={eff_ah_chg:+.2f}%)"
+
+    eff_live_px: float | None = (
+        float(ah_price)
+        if (ah_price is not None and math.isfinite(ah_price) and ah_price > 0)
+        else (
+            float(last_price)
+            if (last_price is not None and math.isfinite(last_price) and last_price > 0)
+            else None
+        )
+    )
+    if eff_live_px is not None:
+        for m_hold in _HOLD_PRICE_CLAIM_RE.finditer(s):
+            prefix_ctx = s[max(0, m_hold.start() - 10) : m_hold.start()]
+            if _HOLD_CONDITIONAL_PREFIX_RE.search(prefix_ctx):
+                continue
+            try:
+                claimed_lvl = float(m_hold.group(1))
+            except ValueError:
+                continue
+            if claimed_lvl > 0 and eff_live_px < claimed_lvl - 1e-6:
+                return False, f"hold_level_breached(claimed=${claimed_lvl:.2f},live=${eff_live_px:.2f})"
     if above_bbi is True and re.search(r"BBI\s*下方|跌破\s*BBI|失守\s*BBI|位于\s*BBI\s*之下|放量收复关键均线", s, flags=re.IGNORECASE):
         return False, "bbi_position_inverted(actual=above)"
     if above_bbi is False and re.search(
@@ -1355,7 +1420,16 @@ def classify_setup_execution_status(
         return "CASH_PARK_ACTIVE"
     if price is not None and invalidation_price is not None and price <= invalidation_price + eps:
         return "STOP_BREACHED"
-    if fly_overheat or fly_chase_wait:
+    if fly_overheat:
+        return "ABOVE_ENTRY_ZONE_WAIT"
+    if (
+        price is not None
+        and buy_zone_low is not None
+        and buy_zone_high is not None
+        and buy_zone_low - eps <= price <= buy_zone_high + eps
+    ):
+        return "IN_ENTRY_ZONE"
+    if fly_chase_wait:
         return "ABOVE_ENTRY_ZONE_WAIT"
     if price is not None and buy_zone_high is not None and price > buy_zone_high + eps:
         return "ABOVE_ENTRY_ZONE_WAIT"
@@ -1398,7 +1472,7 @@ def _backfill_valuation_from_hint(
     sec_clause: str = "",
 ) -> SetupValuation:
     """Backfill equity forward_pe / discount / quality from cross-desk bridge hints when Yahoo stats are absent."""
-    if not is_equity or valuation.forward_pe is not None or not hint:
+    if not is_equity or not hint:
         return valuation
 
     def _pos_float(raw: Any) -> float | None:
@@ -1415,13 +1489,34 @@ def _backfill_valuation_from_hint(
         except (TypeError, ValueError):
             return None
 
-    pe = _pos_float(hint.get("forward_pe"))
-    ref_pe = _pos_float(hint.get("reference_forward_pe"))
-    disc = _any_float(hint.get("forward_pe_discount_pct"))
     q_grade = str(hint.get("quality_grade") or "").strip().upper() or None
     if q_grade not in ("A", "B", "C", "D"):
         q_grade = None
     tag_str = str(hint.get("valuation_tag") or "").strip()
+    if q_grade is None and tag_str:
+        m_q = _HINT_QUAL_RE.search(tag_str)
+        if m_q:
+            q_grade = m_q.group(1)
+    hint_roe = _any_float(hint.get("roe_pct"))
+    hint_fcf = _any_float(hint.get("fcf_to_assets_pct"))
+    hint_rev = _any_float(hint.get("rev_yoy_pct"))
+
+    # Even when local forward_pe already exists, still backfill missing quality_grade / ROE / FCF / Rev YoY
+    if valuation.forward_pe is not None:
+        q_upd: dict[str, Any] = {}
+        if valuation.quality_grade is None and q_grade is not None:
+            q_upd["quality_grade"] = q_grade
+        if valuation.roe_pct is None and hint_roe is not None:
+            q_upd["roe_pct"] = hint_roe
+        if valuation.fcf_to_assets_pct is None and hint_fcf is not None:
+            q_upd["fcf_to_assets_pct"] = hint_fcf
+        if valuation.rev_yoy_pct is None and hint_rev is not None:
+            q_upd["rev_yoy_pct"] = hint_rev
+        return valuation.model_copy(update=q_upd) if q_upd else valuation
+
+    pe = _pos_float(hint.get("forward_pe"))
+    ref_pe = _pos_float(hint.get("reference_forward_pe"))
+    disc = _any_float(hint.get("forward_pe_discount_pct"))
 
     if pe is None and tag_str:
         m_pe = _HINT_PE_RE.search(tag_str)
@@ -1433,17 +1528,22 @@ def _backfill_valuation_from_hint(
             mag = _pos_float(m_disc.group(2))
             if mag is not None:
                 disc = -mag if m_disc.group(1) == "溢价" else mag
-    if q_grade is None and tag_str:
-        m_q = _HINT_QUAL_RE.search(tag_str)
-        if m_q:
-            q_grade = m_q.group(1)
     if ref_pe is None and pe is not None and disc is not None:
         denom = 1.0 - (disc / 100.0)
         if denom > 0.05:
             ref_pe = round(pe / denom, 2)
 
     if pe is None:
-        return valuation
+        q_upd_no_pe: dict[str, Any] = {}
+        if valuation.quality_grade is None and q_grade is not None:
+            q_upd_no_pe["quality_grade"] = q_grade
+        if valuation.roe_pct is None and hint_roe is not None:
+            q_upd_no_pe["roe_pct"] = hint_roe
+        if valuation.fcf_to_assets_pct is None and hint_fcf is not None:
+            q_upd_no_pe["fcf_to_assets_pct"] = hint_fcf
+        if valuation.rev_yoy_pct is None and hint_rev is not None:
+            q_upd_no_pe["rev_yoy_pct"] = hint_rev
+        return valuation.model_copy(update=q_upd_no_pe) if q_upd_no_pe else valuation
 
     base_note = "跨台/本地估值映射回填（与卡片估值标签同源）。"
     return valuation.model_copy(
@@ -1453,17 +1553,11 @@ def _backfill_valuation_from_hint(
             "forward_pe_discount_pct": disc,
             "reference_observations": max(valuation.reference_observations, 1 if ref_pe is not None else 0),
             "quality_grade": valuation.quality_grade or q_grade,
-            "roe_pct": valuation.roe_pct if valuation.roe_pct is not None else _any_float(hint.get("roe_pct")),
+            "roe_pct": valuation.roe_pct if valuation.roe_pct is not None else hint_roe,
             "fcf_to_assets_pct": (
-                valuation.fcf_to_assets_pct
-                if valuation.fcf_to_assets_pct is not None
-                else _any_float(hint.get("fcf_to_assets_pct"))
+                valuation.fcf_to_assets_pct if valuation.fcf_to_assets_pct is not None else hint_fcf
             ),
-            "rev_yoy_pct": (
-                valuation.rev_yoy_pct
-                if valuation.rev_yoy_pct is not None
-                else _any_float(hint.get("rev_yoy_pct"))
-            ),
+            "rev_yoy_pct": valuation.rev_yoy_pct if valuation.rev_yoy_pct is not None else hint_rev,
             "note": base_note + sec_clause,
         }
     )
@@ -1565,6 +1659,7 @@ def _setup(
             quality_as_of=quality_as_of,
         )
 
+    local_forward_pe = fund_data.forward_pe if (fund_data is not None and fund_data.forward_pe is not None) else None
     is_equity_for_val = series.spec.category.startswith("equity_") and not is_crypto_observation_only(
         sym, series.spec.category
     )
@@ -1798,6 +1893,8 @@ def _setup(
     hint_alloc = float(hint.get("alloc_pct") or 0.0)
     hint_role = str(hint.get("role_label") or "").strip()
     hint_val_tag = str(hint.get("valuation_tag") or "").strip()
+    if bool(hint.get("observation_only")) and local_forward_pe is not None:
+        hint_val_tag = ""
     hint_thesis = str(hint.get("catalyst_thesis") or "").strip()
 
     if has_price and hint_alloc == 0.0 and ("规避" in hint_role or "淘汰" in hint_role or "禁" in hint_role):
@@ -1862,6 +1959,9 @@ def _setup(
                 and not is_crypto_observation_only(sym, series.spec.category),
                 ret_1d_pct=q.chg if (has_price and q is not None) else None,
                 above_bbi=quant_profile.above_bbi if quant_profile is not None else None,
+                last_price=price,
+                ah_price=ah_price,
+                ah_chg=ah_chg,
             )
             if not ok_th:
                 safe_hint_thesis = ""
@@ -2169,6 +2269,8 @@ def _allocate_portfolio_positions(
                 hard_cap = 0.0
             else:
                 hard_cap = min(hard_cap, 4.0)
+        h = hints.get(it.symbol.upper()) or {}
+        is_obs_only_indep = bool(h.get("observation_only")) and str(it.mainline or "").upper() == "INDEPENDENT"
         int_cap = max(0, int(math.floor(hard_cap + 1e-9)))
         int_caps[idx] = int_cap
         if (
@@ -2178,12 +2280,12 @@ def _allocate_portfolio_positions(
             and not is_cash_like_etf(it.symbol)
             and not vetoed
             and not is_cryp
+            and not is_obs_only_indep
             and rg_ok
             and int_cap >= 1
             and (it.reward_risk is None or it.reward_risk >= 1.0)
             and len(eligible_indices) < 7
         ):
-            h = hints.get(it.symbol.upper()) or {}
             h_pct = float(h.get("alloc_pct") or 0.0)
             quant_w = 14.0 if it.conviction_tier == "A" else (6.0 if it.category == "hedge" else 9.0)
             if h_pct >= 1.0:

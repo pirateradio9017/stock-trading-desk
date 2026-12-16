@@ -395,6 +395,13 @@ def _extract_entries_from_state(
 
     out: list[dict[str, Any]] = []
 
+    allocated_non_veto_syms: set[str] = {
+        s.symbol.upper()
+        for s in (state.setups or [])
+        if float(s.position_pct or 0.0) > 0.0
+        and not bool(s.technicals and s.technicals.ice_veto)
+    }
+
     # 1. Offensive ("sage") and defensive/caution ("terra") Mainline anchor calls
     for m in state.mainlines[:5]:
         sym = m.anchor_sym.upper()
@@ -408,7 +415,11 @@ def _extract_entries_from_state(
         if m.action_tone not in ("sage", "terra"):
             continue
 
-        is_veto = m.action_tone == "terra" or bool(m.technicals and m.technicals.ice_veto)
+        has_ml_ice_veto = bool(m.technicals and m.technicals.ice_veto)
+        if m.action_tone == "terra" and not has_ml_ice_veto and sym in allocated_non_veto_syms:
+            continue
+
+        is_veto = m.action_tone == "terra" or has_ml_ice_veto
         pb_key = (
             "ice_veto_guard"
             if is_veto
@@ -421,6 +432,45 @@ def _extract_entries_from_state(
             ml_pub_et.date().isoformat() == recorded_date
             and (ml_pub_et.hour * 60 + ml_pub_et.minute) < (9 * 60 + 30)
         )
+        ml_live_sess = str(getattr(market.live, "marketSession", "") or "")
+        ml_entry_bench_px = bench_px
+        ml_stop_px = (
+            round(float(m.flip), 4)
+            if (m.ruler_status == "anchored" and m.flip is not None and m.flip > 0)
+            else None
+        )
+        ml_target_px = (
+            round(float(m.accel), 4)
+            if (m.ruler_status == "anchored" and m.accel is not None and m.accel > 0)
+            else None
+        )
+        if ml_is_premarket or ml_live_sess in {"PRE_MARKET", "NIGHT_SESSION"}:
+            q_ml_ext = market.get_quote(sym)
+            ml_ext_px = (
+                float(q_ml_ext.ahPrice)
+                if (
+                    q_ml_ext is not None
+                    and q_ml_ext.ahPrice is not None
+                    and math.isfinite(q_ml_ext.ahPrice)
+                    and q_ml_ext.ahPrice > 0
+                )
+                else None
+            )
+            if ml_ext_px is not None:
+                if not is_veto:
+                    if ml_target_px is not None and ml_ext_px >= ml_target_px:
+                        continue
+                    if ml_stop_px is not None and ml_ext_px <= ml_stop_px:
+                        continue
+                px = ml_ext_px
+                q_ml_bench = market.get_quote(bench_sym) if bench_sym else None
+                if (
+                    q_ml_bench is not None
+                    and q_ml_bench.ahPrice is not None
+                    and math.isfinite(q_ml_bench.ahPrice)
+                    and q_ml_bench.ahPrice > 0
+                ):
+                    ml_entry_bench_px = float(q_ml_bench.ahPrice)
         out.append(
             {
                 "call_id": signal_key,
@@ -445,18 +495,10 @@ def _extract_entries_from_state(
                 "entry_price": round(float(px), 4),
                 "benchmark_symbol": bench_sym,
                 "benchmark_entry_date": bench_date,
-                "benchmark_entry_price": round(float(bench_px), 4) if bench_px else None,
-                "spy_entry_price": round(float(bench_px), 4) if (bench_px and bench_sym == "SPY") else None,
-                "stop_price": (
-                    round(float(m.flip), 4)
-                    if (m.ruler_status == "anchored" and m.flip is not None and m.flip > 0)
-                    else None
-                ),
-                "target_price": (
-                    round(float(m.accel), 4)
-                    if (m.ruler_status == "anchored" and m.accel is not None and m.accel > 0)
-                    else None
-                ),
+                "benchmark_entry_price": round(float(ml_entry_bench_px), 4) if ml_entry_bench_px else None,
+                "spy_entry_price": round(float(ml_entry_bench_px), 4) if (ml_entry_bench_px and bench_sym == "SPY") else None,
+                "stop_price": ml_stop_px,
+                "target_price": ml_target_px,
                 "status": "open",
             }
         )

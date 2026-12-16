@@ -76,7 +76,7 @@ from src.research.quant_signals import (
     resolve_tactical_ruler,
     sync_directional_ruler_text,
 )
-from src.research.rotation import ranked_baskets
+from src.research.rotation import THEMES as ROTATION_THEMES, ranked_baskets
 from src.research.setups import build_anchor_reviews
 from src.research.state_machine import GovernanceDecision
 
@@ -2439,6 +2439,24 @@ def is_macro_relevant_to_mainline(text: str, tag: str, mainline_context: str) ->
     return bool(ev_terms & ctx_terms)
 
 
+_EVIDENCE_GOSSIP_EXCLUDE_RE = re.compile(
+    r"(?:admitted\s+(?:to\s+)?(?:having\s+)?(?:an?\s+)?(?:sex|affair)|"
+    r"\bsex(?:ual)?[\s/\-]+(?:affair|scandal|tape|allegation|harassment)|"
+    r"(?:extramarital|secret|love|romantic|cheating|had\s+an|having\s+an)\s+affair\b|"
+    r"\baffair\s+with\b|\bdivorce\s+(?:settlement|battle|drama)\b|"
+    r"\bcelebrity\s+gossip\b|\btabloid\b|\bred\s+carpet\b|"
+    r"绯闻|出轨|桃色|八卦|花边新闻|娱乐头条|明星私生活)",
+    re.IGNORECASE,
+)
+_EVIDENCE_CATALYST_KW_RE = re.compile(
+    r"(?:earnings|revenue|guidance|margin|capex|backlog|orders?|contract|deal|partnership|"
+    r"acquisition|merger|approval|fda|launch|blackwell|rubin|gpu|hbm|wafer|foundry|datacenter|data\s+center|"
+    r"upgrade|downgrade|price\s+target|buyback|dividend|8-k|10-q|10-k|"
+    r"财报|营收|指引|毛利|资本开支|订单|合同|量产|获批|并购|回购|业绩|超预期|上调|下调|产能|算力|芯片|数据中心)",
+    re.IGNORECASE,
+)
+
+
 def _mainline_evidence(
     anchor: str,
     url: str,
@@ -2537,11 +2555,15 @@ def _mainline_evidence(
                 inference_note=f_note,
             ))
             break
-    for report in bundle.news.research_items:
+    best_report_key: tuple[int, int] | None = None
+    best_report_ev: ResearchEvidence | None = None
+    for idx_r, report in enumerate(bundle.news.research_items):
         if not report.link:
             continue
         headline = report.title
         body_blob = f"{report.title} {report.summary}"
+        if _EVIDENCE_GOSSIP_EXCLUDE_RE.search(body_blob):
+            continue
         chip_release = (
             report.source == "NVIDIA 官方博客"
             and "NVDA" in members
@@ -2557,8 +2579,24 @@ def _mainline_evidence(
                 members,
                 preferred_anchor=anchor,
             )
+        cand_ev: ResearchEvidence | None = None
+        cand_score = 0
         if matched_sym:
-            evidence.append(ResearchEvidence(
+            imp_val = min(int(getattr(report, "importance", 1) or 1), 3)
+            kw_title_hits = min(len(_EVIDENCE_CATALYST_KW_RE.findall(headline)), 2)
+            kw_sum_hit = 1 if _EVIDENCE_CATALYST_KW_RE.search(report.summary or "") else 0
+            tier_bonus = 10 if getattr(report, "tier", "") in {"official", "primary", "wire"} else 0
+            cand_score = (
+                100
+                + (25 if matched_sym == anchor.upper() else 0)
+                + (20 if chip_release else 0)
+                + (15 if report.link == url else 0)
+                + (10 * imp_val)
+                + (15 * kw_title_hits)
+                + (8 * kw_sum_hit)
+                + tier_bonus
+            )
+            cand_ev = ResearchEvidence(
                 kind="report",
                 text=report.title[:450],
                 source=report.source[:120],
@@ -2569,11 +2607,12 @@ def _mainline_evidence(
                 claim_support="company_catalyst_supported",
                 matched_symbol=matched_sym,
                 inference_note=None,
-            ))
-            break
-        if report.link == url:
+            )
+        elif report.link == url:
+            imp_val = min(int(getattr(report, "importance", 1) or 1), 3)
             if is_macro_relevant_to_mainline(body_blob, report.tag, mainline_context):
-                evidence.append(ResearchEvidence(
+                cand_score = 50 + (5 * imp_val)
+                cand_ev = ResearchEvidence(
                     kind="report",
                     text=report.title[:450],
                     source=report.source[:120],
@@ -2583,9 +2622,10 @@ def _mainline_evidence(
                     source_traceable="current_cycle",
                     claim_support="macro_inferred",
                     inference_note=f"跨行业宏观线索：正文未直接提及 {anchor}，需经「宏观/行业变量→{anchor}主线传导」推断环节，不构成单公司催化直接证实。",
-                ))
+                )
             else:
-                evidence.append(ResearchEvidence(
+                cand_score = 20
+                cand_ev = ResearchEvidence(
                     kind="report",
                     text=report.title[:450],
                     source=report.source[:120],
@@ -2595,8 +2635,14 @@ def _mainline_evidence(
                     source_traceable="current_cycle",
                     claim_support="unverified_relevance",
                     inference_note=f"正文未直接提及锚定标的 {anchor} 且缺少明确宏观传导链条，关联性待核验。",
-                ))
-            break
+                )
+        if cand_ev is not None:
+            key = (cand_score, -idx_r)
+            if best_report_key is None or key > best_report_key:
+                best_report_key = key
+                best_report_ev = cand_ev
+    if best_report_ev is not None:
+        evidence.append(best_report_ev)
     for sym in dict.fromkeys(_extract_syms(stocks)):
         peer = bundle.market.get_quote(sym)
         if sym != anchor and peer and peer.chg is not None and len(evidence) < 5:
@@ -2975,12 +3021,22 @@ def _extract_llm_gate_snapshot(bundle: IngestionBundle) -> dict[str, Any]:
             "change": round(float(lead.change), 4),
         }
 
+    sec_filings = list(getattr(getattr(bundle, "primary", None), "sec_filings", None) or ())
+    latest_sec_accessions = sorted(
+        {
+            f"{str(getattr(f, 'sym', '') or '').strip().upper()}:{str(getattr(f, 'accession_number', '') or getattr(f, 'url', '') or '').strip()}"
+            for f in sec_filings
+            if str(getattr(f, "accession_number", "") or getattr(f, "url", "") or "").strip()
+        }
+    )
+
     fp_payload = json.dumps(
         {
             "session": session,
             "benchmarks": {k: round(v, 4) for k, v in sorted(benchmarks.items())},
             "top4_themes": sorted(top4_themes),
             "session_top_theme": session_top_theme,
+            "latest_sec_accessions": latest_sec_accessions,
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -2991,6 +3047,7 @@ def _extract_llm_gate_snapshot(bundle: IngestionBundle) -> dict[str, Any]:
         "benchmarks": benchmarks,
         "top4_themes": top4_themes,
         "session_top_theme": session_top_theme,
+        "latest_sec_accessions": latest_sec_accessions,
         "fingerprint": fingerprint,
     }
 
@@ -3086,6 +3143,61 @@ def should_reuse_prev_llm_synthesis(
 
     snap = _extract_llm_gate_snapshot(bundle)
 
+    def _live_gate_price(q_obj: Any) -> float | None:
+        if q_obj is None:
+            return None
+        if cur_session in {"PRE_MARKET", "AFTER_HOURS", "NIGHT_SESSION"}:
+            ah_p = getattr(q_obj, "ahPrice", None)
+            ah_s = getattr(q_obj, "ahSession", None)
+            if (
+                ah_p is not None
+                and math.isfinite(ah_p)
+                and ah_p > 0
+                and (not ah_s or str(ah_s) == cur_session)
+            ):
+                return float(ah_p)
+        p = getattr(q_obj, "price", None)
+        return float(p) if (p is not None and math.isfinite(p) and p > 0) else None
+
+    # (g0a) All-session holding stop-loss breach check
+    for st in getattr(prev_state, "setups", None) or ():
+        pos_pct = float(getattr(st, "position_pct", 0.0) or 0.0)
+        stop_px = getattr(st, "invalidation_price", None)
+        if pos_pct <= 0 or stop_px is None or not math.isfinite(stop_px) or stop_px <= 0:
+            continue
+        sym_st = str(getattr(st, "symbol", "") or "").strip().upper()
+        if not sym_st:
+            continue
+        live_st_px = _live_gate_price(bundle.market.get_quote(sym_st))
+        if live_st_px is not None and live_st_px <= float(stop_px):
+            return False, f"holding_stop_breached:{sym_st}({live_st_px:.2f}<={float(stop_px):.2f})"
+
+    # (g0b) All-session mainline anchor crossing tactical flip / accel ruler
+    for m_prev in getattr(prev_state, "mainlines", None) or ():
+        if getattr(m_prev, "ruler_status", None) not in (None, "anchored"):
+            continue
+        sym_m = str(getattr(m_prev, "anchor_sym", "") or "").strip().upper()
+        if not sym_m:
+            continue
+        live_m_px = _live_gate_price(bundle.market.get_quote(sym_m))
+        if live_m_px is None:
+            continue
+        flip_px = getattr(m_prev, "flip", None)
+        accel_px = getattr(m_prev, "accel", None)
+        if flip_px is not None and math.isfinite(flip_px) and flip_px > 0 and live_m_px <= float(flip_px):
+            return False, f"anchor_flip_breached:{sym_m}({live_m_px:.2f}<={float(flip_px):.2f})"
+        if accel_px is not None and math.isfinite(accel_px) and accel_px > 0 and live_m_px >= float(accel_px):
+            return False, f"anchor_accel_crossed:{sym_m}({live_m_px:.2f}>={float(accel_px):.2f})"
+
+    # (g0c) New SEC EDGAR filing arrival since last LLM synthesis
+    prev_sec = gate_record.get("latest_sec_accessions")
+    cur_sec = snap.get("latest_sec_accessions") or []
+    if isinstance(prev_sec, list):
+        prev_sec_set = {str(x) for x in prev_sec}
+        new_sec = [x for x in cur_sec if x not in prev_sec_set]
+        if new_sec:
+            return False, f"new_sec_filing:{new_sec[0]}"
+
     # (g1) Benchmark displacement check
     prev_benchmarks = gate_record.get("benchmarks")
     cur_benchmarks = snap["benchmarks"]
@@ -3139,6 +3251,22 @@ def should_reuse_prev_llm_synthesis(
             return False, f"session_leader_emerged:{cur_lead_name}({cur_lead_chg:+.2f}%)"
 
     # (g3) New importance >= 2 US-relevant material news since last real LLM call
+    active_pool_syms: set[str] = set()
+    for st in getattr(prev_state, "setups", None) or ():
+        s_u = str(getattr(st, "symbol", "") or "").strip().upper()
+        if s_u:
+            active_pool_syms.add(s_u)
+    for m_prev in getattr(prev_state, "mainlines", None) or ():
+        a_u = str(getattr(m_prev, "anchor_sym", "") or "").strip().upper()
+        if a_u:
+            active_pool_syms.add(a_u)
+        for ms in _extract_syms(getattr(m_prev, "stocks", "") or ""):
+            active_pool_syms.add(ms.upper())
+    for theme_syms in ROTATION_THEMES.values():
+        for ts in theme_syms:
+            if ts:
+                active_pool_syms.add(str(ts).strip().upper())
+
     news_pool = list(getattr(bundle.news, "research_items", None) or ())
     if not news_pool and getattr(bundle.news, "response", None) is not None:
         news_pool = list(getattr(bundle.news.response, "items", None) or ())
@@ -3157,6 +3285,7 @@ def should_reuse_prev_llm_synthesis(
             or tag in US_MATERIAL_WAKE_TAGS
             or bool(_FP_US_SUBJECT_RE.search(combined))
             or bool(_FP_US_MACRO_RE.search(combined))
+            or text_matches_company(combined, active_pool_syms)
         )
         if not is_us_relevant:
             continue
