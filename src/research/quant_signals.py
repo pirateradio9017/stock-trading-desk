@@ -1222,6 +1222,12 @@ _INDICATOR_PRICE_TAG_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_PREFIX_INDICATOR_PRICE_TAG_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:90日|60日)?\s*(?:POC|筹码峰|BBI|AVWAP(?:60)?))"
+    r"(\s*[:：=]?\s*)(\$?\d+(?:\.\d+)?)(?!\d)",
+    flags=re.IGNORECASE,
+)
+
 
 def strip_mismatched_indicator_price_tags(
     text: str,
@@ -1229,7 +1235,7 @@ def strip_mismatched_indicator_price_tags(
     *,
     peer_profiles: dict[str, Any] | None = None,
 ) -> str:
-    """Strip POC/BBI/AVWAP suffixes attached to prices disagreeing with measured quant_profile (or peer_profiles) levels."""
+    """Strip POC/BBI/AVWAP suffixes or prefixes attached to prices disagreeing with measured quant_profile levels."""
     out = str(text or "")
     profiles = [
         p
@@ -1239,7 +1245,7 @@ def strip_mismatched_indicator_price_tags(
     if not out or not profiles:
         return out
 
-    def _clean(m: re.Match[str]) -> str:
+    def _clean_suffix(m: re.Match[str]) -> str:
         price_tok = m.group(1)
         suf = m.group(2)
         try:
@@ -1252,7 +1258,21 @@ def strip_mismatched_indicator_price_tags(
             return m.group(0)
         return price_tok
 
-    return _INDICATOR_PRICE_TAG_RE.sub(_clean, out)
+    def _clean_prefix(m: re.Match[str]) -> str:
+        pref = m.group(1)
+        price_tok = m.group(3)
+        try:
+            val = float(price_tok.lstrip("$"))
+        except ValueError:
+            return m.group(0)
+        if not any(_ruler_suffix_ref(pref, p) is not None for p in profiles):
+            return m.group(0)
+        if any(_ruler_suffix_matches_profile(pref, val, p) for p in profiles):
+            return m.group(0)
+        return price_tok
+
+    out = _INDICATOR_PRICE_TAG_RE.sub(_clean_suffix, out)
+    return _PREFIX_INDICATOR_PRICE_TAG_RE.sub(_clean_prefix, out)
 
 
 def sync_directional_ruler_text(

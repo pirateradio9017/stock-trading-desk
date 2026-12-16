@@ -3721,6 +3721,7 @@
           // Stage 3: first-screen buy-zone band + execution status capsule + extended_price_risk_preview chase warning
           const parseEntryZoneBounds = (ezStr) => {
             const s = String(ezStr || "");
+            if (/等待|观望|盯|禁手|回避|暂不/.test(s)) return [null, null];
             const mRng = s.match(/\$?(\d+(?:\.\d+)?)\s*[-–~至]\s*\$?(\d+(?:\.\d+)?)/);
             if (mRng) {
               const a = Number(mRng[1]), b = Number(mRng[2]);
@@ -3733,7 +3734,8 @@
             }
             return [null, null];
           };
-          const [ezLow, ezHigh] = isCashParkCard || isAvoidCard ? [null, null] : parseEntryZoneBounds(row.entry_zone);
+          const isWatchOnlyCard = fb.tier === "C" || row.category === "watch";
+          const [ezLow, ezHigh] = isCashParkCard || isAvoidCard || isWatchOnlyCard ? [null, null] : parseEntryZoneBounds(row.entry_zone);
           const hasBuyBand = Boolean(hasBracket && !isCashParkCard && ezLow !== null && ezHigh !== null && ezHigh >= ezLow && tgt > inv);
           let bzLeftPct = 0, bzWidthPct = 0;
           if (hasBuyBand) {
@@ -3839,14 +3841,40 @@
         restoreOpenDetails(openDetails, cardsEl);
         requestAnimationFrame(() => refreshClamps(cardsEl));
         if (INITIAL_FOCUS_SYM && !STORE._initialSymFocused) {
-          const targetCard = cardsEl.querySelector(`.setup-card[data-setup-sym="${CSS.escape(INITIAL_FOCUS_SYM)}"]`);
+          let targetCard = cardsEl.querySelector(`.setup-card[data-setup-sym="${CSS.escape(INITIAL_FOCUS_SYM)}"]`);
+          if (!targetCard && (STORE.mainlineFilter || STORE.setupCategory !== "all")) {
+            STORE.mainlineFilter = "";
+            STORE.setupCategory = "all";
+            renderMomentum(); renderMainlines(); renderSetupRadar();
+            return;
+          }
+          STORE._initialSymFocused = true;
           if (targetCard) {
-            STORE._initialSymFocused = true;
             requestAnimationFrame(() => {
               targetCard.classList.add("active-card");
               targetCard.focus({ preventScroll: true });
               targetCard.scrollIntoView({ behavior: "smooth", block: "center" });
             });
+          } else {
+            const symRe = new RegExp(`(^|[^A-Za-z0-9])${INITIAL_FOCUS_SYM.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9])`, "i");
+            const fallbackEl =
+              [...document.querySelectorAll("[data-mainline-id], [data-cand-id]")].find(el => symRe.test(el.textContent || "")) ||
+              null;
+            if (fallbackEl) {
+              requestAnimationFrame(() => {
+                fallbackEl.classList.add("active-card");
+                fallbackEl.scrollIntoView({ behavior: "smooth", block: "center" });
+              });
+            }
+            const existingNotice = document.getElementById("symFocusNotice");
+            if (existingNotice) existingNotice.remove();
+            const notice = document.createElement("div");
+            notice.id = "symFocusNotice";
+            notice.style.cssText = "margin:0 0 10px;padding:8px 12px;border-radius:10px;border:1px solid rgba(184,125,43,.35);background:rgba(184,125,43,.10);color:var(--ink);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;";
+            const locHint = fallbackEl ? "已自动定位到关联主线/候补卡。" : "当前未进入交易台前12个股卡或主线池。";
+            const scoutUrl = `https://stock-scout-desk.pirateradio9017.workers.dev/?sym=${encodeURIComponent(INITIAL_FOCUS_SYM)}&view=scout`;
+            notice.innerHTML = `<span><strong>${esc(INITIAL_FOCUS_SYM)}</strong> 暂未入选本轮交易台前12个股卡：${esc(locHint)}</span><span style="display:inline-flex;align-items:center;gap:8px;"><a class="q-chip" href="${scoutUrl}" target="_blank" rel="noopener">回筛选台深诊 ↗</a><button type="button" class="q-chip" style="cursor:pointer;" onclick="this.closest('#symFocusNotice')?.remove()">关闭</button></span>`;
+            if (cardsEl.parentElement) cardsEl.parentElement.insertBefore(notice, cardsEl);
           }
         }
       }

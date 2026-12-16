@@ -217,11 +217,12 @@ def _build_meta_watch_gates(
 
 
 DEFAULT_SCOUT_US_BRIDGE_PATH = Path("/opt/stock-scout-desk/data/scout_us_bridge.json")
+DEFAULT_SCOUT_US_BRIDGE_MAX_AGE_HOURS = 30.0
 
 
 def load_scout_us_bridge(
     *,
-    max_age_hours: float = 18.0,
+    max_age_hours: float | None = None,
     max_picks: int = 5,
     now_utc: datetime | None = None,
 ) -> list[dict[str, object]]:
@@ -231,6 +232,16 @@ def load_scout_us_bridge(
     mainline ownership, or portfolio allocation caps, and silently returns [] if absent or stale.
     """
     import json as _json
+
+    eff_max_age_hours = max_age_hours
+    if eff_max_age_hours is None:
+        raw_ttl = os.getenv("DESK_SCOUT_BRIDGE_MAX_AGE_HOURS", "").strip()
+        try:
+            eff_max_age_hours = float(raw_ttl) if raw_ttl else DEFAULT_SCOUT_US_BRIDGE_MAX_AGE_HOURS
+        except ValueError:
+            eff_max_age_hours = DEFAULT_SCOUT_US_BRIDGE_MAX_AGE_HOURS
+        if not math.isfinite(eff_max_age_hours) or eff_max_age_hours <= 0.0:
+            eff_max_age_hours = DEFAULT_SCOUT_US_BRIDGE_MAX_AGE_HOURS
 
     raw_path = os.getenv("DESK_SCOUT_BRIDGE_PATH", "").strip()
     bridge_path = Path(raw_path) if raw_path else DEFAULT_SCOUT_US_BRIDGE_PATH
@@ -254,7 +265,7 @@ def load_scout_us_bridge(
                 event_ts = None
         basis_ts = event_ts if event_ts is not None else bridge_path.stat().st_mtime
         delta_sec = ref_now.timestamp() - basis_ts
-        if delta_sec < -300.0 or (delta_sec / 3600.0) > max_age_hours:
+        if delta_sec < -300.0 or (delta_sec / 3600.0) > eff_max_age_hours:
             return []
         picks = payload.get("picks")
         if not isinstance(picks, list):

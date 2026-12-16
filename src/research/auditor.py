@@ -11,6 +11,9 @@ from urllib.parse import urlparse
 
 from src.config import (
     CORR_LABELS,
+    ROTATION_THEMES,
+    SYMBOL_NAME_MAP,
+    SYMBOL_SPEC_MAP,
     TZ_ET,
     get_next_us_market_milestone,
     is_us_trading_day,
@@ -110,6 +113,120 @@ def _extract_syms_any_sep(stocks: str) -> list[str]:
             if sym and re.fullmatch(r"[A-Z0-9^.=_-]{1,12}", sym):
                 out.append(sym)
     return out
+
+
+def _build_allowed_story_symbols(bundle: IngestionBundle) -> set[str]:
+    """Build deterministic allowlist for mainline/candidate stock pairs to block hallucinated or random mover tickers."""
+    allowed: set[str] = set(SYMBOL_SPEC_MAP.keys())
+    for members in ROTATION_THEMES.values():
+        for sym in members:
+            allowed.add(sym.upper())
+
+    sec_syms = {
+        str(getattr(f, "sym", None) or getattr(f, "symbol", None) or "").strip().upper()
+        for f in (getattr(bundle.primary, "sec_filings", None) or ())
+        if (getattr(f, "sym", None) or getattr(f, "symbol", None))
+    }
+    news_blob = "\n".join(
+        f"{item.title or ''} {item.summary or ''}" for item in (bundle.news.response.items or [])
+    )
+    for sym, series in bundle.market.series_map.items():
+        sym_u = sym.strip().upper()
+        if not sym_u or sym_u in allowed:
+            continue
+        q = bundle.market.get_quote(sym_u)
+        if q is None or q.price is None or not math.isfinite(q.price) or q.price <= 0:
+            continue
+        if series.spec.category != "equity_catalyst":
+            allowed.add(sym_u)
+            continue
+        if sym_u in sec_syms or re.search(rf"(?<![A-Za-z0-9]){re.escape(sym_u)}(?![A-Za-z0-9])", news_blob):
+            allowed.add(sym_u)
+    return allowed
+
+
+def _split_top_level_stock_pairs(norm_stocks: str) -> list[str]:
+    depth = 0
+    buf: list[str] = []
+    parts: list[str] = []
+    for ch in norm_stocks:
+        if ch in ("(", "（"):
+            depth += 1
+        elif ch in (")", "）") and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _sanitize_stocks_pairs(
+    raw_stocks: str,
+    *,
+    anchor_sym: str | None,
+    allowed_syms: set[str],
+    bundle: IngestionBundle,
+    fallback_pair: str = "QQQ:纳指100 ETF, SPY:标普500 ETF",
+) -> tuple[str, list[str], bool]:
+    """Filter unauthorized/hallucinated tickers out of `SYM:Role` strings and backfill peers if <2 pairs remain."""
+    norm = _normalize_stocks_separators(raw_stocks)
+    kept: list[str] = []
+    kept_syms: set[str] = set()
+    dropped: list[str] = []
+    for part in _split_top_level_stock_pairs(norm):
+        if ":" not in part:
+            continue
+        sym_u = part.split(":", 1)[0].strip().upper()
+        if not sym_u or sym_u in kept_syms:
+            continue
+        if sym_u not in allowed_syms:
+            dropped.append(sym_u)
+            continue
+        kept_syms.add(sym_u)
+        kept.append(part)
+
+    changed = bool(dropped) or (norm != (raw_stocks or "").strip())
+    if len(kept) < 2:
+        anc_u = (anchor_sym or "").strip().upper()
+        if anc_u and anc_u in allowed_syms and anc_u not in kept_syms:
+            q_anc = bundle.market.get_quote(anc_u)
+            anc_name = (q_anc.name if q_anc and q_anc.name else SYMBOL_NAME_MAP.get(anc_u, anc_u))
+            kept.insert(0, f"{anc_u}:{anc_name}")
+            kept_syms.add(anc_u)
+            changed = True
+        if len(kept) < 2 and anc_u:
+            for members in ROTATION_THEMES.values():
+                if anc_u in members:
+                    for peer in members:
+                        p_u = peer.upper()
+                        if p_u not in kept_syms and p_u in allowed_syms:
+                            q_p = bundle.market.get_quote(p_u)
+                            p_name = (q_p.name if q_p and q_p.name else SYMBOL_NAME_MAP.get(p_u, p_u))
+                            kept.append(f"{p_u}:{p_name}")
+                            kept_syms.add(p_u)
+                            changed = True
+                            if len(kept) >= 2:
+                                break
+                    if len(kept) >= 2:
+                        break
+        if len(kept) < 2:
+            for fb_chunk in fallback_pair.split(","):
+                fb_clean = fb_chunk.strip()
+                fb_sym = fb_clean.split(":", 1)[0].strip().upper()
+                if fb_sym and fb_sym not in kept_syms:
+                    kept.append(fb_clean)
+                    kept_syms.add(fb_sym)
+                    changed = True
+                    if len(kept) >= 2:
+                        break
+    return ", ".join(kept), dropped, changed
 
 
 def _audit_mainline_price_and_bbi_facts(
@@ -1136,6 +1253,7 @@ def audit_and_repair_state(
     chain_repaired = False
     ruler_repaired = False
     url_repaired = False
+    allowed_story_syms = _build_allowed_story_symbols(bundle)
 
     for idx, m in enumerate(state.mainlines[:5], start=1):
         updates: dict[str, Any] = {}
@@ -1149,18 +1267,20 @@ def audit_and_repair_state(
             chain_repaired = True
             repairs.append(f"M{idx}: 补全因果链至3步")
 
-        # Normalize stocks separators & require >= 2 SYM:Name pairs
-        norm_stocks = _normalize_stocks_separators(m.stocks)
-        if norm_stocks != m.stocks:
-            updates["stocks"] = norm_stocks
-            repairs.append(f"M{idx}: 规范化 stocks 外层分隔符")
-        pairs = [p.strip() for p in norm_stocks.split(",") if ":" in p]
-        if len(pairs) < 2:
-            q_anchor = bundle.market.get_quote(m.anchor_sym)
-            anchor_name = q_anchor.name if q_anchor and q_anchor.name else m.anchor_sym
-            updates["stocks"] = f"{m.anchor_sym}:{anchor_name}, QQQ:纳指100 ETF"
+        # Normalize stocks separators, drop hallucinated/unverified tickers, and require >= 2 SYM:Name pairs
+        cleaned_stocks, dropped_syms, stocks_changed = _sanitize_stocks_pairs(
+            m.stocks,
+            anchor_sym=m.anchor_sym,
+            allowed_syms=allowed_story_syms,
+            bundle=bundle,
+        )
+        if stocks_changed and cleaned_stocks != m.stocks:
+            updates["stocks"] = cleaned_stocks
             chain_repaired = True
-            repairs.append(f"M{idx}: 补齐 stocks 至少2组 SYM:Name")
+            if dropped_syms:
+                repairs.append(f"M{idx}: 剔除未授权/幽灵标的 {', '.join(dropped_syms)}")
+            else:
+                repairs.append(f"M{idx}: 规范化并补齐 stocks 至少2组 SYM:Name")
 
         # Spark length == 11
         spark = m.spark
@@ -1328,15 +1448,9 @@ def audit_and_repair_state(
                 prior_verified_urls,
             )
             updates["reasoning"] = candidate_for_cite.reasoning.model_copy(update={"evidence": audited_ev})
-            is_cross_sym_sec_mismatch = (
-                citation_audit.claim_support == "unverified_relevance"
-                and bool(citation_audit.matched_symbol)
-                and "sec.gov/" in (candidate_for_cite.source_url or "").lower()
-            )
             can_promote_from_ev = (
-                citation_audit.claim_support in ("market_reference_only", "macro_inferred")
-                or is_cross_sym_sec_mismatch
-                or (was_unmatched and citation_audit.claim_support == "unverified_relevance")
+                citation_audit.claim_support
+                in ("market_reference_only", "macro_inferred", "unverified_relevance")
             ) and citation_audit.numeric_verified is not False
             if can_promote_from_ev:
                 best_ev = next(
@@ -1432,11 +1546,20 @@ def audit_and_repair_state(
                 plain_txt,
             )
             repairs.append(f"C{idx}.plain: 将不可观测资金抽血断言改写为客观相对强弱")
-        # Normalize candidate stocks outer separators before quote calibration
-        norm_c_stocks = _normalize_stocks_separators(updates.get("stocks", c.stocks))
-        if norm_c_stocks and norm_c_stocks != (updates.get("stocks") or c.stocks):
-            updates["stocks"] = norm_c_stocks
-            repairs.append(f"C{idx}: 规范化候选股票分隔符为英文逗号")
+        # Normalize candidate stocks separators & scrub hallucinated/unverified tickers before quote calibration
+        cleaned_c_stocks, dropped_c_syms, c_stocks_changed = _sanitize_stocks_pairs(
+            updates.get("stocks", c.stocks),
+            anchor_sym=None,
+            allowed_syms=allowed_story_syms,
+            bundle=bundle,
+        )
+        if c_stocks_changed and cleaned_c_stocks != updates.get("stocks", c.stocks):
+            updates["stocks"] = cleaned_c_stocks
+            quant_repaired = True
+            if dropped_c_syms:
+                repairs.append(f"C{idx}: 剔除候选未授权/幽灵标的 {', '.join(dropped_c_syms)}")
+            else:
+                repairs.append(f"C{idx}: 规范化并补齐候选股票对")
 
         # Hard M&A buyout cap guard: buyout/merger-arb targets NEVER hold 'upgrade' or '事件主攻'
         cand_blob = f"{c.name} {updates.get('stocks', c.stocks)} {updates.get('plain', c.plain)}"
@@ -1708,10 +1831,11 @@ def audit_and_repair_state(
         )
     )
 
-    # --- Dimension 3: Causal Chain & Ticker Pairs ---
+    # --- Dimension 3: Causal Chain & Ticker Pairs (including allowlist purity check) ---
     dim3_ok = all(
         len([p for p in _CHAIN_SPLIT_RE.split(m.chain) if p.strip()]) >= 3
         and len([p for p in m.stocks.split(",") if ":" in p]) >= 2
+        and all(sym in allowed_story_syms for sym in _extract_syms_any_sep(m.stocks))
         and len(m.spark) == 11
         for m in repaired_state.mainlines
     )
@@ -1719,7 +1843,7 @@ def audit_and_repair_state(
         AuditCheck(
             dim="因果链与标的完整",
             passed=dim3_ok,
-            detail="5条主线均具 >=3步因果链、>=2组标的与11点曲线" if dim3_ok else "存在主线链条或曲线不完整",
+            detail="5条主线均具 >=3步因果链、>=2组合法标的与11点曲线" if dim3_ok else "存在主线链条、未授权标的或曲线不完整",
             repaired=chain_repaired,
         )
     )

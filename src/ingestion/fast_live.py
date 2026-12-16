@@ -148,19 +148,24 @@ def extract_active_state_symbols(state: Any | None) -> list[str]:
     for s in setups:
         _add(s.get("symbol") if isinstance(s, dict) else getattr(s, "symbol", None))
 
+    def _add_known_only(raw_sym: Any) -> None:
+        sym = str(raw_sym or "").strip().upper()
+        if sym and (sym in SYMBOL_SPEC_MAP or is_cash_like_etf(sym)):
+            _add(sym)
+
     mainlines = state.get("mainlines", []) if is_dict else (getattr(state, "mainlines", None) or [])
     for m in mainlines:
         anchor = m.get("anchor_sym") if isinstance(m, dict) else getattr(m, "anchor_sym", None)
         stocks = m.get("stocks") if isinstance(m, dict) else getattr(m, "stocks", None)
-        _add(anchor)
+        _add_known_only(anchor)
         for tok in _extract_tickers_from_stocks_str(stocks):
-            _add(tok)
+            _add_known_only(tok)
 
     candidates = state.get("candidates", []) if is_dict else (getattr(state, "candidates", None) or [])
     for c in candidates:
         stocks = c.get("stocks") if isinstance(c, dict) else getattr(c, "stocks", None)
         for tok in _extract_tickers_from_stocks_str(stocks):
-            _add(tok)
+            _add_known_only(tok)
 
     return out
 

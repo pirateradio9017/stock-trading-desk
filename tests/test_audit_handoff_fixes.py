@@ -39,10 +39,8 @@ from src.ingestion.session_rotation import MAX_ALIGNMENT_SPREAD, select_aligned_
 from src.models.schemas import (
     LiveResponse,
     MainlineItem,
-    MainlineReasoning,
     NewsResponse,
     QuoteItem,
-    ResearchEvidence,
     SessionPrint,
     SessionRotation,
     SessionTheme,
@@ -335,13 +333,14 @@ def test_m1_three_tier_citation_and_no_lowercase_ticker_false_positive() -> None
     )
 
     # Construct 5 mainlines testing all citation tiers:
-    # M1: same-domain unrelated article in current news (SNOW + jobs skills gap)
+    # M1: same-domain unrelated article in current news (SNOW + jobs skills gap, no verified catalyst evidence)
     m1 = state.mainlines[0].model_copy(
         update={
             "anchor_sym": "SNOW" if bundle.market.get_quote("SNOW") else state.mainlines[0].anchor_sym,
             "title": "数据云财报与CFO变更跟踪",
             "chain": "数据云消费计费增长 | 传统软件预算迁移 | CFO变更带来治理噪音",
             "source_url": unrelated_news.link,
+            "reasoning": None,
         }
     )
     # M2: prior-cycle carried URL

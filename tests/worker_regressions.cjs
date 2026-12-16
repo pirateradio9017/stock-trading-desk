@@ -1719,6 +1719,15 @@ process.on('beforeExit', () => {
     const cohrEntry = liveSyms.find(([s]) => s === 'COHR');
     assert.ok(cohrEntry && cohrEntry[0] === 'COHR' && cohrEntry[1] === '高意');
 
+    const mEz = tdHtml.match(/const parseEntryZoneBounds = \(ezStr\) => \{[\s\S]*?\n          \};/);
+    assert.ok(mEz, 'Expected parseEntryZoneBounds in automation/frontend/index.html');
+    const ezCtx = vm.createContext({});
+    vm.runInContext(`${mEz[0]}; globalThis.parseEntryZoneBounds = parseEntryZoneBounds;`, ezCtx);
+    assert.deepEqual(Array.from(ezCtx.parseEntryZoneBounds('耐心等待 · 盯 BBI $570.86 / AVWAP $557.15')), [null, null], 'Watch/wait copy must never render as buy band');
+    assert.deepEqual(Array.from(ezCtx.parseEntryZoneBounds('回踩承接 $336.34–$349.95')), [336.34, 349.95], 'Actionable buy range must still parse');
+    assert.ok(tdHtml.includes('const isWatchOnlyCard = fb.tier === "C" || row.category === "watch";'), 'C-tier watch cards must suppress buy band');
+    assert.ok(tdHtml.includes('symFocusNotice'), 'Missing ?sym= fallback notice banner');
+
     const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');
     const tdSpaJsMatch = tdSpaJsRaw.match(/const\s+INDEX_HTML\s*=\s*("[\s\S]*");\s*\nexport\s+default\s+INDEX_HTML;\s*$/)
       || tdSpaJsRaw.match(/export\s+default\s+("[\s\S]*");\s*$/);

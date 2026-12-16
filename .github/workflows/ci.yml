@@ -37,6 +37,9 @@ jobs:
           pip install --disable-pip-version-check -r requirements.lock.txt
           pip install --disable-pip-version-check pytest>=8.3
 
+      - name: Run static wiring & dead-import gate
+        run: python scripts/check_wiring.py
+
       - name: Run Python guardrails, contract & unit tests
         run: python -m pytest tests -q
 
