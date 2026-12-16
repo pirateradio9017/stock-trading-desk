@@ -2411,7 +2411,7 @@ def _allocate_portfolio_positions(
                 role = raw_role or ("重仓首选" if it.category == "dip" else "晋升主攻")
                 tone = "sage"
             elif pct >= 5:
-                role = raw_role if (raw_role and not re.search(r"核心重仓|重仓首选", raw_role)) else "顺势持有"
+                role = raw_role if (raw_role and not re.search(r"核心重仓|重仓首选", raw_role)) else "顺势跟踪"
                 tone = "sage" if pct >= 7 else "ochre"
             else:
                 # Small tactical weight (1%..4%) NEVER wears '核心重仓' or '晋升主攻'

@@ -205,7 +205,8 @@ def test_p0_1_meta_stance_reconciles_v39_hallucinated_skeleton_and_keeps_m1_m3_f
     from src.research.analyst import _PREFIX_CACHE_SECTION_RANK, _SYSTEM_PROMPT
 
     assert _PREFIX_CACHE_SECTION_RANK["12"] > _PREFIX_CACHE_SECTION_RANK["0"]
-    assert "实际非零持仓明细" in _SYSTEM_PROMPT
+    assert "模型建议非零配置明细" in _SYSTEM_PROMPT
+    assert "已持仓" in _SYSTEM_PROMPT
     assert "2026-" not in _SYSTEM_PROMPT
 
 

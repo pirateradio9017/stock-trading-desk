@@ -666,8 +666,8 @@ def test_phase4_frontend_and_worker_spa_upgraded_to_v40_and_synced() -> None:
     actual_js = worker_spa_path.read_text(encoding="utf-8")
     assert actual_js == expected_js
     assert "v4.0 真金白银进化版" in actual_js
-    assert ".stance-card" in html and "buildHeroStanceHtml" in html
-    assert ".stance-card" in actual_js and "buildHeroStanceHtml" in actual_js
+    assert ".stance-card" not in html and "buildHeroStanceHtml" not in html
+    assert ".stance-card" not in actual_js and "buildHeroStanceHtml" not in actual_js
 
 
 # ---------------------------------------------------------------------------

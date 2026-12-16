@@ -345,6 +345,35 @@ def _scrub_foreign_tickers_in_segment(
     return out.strip()
 
 
+def _sanitize_assumed_holding_phrasing(text: str) -> str:
+    """Rewrite wording that falsely implies the user already holds a live brokerage position."""
+    if not text:
+        return text
+    out = text
+    out = re.sub(r"已为持仓\s*(\d+(?:\.\d+)?%)", r"模型参考仓位 \1", out)
+    out = re.sub(r"已为持仓", "模型参考轻仓", out)
+    out = re.sub(r"(?<![机构基金外资北向主力空])(?:已持仓|已建仓)\s*(\d+(?:\.\d+)?%)", r"模型参考仓位 \1", out)
+    out = re.sub(r"(?<![机构基金外资北向主力空])(?:已持仓|已建仓)", "模型参考轻仓", out)
+    out = re.sub(r"就继续拿|继续拿", "可继续跟踪", out)
+    out = re.sub(r"继续持有|顺势持有", "继续跟踪", out)
+    out = re.sub(
+        r"(?:^|(?<=[，；。·|\s]))持有\s*([A-Z]{2,5}(?:\s*/\s*[A-Z]{2,5})*\s*\d+(?:\.\d+)?%)",
+        r"参考轻仓 \1",
+        out,
+    )
+    out = re.sub(
+        r"(?:^|(?<=[，；。·|\s]))持有\s*([A-Z]{2,5}(?:\s*/\s*[A-Z]{2,5})*)",
+        r"参考关注 \1",
+        out,
+    )
+    out = re.sub(
+        r"(?:^|(?<=[，；。·|\s]))持([A-Z]{2,5})底仓",
+        r"参考\1底仓",
+        out,
+    )
+    return out
+
+
 def _scrub_cross_mainline_leaked_tickers(
     mainlines: list[MainlineItem],
 ) -> tuple[list[MainlineItem], list[str]]:
@@ -1884,6 +1913,14 @@ def audit_and_repair_state(
             if cleaned != val:
                 updates[field_name] = cleaned
 
+        for f_name in ("status", "action", "plain", "summary", "watch_points", "chain"):
+            val = updates.get(f_name, getattr(m, f_name, ""))
+            if val:
+                fixed = _sanitize_assumed_holding_phrasing(val)
+                if fixed != val:
+                    updates[f_name] = fixed
+                    repairs.append(f"M{idx}.{f_name}: 将假定实盘持仓措辞修正为模型参考跟踪口径")
+
         if bundle.market.live.marketSession == "INTRADAY":
             for f_name in ("chain", "watch_points"):
                 val = updates.get(f_name, getattr(m, f_name, ""))
@@ -2128,6 +2165,14 @@ def audit_and_repair_state(
         cleaned = _sanitize_text(val, fallback_txt)
         if cleaned != val:
             meta_updates[f_name] = cleaned
+
+    for f_name in ("headline", "plain_guide", "market_brief"):
+        val = meta_updates.get(f_name, getattr(state.meta, f_name, ""))
+        if val:
+            fixed = _sanitize_assumed_holding_phrasing(val)
+            if fixed != val:
+                meta_updates[f_name] = fixed
+                repairs.append(f"meta.{f_name}: 将假定实盘持仓措辞修正为模型参考跟踪口径")
 
     if bundle.market.live.marketSession == "INTRADAY":
         for f_name in ("headline", "plain_guide", "next_gate", "market_brief"):

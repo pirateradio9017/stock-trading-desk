@@ -510,3 +510,23 @@ def test_auditor_blocks_mrvl_in_asic_stocks_and_scrubs_m2_text_leakage():
     assert "MRVL" in m3_clean.chain
     assert m3_clean.reasoning is not None and "MRVL" in m3_clean.reasoning.confirmation
     assert any("M2.action" in r for r in repairs)
+
+
+def test_auditor_rewrites_assumed_live_holding_phrasing_to_model_reference():
+    from src.research.auditor import _sanitize_assumed_holding_phrasing
+
+    s_status = "盘中稳健领跑 · 等权 +3.31% 超额 +2.77pp，LITE+4.23%/MRVL+4.30% 强于 COHR+1.25%，MRVL 已为持仓 1%"
+    s_action = "持有 MRVL/COHR · 等回踩"
+    s_plain = "光模块是持续轮动主线，MRVL 已持仓，COHR 守住 246 就继续拿，LITE 波动大可小仓。"
+    s_safe = "机构持仓持续稳定，维持支持多头结构，增持预期升温。"
+
+    out_status = _sanitize_assumed_holding_phrasing(s_status)
+    out_action = _sanitize_assumed_holding_phrasing(s_action)
+    out_plain = _sanitize_assumed_holding_phrasing(s_plain)
+
+    assert "已为持仓" not in out_status and "MRVL 模型参考仓位 1%" in out_status
+    assert out_action == "参考关注 MRVL/COHR · 等回踩"
+    assert "已持仓" not in out_plain and "继续拿" not in out_plain
+    assert "MRVL 模型参考轻仓" in out_plain and "COHR 守住 246 可继续跟踪" in out_plain
+    assert "持续轮动主线" in out_plain
+    assert _sanitize_assumed_holding_phrasing(s_safe) == s_safe
