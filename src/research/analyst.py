@@ -594,9 +594,14 @@ def _reconcile_draft_source_urls(draft: ResearchDraft, bundle: IngestionBundle) 
     for n in bundle.news.research_items:
         if n.link and n.link.startswith(("http://", "https://")):
             extra_cycle_urls.add(n.link.strip())
+    sec_url_to_syms: dict[str, set[str]] = {}
     for f in bundle.primary.sec_filings:
         if f.url and f.url.startswith(("http://", "https://")):
-            extra_cycle_urls.add(f.url.strip())
+            clean_f_url = f.url.strip()
+            extra_cycle_urls.add(clean_f_url)
+            f_sym = (f.sym or "").strip().upper()
+            if f_sym:
+                sec_url_to_syms.setdefault(_normalize_url_key(clean_f_url), set()).add(f_sym)
     verified_cycle_urls = allowed_set | extra_cycle_urls
 
     repaired = 0
@@ -608,20 +613,23 @@ def _reconcile_draft_source_urls(draft: ResearchDraft, bundle: IngestionBundle) 
     for dm in draft.mainlines:
         raw_url = (dm.source_url or "").strip()
         is_generic = _is_generic_quote_like_url(raw_url)
-        if not is_generic and (raw_url in allowed_set or raw_url in extra_cycle_urls):
+        anchor = (dm.anchor_sym or "").strip().upper()
+        members = {s.upper() for s in _extract_syms(dm.stocks)}
+        if anchor:
+            members.add(anchor)
+        raw_norm = _normalize_url_key(raw_url)
+        filing_syms = sec_url_to_syms.get(raw_norm)
+        is_mismatched_sec = bool(filing_syms and members and not (filing_syms & members))
+        if not is_generic and not is_mismatched_sec and (raw_url in allowed_set or raw_url in extra_cycle_urls):
             dm.source_url = raw_url
             continue
-        if not is_generic:
-            norm_hit = norm_to_exact.get(_normalize_url_key(raw_url))
+        if not is_generic and not is_mismatched_sec:
+            norm_hit = norm_to_exact.get(raw_norm)
             if norm_hit is not None and not _is_generic_quote_like_url(norm_hit):
                 dm.source_url = norm_hit
                 repaired += 1
                 continue
 
-        anchor = (dm.anchor_sym or "").strip().upper()
-        members = {s.upper() for s in _extract_syms(dm.stocks)}
-        if anchor:
-            members.add(anchor)
         replacement: str | None = None
 
         # 1) Prefer current-cycle SEC filing with excerpt matching mainline members

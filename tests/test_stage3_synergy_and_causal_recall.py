@@ -538,3 +538,163 @@ def test_fp_cache_broken_by_score_inversion_build_sha_and_anchor_move(
     assert "+2.35%" in st_txt
     assert "-1.45%" in st_txt
     assert "+0.10%" not in st_txt and "+0.20%" not in st_txt
+
+
+def test_cross_symbol_sec_mismatch_reconcile_and_auditor_promotion() -> None:
+    now_utc = datetime(2026, 12, 16, 15, 0, tzinfo=timezone.utc)
+    tsm_filing = SecFilingSignal(
+        sym="TSM",
+        company="Taiwan Semiconductor Manufacturing Co.",
+        cik="0001046179",
+        form="6-K",
+        filing_date="2026-12-16",
+        accession_number="0001046179-26-000088",
+        items="9.01",
+        url="https://www.sec.gov/Archives/edgar/data/1046179/000104617926000088/tsm-6k.htm",
+        excerpt="TSMC reported monthly foundry revenue growth driven by advanced node demand.",
+    )
+    cohr_filing = SecFilingSignal(
+        sym="COHR",
+        company="Coherent Corp.",
+        cik="0000820318",
+        form="8-K",
+        filing_date="2026-12-16",
+        accession_number="0000820318-26-000041",
+        items="2.02",
+        url="https://www.sec.gov/Archives/edgar/data/820318/000082031826000041/cohr-8k.htm",
+        excerpt="Coherent Corp. reported 800G optical transceiver shipments surged 42% YoY.",
+    )
+    lite_news = RawWireItem(
+        event_id="wire-lite-1",
+        title="Lumentum sees surging 800G optical laser orders from AI data centers",
+        summary="Lumentum (LITE) raised optical transceiver shipment outlook on hyperscaler demand.",
+        tag="光通信",
+        source="Reuters",
+        tier="L1_OFFICIAL",
+        lang="en",
+        pub_dt_utc=now_utc,
+        pub_date_cn="2026-12-16 22:45 UTC+8",
+        link="https://www.reuters.com/technology/lumentum-optical-orders-2026-12-16/",
+        score=88,
+        importance=3,
+    )
+
+    # (a1) _reconcile_draft_source_urls: TSM 6-K attached to COHR/LITE mainline -> re-assigned to matched LITE news
+    bundle_news_only = SimpleNamespace(
+        fetched_at_utc=now_utc,
+        market=SimpleNamespace(
+            valuations={"COHR": SimpleNamespace(forward_pe=24.0, source_url="https://finance.yahoo.com/quote/COHR")},
+            live=SimpleNamespace(session_rotation=None),
+        ),
+        primary=SimpleNamespace(sec_filings=[tsm_filing], macro_proxies=[], calendar_events=[]),
+        news=SimpleNamespace(research_items=[lite_news]),
+    )
+    dm_cohr_news = SimpleNamespace(
+        anchor_sym="COHR",
+        stocks="COHR:Coherent相干, LITE:Lumentum",
+        title="光通信与800G光模块景气扩散",
+        chain="AI集群带宽升级 | 800G光模块放量 | COHR与LITE订单兑现",
+        plain="光通信高速率需求强劲。",
+        summary="Lumentum 800G光模块订单超预期。",
+        source_url=tsm_filing.url,
+    )
+    dm_tsm_own = SimpleNamespace(
+        anchor_sym="TSM",
+        stocks="TSM:台积电, NVDA:英伟达",
+        title="晶圆代工先进制程满载",
+        chain="AI算力需求 | 先进制程满载 | 台积电营收兑现",
+        plain="台积电月度营收延续高增长。",
+        summary="TSM 6-K 显示先进制程需求强劲。",
+        source_url=tsm_filing.url,
+    )
+    repaired_a1 = _reconcile_draft_source_urls(
+        SimpleNamespace(mainlines=[dm_cohr_news, dm_tsm_own]),  # type: ignore[arg-type]
+        bundle_news_only,  # type: ignore[arg-type]
+    )
+    assert repaired_a1 == 1
+    assert dm_cohr_news.source_url == lite_news.link
+    assert dm_tsm_own.source_url == tsm_filing.url
+
+    # (a2) _reconcile_draft_source_urls: when member SEC filing with excerpt exists, re-assign to COHR 8-K
+    bundle_with_cohr_sec = SimpleNamespace(
+        fetched_at_utc=now_utc,
+        market=bundle_news_only.market,
+        primary=SimpleNamespace(sec_filings=[tsm_filing, cohr_filing], macro_proxies=[], calendar_events=[]),
+        news=SimpleNamespace(research_items=[lite_news]),
+    )
+    dm_cohr_sec = SimpleNamespace(
+        anchor_sym="COHR",
+        stocks="COHR:Coherent相干, LITE:Lumentum",
+        title="光通信与800G光模块景气扩散",
+        chain="AI集群带宽升级 | 800G光模块放量 | COHR订单兑现",
+        plain="Coherent 800G出货大增。",
+        summary="COHR 8-K 显示光模块出货增长42%。",
+        source_url=tsm_filing.url,
+    )
+    repaired_a2 = _reconcile_draft_source_urls(
+        SimpleNamespace(mainlines=[dm_cohr_sec]),  # type: ignore[arg-type]
+        bundle_with_cohr_sec,  # type: ignore[arg-type]
+    )
+    assert repaired_a2 == 1
+    assert dm_cohr_sec.source_url == cohr_filing.url
+
+    # (b) audit_and_repair_state: top-level cross-symbol TSM SEC filing (was_unmatched=False,
+    #     claim_support="unverified_relevance", matched_symbol="TSM") auto-promotes verified LITE evidence
+    from src.research.analyst import build_deterministic_draft, draft_to_state_response
+    from src.research.state_machine import evaluate_governance_window
+    from test_research import _make_test_bundle
+
+    full_bundle = _make_test_bundle(now_utc)
+    full_bundle.primary.sec_filings = [tsm_filing, *full_bundle.primary.sec_filings]
+    full_bundle.news.research_items = [lite_news, *full_bundle.news.research_items]
+    dec = evaluate_governance_window(now_utc, has_prev_state=False)
+    base_state = draft_to_state_response(build_deterministic_draft(full_bundle, None, dec), full_bundle, dec)
+
+    # First verify baseline without promotable evidence: cross-symbol SEC stays unverified_relevance with matched_symbol="TSM"
+    ml_cross_sec_no_ev = base_state.mainlines[0].model_copy(
+        update={
+            "anchor_sym": "COHR",
+            "stocks": "COHR:Coherent相干, LITE:Lumentum",
+            "title": "光通信与800G光模块景气扩散",
+            "plain": "光模块需求拉动板块走强。",
+            "summary": "Lumentum 与 Coherent 800G 光模块订单持续增长。",
+            "source_url": tsm_filing.url,
+            "reasoning": MainlineReasoning(evidence=[]),
+        }
+    )
+    baseline_repaired, _ = audit_and_repair_state(
+        base_state.model_copy(update={"mainlines": [ml_cross_sec_no_ev, *base_state.mainlines[1:]]}),
+        full_bundle,
+    )
+    base_cite = baseline_repaired.mainlines[0].citation_audit
+    assert base_cite is not None
+    assert base_cite.source_traceability == "current_cycle_verified"
+    assert base_cite.claim_support == "unverified_relevance"
+    assert base_cite.matched_symbol == "TSM"
+
+    # Now attach member LITE company_catalyst_supported news evidence -> top-level source_url auto-promotes
+    ml_cross_sec_with_ev = ml_cross_sec_no_ev.model_copy(
+        update={
+            "reasoning": MainlineReasoning(
+                evidence=[
+                    ResearchEvidence(
+                        kind="report",
+                        text="Lumentum (LITE) sees surging 800G optical laser orders from AI data centers",
+                        source="Reuters",
+                        as_of="2026-12-16",
+                        source_url=lite_news.link,
+                    )
+                ]
+            ),
+        }
+    )
+    promoted_state, report = audit_and_repair_state(
+        base_state.model_copy(update={"mainlines": [ml_cross_sec_with_ev, *base_state.mainlines[1:]]}),
+        full_bundle,
+    )
+    m0 = promoted_state.mainlines[0]
+    assert m0.source_url == lite_news.link
+    assert m0.citation_audit is not None
+    assert m0.citation_audit.claim_support == "company_catalyst_supported"
+    assert m0.citation_audit.matched_symbol == "LITE"
+    assert any("联动晋升主线信源" in r for r in report.repairs)

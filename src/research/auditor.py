@@ -1328,8 +1328,14 @@ def audit_and_repair_state(
                 prior_verified_urls,
             )
             updates["reasoning"] = candidate_for_cite.reasoning.model_copy(update={"evidence": audited_ev})
+            is_cross_sym_sec_mismatch = (
+                citation_audit.claim_support == "unverified_relevance"
+                and bool(citation_audit.matched_symbol)
+                and "sec.gov/" in (candidate_for_cite.source_url or "").lower()
+            )
             can_promote_from_ev = (
                 citation_audit.claim_support in ("market_reference_only", "macro_inferred")
+                or is_cross_sym_sec_mismatch
                 or (was_unmatched and citation_audit.claim_support == "unverified_relevance")
             ) and citation_audit.numeric_verified is not False
             if can_promote_from_ev:
