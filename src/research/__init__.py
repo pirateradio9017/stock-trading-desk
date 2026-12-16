@@ -52,8 +52,11 @@ from src.research.rotation import THEMES, overseas_watch, ranked_baskets, rotati
 from src.research.setups import build_anchor_reviews, build_setups
 from src.research.state_machine import (
     GovernanceDecision,
+    MainlineBreadthStats,
+    apply_mainlines_breadth_cap,
     default_state_path,
     evaluate_governance_window,
+    evaluate_mainline_breadth,
     evolve_state,
     load_previous_state,
     save_state,
@@ -1160,6 +1163,9 @@ async def run_research_cycle(
         history_note=synthesis.history_note,
         evolution_summary=pre_evolution,
     )
+    breadth_capped_mls = apply_mainlines_breadth_cap(evolved.mainlines, bundle.market)
+    if breadth_capped_mls != evolved.mainlines:
+        evolved = evolved.model_copy(update={"mainlines": breadth_capped_mls})
     clamped_mls = _clamp_mainlines_tactical_rulers(evolved.mainlines, bundle.market)
     if clamped_mls != evolved.mainlines:
         evolved = evolved.model_copy(update={"mainlines": clamped_mls})
@@ -1500,14 +1506,17 @@ __all__ = [
     "AuditCheck",
     "AuditReport",
     "GovernanceDecision",
+    "MainlineBreadthStats",
     "ResearchDraft",
     "ResearchResult",
     "SynthesisOutput",
+    "apply_mainlines_breadth_cap",
     "audit_and_repair_state",
     "build_deterministic_draft",
     "build_research_context",
     "default_state_path",
     "evaluate_governance_window",
+    "evaluate_mainline_breadth",
     "evolve_state",
     "load_previous_state",
     "resolve_tactical_ruler",

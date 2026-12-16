@@ -55,6 +55,9 @@ GovernanceWindow = Literal[
 ]
 
 _STATUS_PREFIX_RE = re.compile(r"^\[First_seen:[^\]]*\]\s*")
+_BREADTH_TAG_RE = re.compile(r"\[宽度\s+\d+/\d+[^\]]*\]\s*")
+_OFFENSIVE_ACTION_RE = re.compile(r"(?:核心|重仓|全线|积极|防守).{0,2}主攻|积极进攻")
+_OFFENSIVE_OR_SPLIT_ACTION_RE = re.compile(r"(?:核心|重仓|全线|积极|防守).{0,2}主攻|积极进攻|分化观察")
 
 _TIER_LABELS: dict[str, tuple[str, Literal["sage", "ochre", "slate"]]] = {
     "upgrade": ("准备升级", "sage"),
@@ -481,6 +484,149 @@ def _refresh_technicals(anchor_sym: str, market: MarketSnapshot) -> QuantTechnic
         return None
     bench_series = market.series_map.get("SPY")
     return compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc, bench_series=bench_series).to_schema()
+
+
+@dataclass(frozen=True)
+class MainlineBreadthStats:
+    """Deterministic constituent-level breadth audit for a single mainline."""
+
+    healthy_count: int
+    total_count: int
+    healthy_syms: tuple[str, ...]
+    unhealthy_syms: tuple[str, ...]
+    cap_score: int | None
+    tag: str
+
+
+def _resolve_symbol_5d_return(sym: str, market: MarketSnapshot) -> float | None:
+    q = market.get_quote(sym)
+    if q is not None and q.r5 is not None and math.isfinite(q.r5):
+        return float(q.r5)
+    ser = market.series_map.get(sym)
+    if ser is not None and len(ser.closes) >= 6:
+        c_now = ser.closes[-1]
+        c_prev = ser.closes[-6]
+        if (
+            c_now is not None
+            and c_prev is not None
+            and math.isfinite(c_now)
+            and math.isfinite(c_prev)
+            and c_prev > 0
+        ):
+            return ((float(c_now) - float(c_prev)) / float(c_prev)) * 100.0
+    return None
+
+
+def evaluate_mainline_breadth(
+    mainline: MainlineItem,
+    market: MarketSnapshot,
+) -> MainlineBreadthStats:
+    """Measure constituent breadth via underlying quant_profile: not ice_veto AND (above_bbi OR 5D excess vs SPY > 0)."""
+    ordered_syms: list[str] = []
+    seen: set[str] = set()
+    raw_members = _extract_syms(mainline.stocks)
+    anchor_u = str(mainline.anchor_sym or "").strip().upper()
+    if anchor_u:
+        ordered_syms.append(anchor_u)
+        seen.add(anchor_u)
+    for raw_s in raw_members:
+        su = str(raw_s or "").strip().upper()
+        if su and su not in seen:
+            ordered_syms.append(su)
+            seen.add(su)
+
+    spy_ser = market.series_map.get("SPY") or market.series_map.get("^GSPC")
+    spy_r5 = _resolve_symbol_5d_return("SPY", market)
+    if spy_r5 is None:
+        spy_r5 = _resolve_symbol_5d_return("^GSPC", market)
+
+    healthy_syms: list[str] = []
+    unhealthy_syms: list[str] = []
+    for sym in ordered_syms:
+        ser = market.series_map.get(sym)
+        prof = (
+            compute_symbol_quant_profile(ser, now_utc=market.fetched_at_utc, bench_series=spy_ser)
+            if ser is not None
+            else None
+        )
+        sym_r5 = _resolve_symbol_5d_return(sym, market)
+        excess_5d = (sym_r5 - spy_r5) if (sym_r5 is not None and spy_r5 is not None) else None
+
+        ice_veto = bool(prof.ice_veto) if prof is not None else False
+        above_bbi = prof.above_bbi if prof is not None else None
+        has_signal = (prof is not None and (ice_veto or above_bbi is not None)) or (excess_5d is not None)
+        if not has_signal:
+            continue
+
+        is_healthy = (not ice_veto) and (
+            (above_bbi is True) or (excess_5d is not None and excess_5d > 0.0)
+        )
+        if is_healthy:
+            healthy_syms.append(sym)
+        else:
+            unhealthy_syms.append(sym)
+
+    healthy_count = len(healthy_syms)
+    total_count = healthy_count + len(unhealthy_syms)
+    if total_count >= 1 and healthy_count == 0:
+        cap_score: int | None = 40
+        tag = f"[宽度 0/{total_count}·全线走弱待淘汰]"
+    elif total_count >= 2 and healthy_count <= 1:
+        cap_score = 65
+        tag = f"[宽度 {healthy_count}/{total_count}·仅龙头独撑]"
+    else:
+        cap_score = None
+        tag = ""
+
+    return MainlineBreadthStats(
+        healthy_count=healthy_count,
+        total_count=total_count,
+        healthy_syms=tuple(healthy_syms),
+        unhealthy_syms=tuple(unhealthy_syms),
+        cap_score=cap_score,
+        tag=tag,
+    )
+
+
+def apply_mainlines_breadth_cap(
+    mainlines: list[MainlineItem],
+    market: MarketSnapshot,
+) -> list[MainlineItem]:
+    """Deterministically enforce sector breadth score caps (<=65 for solo leader, <=40 for 0 healthy)."""
+    if not mainlines or market is None or not hasattr(market, "series_map"):
+        return list(mainlines)
+    out: list[MainlineItem] = []
+    for m in mainlines:
+        br = evaluate_mainline_breadth(m, market)
+        raw_body = _strip_status_prefix(m.status)
+        clean_body = _BREADTH_TAG_RE.sub("", raw_body).strip()
+        if br.cap_score is not None:
+            new_score = min(int(m.score), br.cap_score)
+            new_body = f"{br.tag} {clean_body}".strip() if clean_body else br.tag
+            new_status = _format_status(m.first_seen, new_score, new_body)
+            upd: dict[str, object] = {}
+            if new_score != m.score:
+                upd["score"] = new_score
+            if new_status != m.status:
+                upd["status"] = new_status
+            if br.healthy_count == 0:
+                if m.action_tone in ("sage", "ochre"):
+                    upd["action_tone"] = "terra"
+                if _OFFENSIVE_OR_SPLIT_ACTION_RE.search(m.action or ""):
+                    upd["action"] = _OFFENSIVE_OR_SPLIT_ACTION_RE.sub("全线走弱待淘汰", m.action)
+            else:
+                if m.action_tone == "sage":
+                    upd["action_tone"] = "ochre"
+                if _OFFENSIVE_ACTION_RE.search(m.action or ""):
+                    upd["action"] = _OFFENSIVE_ACTION_RE.sub("分化观察", m.action)
+            out.append(m.model_copy(update=upd) if upd else m)
+        else:
+            if _BREADTH_TAG_RE.search(raw_body):
+                new_status = _format_status(m.first_seen, int(m.score), clean_body)
+                out.append(m.model_copy(update={"status": new_status}) if new_status != m.status else m)
+            else:
+                out.append(m)
+    return out
 
 
 def _resolve_ruler_levels(

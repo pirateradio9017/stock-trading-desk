@@ -79,7 +79,7 @@ from src.research.quant_signals import (
 )
 from src.research.rotation import THEMES as ROTATION_THEMES, ranked_baskets
 from src.research.setups import build_anchor_reviews
-from src.research.state_machine import GovernanceDecision
+from src.research.state_machine import GovernanceDecision, evaluate_mainline_breadth
 
 logger = logging.getLogger(__name__)
 
@@ -914,8 +914,16 @@ def build_research_context(
     if prev_state is not None:
         lines.append("\n=== 2. 上一期主线骨架（防抖与连续叙事参考） ===")
         for m in prev_state.mainlines:
+            br = evaluate_mainline_breadth(m, market)
+            breadth_note = ""
+            if br.total_count >= 1:
+                breadth_note = f" | 实测宽度={br.healthy_count}/{br.total_count}"
+                if br.healthy_count == 0:
+                    breadth_note += "【全线走弱·下个调仓窗必淘汰】"
+                elif br.total_count >= 2 and br.healthy_count <= 1:
+                    breadth_note += "【仅龙头独撑·主线分硬封顶65】"
             lines.append(
-                f"  {m.id} {m.title} | anchor={m.anchor_sym} | score={m.score} | first={m.first_seen} | {m.stocks}"
+                f"  {m.id} {m.title} | anchor={m.anchor_sym} | score={m.score}{breadth_note} | first={m.first_seen} | {m.stocks}"
             )
             lines.append(
                 f"    链:{m.chain[:150]} | 论点:{m.summary[:180]} | 节点:{m.watch_points[:120]}"
@@ -3111,13 +3119,21 @@ def _extract_llm_gate_snapshot(
             benchmarks[sym] = round(float(q.price), 6)
 
     anchor_prices: dict[str, float] = {}
+    member_prices: dict[str, float] = {}
     for m in (mainlines or ())[:5]:
         sym_a = str(getattr(m, "anchor_sym", "") or "").strip().upper()
-        if not sym_a or sym_a in anchor_prices:
-            continue
-        live_apx = _live_gate_price(market.get_quote(sym_a), session)
-        if live_apx is not None:
-            anchor_prices[sym_a] = round(live_apx, 6)
+        if sym_a and sym_a not in anchor_prices:
+            live_apx = _live_gate_price(market.get_quote(sym_a), session)
+            if live_apx is not None:
+                anchor_prices[sym_a] = round(live_apx, 6)
+                member_prices[sym_a] = round(live_apx, 6)
+        for raw_ms in _extract_syms(getattr(m, "stocks", "") or ""):
+            sym_m = str(raw_ms or "").strip().upper()
+            if not sym_m or sym_m in member_prices:
+                continue
+            live_mpx = _live_gate_price(market.get_quote(sym_m), session)
+            if live_mpx is not None:
+                member_prices[sym_m] = round(live_mpx, 6)
 
     ranks = ranked_baskets(market)
     top4_themes = [str(r["name"]) for r in ranks[:4] if r.get("name")]
@@ -3156,6 +3172,7 @@ def _extract_llm_gate_snapshot(
         "session": session,
         "benchmarks": benchmarks,
         "anchor_prices": anchor_prices,
+        "member_prices": member_prices,
         "top4_themes": top4_themes,
         "session_top_theme": session_top_theme,
         "latest_sec_accessions": latest_sec_accessions,
@@ -3316,6 +3333,60 @@ def should_reuse_prev_llm_synthesis(
             move_pct = ((cur_apx - prev_apx) / prev_apx) * 100.0
             if abs(move_pct) >= 2.5 - 1e-9:
                 return False, f"anchor_move:{sym_m}"
+
+    # (g0e) Basket tear wakeup: non-anchor equal-weight move >= 3.0% OR anchor-vs-peers divergence >= 4.0pp
+    prev_member_prices = gate_record.get("member_prices")
+    if isinstance(prev_member_prices, dict):
+        for m_prev in prev_mls:
+            sym_m = str(getattr(m_prev, "anchor_sym", "") or "").strip().upper()
+            peer_syms: list[str] = []
+            seen_peers: set[str] = set()
+            for raw_s in _extract_syms(getattr(m_prev, "stocks", "") or ""):
+                su = str(raw_s or "").strip().upper()
+                if su and su != sym_m and su not in seen_peers:
+                    seen_peers.add(su)
+                    peer_syms.append(su)
+            if not peer_syms:
+                continue
+            peer_moves: list[float] = []
+            for psym in peer_syms:
+                if psym not in prev_member_prices:
+                    continue
+                try:
+                    prev_ppx = float(prev_member_prices[psym])
+                except (TypeError, ValueError):
+                    continue
+                if prev_ppx <= 0 or not math.isfinite(prev_ppx):
+                    continue
+                cur_ppx = _live_gate_price(bundle.market.get_quote(psym), cur_session)
+                if cur_ppx is None:
+                    continue
+                peer_moves.append(((cur_ppx - prev_ppx) / prev_ppx) * 100.0)
+            if not peer_moves:
+                continue
+            peer_avg_move = sum(peer_moves) / len(peer_moves)
+            if abs(peer_avg_move) >= 3.0 - 1e-9:
+                return False, f"basket_non_anchor_move:{m_prev.id}({peer_avg_move:+.2f}%)"
+            prev_anc_raw = (
+                prev_anchor_prices.get(sym_m)
+                if isinstance(prev_anchor_prices, dict) and sym_m in prev_anchor_prices
+                else prev_member_prices.get(sym_m)
+            )
+            if sym_m and prev_anc_raw is not None:
+                try:
+                    prev_apx = float(prev_anc_raw)
+                except (TypeError, ValueError):
+                    prev_apx = 0.0
+                if prev_apx > 0 and math.isfinite(prev_apx):
+                    cur_apx = _live_gate_price(bundle.market.get_quote(sym_m), cur_session)
+                    if cur_apx is not None:
+                        anc_move = ((cur_apx - prev_apx) / prev_apx) * 100.0
+                        spread_pp = abs(anc_move - peer_avg_move)
+                        if spread_pp >= 4.0 - 1e-9:
+                            return (
+                                False,
+                                f"basket_divergence:{m_prev.id}({sym_m}{anc_move:+.2f}%_vs_peers{peer_avg_move:+.2f}%)",
+                            )
 
     # (g0c) New SEC EDGAR filing arrival since last LLM synthesis
     prev_sec = gate_record.get("latest_sec_accessions")
