@@ -1728,6 +1728,44 @@ process.on('beforeExit', () => {
     assert.ok(tdHtml.includes('const isWatchOnlyCard = fb.tier === "C" || row.category === "watch";'), 'C-tier watch cards must suppress buy band');
     assert.ok(tdHtml.includes('symFocusNotice'), 'Missing ?sym= fallback notice banner');
 
+    const mDisc = tdHtml.match(/function formatDisciplinedLimitStrip\(evo\) \{[\s\S]*?\n      \}/);
+    assert.ok(mDisc, 'Expected formatDisciplinedLimitStrip in automation/frontend/index.html');
+    const discCtx = vm.createContext({
+      numOrNull: (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null),
+    });
+    vm.runInContext(`${mDisc[0]}; globalThis.formatDisciplinedLimitStrip = formatDisciplinedLimitStrip;`, discCtx);
+    assert.equal(discCtx.formatDisciplinedLimitStrip({}), null, 'Legacy evolution payload without disciplined fields should return null');
+    const discPending = discCtx.formatDisciplinedLimitStrip({
+      live_disciplined_limit: { label: '实盘纪律限价买区', holding_sessions: 3, total: 0, wins: 0, losses: 0, neutral: 0, decided: 0, win_rate_pct: null, avg_return_pct: null },
+      skipped_above_zone_count: 0,
+    });
+    assert.equal(discPending.mode, 'pending');
+    assert.equal(discPending.primaryText, '待首日限价结算');
+    assert.equal(discPending.skippedText, '偏离买区跳过 0 笔');
+    const discSkipOnly = discCtx.formatDisciplinedLimitStrip({
+      live_disciplined_limit: { label: '实盘纪律限价买区', holding_sessions: 3, total: 0, wins: 0, losses: 0, neutral: 0, decided: 0, win_rate_pct: null, avg_return_pct: null },
+      skipped_above_zone_count: 4,
+    });
+    assert.equal(discSkipOnly.mode, 'skipped_only');
+    assert.equal(discSkipOnly.skippedText, '偏离买区跳过 4 笔');
+    const discActive = discCtx.formatDisciplinedLimitStrip({
+      live_setup_stats: { avg_return_pct: -2.38 },
+      live_disciplined_limit: { label: '实盘纪律限价买区', holding_sessions: 3, total: 5, wins: 3, losses: 1, neutral: 1, decided: 4, win_rate_pct: 75.0, avg_return_pct: 1.62 },
+      skipped_above_zone_count: 7,
+    });
+    assert.equal(discActive.mode, 'active');
+    assert.equal(discActive.primaryText, '胜率 75%（胜/决 3/4 · 成交 5 笔 · 3期）');
+    assert.equal(discActive.avgRetText, '均收益 +1.62%');
+    assert.equal(discActive.deltaText, '较全量剧本 +4.00pp');
+    assert.equal(discActive.skippedText, '偏离买区跳过 7 笔');
+    const discNeutralOnly = discCtx.formatDisciplinedLimitStrip({
+      live_disciplined_limit: { label: '实盘纪律限价买区', holding_sessions: 3, total: 1, wins: 0, losses: 0, neutral: 1, decided: 0, win_rate_pct: null, avg_return_pct: 0.15 },
+      skipped_above_zone_count: 1,
+    });
+    assert.equal(discNeutralOnly.mode, 'active');
+    assert.ok(discNeutralOnly.primaryText.includes('胜率 --（胜/决 0/0 · 成交 1 笔 · 3期）'));
+    assert.ok(tdHtml.includes('id="evoDisciplinedStrip"'), 'renderEvolutionScorecard must mount evoDisciplinedStrip');
+
     const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');
     const tdSpaJsMatch = tdSpaJsRaw.match(/const\s+INDEX_HTML\s*=\s*("[\s\S]*");\s*\nexport\s+default\s+INDEX_HTML;\s*$/)
       || tdSpaJsRaw.match(/export\s+default\s+("[\s\S]*");\s*$/);

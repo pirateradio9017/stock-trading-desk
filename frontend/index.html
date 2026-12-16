@@ -771,6 +771,34 @@
     .evo-kpi span { font-size: 11px; color: var(--muted); font-weight: 600; }
     .evo-kpi strong { font-family: var(--mono); font-size: 16px; color: var(--ink); }
     .evo-kpi small { font-size: 11px; color: var(--muted); }
+    .evo-disc-strip {
+      margin-top: 8px; padding: 9px 12px; border-radius: 12px;
+      background: var(--sub); border: 1px dashed rgba(46,111,94,.32);
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 6px 12px; min-width: 0; max-width: 100%;
+    }
+    .evo-disc-head {
+      display: inline-flex; align-items: center; flex-wrap: wrap;
+      gap: 6px; font-size: 11.5px; font-weight: 700; color: var(--ink);
+    }
+    .evo-disc-badge {
+      font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+      background: var(--sage-bg); color: var(--sage);
+    }
+    .evo-disc-metrics {
+      display: flex; align-items: center; flex-wrap: wrap;
+      gap: 4px 10px; font-size: 11.5px; color: var(--muted); min-width: 0;
+    }
+    .evo-disc-metrics strong {
+      font-family: var(--mono); font-size: 12px; color: var(--ink);
+    }
+    .evo-disc-skip {
+      font-family: var(--mono); font-size: 11px; padding: 1px 7px; border-radius: 999px;
+      background: var(--ochre-bg); color: var(--ochre); font-weight: 600;
+    }
+    .evo-disc-hint {
+      width: 100%; font-size: 11px; color: var(--muted); line-height: 1.45;
+    }
     .cal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
     .cal-row {
       padding: 8px 11px; border-radius: 10px; background: var(--sub); border: 1px solid var(--border);
@@ -4421,6 +4449,74 @@
         }
       }
 
+      /* Pure read-only formatter for parallel Disciplined Limit Execution track */
+      function formatDisciplinedLimitStrip(evo) {
+        if (!evo || (evo.live_disciplined_limit === undefined && evo.skipped_above_zone_count === undefined)) {
+          return null;
+        }
+        const discC = evo.live_disciplined_limit || null;
+        const setupC = evo.live_setup_stats || null;
+        const filledTotal = Math.max(0, Number(discC?.total) || 0);
+        const wins = Math.max(0, Number(discC?.wins) || 0);
+        const decided = Math.max(0, Number(discC?.decided) || 0);
+        const skipped = Math.max(0, Number(evo.skipped_above_zone_count) || 0);
+        const holdingSessions = Number(discC?.holding_sessions) || 3;
+        const title = (discC && typeof discC.label === "string" && discC.label.trim())
+          ? discC.label.trim()
+          : "实盘纪律限价买区";
+        const badge = "并行只读 · 不改权重";
+        const skippedText = `偏离买区跳过 ${skipped} 笔`;
+
+        if (filledTotal === 0) {
+          if (skipped > 0) {
+            return {
+              mode: "skipped_only",
+              title,
+              badge,
+              primaryText: "买区成交 0 笔",
+              avgRetText: "",
+              avgRetSign: 0,
+              deltaText: "",
+              deltaSign: 0,
+              skippedText,
+              hintText: "严格执行偏离买区·勿追，待回踩买区首单结算",
+            };
+          }
+          return {
+            mode: "pending",
+            title,
+            badge,
+            primaryText: "待首日限价结算",
+            avgRetText: "",
+            avgRetSign: 0,
+            deltaText: "",
+            deltaSign: 0,
+            skippedText,
+            hintText: "仅计 Bar 1 开盘或盘中回踩触及买区上沿的剧本 · 与全量剧本并行对照",
+          };
+        }
+
+        const winRate = numOrNull(discC?.win_rate_pct);
+        const avgRet = numOrNull(discC?.avg_return_pct);
+        const setupAvgRet = numOrNull(setupC?.avg_return_pct);
+        const deltaPp = (avgRet !== null && setupAvgRet !== null)
+          ? Number((avgRet - setupAvgRet).toFixed(2))
+          : null;
+        const winRateText = winRate !== null ? `${winRate.toFixed(0)}%` : "--";
+        return {
+          mode: "active",
+          title,
+          badge,
+          primaryText: `胜率 ${winRateText}（胜/决 ${wins}/${decided} · 成交 ${filledTotal} 笔 · ${holdingSessions}期）`,
+          avgRetText: avgRet !== null ? `均收益 ${avgRet >= 0 ? "+" : ""}${avgRet.toFixed(2)}%` : "均收益 --",
+          avgRetSign: avgRet === null ? 0 : (avgRet >= 0 ? 1 : -1),
+          deltaText: deltaPp !== null ? `较全量剧本 ${deltaPp >= 0 ? "+" : ""}${deltaPp.toFixed(2)}pp` : "",
+          deltaSign: deltaPp === null ? 0 : (deltaPp >= 0 ? 1 : -1),
+          skippedText,
+          hintText: "",
+        };
+      }
+
       /* Tab 4: Self-Evolution Scorecard + Continuous History + Macro */
       function renderEvolutionScorecard() {
         const box = document.getElementById("evolutionContainer");
@@ -4456,7 +4552,23 @@
         const mlC = evo.live_mainline_stats || null;
         const allocC = evo.live_allocated_stats || null;
         const repC = evo.replay_backtest_stats || null;
+        const discStrip = formatDisciplinedLimitStrip(evo);
         const fmtCohortFrac = c => c ? `${c.wins}/${c.decided} (${numOrNull(c.win_rate_pct) !== null ? c.win_rate_pct.toFixed(0) + "%" : "--"} · ${c.holding_sessions || 3}期)` : "--";
+        const discStripHtml = discStrip ? `
+          <div class="evo-disc-strip" id="evoDisciplinedStrip" data-mode="${esc(discStrip.mode)}">
+            <div class="evo-disc-head">
+              <span>${esc(discStrip.title)}</span>
+              <span class="evo-disc-badge">${esc(discStrip.badge)}</span>
+            </div>
+            <div class="evo-disc-metrics">
+              <strong>${esc(discStrip.primaryText)}</strong>
+              ${discStrip.avgRetText ? `<strong style="color:${discStrip.avgRetSign > 0 ? "var(--up)" : discStrip.avgRetSign < 0 ? "var(--down)" : "var(--ink)"};">${esc(discStrip.avgRetText)}</strong>` : ""}
+              ${discStrip.deltaText ? `<span class="mono" style="font-weight:600;color:${discStrip.deltaSign > 0 ? "var(--up)" : discStrip.deltaSign < 0 ? "var(--down)" : "var(--muted)"};">${esc(discStrip.deltaText)}</span>` : ""}
+              <span class="evo-disc-skip">${esc(discStrip.skippedText)}</span>
+            </div>
+            ${discStrip.hintText ? `<div class="evo-disc-hint">${esc(discStrip.hintText)}</div>` : ""}
+          </div>
+        ` : "";
 
         box.innerHTML = `
           <div class="grid-4">
@@ -4481,6 +4593,7 @@
               <small>排雷率 ${numOrNull(evo.veto_save_rate_pct) !== null ? evo.veto_save_rate_pct.toFixed(0) + "%" : "--"} · 规则v${esc(evo.rules_version || "2.0")}</small>
             </div>
           </div>
+          ${discStripHtml}
           ${evo.blended_rule_note ? `<div class="muted" style="font-size:11.5px;margin-top:6px;">${esc(evo.blended_rule_note)}</div>` : ""}
           ${cals.length ? `<div class="cal-grid">
             ${cals.map(c => {
