@@ -311,13 +311,18 @@ def test_shared_api_contract_invariants_and_export_fixtures(
     assert health.ok is True
     assert health.quotesCount == live.count == len(bundle.market.live.quotes)
     assert health.stateUpdatedAt is not None
+    assert state_payload.get("build_meta", {}).get("build_sha") == health_payload.get("build_sha")
+    assert state_payload.get("build_meta", {}).get("build_sha") != "local"
 
     # Enforce cross-endpoint contract invariants 1-3
     assert_mainlines_members_in_fresh_quote_pool(state, live)
     assert_candidates_non_placeholder_and_diverse_coords(state)
     assert_non_intraday_prefers_extended_quote(live)
 
-    # Normalize wall-clock & git-sha fields in exported health snapshot so re-runs are byte-stable
+    # Normalize wall-clock & git-sha fields in exported snapshots so re-runs are byte-stable
+    stable_state = dict(state_payload)
+    if isinstance(stable_state.get("build_meta"), dict):
+        stable_state["build_meta"] = {**stable_state["build_meta"], "build_sha": "contract-fixture"}
     stable_health = dict(health_payload)
     stable_health["serverTimeUtc"] = "2026-11-27T13:15:05Z"
     stable_health["stateAgeMinutes"] = 0
@@ -325,7 +330,7 @@ def test_shared_api_contract_invariants_and_export_fixtures(
     stable_health["build_sha"] = "contract-fixture"
     ServerHealthResponse.model_validate(stable_health)
 
-    _write_deterministic_json(CONTRACT_STATE_PATH, state_payload)
+    _write_deterministic_json(CONTRACT_STATE_PATH, stable_state)
     _write_deterministic_json(CONTRACT_LIVE_PATH, live_payload)
     _write_deterministic_json(CONTRACT_HEALTH_PATH, stable_health)
 

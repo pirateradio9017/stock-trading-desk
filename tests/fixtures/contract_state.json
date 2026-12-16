@@ -2069,10 +2069,10 @@
     "rules_version": "2.2",
     "scoring_basis": "first_published_per_day",
     "publish_batch_id": "sync-20261127T211500",
-    "ledger_sha256": "3c692451dc5d0142f36bf30f8289f82daf51ff7af104e39a1555113214b10444",
+    "ledger_sha256": "ffabf95232276633dcf658d82ab7e199974dea8ebb8968847f90c72739a67570",
     "ledger_entry_count": 4,
     "reconciliation_status": "matched",
-    "reconciliation_note": "同批对账一致(batch=sync-20261127T211500, sha256=3c692451dc5d)",
+    "reconciliation_note": "同批对账一致(batch=sync-20261127T211500, sha256=ffabf9523227)",
     "replay_execution_note": "历史回放(N=0)与实盘已结算(N=0)分列统计；主口径严格按Bar N+1 Open次日开盘价因果入场（禁Bar N收盘偷看），当前行情缺次日开盘价，已回退次日收盘入场。",
     "updated_at": "2026-11-27 21:15 UTC+8",
     "live_total_graded": 0,
@@ -2454,7 +2454,7 @@
   "build_meta": {
     "data_batch_id": "sync-20261127T211500",
     "generated_at_utc": "2026-11-27T13:15:00Z",
-    "build_sha": "local",
+    "build_sha": "contract-fixture",
     "rules_version": "2.2"
   }
 }

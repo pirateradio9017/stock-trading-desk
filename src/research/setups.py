@@ -486,7 +486,7 @@ def _compute_scenario_levels(
             atr_mult = 1.75 if atr_pct >= 0.032 else 1.50
             max_stop_pct = 0.105 if atr_pct < 0.06 else min(0.15, max(0.105, 1.15 * atr_pct))
             atr_stop = price - max(price * 0.032, min(price * max_stop_pct, atr_mult * atr))
-            min_struct_atr_mult = 1.05 if atr_pct >= 0.06 else 1.35
+            min_struct_atr_mult = 1.05 if atr_pct >= 0.06 else (1.15 if atr_pct >= 0.048 else 1.35)
             max_tight_stop = min(price * 0.970, price - min_struct_atr_mult * atr)
             struct_floor = price * (1.0 - max_stop_pct)
             stop_cands: list[float] = []

@@ -11,7 +11,15 @@ import re
 from typing import Any, Literal
 
 from src.ingestion import IngestionBundle
-from src.models.schemas import CalendarEvent, MainlineItem, RedTeamReview, StateResponse, ThemeComparison, WatchGate
+from src.models.schemas import (
+    CalendarEvent,
+    CandidateItem,
+    MainlineItem,
+    RedTeamReview,
+    StateResponse,
+    ThemeComparison,
+    WatchGate,
+)
 from src.research.analyst import (
     ResearchDraft,
     SynthesisOutput,
@@ -274,6 +282,12 @@ def load_scout_us_bridge(
                 "roe_pct",
                 "fcf_to_assets_pct",
                 "rev_yoy_pct",
+                "price",
+                "ideal_buy_low",
+                "ideal_buy_high",
+                "stop_loss",
+                "target_1",
+                "target_2",
             ):
                 if item.get(opt_k) is not None:
                     row_hint[opt_k] = item[opt_k]
@@ -283,6 +297,62 @@ def load_scout_us_bridge(
         return valid
     except Exception:
         return []
+
+
+def _merge_setup_hints_preserving_bridge_guard(
+    *,
+    scout_bridge_items: list[dict[str, object]],
+    synthesis_hints: dict[str, dict[str, object]] | None,
+    mainlines: list[MainlineItem],
+    candidates: list[object],
+) -> dict[str, dict[str, object]]:
+    """Merge Scout US bridge hints with LLM synthesis hints while keeping external bridge stocks observation-only.
+
+    Protects native mainline & candidate pool symbols from being downgraded to observation-only if they
+    also appear in `scout_us_bridge.json`, while locking external bridge-only stocks to `observation_only=True`
+    and `alloc_pct=0.0` even when `synthesis_hints` also mentions them.
+    """
+    native_syms: set[str] = set()
+    for ml in mainlines:
+        anc = str(getattr(ml, "anchor_sym", "") or "").strip().upper()
+        if anc:
+            native_syms.add(anc)
+        for s in _parse_syms_from_stocks_field(str(getattr(ml, "stocks", "") or "")):
+            native_syms.add(s)
+    for cand in candidates:
+        for s in _parse_syms_from_stocks_field(str(getattr(cand, "stocks", "") or "")):
+            native_syms.add(s)
+
+    merged: dict[str, dict[str, object]] = {}
+    bridge_external_syms: set[str] = set()
+    for sb_item in scout_bridge_items:
+        sb_sym = str(sb_item.get("symbol") or "").strip().upper()
+        if not sb_sym:
+            continue
+        entry = dict(sb_item)
+        if sb_sym in native_syms:
+            entry["observation_only"] = False
+            entry.pop("alloc_pct", None)
+        else:
+            entry["observation_only"] = True
+            entry["alloc_pct"] = 0.0
+            bridge_external_syms.add(sb_sym)
+        merged[sb_sym] = entry
+
+    if synthesis_hints:
+        for raw_sym, raw_hint in synthesis_hints.items():
+            sym_u = str(raw_sym or "").strip().upper()
+            if not sym_u or not isinstance(raw_hint, dict):
+                continue
+            combined = {**(merged.get(sym_u) or {}), **dict(raw_hint)}
+            if sym_u in bridge_external_syms:
+                combined["observation_only"] = True
+                combined["alloc_pct"] = 0.0
+            elif sym_u in native_syms and "observation_only" not in raw_hint:
+                combined["observation_only"] = False
+            merged[sym_u] = combined
+
+    return merged
 
 
 def _parse_syms_from_stocks_field(stocks: str) -> list[str]:
@@ -951,6 +1021,76 @@ def _sync_stance_with_setups(
     return meta.model_copy(update=updates) if updates else meta
 
 
+_MAINLINE_ID_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])M[1-5](?![A-Za-z0-9_])")
+
+
+def _normalize_mainlines_rank_order(
+    mainlines: list[MainlineItem],
+    candidates: list[CandidateItem],
+    *,
+    allow_structural_rebalance: bool,
+    hysteresis_margin: int = 5,
+) -> tuple[list[MainlineItem], list[CandidateItem]]:
+    """Enforce descending M1..M5 score ordering with lock-window hysteresis and sync candidate linked_to."""
+    if not mainlines:
+        return list(mainlines), list(candidates)
+
+    if allow_structural_rebalance:
+        indexed = list(enumerate(mainlines))
+        indexed.sort(key=lambda pair: (-int(pair[1].score), pair[0]))
+        ordered = [m for _, m in indexed]
+    else:
+        margin = max(1, int(hysteresis_margin))
+        ordered = list(mainlines)
+        while True:
+            swapped = False
+            for i in range(len(ordered) - 1):
+                if int(ordered[i + 1].score) >= int(ordered[i].score) + margin:
+                    ordered[i], ordered[i + 1] = ordered[i + 1], ordered[i]
+                    swapped = True
+            if swapped:
+                continue
+            promoted = False
+            for j in range(1, len(ordered)):
+                for i in range(j):
+                    if int(ordered[j].score) >= int(ordered[i].score) + margin:
+                        item = ordered.pop(j)
+                        ordered.insert(i, item)
+                        promoted = True
+                        break
+                if promoted:
+                    break
+            if not promoted:
+                break
+
+    id_map: dict[str, str] = {}
+    renumbered_mainlines: list[MainlineItem] = []
+    for idx, m in enumerate(ordered, start=1):
+        new_id = f"M{idx}"
+        old_id = str(m.id or "").strip().upper()
+        if old_id:
+            id_map[old_id] = new_id
+        renumbered_mainlines.append(m.model_copy(update={"id": new_id}) if m.id != new_id else m)
+
+    if not candidates or not any(old_k != new_v for old_k, new_v in id_map.items()):
+        return renumbered_mainlines, list(candidates)
+
+    remapped_candidates: list[CandidateItem] = []
+    for c in candidates:
+        raw_linked = str(getattr(c, "linked_to", "") or "")
+        if raw_linked:
+            new_linked = _MAINLINE_ID_TOKEN_RE.sub(
+                lambda match: id_map.get(match.group(0), match.group(0)),
+                raw_linked,
+            )
+            remapped_candidates.append(
+                c.model_copy(update={"linked_to": new_linked}) if new_linked != raw_linked else c
+            )
+        else:
+            remapped_candidates.append(c)
+    return renumbered_mainlines, remapped_candidates
+
+
 async def run_research_cycle(
     bundle: IngestionBundle,
     *,
@@ -1023,6 +1163,13 @@ async def run_research_cycle(
     clamped_mls = _clamp_mainlines_tactical_rulers(evolved.mainlines, bundle.market)
     if clamped_mls != evolved.mainlines:
         evolved = evolved.model_copy(update={"mainlines": clamped_mls})
+    norm_mls, norm_cands = _normalize_mainlines_rank_order(
+        evolved.mainlines,
+        evolved.candidates,
+        allow_structural_rebalance=governance.allow_structural_rebalance,
+    )
+    if norm_mls != evolved.mainlines or norm_cands != evolved.candidates:
+        evolved = evolved.model_copy(update={"mainlines": norm_mls, "candidates": norm_cands})
     ranks = ranked_baskets(bundle.market)
     use_llm_candidates = (
         synthesis.engine_mode in ("deepseek", "gemini")
@@ -1062,13 +1209,12 @@ async def run_research_cycle(
         fred_history=bundle.primary.fred_history,
     )
     sec_funds = bundle.primary.sec_fundamentals
-    merged_hints: dict[str, dict[str, object]] = {}
-    for sb_item in load_scout_us_bridge(now_utc=now_utc):
-        sb_sym = str(sb_item.get("symbol") or "").upper()
-        if sb_sym:
-            merged_hints[sb_sym] = sb_item
-    if synthesis.setup_hints:
-        merged_hints.update(synthesis.setup_hints)
+    merged_hints = _merge_setup_hints_preserving_bridge_guard(
+        scout_bridge_items=load_scout_us_bridge(now_utc=now_utc),
+        synthesis_hints=synthesis.setup_hints,
+        mainlines=evolved.mainlines,
+        candidates=candidates,
+    )
     eff_setup_hints = merged_hints or None
     initial_setups = build_setups(
         evolved.mainlines,
@@ -1296,10 +1442,12 @@ async def run_research_cycle(
     publish_batch_id = _make_publish_batch_id(pre_evo_state, now_utc)
     if red_team_status["status"] == "COMPLETED":
         red_team_status["basis_batch_id"] = publish_batch_id
+    from src.config import resolve_build_sha
+
     build_meta = {
         "data_batch_id": publish_batch_id,
         "generated_at_utc": now_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "build_sha": os.getenv("DESK_BUILD_SHA", "").strip() or "local",
+        "build_sha": resolve_build_sha(),
         "rules_version": EVOLUTION_RULES_VERSION,
     }
     final_evolution, ledger_payload = prepare_cycle_predictions(

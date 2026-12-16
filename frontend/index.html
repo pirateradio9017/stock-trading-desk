@@ -668,16 +668,49 @@
     .archive-fold[open] > summary::before { content: "▾"; color: var(--sage); }
     .archive-fold > summary > :first-child { margin-right: auto; text-align: left; }
     .archive-sub { font-size: 11.5px; font-weight: 500; color: var(--muted); line-height: 1.5; }
-    .ladder-labels { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; font-family: var(--mono); color: var(--muted); margin-bottom: 6px; gap: 6px; }
+    .ladder-labels { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; font-family: var(--mono); color: var(--muted); margin-bottom: 6px; gap: 6px; flex-wrap: wrap; }
     .ladder-track {
       position: relative; height: 8px; border-radius: 999px;
       background: linear-gradient(90deg, #EED2CC 0%, #EED2CC var(--pin, 35%), #CFE4DC var(--pin, 35%), #CFE4DC 100%);
     }
+    .ladder-buy-band {
+      position: absolute; top: -1px; bottom: -1px; border-radius: 999px;
+      background: rgba(46,111,94,.38); border: 1px solid rgba(46,111,94,.68);
+      pointer-events: none; z-index: 1;
+    }
     .ladder-pin {
       position: absolute; top: 50%; width: 14px; height: 14px; border-radius: 50%;
       background: #1B201D; border: 2.5px solid #FFF; box-shadow: 0 1px 4px rgba(0,0,0,.30);
+      transform: translate(-50%, -50%); z-index: 2;
+    }
+    .ladder-buy-meta {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;
+      margin-top: 5px; font-size: 11px; color: var(--muted); font-family: var(--mono);
+    }
+    .setup-exec-pill { font-size: 10.5px; font-weight: 700; padding: 1.5px 7px; border-radius: 999px; white-space: nowrap; }
+    .setup-ext-risk-banner {
+      padding: 6px 9px; border-radius: 9px; font-size: 11.2px; line-height: 1.45;
+      background: #FDF4E7; border: 1px solid rgba(176,118,38,.36); color: #7C5115;
+    }
+    .setup-ext-risk-banner.is-breach {
+      background: var(--terra-bg); border-color: rgba(182,70,56,.38); color: var(--terra);
+    }
+    .setup-ext-risk-banner[hidden] { display: none; }
+    .ml-mini-ruler {
+      display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; margin-left: 6px;
+    }
+    .ml-ruler-bar {
+      position: relative; display: inline-block; width: 48px; height: 6px; border-radius: 999px;
+      background: linear-gradient(90deg, rgba(182,70,56,.32) 0%, rgba(176,118,38,.28) 50%, rgba(46,111,94,.36) 100%);
+    }
+    .ml-ruler-pin {
+      position: absolute; top: 50%; width: 9px; height: 9px; border-radius: 50%;
+      background: #1B201D; border: 1.5px solid #FFF; box-shadow: 0 1px 3px rgba(0,0,0,.28);
       transform: translate(-50%, -50%);
     }
+    .ml-mini-ruler.tone-sage .ml-ruler-pin { background: var(--sage); }
+    .ml-mini-ruler.tone-ochre .ml-ruler-pin { background: var(--ochre); }
+    .ml-mini-ruler.tone-terra .ml-ruler-pin { background: var(--terra); }
     .action-plan-box {
       padding: 7px 9px; border-radius: 9px; background: #F4F8F6; border-left: 2.5px solid var(--sage);
       font-size: 11.3px; line-height: 1.5; color: #222926;
@@ -3040,7 +3073,22 @@
             rulerHtml = `<span title="${esc("历史标尺（未按本轮现价验证）：" + origMeta)}">历史标尺 <strong>${esc(fmtLvl(m.accel))}</strong> / <strong>${esc(fmtLvl(m.flip))}</strong> <span class="q-chip warn" style="margin-left:3px;">未按现价验证 · ${esc(String(m.ruler_as_of || m.first_seen || "").slice(0, 10))}</span></span>`;
           } else {
             const aTip = [m.ruler_as_of ? `现价时间 ${m.ruler_as_of}` : "", m.ruler_source || ""].filter(Boolean).join(" · ");
-            rulerHtml = `<span${aTip ? ` title="${esc(aTip)}"` : ""}>确认 <strong>${esc(fmtLvl(m.accel))}</strong> · 证伪 <strong>${esc(fmtLvl(m.flip))}</strong></span>`;
+            const anchorEff = effectiveQuoteDisplay(qm[anchor]);
+            const anchorPx = numOrNull(anchorEff?.price);
+            const loR = Math.min(Number(m.flip), Number(m.accel));
+            const hiR = Math.max(Number(m.flip), Number(m.accel));
+            const spanR = hiR - loR;
+            let miniRulerHtml = "";
+            if (Number.isFinite(spanR) && spanR > 0 && anchorPx !== null) {
+              const pctR = Math.max(4, Math.min(96, ((anchorPx - loR) / spanR) * 100));
+              const isBullRuler = Number(m.accel) >= Number(m.flip);
+              const toneR = isBullRuler
+                ? (anchorPx >= Number(m.accel) ? "sage" : anchorPx <= Number(m.flip) ? "terra" : "ochre")
+                : (anchorPx <= Number(m.accel) ? "sage" : anchorPx >= Number(m.flip) ? "terra" : "ochre");
+              const posTxt = toneR === "sage" ? "已越确认位" : toneR === "terra" ? "跌破证伪位" : "区间蓄势";
+              miniRulerHtml = `<span class="ml-mini-ruler tone-${toneR}" data-ml-ruler-sym="${esc(anchor)}" data-ml-accel="${Number(m.accel)}" data-ml-flip="${Number(m.flip)}" title="主线迷你标尺 · ${esc(anchor)} 现价 ${esc(fmtPrice(anchor, anchorPx))}（${posTxt}）"><span class="ml-ruler-bar"><span class="ml-ruler-pin" style="left:${pctR.toFixed(1)}%;"></span></span></span>`;
+            }
+            rulerHtml = `<span${aTip ? ` title="${esc(aTip)}"` : ""}>确认 <strong>${esc(fmtLvl(m.accel))}</strong> · 证伪 <strong>${esc(fmtLvl(m.flip))}</strong>${miniRulerHtml}</span>`;
           }
           const verifyChipsHtml = extractVerificationChips(m);
           const r = m.reasoning;
@@ -3135,6 +3183,22 @@
           `;
         }).join("");
         restoreOpenDetails(openDetails, el);
+        document.querySelectorAll(".ml-mini-ruler[data-ml-ruler-sym]").forEach(el => {
+          const sym = el.getAttribute("data-ml-ruler-sym");
+          const eff = effectiveQuoteDisplay(qm[sym]);
+          const px = numOrNull(eff?.price);
+          const accel = Number(el.getAttribute("data-ml-accel"));
+          const flip = Number(el.getAttribute("data-ml-flip"));
+          if (px === null || !Number.isFinite(accel) || !Number.isFinite(flip) || accel === flip) return;
+          const loR = Math.min(flip, accel);
+          const hiR = Math.max(flip, accel);
+          const pctR = Math.max(4, Math.min(96, ((px - loR) / (hiR - loR)) * 100));
+          const isBull = accel >= flip;
+          const toneR = isBull ? (px >= accel ? "sage" : px <= flip ? "terra" : "ochre") : (px <= accel ? "sage" : px >= flip ? "terra" : "ochre");
+          el.className = `ml-mini-ruler tone-${toneR}`;
+          const pin = el.querySelector(".ml-ruler-pin");
+          if (pin) pin.style.left = pctR.toFixed(1) + "%";
+        });
         renderMainlineSessionPulse();
         requestAnimationFrame(() => refreshClamps(el));
       }
@@ -3162,6 +3226,22 @@
           pillEl.className = sp.cls;
           pillEl.textContent = sp.text;
         }
+        document.querySelectorAll(".ml-mini-ruler[data-ml-ruler-sym]").forEach(el => {
+          const sym = el.getAttribute("data-ml-ruler-sym");
+          const eff = effectiveQuoteDisplay(qm[sym]);
+          const px = numOrNull(eff?.price);
+          const accel = Number(el.getAttribute("data-ml-accel"));
+          const flip = Number(el.getAttribute("data-ml-flip"));
+          if (px === null || !Number.isFinite(accel) || !Number.isFinite(flip) || accel === flip) return;
+          const loR = Math.min(flip, accel);
+          const hiR = Math.max(flip, accel);
+          const pctR = Math.max(4, Math.min(96, ((px - loR) / (hiR - loR)) * 100));
+          const isBull = accel >= flip;
+          const toneR = isBull ? (px >= accel ? "sage" : px <= flip ? "terra" : "ochre") : (px <= accel ? "sage" : px >= flip ? "terra" : "ochre");
+          el.className = `ml-mini-ruler tone-${toneR}`;
+          const pin = el.querySelector(".ml-ruler-pin");
+          if (pin) pin.style.left = pctR.toFixed(1) + "%";
+        });
         renderMainlineSessionPulse();
       }
 
@@ -3638,12 +3718,77 @@
           const rrColor = isCashParkCard ? "var(--slate)" : isAvoidCard ? "var(--terra)" : (rrRatioDisp !== null && rrRatioDisp >= 1.5 ? "var(--sage)" : "var(--ink)");
           const catalystTxt = humanizeCopy(row.catalyst_note || detailSummary || planText);
 
+          // Stage 3: first-screen buy-zone band + execution status capsule + extended_price_risk_preview chase warning
+          const parseEntryZoneBounds = (ezStr) => {
+            const s = String(ezStr || "");
+            const mRng = s.match(/\$?(\d+(?:\.\d+)?)\s*[-–~至]\s*\$?(\d+(?:\.\d+)?)/);
+            if (mRng) {
+              const a = Number(mRng[1]), b = Number(mRng[2]);
+              if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) return [Math.min(a, b), Math.max(a, b)];
+            }
+            const single = s.match(/\$(\d+(?:\.\d+)?)/);
+            if (single) {
+              const v = Number(single[1]);
+              if (Number.isFinite(v) && v > 0) return [v, v];
+            }
+            return [null, null];
+          };
+          const [ezLow, ezHigh] = isCashParkCard || isAvoidCard ? [null, null] : parseEntryZoneBounds(row.entry_zone);
+          const hasBuyBand = Boolean(hasBracket && !isCashParkCard && ezLow !== null && ezHigh !== null && ezHigh >= ezLow && tgt > inv);
+          let bzLeftPct = 0, bzWidthPct = 0;
+          if (hasBuyBand) {
+            const rawL = Math.max(2, Math.min(95, ((ezLow - inv) / (tgt - inv)) * 100));
+            const rawR = Math.max(rawL + 3.5, Math.min(98, ((ezHigh - inv) / (tgt - inv)) * 100));
+            bzLeftPct = rawL;
+            bzWidthPct = Math.max(3.5, rawR - rawL);
+          }
+          const execStatusMap = {
+            IN_ENTRY_ZONE: ["ok", "买区内可执行"],
+            ABOVE_ENTRY_ZONE_WAIT: ["mid", "偏离买区·勿追"],
+            BELOW_BUY_ZONE_ABOVE_STOP: ["mid", "买区下沿·贴止损"],
+            STOP_BREACHED: ["warn", "跌破防守位"],
+            STOP_BREACHED_INVALIDATED: ["warn", "破位失效"],
+            VETO_AVOID: ["warn", "风控否决·规避"],
+            CASH_PARK_ACTIVE: ["", "现金压舱"],
+          };
+          const execMeta = row.execution_status ? (execStatusMap[row.execution_status] || null) : null;
+          const execPillHtml = execMeta
+            ? `<span class="q-chip setup-exec-pill ${execMeta[0]}" data-setup-exec title="执行态：${esc(execMeta[1])}">${esc(execMeta[1])}</span>`
+            : "";
+
+          const extRisk = row.extended_price_risk_preview && typeof row.extended_price_risk_preview === "object"
+            ? row.extended_price_risk_preview
+            : null;
+          let extRiskHtml = "";
+          let extRiskIsBreach = false;
+          if (extRisk && (!ahSessionMismatch || extRisk.status === "STOP_BREACHED_INVALIDATED")) {
+            extRiskIsBreach = extRisk.status === "STOP_BREACHED_INVALIDATED";
+            const extSessCn = extRisk.session === "NIGHT_SESSION" ? "夜盘" : (extRisk.session === "PRE_MARKET" ? "盘前" : (extRisk.session === "AFTER_HOURS" ? "盘后" : "扩展盘"));
+            const gapVal = numOrNull(extRisk.ext_gap_pct);
+            const stopDistVal = numOrNull(extRisk.chase_stop_distance_pct);
+            const chaseRrVal = numOrNull(extRisk.chase_gross_rr);
+            const maxSafePosVal = numOrNull(extRisk.max_safe_position_pct_at_ext_price);
+            if (extRiskIsBreach) {
+              extRiskHtml = `<strong>⚠ ${esc(extSessCn)}破位失效：</strong>${esc(humanizeCopy(extRisk.note || "扩展盘现价已跌破防守止损位，暂停原多头计划。"))}`;
+            } else {
+              const metrics = [
+                gapVal !== null ? `跳空 ${gapVal > 0 ? "+" : ""}${gapVal.toFixed(2)}%` : "",
+                stopDistVal !== null ? `追价止损距 ${stopDistVal.toFixed(1)}%` : "",
+                chaseRrVal !== null ? `追价R/R 1:${chaseRrVal.toFixed(2)}` : "",
+                maxSafePosVal !== null ? `安全仓位≤${maxSafePosVal.toFixed(1)}%` : "",
+              ].filter(Boolean).join(" · ");
+              extRiskHtml = `<strong>⚠ ${esc(extSessCn)}追高预警：</strong>${esc(metrics || humanizeCopy(extRisk.note || "扩展盘高于常规参考买区，切勿直接追价。"))}`;
+            }
+          }
+          const extRiskBannerHtml = `<div class="setup-ext-risk-banner${extRiskIsBreach ? " is-breach" : ""}" data-setup-ext-risk${extRiskHtml ? "" : " hidden"}>${extRiskHtml}</div>`;
+
           return `
-            <article class="setup-card tier-${fb.tier.toLowerCase()}" tabindex="-1" data-setup-idx="${idx}" data-setup-sym="${esc(row.symbol)}" data-inv="${inv !== null ? inv : ""}" data-tgt="${tgt !== null ? tgt : ""}">
+            <article class="setup-card tier-${fb.tier.toLowerCase()}" tabindex="-1" data-setup-idx="${idx}" data-setup-sym="${esc(row.symbol)}" data-inv="${inv !== null ? inv : ""}" data-tgt="${tgt !== null ? tgt : ""}" data-bz-low="${ezLow !== null ? ezLow : ""}" data-bz-high="${ezHigh !== null ? ezHigh : ""}" data-reg-px="${regCloseRef !== null ? regCloseRef : (numOrNull(row.last_price) ?? "")}">
               <div class="setup-top">
                 <div class="setup-title-wrap">
                   <span class="setup-sym">${esc(row.symbol)}</span>
                   ${mlTagTxt ? `<span class="setup-ml-tag" title="${esc(mlTagTxt)}">${esc(mlTagTxt)}</span>` : ""}
+                  ${execPillHtml}
                   <a class="q-chip" href="https://stock-scout-desk.pirateradio9017.workers.dev/?sym=${encodeURIComponent(row.symbol)}&view=scout" target="_blank" rel="noopener" title="在筛选台打开单股K线、五柱体检与CIO三问">深诊 ↗</a>
                 </div>
                 <span class="pill ${toneCls(posTone)} setup-pos-pill">${esc(posLabel)}</span>
@@ -3665,13 +3810,18 @@
                 </div>
               </div>
               ${ahSubHtml}
+              ${extRiskBannerHtml}
               ${hasBracket && !isCashParkCard ? `<div>
                 <div class="ladder-labels">
                   <span>止损 <strong style="color:var(--terra);">${esc(fmtPrice(row.symbol, inv))}</strong></span>
                   <strong style="color:var(--ink);">现价 <span class="setup-ladder-px">${esc(pxValStr)}</span></strong>
                   <span>目标 <strong style="color:var(--sage);">${esc(fmtPrice(row.symbol, tgt))}</strong></span>
                 </div>
-                <div class="ladder-track" style="--pin:${pinPct.toFixed(1)}%;"><div class="ladder-pin" style="left:${pinPct.toFixed(1)}%;"></div></div>
+                <div class="ladder-track" style="--pin:${pinPct.toFixed(1)}%;">
+                  ${hasBuyBand ? `<div class="ladder-buy-band" style="left:${bzLeftPct.toFixed(1)}%;width:${bzWidthPct.toFixed(1)}%;" title="首屏理想买区 ${esc(fmtPrice(row.symbol, ezLow))}~${esc(fmtPrice(row.symbol, ezHigh))}"></div>` : ""}
+                  <div class="ladder-pin" style="left:${pinPct.toFixed(1)}%;"></div>
+                </div>
+                ${hasBuyBand ? `<div class="ladder-buy-meta"><span>理想买区 <strong style="color:var(--sage);">${esc(fmtPrice(row.symbol, ezLow))}~${esc(fmtPrice(row.symbol, ezHigh))}</strong></span><span>${esc(row.scenario_basis || "")}</span></div>` : ""}
               </div>` : (isCashParkCard ? `<div class="muted" style="font-size:11.5px;padding:6px 8px;border-radius:8px;background:rgba(30,35,32,.04);">现金流动性压舱轨道 · 不适用股票波段止盈/止损与盈亏比模型</div>` : "")}
               ${catalystTxt ? `<div class="setup-catalyst">${esc(catalystTxt)}</div>` : ""}
               <details class="quiet" data-sym="${esc(row.symbol)}" style="padding-top:4px;border-top:1px solid rgba(30,35,32,.06);">
@@ -3688,6 +3838,17 @@
         }).join("") : '<div class="empty-box" style="grid-column:1/-1;">当前筛选下暂无观察标的，请点击「全部」查看完整排名。</div>';
         restoreOpenDetails(openDetails, cardsEl);
         requestAnimationFrame(() => refreshClamps(cardsEl));
+        if (INITIAL_FOCUS_SYM && !STORE._initialSymFocused) {
+          const targetCard = cardsEl.querySelector(`.setup-card[data-setup-sym="${CSS.escape(INITIAL_FOCUS_SYM)}"]`);
+          if (targetCard) {
+            STORE._initialSymFocused = true;
+            requestAnimationFrame(() => {
+              targetCard.classList.add("active-card");
+              targetCard.focus({ preventScroll: true });
+              targetCard.scrollIntoView({ behavior: "smooth", block: "center" });
+            });
+          }
+        }
       }
 
       function patchSetupsLive() {
@@ -3708,8 +3869,12 @@
           if (ladEl) ladEl.textContent = (extTag ? extTag + " " : "") + pxValStr;
           const invRaw = card.getAttribute("data-inv");
           const tgtRaw = card.getAttribute("data-tgt");
+          const bzHiRaw = card.getAttribute("data-bz-high");
+          const regPxRaw = card.getAttribute("data-reg-px");
           const inv = invRaw ? Number(invRaw) : NaN;
           const tgt = tgtRaw ? Number(tgtRaw) : NaN;
+          const bzHi = bzHiRaw ? Number(bzHiRaw) : NaN;
+          const regPx = regPxRaw ? Number(regPxRaw) : NaN;
           const pin = card.querySelector(".ladder-pin");
           const track = card.querySelector(".ladder-track");
           if (pin && Number.isFinite(inv) && Number.isFinite(tgt) && tgt > inv) {
@@ -3753,6 +3918,25 @@
             }
             ahEl.hidden = !html;
             ahEl.innerHTML = html;
+
+            const extRiskEl = card.querySelector("[data-setup-ext-risk]");
+            if (extRiskEl) {
+              const extSessCn = eff.isNight ? "夜盘" : (eff.isPre ? "盘前" : "扩展盘");
+              if (!mismatch && (eff.isNight || eff.isPre) && Number.isFinite(inv) && eff.price <= inv) {
+                extRiskEl.className = "setup-ext-risk-banner is-breach";
+                extRiskEl.hidden = false;
+                extRiskEl.innerHTML = `<strong>⚠ ${esc(extSessCn)}破位失效：</strong>现价 ${esc(fmtPrice(sym, eff.price))} 已跌破防守位 ${esc(fmtPrice(sym, inv))}，暂停原多头计划。`;
+              } else if (!mismatch && (eff.isNight || eff.isPre) && Number.isFinite(inv) && Number.isFinite(tgt) && Number.isFinite(regPx) && regPx > 0 && eff.price > regPx * 1.005 && (!Number.isFinite(bzHi) || eff.price > bzHi)) {
+                const gapPct = ((eff.price / regPx) - 1) * 100;
+                const stopDistPct = ((eff.price - inv) / eff.price) * 100;
+                const chaseRr = (tgt > eff.price && eff.price > inv) ? ((tgt - eff.price) / (eff.price - inv)) : 0;
+                extRiskEl.className = "setup-ext-risk-banner";
+                extRiskEl.hidden = false;
+                extRiskEl.innerHTML = `<strong>⚠ ${esc(extSessCn)}追高预警：</strong>跳空 +${gapPct.toFixed(2)}% · 追价止损距 ${stopDistPct.toFixed(1)}% · 追价R/R 1:${chaseRr.toFixed(2)}`;
+              } else if (liveSess === "INTRADAY") {
+                extRiskEl.hidden = true;
+              }
+            }
           }
         });
       }
@@ -4983,6 +5167,13 @@
       };
 
       /* Boot */
+      const INITIAL_FOCUS_SYM = (() => {
+        try {
+          return String(new URLSearchParams(window.location.search).get("sym") || "").trim().toUpperCase();
+        } catch (_) {
+          return "";
+        }
+      })();
       let plotWidth = 0;
       new ResizeObserver(([entry]) => {
         const width = Math.round(entry.contentRect.width);

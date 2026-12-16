@@ -74,7 +74,8 @@ d = json.load(sys.stdin)
 assert d.get("ok") is True, f"health ok != True: {d}"
 expected_sha = sys.argv[1]
 got_sha = d.get("build_sha")
-if expected_sha and got_sha and got_sha != "dev":
+if expected_sha:
+    assert got_sha and got_sha not in ("dev", "local"), f"invalid build_sha: {got_sha}"
     assert got_sha.startswith(expected_sha[:7]) or expected_sha.startswith(got_sha[:7]), (
         f"build_sha mismatch: expected {expected_sha}, got {got_sha}"
     )
@@ -95,7 +96,11 @@ import json, sys
 s = json.load(sys.stdin)
 assert isinstance(s.get("serverSyncedAt"), str) and s["serverSyncedAt"].strip(), "missing serverSyncedAt"
 assert isinstance(s.get("mainlines"), list) and len(s["mainlines"]) >= 1, "empty mainlines"
-print("[OK] /api/state verified: serverSyncedAt=%s, mainlines=%d" % (s["serverSyncedAt"], len(s["mainlines"])))
+bm = s.get("build_meta") if isinstance(s.get("build_meta"), dict) else {}
+bm_sha = str(bm.get("build_sha") or "").strip()
+print("[OK] /api/state verified: serverSyncedAt=%s, mainlines=%d, build_sha=%s" % (s["serverSyncedAt"], len(s["mainlines"]), bm_sha or "none"))
+if bm_sha == "local":
+    print("[WARN] /api/state build_meta.build_sha is legacy \"local\"; will be refreshed by next pipeline run.")
 ' || return 1
   fi
   return 0
@@ -200,7 +205,10 @@ if [[ -f "${APP_DIR}/.env" ]]; then
   sed -i -E 's/^DESK_RESEARCH_CHECK_SEC=15[[:space:]]*$/DESK_RESEARCH_CHECK_SEC=10/' "${APP_DIR}/.env"
   grep -qE '^DESK_RESEARCH_CHECK_SEC=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_CHECK_SEC=10' >> "${APP_DIR}/.env"
   grep -qE '^DESK_RESEARCH_QUIET_MAX_AGE_MIN=' "${APP_DIR}/.env" || echo 'DESK_RESEARCH_QUIET_MAX_AGE_MIN=720' >> "${APP_DIR}/.env"
-  grep -qE '^DESK_LLM_HEARTBEAT_ACTIVE_MIN=' "${APP_DIR}/.env" || echo 'DESK_LLM_HEARTBEAT_ACTIVE_MIN=45' >> "${APP_DIR}/.env"
+  sed -i -E 's/^DESK_LLM_HEARTBEAT_ACTIVE_MIN=45[[:space:]]*$/DESK_LLM_HEARTBEAT_ACTIVE_MIN=25/' "${APP_DIR}/.env"
+  grep -qE '^DESK_LLM_HEARTBEAT_ACTIVE_MIN=' "${APP_DIR}/.env" || echo 'DESK_LLM_HEARTBEAT_ACTIVE_MIN=25' >> "${APP_DIR}/.env"
+  sed -i -E 's/^DESK_LLM_HEARTBEAT_NIGHT_MIN=90[[:space:]]*$/DESK_LLM_HEARTBEAT_NIGHT_MIN=45/' "${APP_DIR}/.env"
+  grep -qE '^DESK_LLM_HEARTBEAT_NIGHT_MIN=' "${APP_DIR}/.env" || echo 'DESK_LLM_HEARTBEAT_NIGHT_MIN=45' >> "${APP_DIR}/.env"
   chown "root:${SERVICE_USER}" "${APP_DIR}/.env"
   chmod 640 "${APP_DIR}/.env"
   ORIGIN_SEC_VAL="$(grep -E '^DESK_ORIGIN_SECRET=' "${APP_DIR}/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\"'\'' ' || true)"

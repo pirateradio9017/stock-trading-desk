@@ -1321,7 +1321,6 @@ def audit_and_repair_state(
             prior_verified_urls,
             was_unmatched_before_repair=was_unmatched,
         )
-        updates["citation_audit"] = citation_audit
         if candidate_for_cite.reasoning is not None and candidate_for_cite.reasoning.evidence:
             audited_ev = _audit_evidence_items(
                 candidate_for_cite,
@@ -1329,6 +1328,40 @@ def audit_and_repair_state(
                 prior_verified_urls,
             )
             updates["reasoning"] = candidate_for_cite.reasoning.model_copy(update={"evidence": audited_ev})
+            can_promote_from_ev = (
+                citation_audit.claim_support in ("market_reference_only", "macro_inferred")
+                or (was_unmatched and citation_audit.claim_support == "unverified_relevance")
+            ) and citation_audit.numeric_verified is not False
+            if can_promote_from_ev:
+                best_ev = next(
+                    (
+                        ev
+                        for ev in audited_ev
+                        if ev.url_valid
+                        and ev.source_traceable == "current_cycle"
+                        and ev.claim_support == "company_catalyst_supported"
+                        and ev.numeric_verified is not False
+                        and ev.source_url in current_source_index
+                    ),
+                    None,
+                )
+                if best_ev is not None:
+                    promoted_cand = candidate_for_cite.model_copy(update={"source_url": best_ev.source_url})
+                    promoted_audit = _evaluate_mainline_citation(
+                        promoted_cand,
+                        current_source_index,
+                        prior_verified_urls,
+                        was_unmatched_before_repair=False,
+                    )
+                    if promoted_audit.claim_support == "company_catalyst_supported":
+                        updates["source_url"] = best_ev.source_url
+                        if was_unmatched and isinstance(updates.get("summary"), str) and updates["summary"].startswith(_UNVERIFIED_URL_PREFIX):
+                            updates["summary"] = updates["summary"][len(_UNVERIFIED_URL_PREFIX):]
+                        citation_audit = promoted_audit
+                        repairs.append(
+                            f"M{idx}: 联动晋升主线信源至本轮已核验催化证据 ({best_ev.matched_symbol or m.anchor_sym})"
+                        )
+        updates["citation_audit"] = citation_audit
 
         # Text hygiene
         for field_name, fallback_txt in (

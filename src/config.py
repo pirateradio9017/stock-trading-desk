@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -14,6 +15,66 @@ from zoneinfo import ZoneInfo
 APP_VERSION = "2.0.0"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
+
+_BUILD_SHA_CACHE: str | None = None
+
+
+def reset_build_sha_cache() -> None:
+    """Reset cached build SHA (primarily for deterministic unit tests)."""
+    global _BUILD_SHA_CACHE
+    _BUILD_SHA_CACHE = None
+
+
+def resolve_build_sha(project_root: Path | None = None, *, use_cache: bool = True) -> str:
+    """Single source of truth for resolving build SHA across HTTP health and persisted state.
+
+    Resolution order:
+      1. `<project_root>/.release_commit` (written atomically by `deploy/update_vps.sh`)
+      2. `DESK_BUILD_SHA` environment variable
+      3. `git -C <project_root> rev-parse --short=12 HEAD`
+      4. `"dev"` fallback (never `"local"`)
+    """
+    global _BUILD_SHA_CACHE
+    env_sha = os.getenv("DESK_BUILD_SHA", "").strip()[:16]
+    is_default_root = project_root is None
+    root = project_root or PROJECT_ROOT
+
+    if is_default_root and use_cache and not env_sha and _BUILD_SHA_CACHE is not None:
+        return _BUILD_SHA_CACHE
+
+    sha = ""
+    rel_file = root / ".release_commit"
+    try:
+        if rel_file.is_file():
+            lines = rel_file.read_text(encoding="utf-8").strip().splitlines()
+            if lines and lines[0].strip():
+                sha = lines[0].strip()[:16]
+    except OSError:
+        sha = ""
+
+    if not sha and env_sha:
+        sha = env_sha
+
+    if not sha:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--short=12", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                sha = proc.stdout.strip()[:16]
+        except Exception:
+            sha = ""
+
+    if not sha:
+        sha = "dev"
+
+    if is_default_root and use_cache and not env_sha:
+        _BUILD_SHA_CACHE = sha
+    return sha
 
 ENV_VAR_NAMES: tuple[str, ...] = (
     "GEMINI_API_KEY",
@@ -251,6 +312,8 @@ THEMATIC_BASKET_SYMBOLS: tuple[SymbolSpec, ...] = (
 CASH_LIKE_ETFS: frozenset[str] = frozenset({"BIL", "SGOV", "SHV", "USFR", "TBIL"})
 
 EXTRA_SYMBOL_NAMES: dict[str, str] = {
+    "AMT": "美国电塔",
+    "BIP": "布鲁克菲尔德基建",
     "COR": "Cencora森科拉",
     "SGOV": "0-3月短债现金 ETF",
     "SHV": "短债现金 ETF",

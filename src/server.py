@@ -27,6 +27,8 @@ from src.config import (
     get_market_session,
     load_settings,
     normalize_cohr_payload,
+    reset_build_sha_cache,
+    resolve_build_sha,
 )
 from src.ingestion.fast_live import extract_active_state_symbols, fetch_fast_live
 from src.ingestion.market_data import fetch_market_snapshot
@@ -97,7 +99,6 @@ class _HtmlCache:
 
 _HOT_CACHE: dict[str, _HotEntry] = {}
 _HTML_CACHE: _HtmlCache | None = None
-_BUILD_SHA_CACHE: str | None = None
 _SPA_SHA_CACHE: tuple[tuple[int, int] | None, str] = (None, "")
 _live_lock = asyncio.Lock()
 _news_lock = asyncio.Lock()
@@ -105,39 +106,7 @@ _scheduler: DeskScheduler | None = None
 
 
 def _resolve_build_sha() -> str:
-    global _BUILD_SHA_CACHE
-    if _BUILD_SHA_CACHE is not None:
-        return _BUILD_SHA_CACHE
-    for candidate in (PROJECT_ROOT / ".release_commit",):
-        try:
-            if candidate.is_file():
-                val = candidate.read_text(encoding="utf-8").strip()[:16]
-                if val:
-                    _BUILD_SHA_CACHE = val
-                    return val
-        except OSError:
-            pass
-    env_sha = os.getenv("DESK_BUILD_SHA", "").strip()[:16]
-    if env_sha:
-        _BUILD_SHA_CACHE = env_sha
-        return env_sha
-    try:
-        import subprocess
-
-        proc = subprocess.run(
-            ["git", "-C", str(PROJECT_ROOT), "rev-parse", "--short=12", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            _BUILD_SHA_CACHE = proc.stdout.strip()[:16]
-            return _BUILD_SHA_CACHE
-    except Exception:
-        pass
-    _BUILD_SHA_CACHE = "dev"
-    return _BUILD_SHA_CACHE
+    return resolve_build_sha(PROJECT_ROOT)
 
 
 def _resolve_spa_sha256() -> str:
@@ -160,6 +129,7 @@ def reset_server_caches() -> None:
     global _HTML_CACHE
     _HOT_CACHE.clear()
     _HTML_CACHE = None
+    reset_build_sha_cache()
 
 
 def _make_weak_etag(prefix: str, payload_bytes: bytes) -> str:

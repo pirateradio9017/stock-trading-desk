@@ -41,6 +41,7 @@ from src.config import (
     is_us_weekend_closed,
     load_settings,
     normalize_cohr_cn_name,
+    resolve_build_sha,
 )
 from src.ingestion import IngestionBundle
 from src.ingestion.market_data import MarketSnapshot, _CATALYST_TICKER_CATALOG
@@ -512,14 +513,7 @@ def _collect_briefing_urls(
             seen.add(u)
             items.append((label, u))
 
-    for f in bundle.primary.sec_filings[:6]:
-        _add(f"SEC {f.sym} {f.form}", f.url)
-    for m in bundle.primary.macro_proxies:
-        _add(f"Macro {m.chain_id}", m.source_url)
-    for ev in bundle.primary.calendar_events[:4]:
-        _add(f"日历 {ev.title[:16]}", ev.source_url)
-
-    # Place static quote URLs before volatile news links to maximize automatic prefix-cache stability
+    # Place priority-symbol SEC filings first so mainline causal catalysts surface in Briefing Sec 11
     signal = bundle.market.live.session_rotation
     prio_pool = list(dict.fromkeys([s.upper() for s in priority_syms if s]))
     if signal and signal.themes:
@@ -527,6 +521,21 @@ def _collect_briefing_urls(
             for tr in theme.members[:2]:
                 if tr.sym not in prio_pool:
                     prio_pool.append(tr.sym)
+    prio_set = set(prio_pool)
+
+    prio_filings = [
+        f for f in bundle.primary.sec_filings
+        if getattr(f, "sym", "").upper() in prio_set and bool((getattr(f, "excerpt", "") or "").strip())
+    ]
+    other_filings = [f for f in bundle.primary.sec_filings if f not in prio_filings]
+    for f in (prio_filings + other_filings)[:6]:
+        _add(f"SEC {f.sym} {f.form}", f.url)
+    for m in bundle.primary.macro_proxies:
+        _add(f"Macro {m.chain_id}", m.source_url)
+    for ev in bundle.primary.calendar_events[:4]:
+        _add(f"日历 {ev.title[:16]}", ev.source_url)
+
+    # Place static quote URLs before volatile news links to maximize automatic prefix-cache stability
     added_quotes = 0
     for sym in prio_pool:
         if added_quotes >= 10:
@@ -538,9 +547,29 @@ def _collect_briefing_urls(
         elif signal is not None and signal.session == "NIGHT_SESSION":
             _add(f"Yahoo {sym}", f"https://finance.yahoo.com/quote/{sym}")
             added_quotes += 1
-    for n in _prioritize_news_wires(bundle)[:12]:
+
+    all_wires = _prioritize_news_wires(bundle)
+    matched_wires: list[Any] = []
+    if prio_set:
+        for n in all_wires:
+            if len(matched_wires) >= 6:
+                break
+            if find_primary_matched_company(
+                getattr(n, "title", ""),
+                getattr(n, "summary", "") or "",
+                prio_set,
+            ):
+                matched_wires.append(n)
+    matched_ids = {id(n) for n in matched_wires}
+    ordered_wires = matched_wires + [n for n in all_wires if id(n) not in matched_ids]
+    for n in ordered_wires[:12]:
         _add(f"新闻[{n.tag}] {n.title[:20]}", n.link)
     return items
+
+
+def _is_generic_quote_like_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return "finance.yahoo.com/quote/" in u or "nasdaq.com/market-activity/" in u
 
 
 def _normalize_url_key(url: str) -> str:
@@ -552,7 +581,7 @@ def _normalize_url_key(url: str) -> str:
 
 
 def _reconcile_draft_source_urls(draft: ResearchDraft, bundle: IngestionBundle) -> int:
-    """Repair any mainline source_url outside VERIFIED_URLS locally instead of discarding paid LLM output."""
+    """Repair invalid URLs and upgrade generic quote URLs to verified primary causal catalysts."""
     ctx_urls = _collect_context_urls(bundle)
     allowed_ordered = [url for _, url in ctx_urls if url]
     if not allowed_ordered:
@@ -568,19 +597,26 @@ def _reconcile_draft_source_urls(draft: ResearchDraft, bundle: IngestionBundle) 
     for f in bundle.primary.sec_filings:
         if f.url and f.url.startswith(("http://", "https://")):
             extra_cycle_urls.add(f.url.strip())
+    verified_cycle_urls = allowed_set | extra_cycle_urls
 
     repaired = 0
     prioritized_wires = _prioritize_news_wires(bundle)[:30]
+    seen_wire_links = {n.link for n in prioritized_wires if n.link}
+    all_recall_wires = list(prioritized_wires) + [
+        n for n in bundle.news.research_items if n.link and n.link not in seen_wire_links
+    ]
     for dm in draft.mainlines:
         raw_url = (dm.source_url or "").strip()
-        if raw_url in allowed_set or raw_url in extra_cycle_urls:
+        is_generic = _is_generic_quote_like_url(raw_url)
+        if not is_generic and (raw_url in allowed_set or raw_url in extra_cycle_urls):
             dm.source_url = raw_url
             continue
-        norm_hit = norm_to_exact.get(_normalize_url_key(raw_url))
-        if norm_hit is not None:
-            dm.source_url = norm_hit
-            repaired += 1
-            continue
+        if not is_generic:
+            norm_hit = norm_to_exact.get(_normalize_url_key(raw_url))
+            if norm_hit is not None and not _is_generic_quote_like_url(norm_hit):
+                dm.source_url = norm_hit
+                repaired += 1
+                continue
 
         anchor = (dm.anchor_sym or "").strip().upper()
         members = {s.upper() for s in _extract_syms(dm.stocks)}
@@ -588,14 +624,34 @@ def _reconcile_draft_source_urls(draft: ResearchDraft, bundle: IngestionBundle) 
             members.add(anchor)
         replacement: str | None = None
 
-        for f in bundle.primary.sec_filings[:8]:
-            if f.url in allowed_set and f.sym.upper() in members:
+        # 1) Prefer current-cycle SEC filing with excerpt matching mainline members
+        for f in bundle.primary.sec_filings:
+            if f.url in verified_cycle_urls and f.sym.upper() in members and (f.excerpt or "").strip():
                 replacement = f.url
                 break
+        # 2) Next, recall primary company-matched current-cycle news (excluding gossip)
         if replacement is None:
-            for n in prioritized_wires:
-                if n.link in allowed_set and text_matches_company(f"{n.title} {n.summary}", members):
+            for n in all_recall_wires:
+                if not n.link or n.link not in verified_cycle_urls:
+                    continue
+                if _EVIDENCE_GOSSIP_EXCLUDE_RE.search(f"{n.title} {getattr(n, 'summary', '') or ''}"):
+                    continue
+                if find_primary_matched_company(
+                    n.title,
+                    getattr(n, "summary", "") or "",
+                    members,
+                    preferred_anchor=anchor,
+                ):
                     replacement = n.link
+                    break
+        # 3) If raw_url was a valid generic quote page and no stronger primary catalyst existed, keep it untouched
+        if replacement is None and is_generic and raw_url in verified_cycle_urls:
+            dm.source_url = raw_url
+            continue
+        if replacement is None:
+            for f in bundle.primary.sec_filings[:8]:
+                if f.url in verified_cycle_urls and f.sym.upper() in members:
+                    replacement = f.url
                     break
         if replacement is None:
             for sym in ([anchor] if anchor else []) + [s for s in _extract_syms(dm.stocks) if s.upper() != anchor]:
@@ -1170,7 +1226,7 @@ _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科
 1. **实测诚实**：禁编造未出现的价格/涨跌/PE/财报/链接，`source_url`原样复制自第11节`VERIFIED_URLS`或第8/9节链接；常规盘未开禁把上日收盘与今日亚欧拼成同日背离。
 2. **深度推演**：
    - 捕捉极化分化、夜盘反转与宏观分母脉冲；`chain`用` | `分隔4步(每步25-45字)：①增量事实反差；②跨市场/期指印证；③资金迁徙机制；④估值安全垫与防守/突破位。
-   - `mainlines`(严格5条`M1..M5`)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时新主线须≥2高流动性共振、锚点≥$5无量价否决，高波题材未站稳BBI禁重仓。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`。
+   - `mainlines`(严格5条`M1..M5`，必须按`score`严格降序排列、`M1`分最高)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时须淘汰`score<45`或连续量价否决的弱势旧主线，从正向候补/强势轮动主题中晋升≥2股高流动性共振新主线（锚点≥$5无量价否决，高波题材未站稳BBI禁重仓），严禁20~30分回避线长期占席。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`。
    - `candidates`(严格6条`C1..C6`)：C1–C4≥4席正向替补(禁抄M1–M5锚点；并购最多1席仅`watch`非C1)；C5–C6≤2席`demote`(连跌超3日清退)；每条≥2代码。`upgrade`(`sage`)仅限`r5≥+2.5%`且`r20≥+6.0%`(20D负或并购禁`upgrade`)；`watch`(`ochre`)写突破条件；`demote`(`terra`)写翻转前提。
    - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/折价/SEC(ETF禁捏造PE)；`catalyst_thesis`紧扣当下实时价与防守位。
 3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；COHR 中文简称统一用“高意”（勿用“相干公司”）；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
@@ -1510,6 +1566,7 @@ def build_deterministic_draft(
     scored_themes = scored_themes[:5]
 
     mainlines: list[_DraftMainline] = []
+    mainline_theme_keys: list[str] = []
     for idx, (score, spec, chg, r5, r20) in enumerate(scored_themes, start=1):
         anchor = spec["anchor"]
         q_anchor = market.get_quote(anchor)
@@ -1622,15 +1679,29 @@ def build_deterministic_draft(
                 ),
             )
         )
+        mainline_theme_keys.append(str(spec["key"]))
 
-    # 6 dynamic candidates grounded in live returns
+    # Ensure strictly descending score order for M1..M5 and remap theme-key -> M# anchor linkage
+    ranked_pairs = sorted(
+        enumerate(zip(mainlines, mainline_theme_keys)),
+        key=lambda item: (-int(item[1][0].score), item[0]),
+    )
+    key_to_mid: dict[str, str] = {}
+    reordered_mainlines: list[_DraftMainline] = []
+    for new_idx, (_, (ml, tkey)) in enumerate(ranked_pairs, start=1):
+        new_id = f"M{new_idx}"
+        key_to_mid[tkey] = new_id
+        reordered_mainlines.append(ml.model_copy(update={"id": new_id}) if ml.id != new_id else ml)
+    mainlines = reordered_mainlines
+
+    # 6 dynamic candidates grounded in live returns (linked_to synced with sorted M1..M5)
     cand_specs = [
-        ("大型科技现金牛避风港", "M1", ["AAPL", "QQQ"], "高波环境中大盘权重苹果展现抗跌韧性，观察能否成为科技资金防御落脚点。", "5D 跑赢纳指 >= 3% 且 AAPL 站稳近20日高点时晋升主线。"),
-        ("光通信与高速互联链", "M2", ["LITE", "AVGO"], "光模块与高速互连是 AI 集群扩容的高弹性分支，波动显著大于芯片主干。", "LITE 与 AVGO 同步放量收复 5D 均线且单周转正 >= 4% 升级观察；持续破位则淘汰。"),
-        ("欧洲半导体设备与亚太晶圆链", "M2", ["ASML", "SOXX"], "ASML 与台湾加权/韩国 KOSPI 构成美股开盘前的半导体领先温度计。", "ASML 与 SOXX 5D 同步转正并伴随亚太晶圆链走强时强化跟踪。"),
-        ("高收益信用债与金融流动性", "M1", ["HYG", "XLF"], "追踪企业信用利差与金融股表现，提前识别风险偏好拐点或信用收紧信号。", "HYG 相对 LQD 5D 走强 >= +0.5% 且 XLF 企稳时上调风偏预期。"),
-        ("能源与工业金属周期链", "M5", ["XLE", "HG=F", "BZ=F"], "原油与工业铜同步反映地缘溢价与全球制造业景气预期。", "布油与铜价 5D 同步走强 >= 3% 叠加 ISM PMI 改善时准备升级。"),
-        ("算力租赁高 Beta 反弹观察", "M3", ["CRWV", "NBIS", "IREN"], "前期深调的新云基建标的具备极高弹性，但在 VIX 高位期易受融资担忧压制。", "须待 VIX 回落至 20 下方且篮子连续 3 日放量企稳，否则维持弱化/淘汰监控。"),
+        ("大型科技现金牛避风港", key_to_mid.get("defensive_rates", "M1"), ["AAPL", "QQQ"], "高波环境中大盘权重苹果展现抗跌韧性，观察能否成为科技资金防御落脚点。", "5D 跑赢纳指 >= 3% 且 AAPL 站稳近20日高点时晋升主线。"),
+        ("光通信与高速互联链", key_to_mid.get("ai_compute", "M1"), ["LITE", "AVGO"], "光模块与高速互连是 AI 集群扩容的高弹性分支，波动显著大于芯片主干。", "LITE 与 AVGO 同步放量收复 5D 均线且单周转正 >= 4% 升级观察；持续破位则淘汰。"),
+        ("欧洲半导体设备与亚太晶圆链", key_to_mid.get("ai_compute", "M1"), ["ASML", "SOXX"], "ASML 与台湾加权/韩国 KOSPI 构成美股开盘前的半导体领先温度计。", "ASML 与 SOXX 5D 同步转正并伴随亚太晶圆链走强时强化跟踪。"),
+        ("高收益信用债与金融流动性", key_to_mid.get("defensive_rates", "M1"), ["HYG", "XLF"], "追踪企业信用利差与金融股表现，提前识别风险偏好拐点或信用收紧信号。", "HYG 相对 LQD 5D 走强 >= +0.5% 且 XLF 企稳时上调风偏预期。"),
+        ("能源与工业金属周期链", key_to_mid.get("commodities_hedge", "M5"), ["XLE", "HG=F", "BZ=F"], "原油与工业铜同步反映地缘溢价与全球制造业景气预期。", "布油与铜价 5D 同步走强 >= 3% 叠加 ISM PMI 改善时准备升级。"),
+        ("算力租赁高 Beta 反弹观察", key_to_mid.get("power_neocloud", "M3"), ["CRWV", "NBIS", "IREN"], "前期深调的新云基建标的具备极高弹性，但在 VIX 高位期易受融资担忧压制。", "须待 VIX 回落至 20 下方且篮子连续 3 日放量企稳，否则维持弱化/淘汰监控。"),
     ]
     candidates: list[_DraftCandidate] = []
     for idx, (name, linked_to, syms, plain, rule) in enumerate(cand_specs, start=1):
@@ -2416,13 +2487,14 @@ def find_primary_matched_company(
     clean_summary = (summary or "").strip()
     if not clean_summary or _title_names_other_corporate_entity(clean_title, member_set):
         return None
-    lead_chunk = clean_summary[:100]
-    first_sent = _SENTENCE_SPLIT_RE.split(lead_chunk, maxsplit=1)[0].strip()
-    if not first_sent:
+    lead_chunk = clean_summary[:260]
+    lead_sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(lead_chunk, maxsplit=2)[:2] if s.strip()]
+    if not lead_sents:
         return None
-    for sym_u in ordered_members:
-        if _text_matches_single_symbol(first_sent, sym_u):
-            return sym_u
+    for sent in lead_sents:
+        for sym_u in ordered_members:
+            if _text_matches_single_symbol(sent, sym_u):
+                return sym_u
     return None
 
 
@@ -2999,8 +3071,29 @@ def _parse_news_pub_utc(item: Any) -> datetime | None:
         return None
 
 
-def _extract_llm_gate_snapshot(bundle: IngestionBundle) -> dict[str, Any]:
-    """Capture deterministic market fingerprint (benchmarks, top-4 themes, session leader) for LLM reuse gating."""
+def _live_gate_price(q_obj: Any, session: str) -> float | None:
+    if q_obj is None:
+        return None
+    if session in {"PRE_MARKET", "AFTER_HOURS", "NIGHT_SESSION"}:
+        ah_p = getattr(q_obj, "ahPrice", None)
+        ah_s = getattr(q_obj, "ahSession", None)
+        if (
+            ah_p is not None
+            and math.isfinite(ah_p)
+            and ah_p > 0
+            and (not ah_s or str(ah_s) == session)
+        ):
+            return float(ah_p)
+    p = getattr(q_obj, "price", None)
+    return float(p) if (p is not None and math.isfinite(p) and p > 0) else None
+
+
+def _extract_llm_gate_snapshot(
+    bundle: IngestionBundle,
+    *,
+    mainlines: list[MainlineItem] | tuple[MainlineItem, ...] | None = None,
+) -> dict[str, Any]:
+    """Capture deterministic market fingerprint (benchmarks, anchor prices, top-4 themes, session leader) for LLM reuse gating."""
     market = bundle.market
     session = str(getattr(market.live, "marketSession", "") or "").strip()
     benchmarks: dict[str, float] = {}
@@ -3008,6 +3101,15 @@ def _extract_llm_gate_snapshot(bundle: IngestionBundle) -> dict[str, Any]:
         q = market.get_quote(sym)
         if q is not None and q.price is not None and math.isfinite(q.price) and q.price > 0:
             benchmarks[sym] = round(float(q.price), 6)
+
+    anchor_prices: dict[str, float] = {}
+    for m in (mainlines or ())[:5]:
+        sym_a = str(getattr(m, "anchor_sym", "") or "").strip().upper()
+        if not sym_a or sym_a in anchor_prices:
+            continue
+        live_apx = _live_gate_price(market.get_quote(sym_a), session)
+        if live_apx is not None:
+            anchor_prices[sym_a] = round(live_apx, 6)
 
     ranks = ranked_baskets(market)
     top4_themes = [str(r["name"]) for r in ranks[:4] if r.get("name")]
@@ -3045,6 +3147,7 @@ def _extract_llm_gate_snapshot(bundle: IngestionBundle) -> dict[str, Any]:
     return {
         "session": session,
         "benchmarks": benchmarks,
+        "anchor_prices": anchor_prices,
         "top4_themes": top4_themes,
         "session_top_theme": session_top_theme,
         "latest_sec_accessions": latest_sec_accessions,
@@ -3059,13 +3162,15 @@ def _save_llm_gate_record(
     model_used: str,
     portfolio_pct: int | None,
     setup_hints: dict[str, dict[str, Any]] | None,
+    mainlines: list[MainlineItem] | tuple[MainlineItem, ...] | None = None,
     gate_path: Path | None = None,
 ) -> Path | None:
     path = _resolve_llm_gate_path(gate_path)
-    snap = _extract_llm_gate_snapshot(bundle)
+    snap = _extract_llm_gate_snapshot(bundle, mainlines=mainlines)
     base_model = model_used.split("+fp-cache", 1)[0].strip() or model_used
     record: dict[str, Any] = {
         "last_llm_utc": bundle.fetched_at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "build_sha": resolve_build_sha(),
         "engine_mode": engine_mode,
         "model_used": base_model,
         "portfolio_pct": portfolio_pct,
@@ -3081,9 +3186,9 @@ def _save_llm_gate_record(
 
 def _llm_heartbeat_minutes(session: str) -> int:
     if session in {"PRE_MARKET", "INTRADAY"}:
-        return _env_gate_int("DESK_LLM_HEARTBEAT_ACTIVE_MIN", 45, minimum=5)
+        return _env_gate_int("DESK_LLM_HEARTBEAT_ACTIVE_MIN", 25, minimum=5)
     if session in {"NIGHT_SESSION", "AFTER_HOURS"}:
-        return _env_gate_int("DESK_LLM_HEARTBEAT_NIGHT_MIN", 90, minimum=10)
+        return _env_gate_int("DESK_LLM_HEARTBEAT_NIGHT_MIN", 45, minimum=10)
     return _env_gate_int("DESK_LLM_HEARTBEAT_IDLE_MIN", 180, minimum=15)
 
 
@@ -3131,6 +3236,17 @@ def should_reuse_prev_llm_synthesis(
     if not gate_record:
         return False, "no_llm_gate_record"
 
+    prev_build_sha = str(gate_record.get("build_sha") or "").strip()
+    cur_build_sha = resolve_build_sha()
+    if prev_build_sha and prev_build_sha != cur_build_sha:
+        return False, "build_sha_changed"
+
+    prev_mls = list(getattr(prev_state, "mainlines", None) or ())[:5]
+    for i in range(len(prev_mls)):
+        for j in range(i + 1, len(prev_mls)):
+            if int(prev_mls[i].score) + 5 <= int(prev_mls[j].score):
+                return False, "mainline_score_inversion"
+
     last_llm_utc = _parse_utc_iso(str(gate_record.get("last_llm_utc") or ""))
     if last_llm_utc is None:
         return False, "invalid_llm_gate_timestamp"
@@ -3141,23 +3257,7 @@ def should_reuse_prev_llm_synthesis(
     if elapsed_min < -5.0 or elapsed_min >= heartbeat_min:
         return False, f"heartbeat_expired:{elapsed_min:.1f}m>={heartbeat_min}m"
 
-    snap = _extract_llm_gate_snapshot(bundle)
-
-    def _live_gate_price(q_obj: Any) -> float | None:
-        if q_obj is None:
-            return None
-        if cur_session in {"PRE_MARKET", "AFTER_HOURS", "NIGHT_SESSION"}:
-            ah_p = getattr(q_obj, "ahPrice", None)
-            ah_s = getattr(q_obj, "ahSession", None)
-            if (
-                ah_p is not None
-                and math.isfinite(ah_p)
-                and ah_p > 0
-                and (not ah_s or str(ah_s) == cur_session)
-            ):
-                return float(ah_p)
-        p = getattr(q_obj, "price", None)
-        return float(p) if (p is not None and math.isfinite(p) and p > 0) else None
+    snap = _extract_llm_gate_snapshot(bundle, mainlines=prev_mls)
 
     # (g0a) All-session holding stop-loss breach check
     for st in getattr(prev_state, "setups", None) or ():
@@ -3168,18 +3268,18 @@ def should_reuse_prev_llm_synthesis(
         sym_st = str(getattr(st, "symbol", "") or "").strip().upper()
         if not sym_st:
             continue
-        live_st_px = _live_gate_price(bundle.market.get_quote(sym_st))
+        live_st_px = _live_gate_price(bundle.market.get_quote(sym_st), cur_session)
         if live_st_px is not None and live_st_px <= float(stop_px):
             return False, f"holding_stop_breached:{sym_st}({live_st_px:.2f}<={float(stop_px):.2f})"
 
     # (g0b) All-session mainline anchor crossing tactical flip / accel ruler
-    for m_prev in getattr(prev_state, "mainlines", None) or ():
+    for m_prev in prev_mls:
         if getattr(m_prev, "ruler_status", None) not in (None, "anchored"):
             continue
         sym_m = str(getattr(m_prev, "anchor_sym", "") or "").strip().upper()
         if not sym_m:
             continue
-        live_m_px = _live_gate_price(bundle.market.get_quote(sym_m))
+        live_m_px = _live_gate_price(bundle.market.get_quote(sym_m), cur_session)
         if live_m_px is None:
             continue
         flip_px = getattr(m_prev, "flip", None)
@@ -3188,6 +3288,26 @@ def should_reuse_prev_llm_synthesis(
             return False, f"anchor_flip_breached:{sym_m}({live_m_px:.2f}<={float(flip_px):.2f})"
         if accel_px is not None and math.isfinite(accel_px) and accel_px > 0 and live_m_px >= float(accel_px):
             return False, f"anchor_accel_crossed:{sym_m}({live_m_px:.2f}>={float(accel_px):.2f})"
+
+    # (g0d) Mainline anchor effective price displacement >= 2.5% since last real LLM synthesis
+    prev_anchor_prices = gate_record.get("anchor_prices")
+    if isinstance(prev_anchor_prices, dict):
+        for m_prev in prev_mls:
+            sym_m = str(getattr(m_prev, "anchor_sym", "") or "").strip().upper()
+            if not sym_m or sym_m not in prev_anchor_prices:
+                continue
+            try:
+                prev_apx = float(prev_anchor_prices[sym_m])
+            except (TypeError, ValueError):
+                continue
+            if prev_apx <= 0 or not math.isfinite(prev_apx):
+                continue
+            cur_apx = _live_gate_price(bundle.market.get_quote(sym_m), cur_session)
+            if cur_apx is None:
+                continue
+            move_pct = ((cur_apx - prev_apx) / prev_apx) * 100.0
+            if abs(move_pct) >= 2.5 - 1e-9:
+                return False, f"anchor_move:{sym_m}"
 
     # (g0c) New SEC EDGAR filing arrival since last LLM synthesis
     prev_sec = gate_record.get("latest_sec_accessions")
@@ -3394,35 +3514,50 @@ def _build_reused_synthesis_output(
                     if rsn_upd:
                         upd["reasoning"] = m.reasoning.model_copy(update=rsn_upd)
 
-        # Micro-refresh anchor's live session % change inside m.status during 0-token reuse.
-        live_anchor_chg: float | None = None
-        if anchor_u:
-            if cur_sess in {"PRE_MARKET", "NIGHT_SESSION", "AFTER_HOURS"}:
-                if anchor_u in session_rot_chg:
-                    live_anchor_chg = session_rot_chg[anchor_u]
-                elif q_anchor is not None and q_anchor.ahChg is not None and math.isfinite(q_anchor.ahChg):
-                    live_anchor_chg = float(q_anchor.ahChg)
-            elif cur_sess == "INTRADAY":
-                if q_anchor is not None and q_anchor.chg is not None and math.isfinite(q_anchor.chg):
-                    live_anchor_chg = float(q_anchor.chg)
-        if live_anchor_chg is not None and m.status:
-            labels: set[str] = {anchor_u}
-            spec_a = SYMBOL_SPEC_MAP.get(anchor_u)
-            if spec_a and spec_a.name:
-                cn_clean = re.sub(r"\s*ETF\b", "", spec_a.name, flags=re.I).strip()
-                if len(cn_clean) >= 2:
-                    labels.add(cn_clean)
-            for al in _ALIGNED_COMPANY_ALIASES.get(anchor_u, ()):
-                if len(al) >= 2 and re.search(r"[\u4e00-\u9fff]", al):
-                    labels.add(al)
-            label_pat = "|".join(re.escape(x) for x in sorted(labels, key=len, reverse=True))
-            new_status = re.sub(
-                rf"((?:{label_pat})(?:\([^)）]{{1,12}}\))?(?:\s*(?:23H夜盘|夜盘|盘前|盘后|盘中))?\s*)([+-]\d+\.\d+%)",
-                lambda mt: f"{mt.group(1)}{live_anchor_chg:+.2f}%",
-                m.status,
-            )
-            if new_status != m.status:
-                upd["status"] = new_status
+        # Micro-refresh live session % change for anchor + all constituent stocks inside m.status during 0-token reuse.
+        if m.status:
+            status_syms: list[str] = []
+            for raw_sym in [anchor_u, *_extract_syms(m.stocks)]:
+                su = str(raw_sym or "").strip().upper()
+                if su and su not in status_syms:
+                    status_syms.append(su)
+            refreshed_status = m.status
+            for sym_u in status_syms:
+                q_sym = q_anchor if sym_u == anchor_u else market.get_quote(sym_u)
+                live_sym_chg: float | None = None
+                if cur_sess in {"PRE_MARKET", "NIGHT_SESSION", "AFTER_HOURS"}:
+                    if sym_u in session_rot_chg:
+                        live_sym_chg = session_rot_chg[sym_u]
+                    elif q_sym is not None and q_sym.ahChg is not None and math.isfinite(q_sym.ahChg):
+                        live_sym_chg = float(q_sym.ahChg)
+                elif cur_sess == "INTRADAY":
+                    if q_sym is not None and q_sym.chg is not None and math.isfinite(q_sym.chg):
+                        live_sym_chg = float(q_sym.chg)
+                if live_sym_chg is None:
+                    continue
+                labels: set[str] = {sym_u}
+                spec_s = SYMBOL_SPEC_MAP.get(sym_u)
+                if spec_s and spec_s.name:
+                    cn_clean = re.sub(r"\s*ETF\b", "", spec_s.name, flags=re.I).strip()
+                    if len(cn_clean) >= 2:
+                        labels.add(cn_clean)
+                else:
+                    cn_fallback = SYMBOL_NAME_MAP.get(sym_u, "")
+                    if cn_fallback:
+                        cn_clean = re.sub(r"\s*ETF\b", "", cn_fallback, flags=re.I).strip()
+                        if len(cn_clean) >= 2:
+                            labels.add(cn_clean)
+                for al in _ALIGNED_COMPANY_ALIASES.get(sym_u, ()):
+                    if len(al) >= 2 and re.search(r"[\u4e00-\u9fff]", al):
+                        labels.add(al)
+                label_pat = "|".join(re.escape(x) for x in sorted(labels, key=len, reverse=True))
+                refreshed_status = re.sub(
+                    rf"(?<![A-Za-z0-9_])((?:{label_pat})(?:\([^)）]{{1,12}}\))?(?:\s*(?:23H夜盘|夜盘|盘前|盘后|盘中))?\s*)([+-]\d+\.\d+%)",
+                    lambda mt, chg_val=live_sym_chg: f"{mt.group(1)}{chg_val:+.2f}%",
+                    refreshed_status,
+                )
+            if refreshed_status != m.status:
+                upd["status"] = refreshed_status
 
         live_spark = market.symbol_sparks.get(anchor) if anchor else None
         if live_spark and len(live_spark) == 11:
@@ -3658,6 +3793,7 @@ async def synthesize_research_state(
                         model_used=model_name,
                         portfolio_pct=draft.meta.portfolio_pct,
                         setup_hints=setup_hints or None,
+                        mainlines=draft_state.mainlines,
                         gate_path=gate_path,
                     )
                 return SynthesisOutput(
