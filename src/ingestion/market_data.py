@@ -75,7 +75,7 @@ _ROTATION_GROUPS: dict[str, str] = {
     "MU": "存储硬件",
     "WDC": "存储硬件",
     "STX": "存储硬件",
-    "MRVL": "定制芯片",
+    "MRVL": "光通信",
     "ANET": "高速网络",
     "LITE": "光通信",
     "COHR": "光通信",

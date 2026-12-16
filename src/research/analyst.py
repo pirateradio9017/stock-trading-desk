@@ -1242,7 +1242,7 @@ _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科
 1. **实测诚实**：禁编造未出现的价格/涨跌/PE/财报/链接，`source_url`原样复制自第11节`VERIFIED_URLS`或第8/9节链接；常规盘未开禁把上日收盘与今日亚欧拼成同日背离。
 2. **深度推演**：
    - 捕捉极化分化、夜盘反转与宏观分母脉冲；`chain`用` | `分隔4步(每步25-45字)：①增量事实反差；②跨市场/期指印证；③资金迁徙机制；④估值安全垫与防守/突破位。
-   - `mainlines`(严格5条`M1..M5`，必须按`score`严格降序排列、`M1`分最高)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时须淘汰`score<45`或连续量价否决的弱势旧主线，从正向候补/强势轮动主题中晋升≥2股高流动性共振新主线（锚点≥$5无量价否决，高波题材未站稳BBI禁重仓），严禁20~30分回避线长期占席。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`。
+   - `mainlines`(严格5条`M1..M5`，必须按`score`严格降序排列、`M1`分最高)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时须淘汰`score<45`或连续量价否决的弱势旧主线，从正向候补/强势轮动主题中晋升≥2股高流动性共振新主线（锚点≥$5无量价否决，高波题材未站稳BBI禁重仓），严禁20~30分回避线长期占席。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`；成分股须按轮动主题归组（`MRVL`归属光模块/高速互联随`LITE`/`COHR`，禁混入ASIC线）。
    - `candidates`(严格6条`C1..C6`)：C1–C4≥4席正向替补(禁抄M1–M5锚点；并购最多1席仅`watch`非C1)；C5–C6≤2席`demote`(连跌超3日清退)；每条≥2代码。`upgrade`(`sage`)仅限`r5≥+2.5%`且`r20≥+6.0%`(20D负或并购禁`upgrade`)；`watch`(`ochre`)写突破条件；`demote`(`terra`)写翻转前提。
    - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/折价/SEC(ETF禁捏造PE)；`catalyst_thesis`紧扣当下实时价与防守位。
 3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；COHR 中文简称统一用“高意”（勿用“相干公司”）；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
@@ -1713,7 +1713,7 @@ def build_deterministic_draft(
     # 6 dynamic candidates grounded in live returns (linked_to synced with sorted M1..M5)
     cand_specs = [
         ("大型科技现金牛避风港", key_to_mid.get("defensive_rates", "M1"), ["AAPL", "QQQ"], "高波环境中大盘权重苹果展现抗跌韧性，观察能否成为科技资金防御落脚点。", "5D 跑赢纳指 >= 3% 且 AAPL 站稳近20日高点时晋升主线。"),
-        ("光通信与高速互联链", key_to_mid.get("ai_compute", "M1"), ["LITE", "AVGO"], "光模块与高速互连是 AI 集群扩容的高弹性分支，波动显著大于芯片主干。", "LITE 与 AVGO 同步放量收复 5D 均线且单周转正 >= 4% 升级观察；持续破位则淘汰。"),
+        ("光通信与高速互联链", key_to_mid.get("ai_compute", "M1"), ["LITE", "COHR", "MRVL"], "光模块与高速互连是 AI 集群扩容的高弹性分支，波动显著大于芯片主干。", "LITE、COHR 与 MRVL 同步放量收复 5D 均线且单周转正 >= 4% 升级观察；持续破位则淘汰。"),
         ("欧洲半导体设备与亚太晶圆链", key_to_mid.get("ai_compute", "M1"), ["ASML", "SOXX"], "ASML 与台湾加权/韩国 KOSPI 构成美股开盘前的半导体领先温度计。", "ASML 与 SOXX 5D 同步转正并伴随亚太晶圆链走强时强化跟踪。"),
         ("高收益信用债与金融流动性", key_to_mid.get("defensive_rates", "M1"), ["HYG", "XLF"], "追踪企业信用利差与金融股表现，提前识别风险偏好拐点或信用收紧信号。", "HYG 相对 LQD 5D 走强 >= +0.5% 且 XLF 企稳时上调风偏预期。"),
         ("能源与工业金属周期链", key_to_mid.get("commodities_hedge", "M5"), ["XLE", "HG=F", "BZ=F"], "原油与工业铜同步反映地缘溢价与全球制造业景气预期。", "布油与铜价 5D 同步走强 >= 3% 叠加 ISM PMI 改善时准备升级。"),

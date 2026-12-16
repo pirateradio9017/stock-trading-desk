@@ -209,7 +209,7 @@ AUXILIARY_BENCHMARK_SYMBOLS: tuple[SymbolSpec, ...] = (
 
 ECOSYSTEM_SYMBOLS: tuple[SymbolSpec, ...] = (
     SymbolSpec("MU", "美光科技", "equity_ai", region="US"),
-    SymbolSpec("MRVL", "迈威尔科技", "equity_ai", region="US"),
+    SymbolSpec("MRVL", "迈威尔科技", "equity_optical", region="US"),
     SymbolSpec("ANET", "Arista网络", "equity_ai", region="US"),
     SymbolSpec("GEV", "GE Vernova", "equity_power", region="US"),
     SymbolSpec("CEG", "Constellation核电", "equity_power", region="US"),
@@ -237,7 +237,7 @@ ROTATION_THEMES = {
     "量子计算与加密安全": ("IONQ", "RGTI", "QBTS", "QUBT", "ARQQ"),
     "网络安全与零信任": ("CRWD", "PANW", "NET", "FTNT", "ZS", "S"),
     "晶圆制造与半导体设备": ("TSM", "ASML"),
-    "光模块与高速互联": ("COHR", "LITE"),
+    "光模块与高速互联": ("COHR", "LITE", "MRVL"),
     "芯片设计与计算": ("AMD", "NVDA", "AVGO"),
     "存储与数据中心硬件": ("MU", "WDC", "STX"),
     "云算力基础设施": ("NBIS", "CRWV", "IREN"),

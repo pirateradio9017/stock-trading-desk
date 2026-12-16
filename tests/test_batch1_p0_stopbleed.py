@@ -400,3 +400,44 @@ def test_t5_infer_mainline_for_symbol_splits_semiconductor_subdomains() -> None:
         update={"id": "M3", "title": "晶圆制造与半导体设备", "anchor_sym": "TSM", "stocks": "TSM:台积电, AMAT:应材"}
     )
     assert _infer_mainline_for_symbol("ASML", "equity_semi", [m1_storage, m2_asic, m3_equip], {}) == "M3"
+
+
+def test_mrvl_belongs_to_optical_interconnect_group_not_asic():
+    from src.config import ROTATION_THEMES, SYMBOL_SPEC_MAP
+    from src.ingestion.market_data import _ROTATION_GROUPS
+    from src.research.setups import _infer_mainline_for_symbol
+
+    assert "MRVL" in ROTATION_THEMES["光模块与高速互联"]
+    assert "MRVL" not in ROTATION_THEMES["芯片设计与计算"]
+    assert SYMBOL_SPEC_MAP["MRVL"].category == "equity_optical"
+    assert _ROTATION_GROUPS["MRVL"] == "光通信"
+
+    m_asic = MainlineItem(
+        id="M1",
+        title="定制ASIC与硬核半导体",
+        score=82,
+        status="核心主线",
+        action="观察",
+        action_tone="sage",
+        anchor_sym="AVGO",
+        accel=370.0,
+        flip=330.0,
+        stocks="AVGO:博通, AMD:超威, NVDA:英伟达",
+        chain="a | b | c",
+        plain="定制算力",
+        summary="ASIC",
+        watch_points="盯AVGO",
+        source_url="https://example.com",
+        spark=[100.0] * 11,
+        first_seen="2026-12-16",
+    )
+    m_optical = m_asic.model_copy(
+        update={
+            "id": "M2",
+            "title": "光模块与高速互联",
+            "anchor_sym": "LITE",
+            "stocks": "LITE:Lumentum, COHR:高意",
+        }
+    )
+    assert _infer_mainline_for_symbol("MRVL", "equity_optical", [m_asic], {}) == "INDEPENDENT"
+    assert _infer_mainline_for_symbol("MRVL", "equity_optical", [m_asic, m_optical], {}) == "M2"
