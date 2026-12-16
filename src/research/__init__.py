@@ -296,12 +296,6 @@ def load_scout_us_bridge(
                 "roe_pct",
                 "fcf_to_assets_pct",
                 "rev_yoy_pct",
-                "price",
-                "ideal_buy_low",
-                "ideal_buy_high",
-                "stop_loss",
-                "target_1",
-                "target_2",
             ):
                 if item.get(opt_k) is not None:
                     row_hint[opt_k] = item[opt_k]

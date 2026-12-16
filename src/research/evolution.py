@@ -363,6 +363,32 @@ def _classify_eval_outcome(
     return "NEUTRAL", "区间拉锯待突破"
 
 
+_ENTRY_ZONE_RANGE_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*[–—\-~至]\s*\$?(\d+(?:\.\d+)?)")
+_ENTRY_ZONE_PRICE_RE = re.compile(r"\$(\d+(?:\.\d+)?)")
+_WATCH_ONLY_ZONE_RE = re.compile(r"耐心等待|观望|禁手|回避")
+
+
+def _parse_setup_buy_zone_bounds(
+    entry_zone: str,
+    *,
+    above_bbi: bool | None = None,
+) -> tuple[float | None, float | None]:
+    """Deterministically parse (buy_zone_low, buy_zone_high) from ResearchSetup.entry_zone."""
+    ez = (entry_zone or "").strip()
+    if not ez or _WATCH_ONLY_ZONE_RE.search(ez):
+        return None, None
+    m_rng = _ENTRY_ZONE_RANGE_RE.search(ez)
+    if m_rng:
+        a, b = float(m_rng.group(1)), float(m_rng.group(2))
+        return min(a, b), max(a, b)
+    anchors = [float(x) for x in _ENTRY_ZONE_PRICE_RE.findall(ez)]
+    if not anchors:
+        return None, None
+    if "待放量收复" in ez or above_bbi is False:
+        return min(anchors), None
+    return min(anchors), max(anchors)
+
+
 def _extract_entries_from_state(
     state: StateResponse,
     market: MarketSnapshot,
@@ -555,6 +581,10 @@ def _extract_entries_from_state(
                         and q_bench.ahPrice > 0
                     ):
                         entry_bench_px = float(q_bench.ahPrice)
+            bz_low, bz_high = _parse_setup_buy_zone_bounds(
+                s.entry_zone,
+                above_bbi=(s.technicals.above_bbi if s.technicals is not None else None),
+            )
             out.append(
                 {
                     "call_id": f"{recorded_date}:setup_long:{sym}",
@@ -583,6 +613,9 @@ def _extract_entries_from_state(
                     "spy_entry_price": round(float(entry_bench_px), 4) if (entry_bench_px and bench_sym == "SPY") else None,
                     "stop_price": s.invalidation_price,
                     "target_price": s.target_price,
+                    "buy_zone_low": bz_low,
+                    "buy_zone_high": bz_high,
+                    "entry_zone": s.entry_zone,
                     "status": "open",
                 }
             )
@@ -1071,6 +1104,69 @@ def _grade_single_entry(
         if "基准缺日" not in note:
             note = f"{note}（基准缺日 {miss_txt}，超额置空）"
 
+    # Parallel read-only Disciplined Limit Execution track (never alters main track or calibration weights):
+    # Only executes when bar 1 opens <= buy_zone_high (fill at open) or pulls back intraday to low <= buy_zone_high
+    # (limit fill at buy_zone_high); otherwise records SKIPPED_ABOVE_ZONE (honoring "偏离买区·勿追").
+    disc_status: str = "NO_BUY_ZONE"
+    disc_entry_px: float | None = None
+    disc_exit_px: float | None = None
+    disc_ret_pct: float | None = None
+    disc_outcome: str | None = None
+    raw_bzh = entry.get("buy_zone_high")
+    if (
+        kind == "setup_long"
+        and isinstance(raw_bzh, (int, float))
+        and math.isfinite(raw_bzh)
+        and float(raw_bzh) > 0
+        and window_idx
+    ):
+        bzh = float(raw_bzh)
+        idx0 = window_idx[0]
+        op0 = float(ser.opens[idx0]) if (has_op and ser.opens[idx0] is not None and math.isfinite(ser.opens[idx0]) and ser.opens[idx0] > 0) else None
+        lo0 = float(ser.lows[idx0]) if has_hl else float(ser.closes[idx0])
+        hi0 = float(ser.highs[idx0]) if has_hl else float(ser.closes[idx0])
+        cl0 = float(ser.closes[idx0])
+        if op0 is not None and op0 <= bzh:
+            disc_status = "FILLED_IN_ZONE"
+            disc_entry_px = op0
+        elif lo0 <= bzh:
+            disc_status = "FILLED_IN_ZONE"
+            disc_entry_px = bzh
+        else:
+            disc_status = "SKIPPED_ABOVE_ZONE"
+
+        if disc_status == "FILLED_IN_ZONE" and disc_entry_px is not None and disc_entry_px > 0:
+            d_hit: Literal["stop", "target"] | None = None
+            d_exit: float | None = None
+            for d_pos, d_idx in enumerate(window_idx):
+                d_hi = float(ser.highs[d_idx]) if has_hl else float(ser.closes[d_idx])
+                d_lo = float(ser.lows[d_idx]) if has_hl else float(ser.closes[d_idx])
+                d_cl = float(ser.closes[d_idx])
+                d_op = float(ser.opens[d_idx]) if (has_op and ser.opens[d_idx] is not None) else None
+                if d_pos == 0 and (op0 is None or op0 > bzh):
+                    # Filled via intraday pullback to limit price bzh: do not count opening gap or pre-fill high as target hit
+                    d_op = disc_entry_px
+                    d_hi = max(disc_entry_px, d_cl)
+                h_type, _, f_px, _, _ = _simulate_barrier_exit_on_bar(
+                    entry_px=disc_entry_px,
+                    stop_px=stop_px,
+                    tgt_px=tgt_px,
+                    bar_open=d_op,
+                    bar_high=d_hi,
+                    bar_low=d_lo,
+                    bar_close=d_cl,
+                    has_hl=has_hl,
+                )
+                if h_type is not None and f_px is not None:
+                    d_hit = h_type
+                    d_exit = f_px
+                    break
+            if d_exit is None:
+                d_exit = float(ser.closes[window_idx[-1]])
+            disc_exit_px = round(d_exit, 4)
+            disc_ret_pct = round((d_exit / disc_entry_px - 1.0) * 100.0, 2)
+            disc_outcome, _ = _classify_eval_outcome(kind, disc_ret_pct, None, barrier_hit_type=d_hit)
+
     updated = dict(entry)
     updated.update(
         {
@@ -1089,6 +1185,11 @@ def _grade_single_entry(
             "return_pct": ret_pct,
             "next_open_entry_price": live_next_open_px,
             "next_open_return_pct": live_next_open_ret,
+            "disciplined_execution_status": disc_status,
+            "disciplined_entry_price": round(disc_entry_px, 4) if disc_entry_px is not None else None,
+            "disciplined_exit_price": disc_exit_px,
+            "disciplined_return_pct": disc_ret_pct,
+            "disciplined_outcome": disc_outcome,
             "fixed_horizon_date": fixed_horizon_date,
             "fixed_horizon_close": fixed_horizon_close,
             "fixed_horizon_return_pct": fixed_horizon_return_pct,
@@ -1615,6 +1716,23 @@ def _compute_calibrations_and_summary(
     live_setup_stats = _build_cohort_stats("实盘个股剧本", live_setup_only)
     live_mainline_stats = _build_cohort_stats("实盘主线锚点", live_mainline_only)
     live_allocated_stats = _build_cohort_stats("实盘非零建议仓位", live_allocated_graded)
+    skipped_above_zone_count = sum(
+        1 for e in live_setup_only if e.get("disciplined_execution_status") == "SKIPPED_ABOVE_ZONE"
+    )
+    disc_filled_entries = [
+        {
+            **e,
+            "outcome": e["disciplined_outcome"],
+            "return_pct": e["disciplined_return_pct"],
+            "excess_vs_spy_pct": None,
+            "next_open_return_pct": None,
+        }
+        for e in live_setup_only
+        if e.get("disciplined_execution_status") == "FILLED_IN_ZONE"
+        and e.get("disciplined_outcome") is not None
+        and e.get("disciplined_return_pct") is not None
+    ]
+    live_disciplined_limit = _build_cohort_stats("实盘纪律限价买区", disc_filled_entries)
     replay_backtest_stats = _build_cohort_stats("历史因果模拟", replay_long_entries)
     live_win_rate = live_published_stats.win_rate_pct
 
@@ -1950,6 +2068,8 @@ def _compute_calibrations_and_summary(
         live_setup_stats=live_setup_stats,
         live_mainline_stats=live_mainline_stats,
         live_allocated_stats=live_allocated_stats,
+        live_disciplined_limit=live_disciplined_limit,
+        skipped_above_zone_count=skipped_above_zone_count,
         replay_backtest_stats=replay_backtest_stats,
         conviction_ab_win_rate_pct=ab_wr,
         conviction_ab_avg_excess_pct=ab_avg_ex,

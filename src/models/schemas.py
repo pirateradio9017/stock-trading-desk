@@ -730,6 +730,8 @@ class EvolutionSummary(_DeskModel):
     live_setup_stats: EvolutionCohortStats | None = None
     live_mainline_stats: EvolutionCohortStats | None = None
     live_allocated_stats: EvolutionCohortStats | None = None
+    live_disciplined_limit: EvolutionCohortStats | None = None
+    skipped_above_zone_count: int = Field(default=0, ge=0)
     replay_backtest_stats: EvolutionCohortStats | None = None
     conviction_ab_win_rate_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
     conviction_ab_avg_excess_pct: FiniteFloat | None = None

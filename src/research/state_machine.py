@@ -977,6 +977,145 @@ def _refresh_stale_candidate_copy(
 
 
 
+def _evict_and_replace_zombie_mainlines(
+    mainlines: list[MainlineItem],
+    market: MarketSnapshot,
+    et_today_iso: str,
+) -> tuple[list[MainlineItem], list[str], list[str]]:
+    """Deterministically evict <45 or 0-healthy zombie mainlines during REBALANCE_WINDOW and backfill from healthy ranked baskets."""
+    from src.config import SYMBOL_NAME_MAP
+    from src.research.rotation import ranked_baskets
+
+    capped = apply_mainlines_breadth_cap(mainlines, market)
+    survivors: list[MainlineItem] = []
+    zombie_slots: list[tuple[int, MainlineItem]] = []
+    for idx_m, m in enumerate(capped):
+        br = evaluate_mainline_breadth(m, market)
+        is_zombie = (br.total_count >= 1 and br.healthy_count == 0) or (
+            int(m.score) < 45 and br.healthy_count < 2
+        )
+        if is_zombie:
+            zombie_slots.append((idx_m, m))
+        else:
+            survivors.append(m)
+
+    if not zombie_slots:
+        return capped, [], []
+
+    used_syms: set[str] = {
+        s.upper()
+        for m in survivors
+        for s in (m.anchor_sym, *_extract_syms(m.stocks))
+        if s
+    }
+    used_titles: set[str] = {m.title.strip() for m in survivors}
+    spy_ser = market.series_map.get("SPY") or market.series_map.get("^GSPC")
+    spy_r5 = _resolve_symbol_5d_return("SPY", market)
+    if spy_r5 is None:
+        spy_r5 = _resolve_symbol_5d_return("^GSPC", market)
+
+    replacements: list[MainlineItem] = []
+    for row in ranked_baskets(market):
+        if len(replacements) >= len(zombie_slots):
+            break
+        name = str(row.get("name") or "").strip()
+        raw_members = [str(s).strip().upper() for s in (row.get("members") or ()) if str(s).strip()]
+        if not name or name in used_titles or len(raw_members) < 2:
+            continue
+        mem_set = set(raw_members)
+        if len(mem_set & used_syms) / max(1, len(mem_set)) >= 0.5:
+            continue
+
+        healthy_ranked: list[tuple[float, str, float]] = []
+        for sym in raw_members:
+            q = market.get_quote(sym)
+            px = float(q.price) if (q and q.price is not None and math.isfinite(q.price) and q.price > 0) else None
+            if px is None or px < 5.0:
+                continue
+            ser = market.series_map.get(sym)
+            prof = (
+                compute_symbol_quant_profile(ser, now_utc=market.fetched_at_utc, bench_series=spy_ser)
+                if ser is not None
+                else None
+            )
+            sym_r5 = _resolve_symbol_5d_return(sym, market)
+            ex5 = (sym_r5 - spy_r5) if (sym_r5 is not None and spy_r5 is not None) else None
+            ice_veto = bool(prof.ice_veto) if prof is not None else False
+            above_bbi = prof.above_bbi if prof is not None else None
+            if not ice_veto and ((above_bbi is True) or (ex5 is not None and ex5 > 0.0)):
+                rank_val = float(sym_r5) if sym_r5 is not None else (float(ex5) if ex5 is not None else 0.0)
+                healthy_ranked.append((rank_val, sym, px))
+
+        if len(healthy_ranked) < 2:
+            continue
+        healthy_ranked.sort(key=lambda x: -x[0])
+        anchor_sym = healthy_ranked[0][1]
+        ordered_members = [anchor_sym] + [s for s in raw_members if s != anchor_sym][:3]
+        r5 = float(row.get("r5") or 0.0)
+        r20 = float(row.get("r20") or 0.0)
+        rs5 = float(row.get("rs5") or 0.0)
+        new_score = int(max(55, min(78, round(62.0 + rs5 * 2.2 + r5 * 0.6))))
+        is_strong = r5 >= 2.5 and r20 >= 0.0 and rs5 > 0.0
+        action_tone: Literal["sage", "ochre"] = "sage" if is_strong else "ochre"
+        action_txt = "轮动新晋 · 右侧共振跟踪" if is_strong else "轮动补位 · 观察放量承接"
+        stocks_txt = ", ".join(f"{s}:{SYMBOL_NAME_MAP.get(s, s)}" for s in ordered_members)
+        accel, flip, ruler_status, ruler_as_of, ruler_source = _resolve_ruler_levels(
+            anchor_sym, None, None, market
+        )
+        chain_txt = (
+            f"盘后调仓窗淘汰弱势僵尸线 | 19大标准主题「{name}」5日等权 {r5:+.2f}%（相对标普 {rs5:+.2f}pp） | "
+            f"板块内 {len(healthy_ranked)}/{len(raw_members)} 只成员满足量价健康门槛 | "
+            f"以 {anchor_sym} 为主锚跟踪结构突破与防守位"
+        )
+        thesis_id = _make_thesis_id(anchor_sym, name, chain_txt, version=1)
+        body = f"盘后确定性递补新晋 · 5日 {r5:+.2f}%（相对标普 {rs5:+.2f}pp），健康宽度 {len(healthy_ranked)}/{len(raw_members)}"
+        replacements.append(
+            MainlineItem(
+                id="M5",
+                title=name,
+                action=action_txt,
+                action_tone=action_tone,
+                first_seen=et_today_iso,
+                score=new_score,
+                status=_format_status(et_today_iso, new_score, body),
+                chain=chain_txt,
+                stocks=stocks_txt,
+                anchor_sym=anchor_sym,
+                accel=accel,
+                flip=flip,
+                ruler_status=ruler_status,
+                ruler_as_of=ruler_as_of,
+                ruler_source=ruler_source,
+                spark=_refresh_spark(anchor_sym, [], market),
+                plain=f"「{name}」在盘后调仓窗由定量轮动引擎自动递补，近5日等权 {r5:+.2f}%（相对标普 {rs5:+.2f}pp），板块健康宽度 {len(healthy_ranked)}/{len(raw_members)}。",
+                summary=f"替换评分低于45分或零健康宽度的弱势旧主线；锚定流动性与相对强弱居前的 {anchor_sym}，待放量站稳结构位后跟踪延续性。",
+                watch_points=f"盯紧 {anchor_sym} 加速位与防守位得失 | 板块健康宽度维持 >=2 成员",
+                source_url=f"https://finance.yahoo.com/quote/{anchor_sym}",
+                thesis_id=thesis_id,
+                thesis_version=1,
+                thesis_effective_at=et_today_iso,
+                thesis_history=[],
+                technicals=_refresh_technicals(anchor_sym, market),
+            )
+        )
+        used_syms.update(mem_set)
+        used_titles.add(name)
+
+    if not replacements:
+        return capped, [], []
+
+    # Replace the lowest-scoring zombie slots in place so surviving/caller-promoted mainline positions stay intact
+    zombies_by_score = sorted(zombie_slots, key=lambda pair: (int(pair[1].score), pair[0]))
+    evicted_pairs = zombies_by_score[: len(replacements)]
+    updated_list = list(capped)
+    for (slot_idx, _), repl in zip(evicted_pairs, replacements):
+        updated_list[slot_idx] = repl.model_copy(update={"id": f"M{slot_idx + 1}"})
+    reindexed = [m.model_copy(update={"id": f"M{idx}"}) for idx, m in enumerate(updated_list[:5], start=1)]
+    evicted_labels = [f"{z.title}({z.anchor_sym}/{z.score}分)" for _, z in evicted_pairs]
+    added_labels = [f"{r.title}({r.anchor_sym})" for r in replacements]
+    return reindexed, evicted_labels, added_labels
+
+
 def evolve_state(
     draft_state: StateResponse,
     prev_state: StateResponse | None,
@@ -1472,11 +1611,20 @@ def evolve_state(
             )
         )
 
+    rebalanced_mainlines, auto_evicted, auto_promoted = _evict_and_replace_zombie_mainlines(
+        rebalanced_mainlines, market, et_today_iso
+    )
+    if auto_promoted:
+        promoted_titles.extend(t for t in auto_promoted if t not in promoted_titles)
+    new_anchors = {m.anchor_sym.upper() for m in rebalanced_mainlines}
     dropped_titles = [
         f"{pm.title}({pm.anchor_sym})"
         for anchor, pm in prev_anchors.items()
         if anchor not in new_anchors
     ]
+    for ev_lbl in auto_evicted:
+        if ev_lbl not in dropped_titles:
+            dropped_titles.append(ev_lbl)
 
     ml_core_syms = {
         s.upper()

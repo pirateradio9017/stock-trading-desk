@@ -744,12 +744,71 @@ def _fallback_url_for_anchor(anchor_sym: str, bundle: IngestionBundle) -> str:
     return f"https://finance.yahoo.com/quote/{anchor_sym}"
 
 
+_ROUTINE_DIVIDEND_RE = re.compile(
+    r"(?:quarterly\s+(?:cash\s+)?dividend|declared\s+(?:the\s+payment\s+of\s+)?(?:its\s+|a\s+)?(?:regular\s+)?quarterly\s+dividend|现金股息披露|季度股息)",
+    re.IGNORECASE,
+)
+_MATERIAL_DIVIDEND_RE = re.compile(
+    r"(?:special\s+dividend|extraordinary\s+dividend|increase(?:d|s)?\s+(?:its\s+)?(?:quarterly\s+)?dividend|"
+    r"raise(?:d|s)?\s+(?:its\s+)?dividend|suspend(?:ed|s)?\s+(?:its\s+)?dividend|eliminat(?:ed|es)\s+(?:its\s+)?dividend|"
+    r"cut(?:s)?\s+(?:its\s+)?dividend|特别股息|大幅增派|暂停派息)",
+    re.IGNORECASE,
+)
+_ROUTINE_DIRECTOR_502_RE = re.compile(
+    r"(?:\b5\.02\b|appointed\s+.{0,60}board\s+of\s+directors|elected\s+.{0,60}board\s+of\s+directors|"
+    r"retir(?:e|ed|ing)\s+from\s+the\s+board|董事任职|董事会成员变动)",
+    re.IGNORECASE,
+)
+_MATERIAL_EXEC_OR_EVENT_RE = re.compile(
+    r"(?:\b(?:1\.01|2\.01|2\.02|2\.05|2\.06|7\.01)\b|chief\s+executive|\bceo\b|chief\s+financial|\bcfo\b|"
+    r"merger|acquisition|buyout|guidance|outlook|earnings|revenue|restructur|辞职|业绩|指引|并购|收购)",
+    re.IGNORECASE,
+)
+_ET_SEGMENT_TIME_RE = re.compile(r"(?:(\d{1,2})[-/月](\d{1,2})日?\s*)?(\d{1,2}):(\d{2})\s*ET\b", re.IGNORECASE)
+
+
+def _is_routine_or_stale_sec_filing(
+    rec: dict[str, Any],
+    *,
+    now_et_date: date | None = None,
+) -> tuple[bool, str]:
+    """Downgrade >14d stale 8-K or routine dividend/board-seat 8-K filings to market_reference_only."""
+    form_u = str(rec.get("form") or "").strip().upper()
+    if not form_u.startswith("8-K"):
+        return False, ""
+    ev_date_str = str(rec.get("event_date") or "").strip()[:10]
+    if now_et_date is not None and ev_date_str:
+        try:
+            filed_d = date.fromisoformat(ev_date_str)
+            age_days = (now_et_date - filed_d).days
+            if age_days > 14:
+                return (
+                    True,
+                    f"SEC {rec.get('sym', '')} {form_u} 申报日期({ev_date_str})距今已超 {age_days} 天（>14天），仅作历史参考，不构成当期催化实证。",
+                )
+        except ValueError:
+            pass
+    text_blob = f"{rec.get('title') or ''} {rec.get('text') or ''} {rec.get('excerpt') or ''}"
+    if _ROUTINE_DIVIDEND_RE.search(text_blob) and not _MATERIAL_DIVIDEND_RE.search(text_blob):
+        return (
+            True,
+            f"SEC {rec.get('sym', '')} {form_u} 属常规季度现金股息例行披露，不构成产业或业绩增量催化实证。",
+        )
+    if _ROUTINE_DIRECTOR_502_RE.search(text_blob) and not _MATERIAL_EXEC_OR_EVENT_RE.search(text_blob):
+        return (
+            True,
+            f"SEC {rec.get('sym', '')} {form_u} 属例行董事/治理人事披露（Item 5.02），不构成公司业绩或产业催化实证。",
+        )
+    return False, ""
+
+
 def _evaluate_mainline_citation(
     m: MainlineItem,
     source_index: dict[str, dict[str, Any]],
     prior_verified_urls: set[str],
     *,
     was_unmatched_before_repair: bool = False,
+    now_et_date: date | None = None,
 ) -> CitationAudit:
     """Classify a mainline citation across URL syntax, source traceability, and claim support."""
     url = (m.source_url or "").strip()
@@ -782,6 +841,16 @@ def _evaluate_mainline_citation(
         ev_date = rec.get("event_date")
         if kind == "sec_filing":
             if rec["sym"] in members and rec["excerpt"]:
+                is_routine_stale, routine_note = _is_routine_or_stale_sec_filing(rec, now_et_date=now_et_date)
+                if is_routine_stale:
+                    return CitationAudit(
+                        url_syntax_valid=True,
+                        source_traceability="current_cycle_verified",
+                        claim_support="market_reference_only",
+                        matched_symbol=rec["sym"],
+                        matched_event_date=ev_date,
+                        note=routine_note,
+                    )
                 num_ok, num_errs = _verify_claim_numbers_and_dates(claim_context, rec["text"], ev_date)
                 if num_ok is False:
                     return CitationAudit(
@@ -906,6 +975,8 @@ def _audit_evidence_items(
     m: MainlineItem,
     source_index: dict[str, dict[str, Any]],
     prior_verified_urls: set[str],
+    *,
+    now_et_date: date | None = None,
 ) -> list[ResearchEvidence]:
     """Audit each reasoning.evidence entry against the 3-tier verification model."""
     if not m.reasoning or not m.reasoning.evidence:
@@ -943,15 +1014,20 @@ def _audit_evidence_items(
             num_ok: bool | None = None
             if rec["kind"] == "sec_filing":
                 if rec["sym"] in members and rec["excerpt"]:
-                    num_ok, num_errs = _verify_claim_numbers_and_dates(
-                        f"{ev.text} {ev.as_of or ''}", rec["text"], ev_date, strict_missing_source_nums=True
-                    )
-                    if num_ok is False:
-                        support = "unverified_relevance"
-                        note = f"同文档数值/日期核验冲突：{'；'.join(num_errs)}"
+                    is_routine_stale, routine_note = _is_routine_or_stale_sec_filing(rec, now_et_date=now_et_date)
+                    if is_routine_stale:
+                        support = "market_reference_only"
+                        note = routine_note
                     else:
-                        support = "company_catalyst_supported"
-                        note = None
+                        num_ok, num_errs = _verify_claim_numbers_and_dates(
+                            f"{ev.text} {ev.as_of or ''}", rec["text"], ev_date, strict_missing_source_nums=True
+                        )
+                        if num_ok is False:
+                            support = "unverified_relevance"
+                            note = f"同文档数值/日期核验冲突：{'；'.join(num_errs)}"
+                        else:
+                            support = "company_catalyst_supported"
+                            note = None
                 elif rec["sym"] in members:
                     support = "unverified_relevance"
                     note = "SEC 申报仅索引无正文，催化影响待核验。"
@@ -1139,6 +1215,97 @@ def _sanitize_weekend_phrasing(text: str) -> str:
     for pat, repl in _WEEKEND_ACTIVE_PHRASE_SUBS:
         out = pat.sub(repl, out)
     return out
+
+
+def _sort_same_day_next_gate_segments(next_gate: str) -> tuple[str, bool]:
+    """Chronologically sort out-of-order ET timestamps within arrow-separated next_gate segments."""
+    raw = (next_gate or "").strip()
+    if not raw or ("→" not in raw and "->" not in raw):
+        return raw, False
+    sep = " → " if "→" in raw else " -> "
+    parts = [p.strip() for p in re.split(r"\s*(?:→|->)\s*", raw) if p.strip()]
+    if len(parts) < 2:
+        return raw, False
+
+    parsed: list[tuple[int, tuple[int, int, int] | None, str]] = []
+    date_keys: set[tuple[int, int]] = set()
+    for idx, seg in enumerate(parts):
+        m = _ET_SEGMENT_TIME_RE.search(seg)
+        if not m:
+            parsed.append((idx, None, seg))
+            continue
+        mo_s, dy_s, hh_s, mm_s = m.groups()
+        hh, mm = int(hh_s), int(mm_s)
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            parsed.append((idx, None, seg))
+            continue
+        if mo_s and dy_s:
+            d_key = (int(mo_s), int(dy_s))
+            date_keys.add(d_key)
+            parsed.append((idx, (d_key[0], d_key[1], hh * 60 + mm), seg))
+        else:
+            parsed.append((idx, (0, 0, hh * 60 + mm), seg))
+
+    # Only sort timed runs that share the same day (or all omit explicit date) so cross-day milestones stay intact
+    timed_indices = [i for i, (_, ts, _) in enumerate(parsed) if ts is not None]
+    if len(timed_indices) < 2:
+        return raw, False
+    # If mixing explicit dates and undated segments, assume undated shares the single explicit date if unique
+    if len(date_keys) == 1:
+        uniq_mo, uniq_dy = next(iter(date_keys))
+        parsed = [
+            (i, (uniq_mo, uniq_dy, ts[2]) if (ts is not None and ts[0] == 0) else ts, seg)
+            for i, ts, seg in parsed
+        ]
+    elif len(date_keys) > 1 and any(ts is not None and ts[0] == 0 for _, ts, _ in parsed):
+        return raw, False
+
+    sorted_timed = sorted(
+        [parsed[i] for i in timed_indices],
+        key=lambda item: (item[1] or (99, 99, 9999), item[0]),
+    )
+    rebuilt = list(parts)
+    for slot_idx, (_, _, seg) in zip(timed_indices, sorted_timed):
+        rebuilt[slot_idx] = seg
+    new_gate = sep.join(rebuilt)
+    return (new_gate, new_gate != raw)
+
+
+def _sanitize_candidate_linked_to(
+    cand: CandidateItem,
+    mainlines: list[MainlineItem],
+) -> tuple[str, bool]:
+    """Repair mismatched candidate.linked_to pointing to an unrelated or zombie mainline (e.g. dumping into M5)."""
+    raw_link = (cand.linked_to or "").strip()
+    m_ref = re.match(r"^(M[1-5])\b", raw_link, re.IGNORECASE)
+    if not m_ref:
+        return raw_link or "独立观察", (not raw_link)
+    target_id = m_ref.group(1).upper()
+    target_ml = next((ml for ml in mainlines if ml.id.upper() == target_id), None)
+    if target_ml is None:
+        return "独立观察", True
+
+    cand_syms = set(_extract_syms_any_sep(cand.stocks))
+    ml_syms = {target_ml.anchor_sym.strip().upper(), *_extract_syms_any_sep(target_ml.stocks)}
+    if cand_syms & ml_syms:
+        return raw_link, False
+
+    # Check domain token overlap (CJK 2-grams or English words >= 3 chars)
+    def _domain_toks(txt: str) -> set[str]:
+        toks = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", txt or "")}
+        stop = {"观察", "主线", "板块", "主题", "修复", "领跑", "独立", "避险", "定价", "二次", "出清", "超跌"}
+        for seq in re.findall(r"[\u4e00-\u9fff]{2,}", txt or ""):
+            for i in range(len(seq) - 1):
+                bg = seq[i : i + 2]
+                if bg not in stop:
+                    toks.add(bg)
+        return toks
+
+    c_toks = _domain_toks(f"{cand.name} {cand.stocks}")
+    m_toks = _domain_toks(f"{target_ml.title} {target_ml.chain}")
+    if len(c_toks & m_toks) >= 2 and target_ml.score >= 45:
+        return raw_link, False
+    return "独立观察", True
 
 
 def _sanitize_closed_day_next_gate(next_gate: str, now_utc: datetime) -> tuple[str, bool]:
@@ -1435,45 +1602,52 @@ def audit_and_repair_state(
             repairs.append(f"M{idx}: 替换非白名单/无效信源 URL")
 
         candidate_for_cite = m.model_copy(update=updates) if updates else m
+        now_et_date = bundle.fetched_at_utc.astimezone(TZ_ET).date()
         citation_audit = _evaluate_mainline_citation(
             candidate_for_cite,
             current_source_index,
             prior_verified_urls,
             was_unmatched_before_repair=was_unmatched,
+            now_et_date=now_et_date,
         )
         if candidate_for_cite.reasoning is not None and candidate_for_cite.reasoning.evidence:
             audited_ev = _audit_evidence_items(
                 candidate_for_cite,
                 current_source_index,
                 prior_verified_urls,
+                now_et_date=now_et_date,
             )
             updates["reasoning"] = candidate_for_cite.reasoning.model_copy(update={"evidence": audited_ev})
-            can_promote_from_ev = (
-                citation_audit.claim_support
-                in ("market_reference_only", "macro_inferred", "unverified_relevance")
-            ) and citation_audit.numeric_verified is not False
+            can_promote_from_ev = citation_audit.claim_support in (
+                "market_reference_only",
+                "macro_inferred",
+                "unverified_relevance",
+            )
             if can_promote_from_ev:
-                best_ev = next(
-                    (
-                        ev
-                        for ev in audited_ev
-                        if ev.url_valid
-                        and ev.source_traceable == "current_cycle"
-                        and ev.claim_support == "company_catalyst_supported"
-                        and ev.numeric_verified is not False
-                        and ev.source_url in current_source_index
-                    ),
-                    None,
-                )
-                if best_ev is not None:
+                eligible_evs = [
+                    ev
+                    for ev in audited_ev
+                    if ev.url_valid
+                    and ev.source_traceable == "current_cycle"
+                    and ev.claim_support == "company_catalyst_supported"
+                    and ev.numeric_verified is not False
+                    and ev.source_url in current_source_index
+                ]
+                # Prefer primary SEC filings (kind == "filing") over secondary media wires
+                eligible_evs.sort(key=lambda ev: (0 if ev.kind == "filing" else 1))
+                for best_ev in eligible_evs:
                     promoted_cand = candidate_for_cite.model_copy(update={"source_url": best_ev.source_url})
                     promoted_audit = _evaluate_mainline_citation(
                         promoted_cand,
                         current_source_index,
                         prior_verified_urls,
                         was_unmatched_before_repair=False,
+                        now_et_date=now_et_date,
                     )
-                    if promoted_audit.claim_support == "company_catalyst_supported":
+                    if (
+                        promoted_audit.claim_support == "company_catalyst_supported"
+                        and promoted_audit.numeric_verified is not False
+                    ):
                         updates["source_url"] = best_ev.source_url
                         if was_unmatched and isinstance(updates.get("summary"), str) and updates["summary"].startswith(_UNVERIFIED_URL_PREFIX):
                             updates["summary"] = updates["summary"][len(_UNVERIFIED_URL_PREFIX):]
@@ -1481,6 +1655,7 @@ def audit_and_repair_state(
                         repairs.append(
                             f"M{idx}: 联动晋升主线信源至本轮已核验催化证据 ({best_ev.matched_symbol or m.anchor_sym})"
                         )
+                        break
         updates["citation_audit"] = citation_audit
 
         # Text hygiene
@@ -1602,6 +1777,13 @@ def audit_and_repair_state(
                         count=1,
                     )
                     updates["stocks"] = stocks_txt
+        fixed_linked_to, linked_changed = _sanitize_candidate_linked_to(
+            c.model_copy(update=updates) if updates else c,
+            repaired_mainlines,
+        )
+        if linked_changed and fixed_linked_to != c.linked_to:
+            updates["linked_to"] = fixed_linked_to
+            repairs.append(f"C{idx}({c.name[:16]}): 纠正错挂关联主线 '{c.linked_to}' -> '{fixed_linked_to}'")
         repaired_candidates.append(c.model_copy(update=updates) if updates else c)
 
     # --- Macro URL & non-empty field check ---
@@ -1737,13 +1919,18 @@ def audit_and_repair_state(
                     meta_updates[f_name] = fixed
                     repairs.append(f"meta.{f_name}: 修正盘中时段仍残留的「今晚开盘/未开盘」措辞")
 
-    # Always guard meta.next_gate against claiming equity open/pre-market on a weekend or NYSE holiday.
+    # Always guard meta.next_gate against claiming equity open/pre-market on a weekend or NYSE holiday,
+    # and chronologically sort out-of-order same-day ET timestamps (e.g. 09:30 ET -> 09:00 ET).
     cur_gate = meta_updates.get("next_gate", getattr(state.meta, "next_gate", ""))
     if cur_gate:
         fixed_gate, gate_changed = _sanitize_closed_day_next_gate(cur_gate, bundle.fetched_at_utc)
         if gate_changed:
             meta_updates["next_gate"] = fixed_gate
             repairs.append("meta.next_gate: 拦截休市日（周末/美股节假日）误标的盘前/开盘节点并校准为真实下个开市时间")
+        sorted_gate, order_changed = _sort_same_day_next_gate_segments(meta_updates.get("next_gate", cur_gate))
+        if order_changed:
+            meta_updates["next_gate"] = sorted_gate
+            repairs.append("meta.next_gate: 校准同日 ET 时间轴顺序（升序排列）")
 
     if is_us_weekend_closed(bundle.fetched_at_utc) or bundle.market.live.marketSession == "HOLIDAY":
         for f_name in ("headline", "plain_guide", "next_gate", "market_brief"):

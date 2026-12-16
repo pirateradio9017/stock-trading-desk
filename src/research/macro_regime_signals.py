@@ -722,6 +722,25 @@ def build_macro_regime_signals(
     yc_sig = evaluate_yield_curve_regime(market, fred_metrics=fred_metrics, fred_history=fred_history)
     gem_sig = evaluate_dual_momentum_gem(market)
     tsmom_list = evaluate_cross_asset_tsmom(market)
+    # Cross-check 252D GEM long-tail equity call against short/medium-term TSMOM to flag lagging reversals
+    tsmom_by_sym = {t.sym.upper(): t for t in tsmom_list}
+    gem_target_sym = (
+        "VXUS" if gem_sig.state == "INTL_EQUITY" else ("^GSPC" if gem_sig.state == "US_EQUITY" else None)
+    )
+    if gem_target_sym and gem_target_sym in tsmom_by_sym:
+        t_sig = tsmom_by_sym[gem_target_sym]
+        short_mid_breakdown = (
+            t_sig.ret_1m_pct is not None
+            and t_sig.ret_1m_pct <= -3.0
+            and t_sig.ret_3m_pct is not None
+            and t_sig.ret_3m_pct <= -5.0
+        )
+        if t_sig.trend_state == "BEAR" or short_mid_breakdown:
+            r1m_s = f"{t_sig.ret_1m_pct:+.1f}%" if t_sig.ret_1m_pct is not None else "—"
+            r3m_s = f"{t_sig.ret_3m_pct:+.1f}%" if t_sig.ret_3m_pct is not None else "—"
+            warn_lbl = f"{gem_sig.label} · ⚠短中期TSMOM转空(防长尾滞后)"
+            warn_sum = f"{gem_sig.summary} · ⚠{gem_target_sym}短中期TSMOM={t_sig.trend_state}(1M {r1m_s}/3M {r3m_s})"
+            gem_sig = gem_sig.model_copy(update={"label": warn_lbl, "summary": warn_sum})
     bull_cnt = sum(1 for item in tsmom_list if item.trend_state == "BULL")
     return MacroRegimeSignals(
         vix_term=vix_sig,

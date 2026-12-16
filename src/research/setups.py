@@ -1827,6 +1827,19 @@ def _setup(
             live_stop_breach_alert = (
                 f"23H夜盘显著回撤至 ${ah_price:.{prec_a}f} ({ah_chg:+.2f}%)，夜盘流动性偏薄须防盘前继续测试支撑。"
             )
+        if (
+            quant_profile is not None
+            and quant_profile.ice_veto
+            and quant_profile.bbi is not None
+            and ah_price is not None
+            and ah_price > quant_profile.bbi
+            and ah_session in ("NIGHT_SESSION", "PRE_MARKET")
+        ):
+            sess_cn = "23H夜盘" if ah_session == "NIGHT_SESSION" else "盘前"
+            prec_b = 4 if quant_profile.bbi < 10 else 2
+            cues.append(
+                f"{sess_cn}虽暂上穿日线BBI(${quant_profile.bbi:.{prec_b}f})，须待常规盘放量收盘站稳再解除量价否决"
+            )
         if cues:
             summary = f"{summary.rstrip('。')}；最新映射：{'、'.join(cues)}。"
 
@@ -1950,7 +1963,7 @@ def _setup(
     safe_hint_thesis = hint_thesis
     if safe_hint_thesis:
         if (conv_tier == "D" or category == "avoid") and re.search(
-            r"维持卫星仓|可加仓|继续持有|相对抗跌|逆市|领跑|赔率最佳|低吸布局",
+            r"维持卫星仓|可加仓|继续持有|相对抗跌|逆市|领跑|赔率最佳|低吸布局|复苏确认|确认腿|多头确认|突破确认|左侧抄底",
             safe_hint_thesis,
         ):
             safe_hint_thesis = ""
@@ -2599,8 +2612,11 @@ def build_setups(
         if float(h_val.get("alloc_pct") or 0.0) > 0 and sym_h in by_sym:
             _pick(by_sym[sym_h])
 
-    # 1. Guarantee every mainline has at least 1 representative (highest-conviction member or anchor)
+    # 1. Guarantee every ACTIVE mainline (score >= 45) has at least 1 representative;
+    #    zombie mainlines (<45) must NOT displace stronger setups with D-tier waste cards.
     for line in mainlines:
+        if int(line.score) < 45:
+            continue
         anchor_item = by_sym.get(line.anchor_sym.upper())
         if anchor_item is not None:
             _pick(anchor_item)

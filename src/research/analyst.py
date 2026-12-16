@@ -130,20 +130,20 @@ class _DraftReasoning(BaseModel):
 class _DraftMainline(BaseModel):
     id: Literal["M1", "M2", "M3", "M4", "M5"]
     title: str = Field(description="产业主线名称，直指核心资产链条（如'AI算力与存储代工供应链'、'北美电力核电与算力云'、'宏观利率与住宅地产周期'），严禁千篇一律以'修复待确认/反弹观察'结尾")
-    action: str = Field(description="鲜明研究定调 + 当下核心驱动，如'核心主攻 · 亚盘韩台存储暴涨对冲听证'、'坚决规避 · 高利率锁死需求盯防ISM'、'核心聚焦 · 真伪AI清洗凸显电算硬资产'、'场外观望 · 资金全线偏向科技算力'")
-    action_tone: Tone
-    score: int = Field(description="10-98 整数，主线资金共识与景气强度评分")
+    anchor_sym: str = Field(description="核心锚定标的代码，必须来自给定行情列表")
+    stocks: str = Field(description="3-4组 'SYM:生态位与最新盘面注记'，英文逗号分隔（括号内严禁使用英文逗号），首位必须与 anchor_sym 一致且所有 SYM 存在于 Briefing 实测列表；示例：'VST:核电基荷首选(夜盘实时$133.29), GEV:电网变压器龙头(盘前$814.60), NBIS:纯血AI云(夜盘回升$100.63)'")
+    source_url: str = Field(description="必须从 Briefing 的 VERIFIED_URLS 中原样选取一条最相关 URL；若引用跨行业宏观线索，须在 summary/chain 中说明推断环节，勿将通用行情页或常规股息/人事8-K冒充单公司催化实证")
     status: str = Field(description="一句高密度当下盘面实况对比，点名当前时段夜盘/盘前/盘中、亚欧同业涨跌反差与核心价位")
     chain: str = Field(description="4步深度二阶因果传导链，严格用 ' | ' 分隔：第1步写当下最新实时夜盘/盘前/盘中、突发消息面或亚欧盘增量事实与精确价位反差（若与昨盘后反转须点明） | 第2步写跨市场或上下游同业二阶印证 | 第3步写企业预算迁移、资金轮动或宏观利率约束的底层机制 | 第4步落脚到核心标的赔率安全垫与关键防守/突破位")
-    stocks: str = Field(description="3-4组 'SYM:生态位与最新盘面注记'，英文逗号分隔（括号内严禁使用英文逗号），首位必须与 anchor_sym 一致且所有 SYM 存在于 Briefing 实测列表；示例：'VST:核电基荷首选(夜盘实时$133.29), GEV:电网变压器龙头(盘前$814.60), NBIS:纯血AI云(夜盘回升$100.63)'")
-    anchor_sym: str = Field(description="核心锚定标的代码，必须来自给定行情列表")
+    reasoning: _DraftReasoning | None = None
+    score: int = Field(description="10-98 整数，基于上方已陈述的 chain 事实、板块宽度与 reasoning 证伪边界审慎打分，严禁先定高分再事后找补")
+    action: str = Field(description="鲜明研究定调 + 当下核心驱动，必须与上方 reasoning 及 score 一致，如'核心主攻 · 亚盘韩台存储暴涨对冲听证'、'坚决规避 · 高利率锁死需求盯防ISM'、'场外观望 · 资金全线偏向科技算力'")
+    action_tone: Tone
     accel: float | None = Field(default=None, description="向上突破/加速确认位（正数，须位于 anchor_sym 现价上方近端战术区间 +1.5%–+12%/+13%，明确禁填偏离超 13.5% 的远端 90 日 POC，且不等于 flip；缺失现价时填 null）")
     flip: float | None = Field(default=None, description="逻辑证伪/防守翻转位（正数，须位于 anchor_sym 现价下方近端战术区间 -1.5%–-12%/-13%，优先锚定近端 BBI/AVWAP 支撑，且不等于 accel；缺失现价时填 null）")
     plain: str = Field(description="首屏粗体一针见血判断（两句以内）：紧扣此刻正在发生的夜盘/盘前/盘中、亚欧或突发消息面最鲜活的真实例证与反差说话，直接讲透为什么这条链当下占优、变盘或必须规避，严禁复读昨晚旧闻或套话")
     summary: str = Field(description="折叠层补充证据与估值/同业分化对比（两到三句）：补充同链条成员估值折价、52周回撤、SEC公告或前期演变细节，不重复 plain")
     watch_points: str = Field(description="定制化盯盘节点，用 ' | ' 分隔具体事件时点/资金迁移观察与关键结构位（如'周四10:00 ET参议院直播听证 | 亚盘芯片溢价能否延续至美股盘前 | TSM $358防守位'），严禁五张卡机械套用'1. 过X需量比≥1.15x'模板")
-    source_url: str = Field(description="必须从 Briefing 的 VERIFIED_URLS 中原样选取一条最相关 URL；若引用跨行业宏观线索，须在 summary/chain 中说明推断环节，勿将通用行情页冒充单公司催化实证")
-    reasoning: _DraftReasoning | None = None
 
 
 class _DraftCandidate(BaseModel):
@@ -152,7 +152,7 @@ class _DraftCandidate(BaseModel):
     tier_label: str = Field(default="", description="鲜明战术席位短标签，如'已晋升主攻'、'已晋升卫星仓'、'突破观察席'、'并购折价观察'、'降级淘汰席'")
     tone: Tone | None = Field(default=None, description="sage=晋升/偏多，ochre=突破或套利观察，terra=降级淘汰/规避风险，slate=中性")
     name: str = Field(description="鲜活的战术席位主题名，直指核心交易矛盾，如'HBM存储与高赔率龙头'、'光模块并购被收购方'、'巨额换股摊薄并购方'、'国会芯片听证风暴中心'")
-    linked_to: str = Field(description="关联主线编号与简名，如 'M1 AI算力与半导体供应链'")
+    linked_to: str = Field(description="关联主线编号与简名（如 'M1 AI算力与半导体供应链'）；若与 M1–M5 无直接产业链关联，必须填 '独立观察'，严禁将无关板块塞给 M5")
     stocks: str = Field(description="1-3组 'SYM:中文名(最新盘面/事件简注)'，英文逗号分隔（括号内禁用英文逗号），SYM 必须来自 Briefing 实测列表")
     plain: str = Field(description="一针见血点明该席位当下最新夜盘/盘前/盘中及亚欧表现、突发催化剂、并购封顶/摊薄或跨市场印证（一到两句），严禁写相对标普跑赢几个成员的死板统计句")
     rule: str = Field(description="清晰的战术考核纪律（一句话）：明确突破哪条晋升线才跟进、守哪条防守线、或为何锁定降级淘汰席坚决不接飞刀")
@@ -189,15 +189,15 @@ class _DraftSetupPick(BaseModel):
 
 
 class ResearchDraft(BaseModel):
-    """Structured research synthesis returned by Gemini or deterministic fallback."""
+    """Structured research synthesis returned by Gemini or deterministic fallback (CoT-in-Schema ordered)."""
 
-    meta: _DraftMeta
-    mainlines: list[_DraftMainline] = Field(description="严格5条主线，顺序为 M1..M5")
-    candidates: list[_DraftCandidate] = Field(description="严格6条候补，顺序为 C1..C6")
-    linkage: list[_DraftLinkage] = Field(description="严格4条跨资产联动故事")
     macro_notes: list[_DraftMacroNote] = Field(description="严格5条宏观解读，覆盖 rate/credit/sentiment/compute/semi_demand")
-    history_note: _DraftHistoryNote
+    linkage: list[_DraftLinkage] = Field(description="严格4条跨资产联动故事")
+    mainlines: list[_DraftMainline] = Field(description="严格5条主线，顺序为 M1..M5，每条先写事实链与 reasoning 证伪边界再定 score/action")
+    candidates: list[_DraftCandidate] = Field(description="严格6条候补，顺序为 C1..C6")
     setup_picks: list[_DraftSetupPick] = Field(default_factory=list, description="严格8-10只核心个股与仓位配置方案：覆盖核心重仓、晋升主攻、卫星博弈、底仓对冲及1-2只 0% 规避反面典型")
+    history_note: _DraftHistoryNote
+    meta: _DraftMeta
 
 
 @dataclass
@@ -1913,7 +1913,7 @@ def _call_deepseek_sync(
     cot_hint = (
         "\n【思考预算】内部思考不超过 600 字，仅排布 M1-M5 主锚、C1-C6 席位与 setup_picks 仓位配平，立即输出精炼完整 JSON。\n"
         if thinking_enabled
-        else "\n直接输出精炼完整 JSON（M=5、C=6、linkage=4、macro_notes=5、setup_picks=8..10），严禁输出多余解释文字。\n"
+        else "\n严格按 JSON Schema 字段顺序输出（先写 macro_notes/linkage 与各主线 chain/reasoning 证伪边界，再定 score/action、setup_picks 与最终 meta 总仓位；M=5、C=6、linkage=4、macro_notes=5、setup_picks=8..10），严禁输出多余解释文字。\n"
     )
     req_body: dict[str, Any] = {
         "model": model_name,
