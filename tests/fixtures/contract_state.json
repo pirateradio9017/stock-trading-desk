@@ -2066,13 +2066,13 @@
     "stale": false
   },
   "evolution": {
-    "rules_version": "2.2",
+    "rules_version": "2.3",
     "scoring_basis": "first_published_per_day",
     "publish_batch_id": "sync-20261127T211500",
-    "ledger_sha256": "ffabf95232276633dcf658d82ab7e199974dea8ebb8968847f90c72739a67570",
+    "ledger_sha256": "156338d047a2e5d31a5938dbc19664b01724411f4c596e8996c4fe389f11984b",
     "ledger_entry_count": 4,
     "reconciliation_status": "matched",
-    "reconciliation_note": "同批对账一致(batch=sync-20261127T211500, sha256=ffabf9523227)",
+    "reconciliation_note": "同批对账一致(batch=sync-20261127T211500, sha256=156338d047a2)",
     "replay_execution_note": "历史回放(N=0)与实盘已结算(N=0)分列统计；主口径严格按Bar N+1 Open次日开盘价因果入场（禁Bar N收盘偷看），当前行情缺次日开盘价，已回退次日收盘入场。",
     "updated_at": "2026-11-27 21:15 UTC+8",
     "live_total_graded": 0,
@@ -2173,7 +2173,7 @@
     },
     "conviction_ab_win_rate_pct": null,
     "conviction_ab_avg_excess_pct": null,
-    "blended_rule_note": "混合口径(v2.2)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + 近20日3期严格Bar N+1 Open因果回放(1x权重，禁Bar N收盘偷看)；严格要求标的与基准起止交易日精确对齐（缺日超额置空），触价退出按规则定价（普通触价按限价/止损价、跳空按真实开盘价、同日双触保守按止损计 STOP_FIRST_AMBIGUOUS_BAR）并独立记录实际持有日数与固定3日收盘收益；单战法样本<5门控归零、5..14线性收缩、>=15释放满额[-8,+8]权重；同日改判仅计首判样本，避免重复放大权重。",
+    "blended_rule_note": "混合口径(v2.3)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + 近20日3期严格Bar N+1 Open因果回放(1x权重，禁Bar N收盘偷看)；严格要求标的与基准起止交易日精确对齐（缺日超额置空），setup_long 3日触价结算按对称短周期第一止盈壁 horizon_target_price（保留远期波段 target_price 展示），触价退出按规则定价（普通触价按限价/止损价、跳空按真实开盘价、同日双触保守按止损计 STOP_FIRST_AMBIGUOUS_BAR）并独立记录实际持有日数与固定3日收盘收益；单战法混合样本<5门控归零、实盘样本<8时正加权封顶+1且负降权按实盘/8线性收缩；主线前2交易日重叠记录标为 continuation_overlap 仅作流水展示不重复计入胜负分母。",
     "veto_save_rate_pct": null,
     "veto_avg_avoided_loss_pct": null,
     "calibrations": [
@@ -2272,7 +2272,7 @@
     "adaptive_rules": [
       "预测账本已启动持续追踪，随每日收盘自动迭代战法因子加减分与错题约束。"
     ],
-    "headline_summary": "[规则v2.2] 实盘已结 0 条（多头 0/0 / 非零仓位 0/0，在途 4） · 历史3日回放 0/0(N=0)"
+    "headline_summary": "[规则v2.3] 实盘已结 0 条（多头 0/0 / 非零仓位 0/0，在途 4） · 历史3日回放 0/0(N=0)"
   },
   "macro_regime_signals": {
     "vix_term": {
@@ -2471,6 +2471,6 @@
     "data_batch_id": "sync-20261127T211500",
     "generated_at_utc": "2026-11-27T13:15:00Z",
     "build_sha": "contract-fixture",
-    "rules_version": "2.2"
+    "rules_version": "2.3"
   }
 }

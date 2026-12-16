@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import zipfile
 from datetime import datetime, timezone
@@ -12,10 +11,9 @@ import pytest
 
 from scripts.export_audit_bundle import build_audit_bundle
 from src.config import SymbolSpec
-from src.ingestion import IngestionBundle, classify_quote_freshness
+from src.ingestion import classify_quote_freshness
 from src.ingestion.fast_live import parse_cnbc_live_quote
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries, _parse_yahoo_chart
-from src.ingestion.news_aggregator import RawWireItem
 from src.ingestion.primary_sources import SecFilingSignal
 from src.models.schemas import (
     LinkageTrend,
@@ -37,13 +35,12 @@ from src.research.evolution import (
     _grade_single_entry,
     _load_raw_ledger,
     _merge_cycle_calls,
-    _run_causal_walkforward_replay,
     _save_raw_ledger,
     recalculate_ledger_entries,
 )
 from src.research.quant_signals import compute_symbol_quant_profile
 from src.research.setups import _allocate_portfolio_positions, _setup
-from src.research.state_machine import evaluate_governance_window, evolve_state
+from src.research.state_machine import evaluate_governance_window
 from test_research import _make_test_bundle
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -355,14 +352,43 @@ def test_h5_benchmark_series_locked_both_directions_and_zero_pseudo_excess() -> 
     assert g2["return_pct"] == 3.0 and g2["outcome"] == "WIN"
     assert g2["excess_vs_spy_pct"] is None
 
-    # Missing benchmark on 10x +3% WIN samples: avg_excess_pct=None, excess term contributes 0 to score_adj
+    # Missing benchmark on 10x +3% WIN live samples (>=8 live gate): avg_excess_pct=None, excess term contributes 0 to score_adj
+    live_10 = [
+        {
+            "call_id": f"2026-12-01:setup_long:S{i}",
+            "recorded_date": "2026-12-01",
+            "evaluated_date": "2026-12-04",
+            "scoring_role": "primary_first_call",
+            "kind": "setup_long",
+            "playbook_key": "leader_momentum",
+            "symbol": f"S{i}",
+            "stance": "多头",
+            "position_pct": 8.0,
+            "conviction_tier": "A",
+            "entry_price": 100.0,
+            "exit_price": 103.0,
+            "return_pct": 3.0,
+            "excess_vs_spy_pct": None,
+            "outcome": "WIN",
+            "status": "graded",
+        }
+        for i in range(10)
+    ]
+    summary_nb, cal_nb = _compute_calibrations_and_summary(now_utc=as_of, live_entries=live_10, replay_entries=[])
+    lm = next(c for c in summary_nb.calibrations if c.key == "leader_momentum")
+    assert lm.avg_excess_pct is None
+    assert lm.avg_return_pct == 3.0
+    # 10 live samples -> shrink=10/15, win_rate=100% -> raw_edge=5.5 + 0.0 -> round(3.667) == 4 (NOT 5!)
+    assert lm.score_adj == 4 and cal_nb["leader_momentum"] == 4
+
+    # Replay-only (live_samples=0 < 8) with missing benchmark is additionally capped <= +1 by v2.3 live-sample gate
     replay_10 = [
         {
             "recorded_date": "2026-12-01",
             "evaluated_date": "2026-12-04",
             "kind": "setup_long",
             "playbook_key": "leader_momentum",
-            "symbol": f"S{i}",
+            "symbol": f"R{i}",
             "stance": "多头",
             "entry_price": 100.0,
             "exit_price": 103.0,
@@ -373,12 +399,10 @@ def test_h5_benchmark_series_locked_both_directions_and_zero_pseudo_excess() -> 
         }
         for i in range(10)
     ]
-    summary_nb, cal_nb = _compute_calibrations_and_summary(now_utc=as_of, live_entries=[], replay_entries=replay_10)
-    lm = next(c for c in summary_nb.calibrations if c.key == "leader_momentum")
-    assert lm.avg_excess_pct is None
-    assert lm.avg_return_pct == 3.0
-    # 10 samples * weight 1.0 -> shrink=10/18, win_rate=100% -> raw_edge=5.5 + 0.0 -> round(3.055) == 3 (NOT 5!)
-    assert lm.score_adj == 3 and cal_nb["leader_momentum"] == 3
+    summary_rep, cal_rep = _compute_calibrations_and_summary(now_utc=as_of, live_entries=[], replay_entries=replay_10)
+    lm_rep = next(c for c in summary_rep.calibrations if c.key == "leader_momentum")
+    assert lm_rep.avg_excess_pct is None
+    assert lm_rep.score_adj == 1 and cal_rep["leader_momentum"] == 1
 
 
 def test_h6_corrupted_ledger_preserves_original_bytes_and_only_creates_when_absent(tmp_path: Path) -> None:

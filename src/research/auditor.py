@@ -1934,6 +1934,14 @@ def audit_and_repair_state(
         repairs.extend(leak_repairs)
 
     # --- Candidate consistency, quote-binding & epistemic lint ---
+    from src.research.analyst import reconcile_candidate_with_theme_comparison
+    from src.research.rotation import ranked_baskets
+
+    theme_rows_for_cand: list[Any] = (
+        list(state.theme_comparison)
+        if state.theme_comparison
+        else ranked_baskets(bundle.market)
+    )
     repaired_candidates: list[CandidateItem] = []
     quant_repaired = False
     cand_as_of_iso = bundle.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
@@ -2040,6 +2048,13 @@ def audit_and_repair_state(
         if linked_changed and fixed_linked_to != c.linked_to:
             updates["linked_to"] = fixed_linked_to
             repairs.append(f"C{idx}({c.name[:16]}): 纠正错挂关联主线 '{c.linked_to}' -> '{fixed_linked_to}'")
+        cand_for_theme = c.model_copy(update=updates) if updates else c
+        theme_updates, theme_notes = reconcile_candidate_with_theme_comparison(cand_for_theme, theme_rows_for_cand)
+        if theme_updates:
+            updates.update(theme_updates)
+            quant_repaired = True
+            for tn in theme_notes:
+                repairs.append(f"C{idx}({c.name[:16]}): {tn}")
         repaired_candidates.append(c.model_copy(update=updates) if updates else c)
 
     # --- Macro URL & non-empty field check ---

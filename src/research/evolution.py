@@ -17,7 +17,7 @@ import json
 import logging
 import math
 import re
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -41,13 +41,14 @@ from src.storage import (
 
 logger = logging.getLogger(__name__)
 
-EVOLUTION_RULES_VERSION = "2.2"
+EVOLUTION_RULES_VERSION = "2.3"
 SCORING_BASIS = "first_published_per_day"
 MAX_LEDGER_ENTRIES = 260  # Legacy alias; display pagination cap only (NEVER truncates durable ledger)
 MAX_DISPLAY_LEDGER_ENTRIES = 260
 EVAL_HORIZON_SESSIONS = 3
 MAX_HOLD_SESSIONS = EVAL_HORIZON_SESSIONS  # Fixed horizon ensures schedule-invariant grading (H4)
 MIN_CALIBRATION_SAMPLES = 5
+MIN_LIVE_CALIBRATION_SAMPLES = 8
 FULL_CALIBRATION_SAMPLES = 15
 
 _DEFENSIVE_SYMS = frozenset({"XLE", "LMT", "XLP", "XLU", "TLT", "GLD"})
@@ -73,10 +74,11 @@ _ARCHETYPE_CAUTION_HINTS: dict[str, str] = {
 }
 
 BLENDED_RULE_NOTE = (
-    "混合口径(v2.2)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + "
+    "混合口径(v2.3)：实盘A/B级多头策略(2x权重，不含未入选主线/0%非A/B与否决股) + "
     "近20日3期严格Bar N+1 Open因果回放(1x权重，禁Bar N收盘偷看)；严格要求标的与基准起止交易日精确对齐（缺日超额置空），"
+    "setup_long 3日触价结算按对称短周期第一止盈壁 horizon_target_price（保留远期波段 target_price 展示），"
     "触价退出按规则定价（普通触价按限价/止损价、跳空按真实开盘价、同日双触保守按止损计 STOP_FIRST_AMBIGUOUS_BAR）并独立记录实际持有日数与固定3日收盘收益；"
-    "单战法样本<5门控归零、5..14线性收缩、>=15释放满额[-8,+8]权重；同日改判仅计首判样本，避免重复放大权重。"
+    "单战法混合样本<5门控归零、实盘样本<8时正加权封顶+1且负降权按实盘/8线性收缩；主线前2交易日重叠记录标为 continuation_overlap 仅作流水展示不重复计入胜负分母。"
 )
 
 
@@ -389,6 +391,137 @@ def _parse_setup_buy_zone_bounds(
     return min(anchors), max(anchors)
 
 
+def _compute_horizon_target_price(
+    entry_price: float,
+    full_target_price: float | None,
+    stop_price: float | None = None,
+    atr14: float | None = None,
+) -> float | None:
+    """Compute 3-session symmetric first profit-taking barrier for setup_long without mutating swing target_price."""
+    if not isinstance(entry_price, (int, float)) or not math.isfinite(entry_price) or float(entry_price) <= 0:
+        return None
+    if (
+        full_target_price is None
+        or not isinstance(full_target_price, (int, float))
+        or not math.isfinite(full_target_price)
+    ):
+        return None
+    ep = float(entry_price)
+    ft = float(full_target_price)
+    if ft <= ep:
+        return None
+    risk_distance = (
+        ep - float(stop_price)
+        if (isinstance(stop_price, (int, float)) and math.isfinite(stop_price) and 0 < float(stop_price) < ep)
+        else 0.0
+    )
+    if isinstance(atr14, (int, float)) and math.isfinite(atr14) and float(atr14) > 0:
+        cap_target = ep + max(1.8 * float(atr14), 1.35 * risk_distance)
+    else:
+        cap_target = ep * 1.075
+    eff = min(ft, cap_target)
+    return round(eff, 4) if eff > ep else round(ft, 4)
+
+
+def _resolve_causal_atr14(series: SymbolSeries | None, recorded_date: str) -> float | None:
+    """Resolve strictly causal ATR(14) up to `recorded_date` (zero future bars)."""
+    if series is None or not series.dates or not recorded_date:
+        return None
+    cut_indices = [i for i, d in enumerate(series.dates) if d <= recorded_date]
+    if len(cut_indices) < 11:
+        return None
+    sub = _truncated_series(series, cut_indices[-1] + 1)
+    prof = compute_symbol_quant_profile(sub)
+    if prof.atr14 is not None and math.isfinite(prof.atr14) and prof.atr14 > 0:
+        return float(prof.atr14)
+    return None
+
+
+def _us_trading_days_between(earlier_iso: str, later_iso: str) -> int | None:
+    """Count US trading sessions strictly after `earlier_iso` up to and including `later_iso`."""
+    try:
+        d1 = date.fromisoformat(str(earlier_iso)[:10])
+        d2 = date.fromisoformat(str(later_iso)[:10])
+    except ValueError:
+        return None
+    if d2 < d1:
+        return None
+    if d2 == d1:
+        return 0
+    cal_days = (d2 - d1).days
+    if cal_days > 14:
+        return 99
+    count = 0
+    for offset in range(1, cal_days + 1):
+        if is_us_trading_day(d1 + timedelta(days=offset)):
+            count += 1
+    return count
+
+
+def _is_same_target_within_pct(t1: Any, t2: Any, tol: float = 0.01) -> bool:
+    if not isinstance(t1, (int, float)) or not isinstance(t2, (int, float)):
+        return False
+    f1, f2 = float(t1), float(t2)
+    if not (math.isfinite(f1) and math.isfinite(f2) and f1 > 0 and f2 > 0):
+        return False
+    return abs(f2 - f1) / f1 < tol
+
+
+def _detect_mainline_overlap_indices(entries: list[dict[str, Any]]) -> set[int]:
+    """Identify autocorrelated consecutive-day mainline entries within 2 US trading days of an active/same-target call."""
+    indexed = sorted(
+        enumerate(entries),
+        key=lambda pair: (str(pair[1].get("recorded_date") or ""), pair[0]),
+    )
+    active_primary_by_sym: dict[str, list[dict[str, Any]]] = {}
+    overlap_indices: set[int] = set()
+    for orig_idx, entry in indexed:
+        if entry.get("kind") != "mainline":
+            continue
+        role = str(entry.get("scoring_role") or "primary_first_call")
+        if role == "intraday_revision":
+            continue
+        if role == "continuation_overlap":
+            overlap_indices.add(orig_idx)
+            continue
+        sym = str(entry.get("symbol") or "").upper()
+        rec_date = str(entry.get("recorded_date") or "")
+        if not sym or not rec_date:
+            continue
+        prior_list = active_primary_by_sym.get(sym, [])
+        is_overlap = False
+        for prev in prior_list:
+            td = _us_trading_days_between(str(prev.get("recorded_date") or ""), rec_date)
+            if td is None or not (1 <= td <= 2):
+                continue
+            prev_status = str(prev.get("status") or "open")
+            prev_eval = str(prev.get("evaluated_date") or "")
+            prev_in_flight = (prev_status == "open") or (bool(prev_eval) and prev_eval >= rec_date)
+            same_target = _is_same_target_within_pct(prev.get("target_price"), entry.get("target_price"), tol=0.01)
+            if prev_in_flight or same_target:
+                is_overlap = True
+                break
+        if is_overlap:
+            overlap_indices.add(orig_idx)
+        else:
+            active_primary_by_sym.setdefault(sym, []).append(entry)
+    return overlap_indices
+
+
+def _annotate_mainline_continuation_overlaps(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return copy of entries with overlapping consecutive-day mainline records tagged `continuation_overlap`."""
+    overlap_idx = _detect_mainline_overlap_indices(entries)
+    if not overlap_idx:
+        return [dict(e) for e in entries]
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries):
+        rec = dict(entry)
+        if idx in overlap_idx and str(rec.get("scoring_role") or "primary_first_call") != "intraday_revision":
+            rec["scoring_role"] = "continuation_overlap"
+        out.append(rec)
+    return out
+
+
 def _extract_entries_from_state(
     state: StateResponse,
     market: MarketSnapshot,
@@ -585,6 +718,22 @@ def _extract_entries_from_state(
                 s.entry_zone,
                 above_bbi=(s.technicals.above_bbi if s.technicals is not None else None),
             )
+            setup_atr14: float | None = None
+            if (
+                s.technicals is not None
+                and s.technicals.atr14 is not None
+                and math.isfinite(s.technicals.atr14)
+                and float(s.technicals.atr14) > 0
+            ):
+                setup_atr14 = float(s.technicals.atr14)
+            else:
+                setup_atr14 = _resolve_causal_atr14(ser_s, recorded_date)
+            horizon_tgt_px = _compute_horizon_target_price(
+                float(px),
+                s.target_price,
+                s.invalidation_price,
+                atr14=setup_atr14,
+            )
             out.append(
                 {
                     "call_id": f"{recorded_date}:setup_long:{sym}",
@@ -613,6 +762,8 @@ def _extract_entries_from_state(
                     "spy_entry_price": round(float(entry_bench_px), 4) if (entry_bench_px and bench_sym == "SPY") else None,
                     "stop_price": s.invalidation_price,
                     "target_price": s.target_price,
+                    "horizon_target_price": horizon_tgt_px,
+                    "atr14": round(setup_atr14, 4) if setup_atr14 is not None else None,
                     "buy_zone_low": bz_low,
                     "buy_zone_high": bz_high,
                     "entry_zone": s.entry_zone,
@@ -725,7 +876,7 @@ def _merge_cycle_calls(
         rev["supersedes_call_id"] = latest.get("call_id")
         rev["scoring_role"] = "intraday_revision"
         out.append(rev)
-    return out
+    return _annotate_mainline_continuation_overlaps(out)
 
 
 def _resolve_barrier_resolution_code(
@@ -928,7 +1079,33 @@ def _grade_single_entry(
 
     kind = str(entry.get("kind") or "setup_long")
     stop_px = entry.get("stop_price")
-    tgt_px = entry.get("target_price")
+    full_tgt_px = entry.get("target_price")
+    horizon_tgt_px: float | None = None
+    if kind == "setup_long":
+        raw_htgt = entry.get("horizon_target_price")
+        if (
+            not force_regrade
+            and isinstance(raw_htgt, (int, float))
+            and math.isfinite(raw_htgt)
+            and float(raw_htgt) > float(entry_px)
+        ):
+            horizon_tgt_px = round(float(raw_htgt), 4)
+        else:
+            raw_atr = entry.get("atr14")
+            atr_val = (
+                float(raw_atr)
+                if (isinstance(raw_atr, (int, float)) and math.isfinite(raw_atr) and float(raw_atr) > 0)
+                else _resolve_causal_atr14(ser, rec_date)
+            )
+            horizon_tgt_px = _compute_horizon_target_price(
+                float(entry_px),
+                full_tgt_px,
+                stop_px,
+                atr14=atr_val,
+            )
+        tgt_px = horizon_tgt_px if horizon_tgt_px is not None else full_tgt_px
+    else:
+        tgt_px = full_tgt_px
     # Strictly cap window to EVAL_HORIZON_SESSIONS (=3) so catch-up runs NEVER inspect bar 4+ (H4)
     window_idx = completed_future_indices[:EVAL_HORIZON_SESSIONS]
 
@@ -1168,6 +1345,8 @@ def _grade_single_entry(
             disc_outcome, _ = _classify_eval_outcome(kind, disc_ret_pct, None, barrier_hit_type=d_hit)
 
     updated = dict(entry)
+    if kind == "setup_long" and horizon_tgt_px is not None:
+        updated["horizon_target_price"] = horizon_tgt_px
     updated.update(
         {
             "status": "graded",
@@ -1296,7 +1475,7 @@ def recalculate_ledger_entries(
         else:
             graded["recalc_note"] = f"已按v{EVOLUTION_RULES_VERSION}规则完整重算"
         recalculated.append(graded)
-    return enrich_fixed_horizon_returns(recalculated, market)
+    return _annotate_mainline_continuation_overlaps(enrich_fixed_horizon_returns(recalculated, market))
 
 
 def _truncated_series(series: SymbolSeries, end_exclusive: int) -> SymbolSeries:
@@ -1488,6 +1667,9 @@ def _run_causal_walkforward_replay(
             rep_actual_hold = horizon
             fixed_h_date = eval_date
             fixed_h_ret = round((float(series.closes[t + horizon]) / float(entry_px) - 1.0) * 100.0, 2)
+            rep_stop: float | None = None
+            rep_full_tgt: float | None = None
+            rep_horizon_tgt: float | None = None
             if kind == "setup_long" and rep_has_hl and prof.atr14 and prof.atr14 > 0:
                 atr_v = float(prof.atr14)
                 plan_atr_mult = 1.75 if (atr_v / float(signal_close)) >= 0.032 else 1.50
@@ -1506,7 +1688,13 @@ def _run_causal_walkforward_replay(
                     float(entry_px) - max(float(entry_px) * 0.032, min(float(entry_px) * 0.105, rep_atr_mult * atr_v)),
                     4,
                 )
-                rep_tgt = round(float(entry_px) + max(float(entry_px) * 0.052, 2.5 * atr_v), 4)
+                rep_full_tgt = round(float(entry_px) + max(float(entry_px) * 0.052, 2.5 * atr_v), 4)
+                rep_horizon_tgt = _compute_horizon_target_price(
+                    float(entry_px),
+                    rep_full_tgt,
+                    rep_stop,
+                    atr14=atr_v,
+                )
                 first_check_step = 1 if entry_basis == "next_open" else 2
                 for step_i in range(first_check_step, horizon + 1):
                     b_idx = t + step_i
@@ -1517,7 +1705,7 @@ def _run_causal_walkforward_replay(
                     ht, bo, fpx, frule, _ = _simulate_barrier_exit_on_bar(
                         entry_px=float(entry_px),
                         stop_px=rep_stop,
-                        tgt_px=rep_tgt,
+                        tgt_px=rep_horizon_tgt or rep_full_tgt,
                         bar_open=b_op,
                         bar_high=b_hi,
                         bar_low=b_lo,
@@ -1580,6 +1768,9 @@ def _run_causal_walkforward_replay(
                     "stance": stance,
                     "entry_price": round(float(entry_px), 4),
                     "exit_price": round(float(exit_px), 4),
+                    "stop_price": rep_stop,
+                    "target_price": rep_full_tgt,
+                    "horizon_target_price": rep_horizon_tgt,
                     "return_pct": ret_pct,
                     "next_open_entry_price": next_open_px,
                     "next_open_return_pct": next_open_ret,
@@ -1634,7 +1825,10 @@ def _build_cohort_stats(
 
 
 def _is_primary_scored(entry: dict[str, Any]) -> bool:
-    return str(entry.get("scoring_role") or "primary_first_call") != "intraday_revision"
+    return str(entry.get("scoring_role") or "primary_first_call") not in (
+        "intraday_revision",
+        "continuation_overlap",
+    )
 
 
 def _is_allocated_ab_setup(entry: dict[str, Any]) -> bool:
@@ -1702,9 +1896,23 @@ def _compute_calibrations_and_summary(
     durable_live = _filter_ledger_entries(live_entries)
     ledger_sha = canonical_ledger_sha256(durable_live)
 
-    primary_live = [e for e in durable_live if _is_primary_scored(e)]
+    overlap_indices = _detect_mainline_overlap_indices(durable_live)
+    primary_live = [
+        e for idx, e in enumerate(durable_live) if _is_primary_scored(e) and idx not in overlap_indices
+    ]
     live_graded = [e for e in primary_live if e.get("status") == "graded"]
     live_pending = sum(1 for e in primary_live if e.get("status") == "open")
+    display_live_graded: list[dict[str, Any]] = []
+    for idx, e in enumerate(durable_live):
+        if e.get("status") != "graded":
+            continue
+        role = str(e.get("scoring_role") or "primary_first_call")
+        if role == "intraday_revision":
+            continue
+        if idx in overlap_indices and role != "continuation_overlap":
+            display_live_graded.append({**e, "scoring_role": "continuation_overlap"})
+        else:
+            display_live_graded.append(e)
 
     live_long_graded = [e for e in live_graded if e.get("kind") in ("mainline", "setup_long")]
     live_setup_only = [e for e in live_graded if e.get("kind") == "setup_long"]
@@ -1854,6 +2062,7 @@ def _compute_calibrations_and_summary(
             live_wins_pb = sum(1 for e, _, is_live in bucket_tagged if is_live and e.get("outcome") == "WIN")
             live_losses_pb = sum(1 for e, _, is_live in bucket_tagged if is_live and e.get("outcome") == "LOSS")
             live_capped_note = ""
+            live_guard_note = ""
 
             if n_raw < MIN_CALIBRATION_SAMPLES:
                 sample_gated = True
@@ -1862,13 +2071,19 @@ def _compute_calibrations_and_summary(
             else:
                 sample_gated = False
                 effective_weight = round(min(1.0, n_raw / float(FULL_CALIBRATION_SAMPLES)), 4)
-                adj = int(round(max(-8.0, min(8.0, raw_clamped_adj * effective_weight))))
-                # v4.0: Prevent large replay N from drowning out sparse or net-losing live feedback
-                if n_live_pb < MIN_CALIBRATION_SAMPLES:
-                    adj = max(-3, min(3, adj))
+                base_adj = max(-8.0, min(8.0, raw_clamped_adj * effective_weight))
+                adj = int(round(base_adj))
                 if n_live_pb >= 2 and live_losses_pb > live_wins_pb and adj > 0:
                     adj = 0
                     live_capped_note = "（实盘净亏压制正加分）"
+                # v2.3: Live sample hard gate prevents replay samples from drowning sparse live evidence.
+                if n_live_pb < MIN_LIVE_CALIBRATION_SAMPLES:
+                    if adj > 1:
+                        adj = 1
+                    elif adj < 0:
+                        live_shrink = min(1.0, n_live_pb / float(MIN_LIVE_CALIBRATION_SAMPLES))
+                        adj = int(round(base_adj * live_shrink))
+                    live_guard_note = f"（实盘样本保护: 实盘N={n_live_pb}<{MIN_LIVE_CALIBRATION_SAMPLES}）"
             cal_map[pb_key] = adj
 
             bench_clause = "（缺基准，超额项按0计）" if avg_ex is None else ""
@@ -1877,12 +2092,12 @@ def _compute_calibrations_and_summary(
                 status_note = f"小样本门控{cohort_clause}（N={n_raw}<{MIN_CALIBRATION_SAMPLES}，保持基准权重0分）{bench_clause}"
             elif adj >= 2:
                 shrink_clause = f"·收缩权重{effective_weight:.0%}" if effective_weight < 1.0 else ""
-                status_note = f"近期正反馈验证{cohort_clause}{shrink_clause}，信任度自动 +{adj} 分{bench_clause}"
+                status_note = f"近期正反馈验证{cohort_clause}{shrink_clause}，信任度自动 +{adj} 分{live_guard_note}{bench_clause}"
             elif adj <= -2:
                 shrink_clause = f"·收缩权重{effective_weight:.0%}" if effective_weight < 1.0 else ""
-                status_note = f"近期逆风失效偏多{cohort_clause}{shrink_clause}，信任度自动 {adj} 分降权{bench_clause}"
+                status_note = f"近期逆风失效偏多{cohort_clause}{shrink_clause}，信任度自动 {adj} 分降权{live_guard_note}{bench_clause}"
             else:
-                status_note = f"表现中性{cohort_clause}，维持标准权重{live_capped_note}{bench_clause}"
+                status_note = f"表现中性{cohort_clause}，维持标准权重{live_capped_note}{live_guard_note}{bench_clause}"
 
             calibrations.append(
                 PlaybookCalibration(
@@ -1948,6 +2163,7 @@ def _compute_calibrations_and_summary(
         )
 
     live_graded_sorted = _sort_recent_desc(live_graded)
+    display_live_graded_sorted = _sort_recent_desc(display_live_graded)
     replay_sorted = _sort_recent_desc(replay_entries)
 
     live_losses_recent = [e for e in live_graded_sorted if e.get("outcome") in ("LOSS", "VETO_MISSED")]
@@ -1974,7 +2190,7 @@ def _compute_calibrations_and_summary(
 
     # L5: Global deterministic settlement-date sort (independent of symbol iteration order)
     recent_items: list[GradedCallItem] = []
-    for raw in live_graded_sorted[:8] + replay_sorted[:8]:
+    for raw in display_live_graded_sorted[:8] + replay_sorted[:8]:
         if len(recent_items) >= 10:
             break
         try:
@@ -2004,6 +2220,7 @@ def _compute_calibrations_and_summary(
                     stance=str(raw.get("stance") or "观察"),
                     entry_price=float(raw["entry_price"]),
                     exit_price=float(raw["exit_price"]),
+                    horizon_target_price=raw.get("horizon_target_price"),
                     return_pct=float(raw["return_pct"]),
                     excess_vs_spy_pct=raw.get("excess_vs_spy_pct"),
                     benchmark_symbol=raw.get("benchmark_symbol"),
@@ -2109,7 +2326,10 @@ def reconcile_state_and_ledger(
 
     filtered_entries = _filter_ledger_entries(entries)
     computed_sha = canonical_ledger_sha256(filtered_entries)
-    primary = [e for e in filtered_entries if _is_primary_scored(e)]
+    overlap_indices = _detect_mainline_overlap_indices(filtered_entries)
+    primary = [
+        e for idx, e in enumerate(filtered_entries) if _is_primary_scored(e) and idx not in overlap_indices
+    ]
     graded_entries = [e for e in primary if e.get("status") == "graded"]
     open_entries = [e for e in primary if e.get("status") == "open"]
     long_graded = [e for e in graded_entries if e.get("kind") in ("mainline", "setup_long")]
@@ -2141,7 +2361,11 @@ def reconcile_state_and_ledger(
         issues.append(f"ledger recorded_sha256 mismatch: recorded={recorded_sha[:12]}, computed={computed_sha[:12]}")
 
     # Surface concrete call_ids for any recent_graded live items missing from ledger or vice versa
-    ledger_ids = {str(e.get("call_id") or _signal_key_for_entry(e)) for e in primary}
+    ledger_ids = {
+        str(e.get("call_id") or _signal_key_for_entry(e))
+        for e in filtered_entries
+        if str(e.get("scoring_role") or "primary_first_call") != "intraday_revision"
+    }
     graded_ids = [str(e.get("call_id") or _signal_key_for_entry(e)) for e in graded_entries]
     open_ids = [str(e.get("call_id") or _signal_key_for_entry(e)) for e in open_entries]
     state_recent_live_ids = [
@@ -2201,9 +2425,11 @@ def evaluate_and_calibrate_evolution(
                 harvested = _extract_entries_from_state(prev_state, market, prev_et_date)
                 entries = _merge_cycle_calls(entries, harvested)
 
-    graded_entries = enrich_fixed_horizon_returns(
-        [_grade_single_entry(e, market) for e in entries],
-        market,
+    graded_entries = _annotate_mainline_continuation_overlaps(
+        enrich_fixed_horizon_returns(
+            [_grade_single_entry(e, market) for e in entries],
+            market,
+        )
     )
     if persist and graded_entries:
         _save_raw_ledger(l_path, graded_entries)
@@ -2263,9 +2489,11 @@ def prepare_cycle_predictions(
         # Never pollute prediction ledger with duplicate calls on weekends or NYSE full-day holidays.
         merged = list(entries)
 
-    graded_entries = enrich_fixed_horizon_returns(
-        [_grade_single_entry(e, market) for e in merged],
-        market,
+    graded_entries = _annotate_mainline_continuation_overlaps(
+        enrich_fixed_horizon_returns(
+            [_grade_single_entry(e, market) for e in merged],
+            market,
+        )
     )
     ledger_payload = build_ledger_payload(graded_entries, publish_batch_id=batch_id)
 

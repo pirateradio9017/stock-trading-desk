@@ -696,13 +696,14 @@ class GradedCallItem(_DeskModel):
     stance: str = Field(min_length=1)
     entry_price: FiniteFloat = Field(gt=0)
     exit_price: FiniteFloat = Field(gt=0)
+    horizon_target_price: FiniteFloat | None = Field(default=None, gt=0)
     return_pct: FiniteFloat
     excess_vs_spy_pct: FiniteFloat | None = None
     benchmark_symbol: str | None = None
     position_pct: FiniteFloat | None = Field(default=None, ge=0, le=100)
     conviction_tier: Literal["A", "B", "C", "D"] | None = None
     signal_version: int = Field(default=1, ge=1)
-    scoring_role: Literal["primary_first_call", "intraday_revision"] = "primary_first_call"
+    scoring_role: Literal["primary_first_call", "intraday_revision", "continuation_overlap"] = "primary_first_call"
     recalc_status: Literal["ok", "unrecalculable"] = "ok"
     outcome: Literal["WIN", "LOSS", "NEUTRAL", "VETO_SAVED", "VETO_MISSED"]
     source_mode: Literal["live_ledger", "causal_replay"] = "live_ledger"
@@ -712,7 +713,7 @@ class GradedCallItem(_DeskModel):
 class EvolutionSummary(_DeskModel):
     """Closed-loop review scorecard & self-evolving calibration state."""
 
-    rules_version: str = "2.2"
+    rules_version: str = "2.3"
     scoring_basis: str = "first_published_per_day"
     publish_batch_id: str = ""
     ledger_sha256: str = ""

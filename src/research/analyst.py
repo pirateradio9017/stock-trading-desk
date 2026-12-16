@@ -2792,6 +2792,128 @@ def _mainline_evidence(
     return evidence
 
 
+_CAND_PLUNGE_FORBIDDEN_LABEL_RE = re.compile(r"正向替补|领涨象限|晋升|主攻")
+_CAND_DEMOTE_HINT_RE = re.compile(r"清退|淘汰|破位|连续走弱|跑输")
+
+
+def _theme_field(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def _match_theme_comparison_for_candidate(
+    cand: CandidateItem,
+    theme_rows: list[Any],
+) -> Any | None:
+    """Deterministically match a CandidateItem to its corresponding theme_comparison / ranked_baskets row."""
+    if not theme_rows:
+        return None
+    cname = str(cand.name or "").strip()
+    if cname:
+        for row in theme_rows:
+            tname = str(_theme_field(row, "name", "") or "").strip()
+            if tname and tname == cname:
+                return row
+        for row in theme_rows:
+            tname = str(_theme_field(row, "name", "") or "").strip()
+            if tname and (tname in cname or (len(cname) >= 4 and cname in tname)):
+                return row
+    cand_syms = set(_extract_syms(cand.stocks or ""))
+    if len(cand_syms) >= 2:
+        best_row = None
+        best_overlap = 0
+        for row in theme_rows:
+            members = {str(s).strip().upper() for s in (_theme_field(row, "members", ()) or ()) if str(s).strip()}
+            if not members:
+                continue
+            ov = len(cand_syms & members)
+            if ov >= 2 and ov * 2 >= len(cand_syms) and ov * 2 >= len(members) and ov > best_overlap:
+                best_overlap = ov
+                best_row = row
+        if best_row is not None:
+            return best_row
+    return None
+
+
+def reconcile_candidate_with_theme_comparison(
+    cand: CandidateItem,
+    theme_rows: list[Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Sync CandidateItem r5/r20/excess5 from theme_comparison and guard slow-RRG LEADING lag on plunging themes."""
+    updates: dict[str, Any] = {}
+    notes: list[str] = []
+
+    matched = _match_theme_comparison_for_candidate(cand, theme_rows)
+    orig_rrg = ""
+    eff_r5 = float(cand.r5)
+    eff_r20 = float(cand.r20)
+    eff_excess5 = float(cand.excess5) if cand.excess5 is not None else None
+
+    if matched is not None:
+        t_name = str(_theme_field(matched, "name", "") or "")
+        t_r5 = _theme_field(matched, "r5")
+        t_r20 = _theme_field(matched, "r20")
+        t_ex5 = _theme_field(matched, "excess5")
+        if t_ex5 is None:
+            t_ex5 = _theme_field(matched, "rs5")
+        t_as_of = _theme_field(matched, "as_of")
+        orig_rrg = str(_theme_field(matched, "rrg_quadrant", "") or "").upper()
+
+        synced_fields: list[str] = []
+        if isinstance(t_r5, (int, float)) and math.isfinite(t_r5):
+            r5_val = round(float(t_r5), 2)
+            if not math.isclose(eff_r5, r5_val, abs_tol=1e-6):
+                updates["r5"] = r5_val
+                synced_fields.append(f"r5={r5_val:+.2f}%")
+            eff_r5 = r5_val
+        if isinstance(t_r20, (int, float)) and math.isfinite(t_r20):
+            r20_val = round(float(t_r20), 2)
+            if not math.isclose(eff_r20, r20_val, abs_tol=1e-6):
+                updates["r20"] = r20_val
+                synced_fields.append(f"r20={r20_val:+.2f}%")
+            eff_r20 = r20_val
+        if isinstance(t_ex5, (int, float)) and math.isfinite(t_ex5):
+            ex5_val = round(float(t_ex5), 2)
+            if eff_excess5 is None or not math.isclose(eff_excess5, ex5_val, abs_tol=1e-6):
+                updates["excess5"] = ex5_val
+                synced_fields.append(f"excess5={ex5_val:+.2f}pp")
+            eff_excess5 = ex5_val
+        if t_as_of and cand.as_of != str(t_as_of):
+            updates["as_of"] = str(t_as_of)
+        if synced_fields:
+            notes.append(f"与 theme_comparison「{t_name}」对齐指标({', '.join(synced_fields)})")
+
+    is_plunge = (eff_r5 <= -4.0) or (eff_excess5 is not None and eff_excess5 <= -2.5)
+    if is_plunge:
+        eff_tier = str(updates.get("tier", cand.tier))
+        eff_tone = str(updates.get("tone", cand.tone))
+        eff_label = str(updates.get("tier_label", cand.tier_label) or "")
+        plain_hint_demote = bool(_CAND_DEMOTE_HINT_RE.search(str(cand.plain or "")))
+
+        if eff_tier == "upgrade":
+            new_tier: CandidateTier = (
+                "demote"
+                if ((eff_r5 <= -4.0 and (eff_excess5 is None or eff_excess5 <= -2.5)) or plain_hint_demote)
+                else "watch"
+            )
+            updates["tier"] = new_tier
+            eff_tier = new_tier
+            notes.append(
+                f"短周期急跌(r5={eff_r5:+.2f}%/ex5={eff_excess5 if eff_excess5 is not None else 0:+.2f}pp)禁止 upgrade，降级为 {new_tier}"
+            )
+        if eff_tone == "sage":
+            updates["tone"] = "terra" if eff_tier == "demote" else "ochre"
+
+        had_leading_tag = (orig_rrg == "LEADING") or ("领涨象限" in eff_label)
+        if _CAND_PLUNGE_FORBIDDEN_LABEL_RE.search(eff_label) or (had_leading_tag and eff_label in ("晋升观察", "继续观察")):
+            new_label = "转弱清退观察" if (eff_tier == "demote" or plain_hint_demote) else "高位回撤观察"
+            updates["tier_label"] = new_label
+            notes.append(f"修正慢速 RRG 滞后标签 '{eff_label}' -> '{new_label}'")
+
+    return updates, notes
+
+
 def draft_to_state_response(
     draft: ResearchDraft,
     bundle: IngestionBundle,
@@ -2916,6 +3038,9 @@ def draft_to_state_response(
             )
         )
 
+    from src.research.rotation import ranked_baskets
+
+    theme_rows = ranked_baskets(market)
     candidates: list[CandidateItem] = []
     for idx, dc in enumerate(draft.candidates[:6], start=1):
         syms = _extract_syms(dc.stocks)
@@ -2923,24 +3048,26 @@ def draft_to_state_response(
         default_label, default_tone = _TIER_META[dc.tier]
         tier_label = dc.tier_label.strip() if dc.tier_label and dc.tier_label.strip() else default_label
         tone = dc.tone if dc.tone is not None else ("terra" if dc.tier == "demote" else default_tone)
-        candidates.append(
-            CandidateItem(
-                id=f"C{idx}",
-                tier=dc.tier,
-                tier_label=tier_label,
-                tone=tone,
-                name=dc.name,
-                linked_to=dc.linked_to,
-                stocks=dc.stocks,
-                r5=r5,
-                r20=r20,
-                plain=dc.plain,
-                rule=dc.rule,
-                first_seen=et_today,
-                stale_days=0,
-                history_log=dc.history_log or f"{et_today} 纳入候补池（5D {r5:+.2f}%）",
-            )
+        cand_item = CandidateItem(
+            id=f"C{idx}",
+            tier=dc.tier,
+            tier_label=tier_label,
+            tone=tone,
+            name=dc.name,
+            linked_to=dc.linked_to,
+            stocks=dc.stocks,
+            r5=r5,
+            r20=r20,
+            plain=dc.plain,
+            rule=dc.rule,
+            first_seen=et_today,
+            stale_days=0,
+            history_log=dc.history_log or f"{et_today} 纳入候补池（5D {r5:+.2f}%）",
         )
+        c_updates, _ = reconcile_candidate_with_theme_comparison(cand_item, theme_rows)
+        if c_updates:
+            cand_item = cand_item.model_copy(update=c_updates)
+        candidates.append(cand_item)
 
     linkage = [
         LinkageStory(

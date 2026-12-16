@@ -676,7 +676,9 @@ def test_b2_4_dual_track_disciplined_limit_skips_gap_chase_and_fills_pullback() 
     assert g_fill["disciplined_execution_status"] == "FILLED_IN_ZONE"
     assert g_fill["disciplined_entry_price"] == 100.0
     assert g_fill["disciplined_outcome"] == "WIN"
-    assert g_fill["disciplined_return_pct"] == 8.0
+    # v2.3 symmetric 3-day horizon target caps target=108.0 at entry*1.075=107.5 when ATR14 is unavailable
+    assert g_fill["horizon_target_price"] == 107.5
+    assert g_fill["disciplined_return_pct"] == 7.5
 
     summary, _ = _compute_calibrations_and_summary(
         now_utc=now_utc,

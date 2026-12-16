@@ -812,7 +812,7 @@ def test_crypto_proxy_coin_mstr_setup_plan_ledger_and_evolution_copy():
     entries = _extract_entries_from_state(st.model_copy(update={"setups": [coin_setup]}), b.market, "2026-12-01")
     assert all(e["symbol"] != "COIN" for e in entries)
 
-    # Archetype-specific caution hint + VETO_MISSED wording
+    # Archetype-specific caution hint + VETO_MISSED wording (include live losses to satisfy v2.3 live-sample gate)
     live_entries = [
         {
             "recorded_date": "2026-11-26", "evaluated_date": "2026-12-01", "kind": "setup_veto",
@@ -820,6 +820,18 @@ def test_crypto_proxy_coin_mstr_setup_plan_ledger_and_evolution_copy():
             "stance": "量价否决", "entry_price": 40.0, "exit_price": 46.35, "return_pct": 15.88,
             "excess_vs_spy_pct": -14.5, "outcome": "VETO_MISSED", "status": "graded", "note": "否决后反涨",
         },
+        *[
+            {
+                "call_id": f"2026-11-{10 + i:02d}:setup_long:L{i}",
+                "recorded_date": f"2026-11-{10 + i:02d}", "evaluated_date": f"2026-11-{14 + i:02d}",
+                "scoring_role": "primary_first_call", "kind": "setup_long",
+                "playbook_key": "leader_momentum", "symbol": f"L{i}", "label": f"L{i}", "stance": "右侧",
+                "position_pct": 8.0, "conviction_tier": "A",
+                "entry_price": 150.0, "exit_price": 144.0, "return_pct": -4.0, "excess_vs_spy_pct": -3.5,
+                "outcome": "LOSS", "status": "graded", "note": "回落",
+            }
+            for i in range(4)
+        ],
     ]
     replay_entries = [
         {
