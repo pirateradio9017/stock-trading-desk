@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Callable, Coroutine, TypeVar
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -74,8 +74,10 @@ LIVE_CACHE_TTL_ACTIVE_SEC = 5.0
 LIVE_CACHE_TTL_NIGHT_SEC = 10.0
 LIVE_CACHE_TTL_IDLE_SEC = 90.0
 LIVE_CACHE_TTL_EVENT_SEC = 5.0
+LIVE_SWR_MAX_AGE_SEC = 90.0
 NEWS_CACHE_TTL_SEC = 30.0
 NEWS_CACHE_TTL_EVENT_SEC = 10.0
+NEWS_SWR_MAX_AGE_SEC = 300.0
 
 TModel = TypeVar("TModel")
 
@@ -100,6 +102,7 @@ class _HtmlCache:
 _HOT_CACHE: dict[str, _HotEntry] = {}
 _HTML_CACHE: _HtmlCache | None = None
 _SPA_SHA_CACHE: tuple[tuple[int, int] | None, str] = (None, "")
+_BG_REFRESH_TASKS: dict[str, asyncio.Task[Any]] = {}
 _live_lock = asyncio.Lock()
 _news_lock = asyncio.Lock()
 _scheduler: DeskScheduler | None = None
@@ -129,6 +132,13 @@ def reset_server_caches() -> None:
     global _HTML_CACHE
     _HOT_CACHE.clear()
     _HTML_CACHE = None
+    for task in list(_BG_REFRESH_TASKS.values()):
+        if not task.done():
+            try:
+                task.cancel()
+            except RuntimeError:
+                pass
+    _BG_REFRESH_TASKS.clear()
     reset_build_sha_cache()
 
 
@@ -337,22 +347,62 @@ def _news_cache_ttl_sec() -> float:
     return NEWS_CACHE_TTL_EVENT_SEC if _is_macro_pulse_window_now() else NEWS_CACHE_TTL_SEC
 
 
-def _live_entry_fresh(entry: _HotEntry, ttl_sec: float) -> bool:
+def _live_entry_age_sec(entry: _HotEntry) -> float:
     # Reloading an old file must not start a new freshness window.
     ts_utc = parse_cn_timestamp_utc(getattr(entry.model, "updatedAt", None))
-    return ts_utc is not None and 0 <= (datetime.now(timezone.utc) - ts_utc).total_seconds() <= ttl_sec
+    if ts_utc is None:
+        return float("inf")
+    age = (datetime.now(timezone.utc) - ts_utc).total_seconds()
+    return age if age >= 0 else float("inf")
 
 
-def _news_entry_fresh(entry: _HotEntry, path: Path, ttl_sec: float) -> bool:
+def _live_entry_fresh(entry: _HotEntry, ttl_sec: float) -> bool:
+    return _live_entry_age_sec(entry) <= ttl_sec
+
+
+def _news_entry_age_sec(entry: _HotEntry, path: Path) -> float:
     # Prefer embedded payload timestamp (like _live_entry_fresh) so reloading a stale
     # news.json on process restart does not fabricate a brand-new freshness window.
     ts_utc = parse_cn_timestamp_utc(getattr(entry.model, "updatedAt", None))
     if ts_utc is not None:
-        return 0 <= (datetime.now(timezone.utc) - ts_utc).total_seconds() <= ttl_sec
-    mem_age = time.monotonic() - entry.updated_mono
+        age = (datetime.now(timezone.utc) - ts_utc).total_seconds()
+        return age if age >= 0 else float("inf")
+    mem_age = max(0.0, time.monotonic() - entry.updated_mono)
     if entry.file_sig is None:
-        return mem_age <= ttl_sec
-    return min(mem_age, _file_age_seconds(path)) <= ttl_sec
+        return mem_age
+    return min(mem_age, _file_age_seconds(path))
+
+
+def _news_entry_fresh(entry: _HotEntry, path: Path, ttl_sec: float) -> bool:
+    return _news_entry_age_sec(entry, path) <= ttl_sec
+
+
+def _schedule_bg_refresh(
+    key: str,
+    coro_factory: Callable[[], Coroutine[Any, Any, Any]],
+) -> bool:
+    """Ensure a single-flight background refresh task with a strong reference to prevent GC."""
+    existing = _BG_REFRESH_TASKS.get(key)
+    if existing is not None and not existing.done():
+        return False
+
+    async def _runner() -> Any:
+        return await coro_factory()
+
+    task = asyncio.create_task(_runner(), name=f"desk-swr-{key}")
+    _BG_REFRESH_TASKS[key] = task
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        if _BG_REFRESH_TASKS.get(key) is done_task:
+            _BG_REFRESH_TASKS.pop(key, None)
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            logger.warning("Background SWR refresh '%s' failed: %s", key, exc)
+
+    task.add_done_callback(_on_done)
+    return True
 
 
 async def _fetch_live_upstream(
@@ -371,25 +421,15 @@ async def _fetch_live_upstream(
         return snap.live
 
 
-async def _get_or_refresh_live(
+async def _refresh_live_locked(
+    data_dir: Path,
+    live_path: Path,
+    ttl_sec: float,
     *,
-    force: bool = False,
-    persist_disk: bool = True,
+    force: bool,
+    persist_disk: bool,
+    observed: _HotEntry | None,
 ) -> tuple[_HotEntry, str]:
-    data_dir = _data_dir()
-    live_path = data_dir / "live.json"
-    ttl_sec = _live_cache_ttl_sec()
-
-    entry, hit_layer = _get_hot_or_disk(
-        "live",
-        live_path,
-        LiveResponse,
-        allow_mem_newer_than_disk=True,
-    )
-    if not force and entry is not None and _live_entry_fresh(entry, ttl_sec):
-        return entry, hit_layer
-
-    observed = entry
     async with _live_lock:
         entry, hit_layer = _get_hot_or_disk(
             "live",
@@ -437,15 +477,56 @@ async def _get_or_refresh_live(
             ) from exc
 
 
-async def _get_or_refresh_news(*, force: bool = False) -> tuple[_HotEntry, str]:
+async def _get_or_refresh_live(
+    *,
+    force: bool = False,
+    persist_disk: bool = True,
+) -> tuple[_HotEntry, str]:
     data_dir = _data_dir()
-    news_path = data_dir / "news.json"
-    ttl_sec = _news_cache_ttl_sec()
+    live_path = data_dir / "live.json"
+    ttl_sec = _live_cache_ttl_sec()
 
-    entry, hit_layer = _get_hot_or_disk("news", news_path, NewsResponse)
-    if not force and entry is not None and _news_entry_fresh(entry, news_path, ttl_sec):
+    entry, hit_layer = _get_hot_or_disk(
+        "live",
+        live_path,
+        LiveResponse,
+        allow_mem_newer_than_disk=True,
+    )
+    age_sec = _live_entry_age_sec(entry) if entry is not None else float("inf")
+    if not force and entry is not None and age_sec <= ttl_sec:
         return entry, hit_layer
 
+    if not force and entry is not None and age_sec < LIVE_SWR_MAX_AGE_SEC:
+        _schedule_bg_refresh(
+            "live",
+            lambda: _refresh_live_locked(
+                data_dir,
+                live_path,
+                ttl_sec,
+                force=False,
+                persist_disk=persist_disk,
+                observed=entry,
+            ),
+        )
+        return entry, "MEM-SWR"
+
+    return await _refresh_live_locked(
+        data_dir,
+        live_path,
+        ttl_sec,
+        force=force,
+        persist_disk=persist_disk,
+        observed=entry,
+    )
+
+
+async def _refresh_news_locked(
+    data_dir: Path,
+    news_path: Path,
+    ttl_sec: float,
+    *,
+    force: bool,
+) -> tuple[_HotEntry, str]:
     async with _news_lock:
         entry, hit_layer = _get_hot_or_disk("news", news_path, NewsResponse)
         if not force and entry is not None and _news_entry_fresh(entry, news_path, ttl_sec):
@@ -466,6 +547,36 @@ async def _get_or_refresh_news(*, force: bool = False) -> tuple[_HotEntry, str]:
                 status_code=502,
                 detail={"ok": False, "error": f"News upstream unavailable: {exc}"},
             ) from exc
+
+
+async def _get_or_refresh_news(*, force: bool = False) -> tuple[_HotEntry, str]:
+    data_dir = _data_dir()
+    news_path = data_dir / "news.json"
+    ttl_sec = _news_cache_ttl_sec()
+
+    entry, hit_layer = _get_hot_or_disk("news", news_path, NewsResponse)
+    age_sec = _news_entry_age_sec(entry, news_path) if entry is not None else float("inf")
+    if not force and entry is not None and age_sec <= ttl_sec:
+        return entry, hit_layer
+
+    if not force and entry is not None and age_sec < NEWS_SWR_MAX_AGE_SEC:
+        _schedule_bg_refresh(
+            "news",
+            lambda: _refresh_news_locked(
+                data_dir,
+                news_path,
+                ttl_sec,
+                force=False,
+            ),
+        )
+        return entry, "MEM-SWR"
+
+    return await _refresh_news_locked(
+        data_dir,
+        news_path,
+        ttl_sec,
+        force=force,
+    )
 
 
 async def _scheduler_refresh_live(persist_disk: bool) -> None:
@@ -560,6 +671,12 @@ async def _lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        pending_bg = [t for t in _BG_REFRESH_TASKS.values() if not t.done()]
+        for task in pending_bg:
+            task.cancel()
+        if pending_bg:
+            await asyncio.gather(*pending_bg, return_exceptions=True)
+        _BG_REFRESH_TASKS.clear()
         if _scheduler is not None:
             await _scheduler.stop()
 

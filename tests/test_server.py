@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from src.config import CORE_SYMBOLS
+from src.config import CORE_SYMBOLS, format_cn_timestamp
 from src.ingestion import IngestionBundle
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
 from src.ingestion.news_aggregator import AggregatedNews, RawWireItem
@@ -28,7 +29,7 @@ from src.models.schemas import (
     StateResponse,
 )
 from src.pipeline import run_pipeline
-from src.server import app
+from src.server import app, reset_server_caches
 
 
 def _make_bundle() -> IngestionBundle:
@@ -257,3 +258,199 @@ def test_tier5_adversarial_server_and_worker_parity(tmp_path: Path, monkeypatch:
     assert "meta.chartPreviousClose" not in worker_src
     assert "easterSundayUtc" in worker_src
     assert "try {" in worker_src and "} catch (err)" in worker_src
+
+
+def test_server_memory_swr_nonblocking_live_and_news_and_force_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 3: Expired live/news within SWR grace return MEM-SWR immediately while refreshing in background."""
+    reset_server_caches()
+    monkeypatch.setenv("DESK_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DESK_SCHEDULER_ENABLED", "0")
+
+    now_utc = datetime.now(timezone.utc)
+    stale_live_ts = format_cn_timestamp(now_utc - timedelta(seconds=25))
+    fresh_live_ts = format_cn_timestamp(now_utc)
+    stale_news_ts = format_cn_timestamp(now_utc - timedelta(seconds=60))
+    fresh_news_ts = format_cn_timestamp(now_utc)
+
+    seed_live = LiveResponse(
+        updatedAt=stale_live_ts,
+        updatedAtEt="12-16 10:00 ET",
+        batchUpdatedAt=stale_live_ts,
+        batchUpdatedAtEt="12-16 10:00 ET",
+        marketSession="INTRADAY",
+        count=1,
+        quotes=[
+            QuoteItem(
+                sym="NVDA",
+                name="英伟达",
+                price=180.0,
+                chg=1.2,
+                source="yahoo_v8",
+                tsUtc=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+        ],
+    )
+    fresh_live = seed_live.model_copy(
+        update={
+            "updatedAt": fresh_live_ts,
+            "batchUpdatedAt": fresh_live_ts,
+            "quotes": [seed_live.quotes[0].model_copy(update={"price": 185.5})],
+        }
+    )
+    seed_news = NewsResponse(
+        updatedAt=stale_news_ts,
+        count=1,
+        items=[
+            NewsItem(
+                event_id="swr-old-1",
+                title="旧版快讯条目测试",
+                summary="旧摘要",
+                tag="AI与算力",
+                source="华尔街见闻",
+                pubDate="2026-12-16 22:00 UTC+8",
+                link="https://example.com/old",
+            )
+        ],
+    )
+    fresh_news_resp = NewsResponse(
+        updatedAt=fresh_news_ts,
+        count=1,
+        items=[
+            NewsItem(
+                event_id="swr-new-1",
+                title="后台刷新后最新快讯条目",
+                summary="新摘要",
+                tag="AI与算力",
+                source="华尔街见闻",
+                pubDate="2026-12-16 22:05 UTC+8",
+                link="https://example.com/new",
+            )
+        ],
+    )
+    fresh_agg = AggregatedNews(
+        fetched_at_utc=now_utc,
+        response=fresh_news_resp,
+        raw_items=[],
+        feed_status={"wscn_us_stock": 1},
+    )
+
+    (tmp_path / "live.json").write_text(json.dumps(seed_live.model_dump(mode="json"), ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "news.json").write_text(json.dumps(seed_news.model_dump(mode="json"), ensure_ascii=False), encoding="utf-8")
+
+    live_fetch_calls = 0
+    news_fetch_calls = 0
+
+    async def slow_live_fetch(*_args, **_kwargs) -> LiveResponse:
+        nonlocal live_fetch_calls
+        live_fetch_calls += 1
+        await asyncio.sleep(0.25)
+        return fresh_live
+
+    async def slow_news_fetch() -> AggregatedNews:
+        nonlocal news_fetch_calls
+        news_fetch_calls += 1
+        await asyncio.sleep(0.25)
+        return fresh_agg
+
+    with (
+        patch("src.server._live_cache_ttl_sec", return_value=5.0),
+        patch("src.server._news_cache_ttl_sec", return_value=30.0),
+        patch("src.server._fetch_live_upstream", side_effect=slow_live_fetch),
+        patch("src.server.fetch_aggregated_news", side_effect=slow_news_fetch),
+        TestClient(app) as client,
+    ):
+        # 1. Expired live within 90s SWR window must return immediately (< 150ms) with MEM-SWR
+        t0 = time.monotonic()
+        r_swr_live = client.get("/api/live")
+        elapsed_live = time.monotonic() - t0
+        assert r_swr_live.status_code == 200
+        assert r_swr_live.headers.get("x-desk-cache") == "MEM-SWR"
+        assert r_swr_live.json()["quotes"][0]["price"] == 180.0
+        assert elapsed_live < 0.2, f"MEM-SWR live blocked unexpectedly: {elapsed_live:.3f}s"
+
+        # 2. Second concurrent hit while bg task is in flight must stay single-flight
+        r_swr_live_2 = client.get("/api/live")
+        assert r_swr_live_2.status_code == 200
+        assert r_swr_live_2.headers.get("x-desk-cache") == "MEM-SWR"
+
+        # 3. Expired news within 300s SWR window must return immediately with MEM-SWR
+        t1 = time.monotonic()
+        r_swr_news = client.get("/api/news")
+        elapsed_news = time.monotonic() - t1
+        assert r_swr_news.status_code == 200
+        assert r_swr_news.headers.get("x-desk-cache") == "MEM-SWR"
+        assert r_swr_news.json()["items"][0]["event_id"] == "swr-old-1"
+        assert elapsed_news < 0.2, f"MEM-SWR news blocked unexpectedly: {elapsed_news:.3f}s"
+
+        # Wait for single-flight background tasks to finish and warm the cache + disk
+        time.sleep(0.35)
+        assert live_fetch_calls == 1, f"Expected single-flight live refresh, got {live_fetch_calls}"
+        assert news_fetch_calls == 1, f"Expected single-flight news refresh, got {news_fetch_calls}"
+
+        r_warm_live = client.get("/api/live")
+        assert r_warm_live.status_code == 200
+        assert r_warm_live.headers.get("x-desk-cache") == "MEM-HIT"
+        assert r_warm_live.json()["quotes"][0]["price"] == 185.5
+
+        r_warm_news = client.get("/api/news")
+        assert r_warm_news.status_code == 200
+        assert r_warm_news.headers.get("x-desk-cache") == "MEM-HIT"
+        assert r_warm_news.json()["items"][0]["event_id"] == "swr-new-1"
+
+        # 4. force=1 must stay synchronous and execute upstream refresh before responding
+        r_force = client.get("/api/live?force=1")
+        assert r_force.status_code == 200
+        assert live_fetch_calls == 2
+
+
+def test_deploy_worker_resolves_and_injects_worker_build_sha() -> None:
+    """Phase 3: scripts/deploy_worker.py resolves 16-char git SHA and injects WORKER_BUILD_SHA binding."""
+    from scripts.deploy_worker import deploy_worker_rest, resolve_worker_build_sha
+
+    sha = resolve_worker_build_sha()
+    assert len(sha) >= 7 and sha != "2.0.0"
+
+    captured_metadata: dict[str, object] = {}
+
+    class _DummyResp:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    class _DummyClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self) -> _DummyClient:
+            return self
+
+        def __exit__(self, *args) -> None:
+            pass
+
+        def put(self, url: str, **kwargs) -> _DummyResp:
+            if "/workers/scripts/" in url and "/schedules" not in url:
+                meta_tuple = kwargs["files"]["metadata"]
+                captured_metadata.update(json.loads(meta_tuple[1]))
+                return _DummyResp(200, {"success": True, "result": {"etag": "etag-test"}})
+            return _DummyResp(200, {"success": True, "result": []})
+
+        def post(self, url: str, **kwargs) -> _DummyResp:
+            return _DummyResp(200, {"success": True})
+
+    with patch("scripts.deploy_worker.httpx.Client", _DummyClient):
+        out = deploy_worker_rest(
+            account_id="acc-123",
+            api_token="tok-123",
+            build_sha="abcdef0123456789",
+        )
+    assert out["worker_build_sha"] == "abcdef0123456789"
+    bindings = captured_metadata.get("bindings", [])
+    assert isinstance(bindings, list)
+    sha_bindings = [b for b in bindings if b.get("name") == "WORKER_BUILD_SHA"]
+    assert sha_bindings == [{"type": "plain_text", "name": "WORKER_BUILD_SHA", "text": "abcdef0123456789"}]

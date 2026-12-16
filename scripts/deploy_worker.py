@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -55,6 +56,26 @@ def sync_worker_assets() -> tuple[Path, Path]:
     return sync_spa_module(), sync_calendar_module()
 
 
+def resolve_worker_build_sha(project_root: Path = PROJECT_ROOT) -> str:
+    """Resolve 16-char git HEAD SHA (matching src/config.py:resolve_build_sha) for WORKER_BUILD_SHA."""
+    env_sha = os.getenv("WORKER_BUILD_SHA", "").strip()[:16]
+    if env_sha:
+        return env_sha
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project_root), "rev-parse", "--short=16", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()[:16]
+    except Exception:
+        pass
+    return ""
+
+
 def deploy_worker_rest(
     *,
     account_id: str,
@@ -62,6 +83,7 @@ def deploy_worker_rest(
     worker_name: str = DEFAULT_WORKER_NAME,
     kv_namespace_id: str = DEFAULT_KV_NAMESPACE_ID,
     publish_data: bool = False,
+    build_sha: str | None = None,
 ) -> dict[str, object]:
     """Upload ES module Worker + KV bindings and optionally push local data/*.json to KV."""
     if not account_id or not api_token:
@@ -71,6 +93,7 @@ def deploy_worker_rest(
     index_js = WORKER_INDEX_JS.read_text(encoding="utf-8")
     spa_js = WORKER_SPA_JS.read_text(encoding="utf-8")
     calendar_js = WORKER_CALENDAR_JS.read_text(encoding="utf-8")
+    resolved_sha = (build_sha or "").strip()[:16] or resolve_worker_build_sha()
 
     headers = {"Authorization": f"Bearer {api_token}"}
     base = f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
@@ -83,6 +106,14 @@ def deploy_worker_rest(
             "namespace_id": kv_namespace_id,
         }
     ]
+    if resolved_sha:
+        bindings.append(
+            {
+                "type": "plain_text",
+                "name": "WORKER_BUILD_SHA",
+                "text": resolved_sha,
+            }
+        )
     keep_bindings = ["secret_text", "plain_text"]
     if vps_origin_url:
         bindings.append(
@@ -159,6 +190,7 @@ def deploy_worker_rest(
         "kv_pushed": kv_pushed,
         "schedules": list(active_crons),
         "vps_origin_url": vps_origin_url or None,
+        "worker_build_sha": resolved_sha or None,
         "worker_etag": upload_json.get("result", {}).get("etag", ""),
         "url": f"https://{worker_name}.pirateradio9017.workers.dev",
     }

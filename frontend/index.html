@@ -356,6 +356,37 @@
       overflow-wrap: break-word;
     }
 
+    .watch-gate-strip {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      margin-top: 9px; padding: 7px 10px; border-radius: 10px;
+      background: var(--sub); border: 1px solid var(--border); font-size: 11.5px;
+    }
+    .watch-gate-lbl {
+      font-weight: 700; color: var(--muted); white-space: nowrap; margin-right: 2px;
+    }
+    .watch-gate-pill {
+      appearance: none; border: 1px solid transparent; border-radius: 999px;
+      padding: 2.5px 8.5px; font: 600 11px/1.35 var(--mono); cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+      transition: transform .12s, border-color .15s, background .15s;
+    }
+    .watch-gate-pill:hover { transform: translateY(-1px); }
+    .watch-gate-pill.is-ok { background: var(--sage-bg); color: var(--sage); border-color: rgba(46,111,94,.26); }
+    .watch-gate-pill.is-mid { background: var(--ochre-bg); color: var(--ochre); border-color: rgba(184,125,43,.28); }
+    .watch-gate-pill.is-warn { background: var(--terra-bg); color: var(--terra); border-color: rgba(184,74,57,.28); }
+
+    .hero-action-bar {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      margin-top: 9px;
+    }
+    .hero-quick-jump {
+      appearance: none; border: 1px solid rgba(46,111,94,.30); background: var(--sage-bg); color: var(--sage);
+      border-radius: 999px; padding: 5px 12px; font: 700 12px/1.35 var(--sans); cursor: pointer;
+      display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+      transition: background .15s, border-color .15s, transform .12s;
+    }
+    .hero-quick-jump:hover { background: #E3F0EA; border-color: var(--sage); transform: translateY(-1px); }
+
     .drawer-row { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(30,35,32,.06); }
     details.quiet { font-size: 12px; color: var(--muted); }
     .drawer-row > details.quiet { flex: 1 1 240px; }
@@ -1151,7 +1182,7 @@
             </div>
             <div class="f-row" id="setupCategories" aria-label="按战术类型筛选">
               <button type="button" class="f-btn active" data-setup-category="all">全部</button>
-              <button type="button" class="f-btn" data-setup-category="actionable">★ 可击球(A/B)</button>
+              <button type="button" class="f-btn" data-setup-category="actionable">★ 买区内可击球</button>
               <button type="button" class="f-btn" data-setup-category="leader">右侧主升</button>
               <button type="button" class="f-btn" data-setup-category="dip">错杀回撤</button>
               <button type="button" class="f-btn" data-setup-category="hedge">防御对冲</button>
@@ -2341,6 +2372,77 @@
         pill.title = tipParts.join(" | ");
       }
 
+      function evaluateWatchGatesLive(watchGates, qm) {
+        if (!Array.isArray(watchGates) || !watchGates.length || !qm) return [];
+        const bySym = new Map();
+        for (const g of watchGates) {
+          const sym = String(g?.symbol || "").trim().toUpperCase();
+          const op = String(g?.op || "hold_above").trim();
+          const level = numOrNull(g?.level);
+          if (!sym || level === null || level <= 0) continue;
+          const q = qm[sym];
+          if (!q) continue;
+          const eff = typeof effectiveQuoteDisplay === "function" ? effectiveQuoteDisplay(q) : null;
+          const px = eff && numOrNull(eff.price) !== null ? eff.price : numOrNull(q.price);
+          if (px === null || px <= 0) continue;
+          const distPct = ((px - level) / level) * 100;
+          const absDistPct = Math.abs(distPct);
+          const lvlTxt = level >= 1000 ? level.toFixed(0) : (level < 10 ? level.toFixed(3) : level.toFixed(2));
+          let item = null;
+          if (op === "break_above") {
+            if (px >= level) {
+              item = { sym, op, level, price: px, distPct, absDistPct, status: "triggered", tone: "ok", priority: 1, label: `${sym} 已破上沿 ${lvlTxt}`, detail: `现价 ${px.toFixed(2)} ≥ 突破位 ${lvlTxt} (+${absDistPct.toFixed(2)}%)` };
+            } else if (absDistPct <= 0.8) {
+              item = { sym, op, level, price: px, distPct, absDistPct, status: "near", tone: "mid", priority: 2, label: `${sym} 距突破 ${absDistPct.toFixed(2)}%`, detail: `现价 ${px.toFixed(2)} 临近突破位 ${lvlTxt}` };
+            }
+          } else if (op === "hold_above") {
+            if (px < level) {
+              item = { sym, op, level, price: px, distPct, absDistPct, status: "triggered", tone: "warn", priority: 0, label: `${sym} 跌破防守 ${lvlTxt}`, detail: `现价 ${px.toFixed(2)} < 防守位 ${lvlTxt} (-${absDistPct.toFixed(2)}%)` };
+            } else if (absDistPct <= 0.8) {
+              item = { sym, op, level, price: px, distPct, absDistPct, status: "near", tone: "mid", priority: 2, label: `${sym} 临近防守 ${absDistPct.toFixed(2)}%`, detail: `现价 ${px.toFixed(2)} 距防守位 ${lvlTxt} 仅 ${absDistPct.toFixed(2)}%` };
+            }
+          } else if (op === "hold_below") {
+            if (px > level) {
+              item = { sym, op, level, price: px, distPct, absDistPct, status: "triggered", tone: "warn", priority: 0, label: `${sym} 升破上限 ${lvlTxt}`, detail: `现价 ${px.toFixed(2)} > 上限 ${lvlTxt} (+${absDistPct.toFixed(2)}%)` };
+            } else if (absDistPct <= 0.8) {
+              item = { sym, op, level, price: px, distPct, absDistPct, status: "near", tone: "mid", priority: 2, label: `${sym} 临近上限 ${absDistPct.toFixed(2)}%`, detail: `现价 ${px.toFixed(2)} 距上限 ${lvlTxt} 仅 ${absDistPct.toFixed(2)}%` };
+            }
+          }
+          if (!item) continue;
+          const prev = bySym.get(sym);
+          if (!prev || item.priority < prev.priority || (item.priority === prev.priority && item.absDistPct < prev.absDistPct)) {
+            bySym.set(sym, item);
+          }
+        }
+        return [...bySym.values()]
+          .sort((a, b) => (a.priority - b.priority) || (a.absDistPct - b.absDistPct))
+          .slice(0, 6);
+      }
+
+      function renderHeroWatchGates() {
+        const strip = document.getElementById("heroWatchGateStrip");
+        if (!strip) return;
+        const gates = STORE.state?.meta?.watch_gates || [];
+        const hits = evaluateWatchGatesLive(gates, quoteMap());
+        if (!hits.length) {
+          strip.hidden = true;
+          strip.innerHTML = "";
+          return;
+        }
+        strip.hidden = false;
+        strip.innerHTML = `<span class="watch-gate-lbl">实时闸口</span>` + hits.map(h =>
+          `<button type="button" class="watch-gate-pill is-${esc(h.tone)}" data-jump-setup="${esc(h.sym)}" title="${esc(h.detail)}">${esc(h.label)}</button>`
+        ).join("");
+      }
+
+      function updateHeroQuickJump() {
+        const btn = document.getElementById("heroQuickJumpSetups");
+        if (!btn) return;
+        const setups = Array.isArray(STORE.state?.setups) ? STORE.state.setups : [];
+        const actionableCnt = setups.filter(isSetupActionable).length;
+        btn.textContent = `↓ 个股剧本（买区内 ${actionableCnt} 只）`;
+      }
+
       /* Hero Brief: Judgment First, Details On-Demand */
       function renderHero() {
         const el = document.getElementById("heroContainer");
@@ -2460,6 +2562,10 @@
               ${gateBoxHtml}
             </div>
           </div>
+          <div class="watch-gate-strip" id="heroWatchGateStrip" hidden></div>
+          <div class="hero-action-bar">
+            <button type="button" class="hero-quick-jump" id="heroQuickJumpSetups" data-jump-setup-radar>↓ 个股剧本（买区内 0 只）</button>
+          </div>
           <div class="drawer-row">
             ${briefHtml ? `<details class="quiet" data-drawer="brief"${briefOpen ? " open" : ""}>
               <summary>展开完整导语与跨市场快报</summary>
@@ -2475,6 +2581,8 @@
             </details>` : ""}
           </div>
         `;
+        renderHeroWatchGates();
+        updateHeroQuickJump();
         requestAnimationFrame(() => refreshClamps(el));
       }
 
@@ -2505,6 +2613,7 @@
           const calCount = Array.isArray(STORE.state.calendar) ? STORE.state.calendar.length : 0;
           gateBox.innerHTML = buildNextGateInnerHtml(STORE.state.meta.next_gate || "", calCount);
         }
+        renderHeroWatchGates();
       }
 
       function effectiveQuoteDisplay(q) {
@@ -2602,6 +2711,35 @@
         btn.title = expanded ? "收起为单行横滑" : `展开查看全部 ${n} 只核心标的`;
       }
 
+      function selectQuoteRibbonSymbols(state, qm, breakoutSyms = []) {
+        const allocatedSyms = (Array.isArray(state?.setups) ? state.setups : [])
+          .filter(s => s && s.symbol && (numOrNull(s.position_pct) || 0) > 0)
+          .sort((a, b) => ((numOrNull(b.position_pct) || 0) - (numOrNull(a.position_pct) || 0)) || ((numOrNull(a.rank) || 999) - (numOrNull(b.rank) || 999)))
+          .map(s => String(s.symbol).trim());
+        const mainlineAnchors = (Array.isArray(state?.mainlines) ? state.mainlines : [])
+          .map(m => String(m?.anchor_sym || "").trim())
+          .filter(Boolean);
+        const breakouts = Array.isArray(breakoutSyms) ? breakoutSyms.map(s => String(s || "").trim()).filter(Boolean) : [];
+        const ordered = [
+          "NQ=F", "ES=F",
+          ...allocatedSyms,
+          ...mainlineAnchors,
+          ...breakouts,
+          "NVDA", "^VIX", "^TNX", "BTC-USD", "GC=F", "CL=F",
+        ];
+        const seen = new Set();
+        const out = [];
+        for (const sym of ordered) {
+          if (!sym || seen.has(sym)) continue;
+          seen.add(sym);
+          if (qm && qm[sym] && numOrNull(qm[sym].price) !== null) {
+            out.push(sym);
+            if (out.length >= 16) break;
+          }
+        }
+        return out;
+      }
+
       function renderQuoteRibbon() {
         const el = document.getElementById("quoteRibbon");
         const timeEl = document.getElementById("quoteRibbonTime");
@@ -2626,10 +2764,7 @@
           .slice(0, 2)
           .map(t => t.members[0]?.sym)
           .filter(Boolean);
-        const syms = [...new Set([
-          "NQ=F", "ES=F", ...breakoutSyms, "TSM", "MU", "AVGO", "NVDA", "VST", "GEV", "ASML", "NBIS", "LITE", "BTC-USD", "CL=F",
-          ...(STORE.state?.mainlines || []).map(m => m.anchor_sym), "TLT", "XLE", "ITB", "LMT",
-        ])].filter(s => qm[s] && numOrNull(qm[s].price) !== null).slice(0, 15);
+        const syms = selectQuoteRibbonSymbols(STORE.state, qm, breakoutSyms);
         if (!syms.length) {
           el.innerHTML = `<div class="empty-box" style="width:100%;">${STORE.liveBusy ? "正在同步实时行情..." : "暂无实时行情"}</div>`;
           syncQuoteRibbonToggle(0);
@@ -3188,7 +3323,7 @@
       };
       const SETUP_CAT_LABELS = {
         all: "全部",
-        actionable: "★ 可击球(A/B)",
+        actionable: "★ 买区内可击球",
         leader: "右侧主升",
         dip: "错杀回撤",
         hedge: "防御对冲",
@@ -3197,8 +3332,35 @@
         avoid: "风险警示",
       };
 
+      function isSetupCashPark(r) {
+        if (!r) return false;
+        return r.execution_status === "CASH_PARK_ACTIVE"
+          || ["BIL", "SGOV", "SHV", "USFR", "TBIL"].includes(String(r.symbol || "").toUpperCase());
+      }
+
       function isSetupActionable(r) {
-        return (r.conviction_tier === "A" || r.conviction_tier === "B") && Boolean(r.risk_guide?.eligible);
+        if (!r) return false;
+        if (r.conviction_tier !== "A" && r.conviction_tier !== "B") return false;
+        if ((numOrNull(r.position_pct) || 0) <= 0) return false;
+        if (r.category === "avoid" || r.technicals?.ice_veto || isSetupCashPark(r)) return false;
+        if (r.risk_guide && r.risk_guide.eligible === false) return false;
+        const st = r.execution_status || "";
+        if (
+          st === "ABOVE_ENTRY_ZONE_WAIT"
+          || st === "STOP_BREACHED"
+          || st === "STOP_BREACHED_INVALIDATED"
+          || st === "VETO_AVOID"
+        ) {
+          return false;
+        }
+        return true;
+      }
+
+      function isSetupWatchCard(r) {
+        if (!r) return false;
+        if (r.category === "avoid" || r.conviction_tier === "D" || r.execution_status === "VETO_AVOID") return false;
+        if (isSetupCashPark(r)) return false;
+        return r.category === "watch" || r.conviction_tier === "C" || (numOrNull(r.position_pct) || 0) === 0;
       }
 
       function fallbackConviction(row) {
@@ -3218,16 +3380,20 @@
         const catCounts = {
           all: byMl.length,
           actionable: byMl.filter(isSetupActionable).length,
-          leader: 0, dip: 0, hedge: 0, spec: 0, watch: 0, avoid: 0,
+          leader: 0, dip: 0, hedge: 0, spec: 0,
+          watch: byMl.filter(isSetupWatchCard).length,
+          avoid: 0,
         };
-        for (const r of byMl) { if (r.category in catCounts) catCounts[r.category]++; }
+        for (const r of byMl) { if (r.category !== "watch" && r.category in catCounts) catCounts[r.category]++; }
         if (STORE.setupCategory !== "all" && !catCounts[STORE.setupCategory]) STORE.setupCategory = "all";
 
         const visible = byMl.filter(r => {
           if (STORE.setupCategory === "all") return true;
           if (STORE.setupCategory === "actionable") return isSetupActionable(r);
+          if (STORE.setupCategory === "watch") return isSetupWatchCard(r);
           return r.category === STORE.setupCategory;
         });
+        updateHeroQuickJump();
 
         document.querySelectorAll("[data-setup-category]").forEach(b => {
           const cat = b.dataset.setupCategory;
@@ -4308,12 +4474,20 @@
         const skippedText = `偏离买区跳过 ${skipped} 笔`;
 
         if (filledTotal === 0) {
+          const liveSetups = (typeof STORE !== "undefined" && Array.isArray(STORE?.state?.setups))
+            ? STORE.state.setups
+            : [];
+          const inZoneLiveCnt = liveSetups.filter(s => s && s.execution_status === "IN_ENTRY_ZONE").length;
+          const chaseWaitLiveCnt = liveSetups.filter(s => s && s.execution_status === "ABOVE_ENTRY_ZONE_WAIT").length;
+          const liveQueueText = (inZoneLiveCnt > 0 || chaseWaitLiveCnt > 0)
+            ? `当期买区内 ${inZoneLiveCnt} 笔 · 偏离勿追 ${chaseWaitLiveCnt} 笔`
+            : "";
           if (skipped > 0) {
             return {
               mode: "skipped_only",
               title,
               badge,
-              primaryText: "买区成交 0 笔",
+              primaryText: liveQueueText ? `买区成交 0 笔 · ${liveQueueText}` : "买区成交 0 笔",
               avgRetText: "",
               avgRetSign: 0,
               deltaText: "",
@@ -4326,7 +4500,7 @@
             mode: "pending",
             title,
             badge,
-            primaryText: "待首日限价结算",
+            primaryText: liveQueueText ? `待首日限价结算 · ${liveQueueText}` : "待首日限价结算",
             avgRetText: "",
             avgRetSign: 0,
             deltaText: "",
@@ -5035,6 +5209,11 @@
               row.scrollIntoView({ behavior: "smooth", block: "center" });
             }
           }
+          return;
+        }
+        if (ev.target.closest("[data-jump-setup-radar]")) {
+          if (STORE.tab !== "chains") switchTab("chains");
+          document.getElementById("setupRadar")?.scrollIntoView({ behavior: "smooth", block: "start" });
           return;
         }
         if (ev.target.closest("[data-jump-candidates]")) {

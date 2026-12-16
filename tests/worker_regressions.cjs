@@ -1660,6 +1660,7 @@ process.on('beforeExit', () => {
         },
       };
       vm.runInContext('resetWorkerCaches()', ctx);
+      mockCache.store.clear();
 
       const fbStateResp = await ctx.worker.fetch(new Request('https://desk.example.com/api/state'), fallbackEnv, null);
       assert.equal(fbStateResp.status, 200);
@@ -1766,6 +1767,203 @@ process.on('beforeExit', () => {
     assert.equal(discNeutralOnly.mode, 'active');
     assert.ok(discNeutralOnly.primaryText.includes('胜率 --（胜/决 0/0 · 成交 1 笔 · 3期）'));
     assert.ok(tdHtml.includes('id="evoDisciplinedStrip"'), 'renderEvolutionScorecard must mount evoDisciplinedStrip');
+
+    // Phase 3 Regressions: VPS short-TTL edge cache (HIT / MISS / force & auth & health bypass / 502 non-cached) + UI helpers
+    {
+      vm.runInContext('resetWorkerCaches()', ctx);
+      mockCache.store.clear();
+      let originCalls = 0;
+      let originPrice = 100;
+      ctx.fetch = async (url) => {
+        originCalls++;
+        const u = new URL(String(url));
+        if (u.pathname === '/api/live') {
+          return new Response(JSON.stringify({ ok: true, price: originPrice, sym: u.searchParams.get('sym') || null }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, must-revalidate', 'ETag': 'W/"live-p3"' },
+          });
+        }
+        if (u.pathname === '/api/state') {
+          return new Response(JSON.stringify({ ok: true, stateVer: originCalls }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, must-revalidate' },
+          });
+        }
+        if (u.pathname === '/api/news') {
+          return new Response(JSON.stringify({ ok: true, limit: u.searchParams.get('limit') || null, call: originCalls }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, must-revalidate' },
+          });
+        }
+        if (u.pathname === '/api/health') {
+          return new Response(JSON.stringify({ ok: true, build_sha: '0123456789abcdef', call: originCalls }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      };
+      const p3Env = {
+        VPS_ORIGIN_URL: 'https://vps.example.com',
+        VPS_ORIGIN_SECRET: 'sec-p3',
+        WORKER_BUILD_SHA: '0123456789abcdef',
+      };
+      const bgWait = [];
+      const p3Ctx = { waitUntil: (p) => bgWait.push(p) };
+
+      // 1. First /api/live misses edge cache and writes to caches.default via waitUntil; second with tracking param hits HIT
+      const rLive1 = await ctx.worker.fetch(new Request('https://desk.example.com/api/live?t=111'), p3Env, p3Ctx);
+      await Promise.all(bgWait.splice(0));
+      assert.equal(rLive1.status, 200);
+      assert.equal(rLive1.headers.get('x-edge-cache'), 'MISS');
+      assert.equal(rLive1.headers.get('x-worker-build-sha'), '0123456789abcdef');
+      assert.equal(originCalls, 1);
+
+      originPrice = 999;
+      const rLive2 = await ctx.worker.fetch(new Request('https://desk.example.com/api/live?utm_source=test'), p3Env, p3Ctx);
+      assert.equal(rLive2.status, 200);
+      assert.equal(rLive2.headers.get('x-edge-cache'), 'HIT');
+      assert.equal(rLive2.headers.get('x-worker-build-sha'), '0123456789abcdef');
+      assert.equal((await rLive2.json()).price, 100, 'Edge HIT must serve cached payload without hitting VPS');
+      assert.equal(originCalls, 1);
+
+      // 2. ?sym=NVDA uses separate normalized cache key; ?force=1 and Authorization always bypass edge cache
+      const rLiveSym = await ctx.worker.fetch(new Request('https://desk.example.com/api/live?sym=nvda&t=222'), p3Env, p3Ctx);
+      await Promise.all(bgWait.splice(0));
+      assert.equal(rLiveSym.headers.get('x-edge-cache'), 'MISS');
+      assert.equal((await rLiveSym.json()).sym, 'nvda');
+      assert.equal(originCalls, 2);
+      const rLiveSymHit = await ctx.worker.fetch(new Request('https://desk.example.com/api/live?sym=NVDA&t=333'), p3Env, p3Ctx);
+      assert.equal(rLiveSymHit.headers.get('x-edge-cache'), 'HIT');
+      assert.equal(originCalls, 2);
+
+      const rLiveForce = await ctx.worker.fetch(new Request('https://desk.example.com/api/live?force=1'), p3Env, p3Ctx);
+      assert.equal(rLiveForce.headers.get('x-edge-cache'), 'BYPASS');
+      assert.equal((await rLiveForce.json()).price, 999);
+      assert.equal(originCalls, 3);
+
+      const rLiveAuth = await ctx.worker.fetch(
+        new Request('https://desk.example.com/api/live', { headers: { Authorization: 'Bearer secret' } }),
+        p3Env,
+        p3Ctx
+      );
+      assert.equal(rLiveAuth.headers.get('x-edge-cache'), 'BYPASS');
+      assert.equal(originCalls, 4);
+
+      // 3. /api/health always bypasses edge cache
+      const rH1 = await ctx.worker.fetch(new Request('https://desk.example.com/api/health'), p3Env, p3Ctx);
+      const rH2 = await ctx.worker.fetch(new Request('https://desk.example.com/api/health'), p3Env, p3Ctx);
+      assert.equal(rH1.headers.get('x-edge-cache'), 'BYPASS');
+      assert.equal(rH2.headers.get('x-edge-cache'), 'BYPASS');
+      assert.equal(originCalls, 6);
+
+      // 4. /api/state and /api/news(?limit=) cache HIT cleanly
+      const rNews1 = await ctx.worker.fetch(new Request('https://desk.example.com/api/news?limit=10&t=1'), p3Env, p3Ctx);
+      await Promise.all(bgWait.splice(0));
+      assert.equal(rNews1.headers.get('x-edge-cache'), 'MISS');
+      const rNews2 = await ctx.worker.fetch(new Request('https://desk.example.com/api/news?limit=10&t=2'), p3Env, p3Ctx);
+      assert.equal(rNews2.headers.get('x-edge-cache'), 'HIT');
+      assert.equal((await rNews2.json()).limit, '10');
+
+      // 5. Origin 502 must NEVER be cached in caches.default
+      mockCache.store.clear();
+      let errCalls = 0;
+      ctx.fetch = async () => {
+        errCalls++;
+        return new Response(JSON.stringify({ ok: false, error: 'origin down' }), { status: 502 });
+      };
+      const r502a = await ctx.worker.fetch(new Request('https://desk.example.com/api/live'), p3Env, p3Ctx);
+      const r502b = await ctx.worker.fetch(new Request('https://desk.example.com/api/live'), p3Env, p3Ctx);
+      assert.equal(r502a.status, 502);
+      assert.equal(r502b.status, 502);
+      assert.equal(errCalls, 2, '502 responses must never be cached at edge');
+
+      // 6. Frontend Quote Ribbon priority + Setup filter semantics + Watch Gates live + Cold-Start Disciplined Strip
+      const mRibbon = tdHtml.match(/function selectQuoteRibbonSymbols\(state, qm, breakoutSyms = \[\]\) \{[\s\S]*?\n      \}/);
+      assert.ok(mRibbon, 'Expected selectQuoteRibbonSymbols in frontend/index.html');
+      const mFilter = tdHtml.match(/function isSetupCashPark\(r\) \{[\s\S]*?function isSetupWatchCard\(r\) \{[\s\S]*?\n      \}/);
+      assert.ok(mFilter, 'Expected isSetupCashPark/isSetupActionable/isSetupWatchCard in frontend/index.html');
+      const mGates = tdHtml.match(/function evaluateWatchGatesLive\(watchGates, qm\) \{[\s\S]*?\n      \}/);
+      assert.ok(mGates, 'Expected evaluateWatchGatesLive in frontend/index.html');
+
+      const uiCtx = vm.createContext({
+        numOrNull: (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null),
+        STORE: {
+          state: {
+            setups: [
+              { symbol: 'TLT', execution_status: 'IN_ENTRY_ZONE', position_pct: 9 },
+              { symbol: 'COHR', execution_status: 'ABOVE_ENTRY_ZONE_WAIT', position_pct: 6 },
+              { symbol: 'ORCL', execution_status: 'IN_ENTRY_ZONE', position_pct: 5 },
+            ],
+          },
+        },
+      });
+      vm.runInContext(`${mRibbon[0]}\n${mFilter[0]}\n${mGates[0]}\n${mDisc[0]}`, uiCtx);
+
+      // Quote ribbon puts NQ=F, ES=F then allocated holdings by descending position_pct (TLT 9%, COHR 6%, ORCL 5%) ahead of noise
+      const allSyms = ['NQ=F', 'ES=F', 'TLT', 'COHR', 'ORCL', 'AVGO', 'MU', 'TSM', 'VST', 'GEV', 'NVDA', '^VIX', '^TNX', 'BTC-USD', 'GC=F', 'CL=F', 'XLE', 'ITB', 'LMT'];
+      const qm = Object.fromEntries(allSyms.map((s, idx) => [s, { sym: s, price: 100 + idx }]));
+      const rib = uiCtx.selectQuoteRibbonSymbols(
+        {
+          setups: [
+            { symbol: 'ORCL', position_pct: 5, rank: 3 },
+            { symbol: 'TLT', position_pct: 9, rank: 1 },
+            { symbol: 'COHR', position_pct: 6, rank: 2 },
+            { symbol: 'LMT', position_pct: 0, rank: 4 },
+          ],
+          mainlines: [{ anchor_sym: 'AVGO' }, { anchor_sym: 'MU' }, { anchor_sym: 'TSM' }, { anchor_sym: 'VST' }, { anchor_sym: 'GEV' }],
+        },
+        qm,
+        ['XLE']
+      );
+      assert.equal(rib.length, 16);
+      assert.deepEqual(Array.from(rib.slice(0, 5)), ['NQ=F', 'ES=F', 'TLT', 'COHR', 'ORCL']);
+      assert.ok(rib.includes('TLT') && rib.includes('COHR') && rib.includes('ORCL'));
+
+      // Setup filters: ABOVE_ENTRY_ZONE_WAIT excluded from actionable; Tier C / 0% setups matched by watch (excluding avoid/cash)
+      assert.equal(uiCtx.isSetupActionable({ symbol: 'ORCL', conviction_tier: 'A', position_pct: 5, category: 'leader', execution_status: 'IN_ENTRY_ZONE', risk_guide: { eligible: true } }), true);
+      assert.equal(uiCtx.isSetupActionable({ symbol: 'COHR', conviction_tier: 'A', position_pct: 6, category: 'leader', execution_status: 'ABOVE_ENTRY_ZONE_WAIT', risk_guide: { eligible: true } }), false);
+      assert.equal(uiCtx.isSetupActionable({ symbol: 'GEV', conviction_tier: 'B', position_pct: 0, category: 'leader', execution_status: 'IN_ENTRY_ZONE', risk_guide: { eligible: true } }), false);
+      assert.equal(uiCtx.isSetupActionable({ symbol: 'BIL', conviction_tier: 'B', position_pct: 10, category: 'hedge', execution_status: 'CASH_PARK_ACTIVE', risk_guide: { eligible: true } }), false);
+      assert.equal(uiCtx.isSetupWatchCard({ symbol: 'GEV', conviction_tier: 'B', position_pct: 0, category: 'leader' }), true);
+      assert.equal(uiCtx.isSetupWatchCard({ symbol: 'XOM', conviction_tier: 'C', position_pct: 0, category: 'dip' }), true);
+      assert.equal(uiCtx.isSetupWatchCard({ symbol: 'BAD', conviction_tier: 'D', position_pct: 0, category: 'avoid' }), false);
+      assert.equal(uiCtx.isSetupWatchCard({ symbol: 'BIL', conviction_tier: 'B', position_pct: 10, category: 'hedge', execution_status: 'CASH_PARK_ACTIVE' }), false);
+
+      // Live watch_gates proximity & trigger pills
+      const gateHits = uiCtx.evaluateWatchGatesLive(
+        [
+          { symbol: 'NVDA', op: 'break_above', level: 200 },
+          { symbol: 'TLT', op: 'hold_above', level: 90 },
+          { symbol: 'ORCL', op: 'break_above', level: 150 },
+          { symbol: 'FAR', op: 'break_above', level: 500 },
+        ],
+        {
+          NVDA: { price: 202.5 }, // triggered break_above
+          TLT: { price: 89.2 },   // triggered hold_above breach
+          ORCL: { price: 149.2 }, // 0.53% away -> near
+          FAR: { price: 420.0 },  // 16% away -> ignored
+        }
+      );
+      assert.equal(gateHits.length, 3);
+      assert.equal(gateHits[0].sym, 'TLT');
+      assert.equal(gateHits[0].tone, 'warn');
+      assert.equal(gateHits[1].sym, 'NVDA');
+      assert.equal(gateHits[1].tone, 'ok');
+      assert.equal(gateHits[2].sym, 'ORCL');
+      assert.equal(gateHits[2].tone, 'mid');
+
+      // Cold-start disciplined limit strip with STORE setups
+      const coldWithSetups = uiCtx.formatDisciplinedLimitStrip({
+        live_disciplined_limit: { label: '实盘纪律限价买区', holding_sessions: 3, total: 0, wins: 0, losses: 0, neutral: 0, decided: 0 },
+        skipped_above_zone_count: 0,
+      });
+      assert.equal(coldWithSetups.mode, 'pending');
+      assert.ok(coldWithSetups.primaryText.includes('当期买区内 2 笔 · 偏离勿追 1 笔'), `Got: ${coldWithSetups.primaryText}`);
+      assert.ok(tdHtml.includes('★ 买区内可击球'));
+      assert.ok(tdHtml.includes('id="heroQuickJumpSetups"'));
+      assert.ok(tdHtml.includes('id="heroWatchGateStrip"'));
+    }
 
     const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');
     const tdSpaJsMatch = tdSpaJsRaw.match(/const\s+INDEX_HTML\s*=\s*("[\s\S]*");\s*\nexport\s+default\s+INDEX_HTML;\s*$/)

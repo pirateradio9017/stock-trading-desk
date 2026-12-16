@@ -280,7 +280,13 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, If-None-Match",
-  "Access-Control-Expose-Headers": "ETag, X-Desk-Cache, X-Spa-Etag, X-Worker-Build-Sha",
+  "Access-Control-Expose-Headers": "ETag, X-Desk-Cache, X-Edge-Cache, X-Spa-Etag, X-Worker-Build-Sha",
+};
+
+const VPS_EDGE_CACHE_TTL_SEC = {
+  "/api/live": 4,
+  "/api/state": 8,
+  "/api/news": 15,
 };
 
 const SECURITY_HEADERS = {
@@ -2834,7 +2840,87 @@ async function runScheduledMaintenance(env, ctx, now = new Date()) {
   return { refreshedLive, refreshedNews, refreshedSessionRotation, channels, dispatch };
 }
 
-async function proxyToVpsOrigin(request, env) {
+function getVpsProxyEdgeTtlSec(request, url) {
+  if (!request || request.method !== "GET") return 0;
+  if (isForce(url)) return 0;
+  if (request.headers.get("Authorization")) return 0;
+  return Number(VPS_EDGE_CACHE_TTL_SEC[url.pathname] || 0);
+}
+
+function buildVpsProxyEdgeCacheKey(requestUrl) {
+  const src = new URL(requestUrl);
+  const keyUrl = new URL(src.origin);
+  keyUrl.pathname = `/__vps_edge_cache${src.pathname}`;
+  keyUrl.search = "";
+  keyUrl.hash = "";
+  if (src.pathname === "/api/live") {
+    const sym = (src.searchParams.get("sym") || "").trim().toUpperCase();
+    if (sym) keyUrl.searchParams.set("sym", sym);
+  } else if (src.pathname === "/api/news") {
+    const limit = (src.searchParams.get("limit") || "").trim();
+    if (limit) keyUrl.searchParams.set("limit", limit);
+  }
+  return new Request(keyUrl.toString(), { method: "GET" });
+}
+
+async function matchVpsProxyEdgeCache(request, cacheKey, buildSha) {
+  const cache = getDefaultCache();
+  if (!cache || !cacheKey) return null;
+  try {
+    const hit = await cache.match(cacheKey);
+    if (!hit || hit.status !== 200) return null;
+    const cachedAt = Number(hit.headers.get("X-Edge-Cached-At") || 0);
+    const ttlSec = Number(hit.headers.get("X-Edge-Cache-Ttl") || 0);
+    if (cachedAt > 0 && ttlSec > 0 && Date.now() > cachedAt + ttlSec * 1000) {
+      return null;
+    }
+    const outHeaders = new Headers(hit.headers);
+    const origCc = outHeaders.get("X-Origin-Cache-Control") || "no-cache, must-revalidate";
+    outHeaders.delete("X-Origin-Cache-Control");
+    outHeaders.delete("X-Edge-Cached-At");
+    outHeaders.delete("X-Edge-Cache-Ttl");
+    outHeaders.set("Cache-Control", origCc);
+    outHeaders.set("X-Edge-Cache", "HIT");
+    outHeaders.set("X-Desk-Proxy", "vps-origin");
+    outHeaders.set("X-Spa-Etag", getHtmlEtag());
+    outHeaders.set("X-Worker-Build-Sha", buildSha);
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) outHeaders.set(k, v);
+    for (const [k, v] of Object.entries(CORS_HEADERS)) outHeaders.set(k, v);
+    const etag = outHeaders.get("ETag");
+    if (etag && etagMatches(request.headers.get("If-None-Match"), etag)) {
+      return new Response(null, { status: 304, headers: outHeaders });
+    }
+    return new Response(hit.body, { status: 200, headers: outHeaders });
+  } catch (_) {
+    return null;
+  }
+}
+
+async function putVpsProxyEdgeCache(cacheKey, resp, ttlSec, ctx) {
+  const cache = getDefaultCache();
+  if (!cache || !cacheKey || !resp || resp.status !== 200 || ttlSec <= 0) return;
+  try {
+    const clone = resp.clone();
+    const cacheHeaders = new Headers(clone.headers);
+    const origCc = cacheHeaders.get("Cache-Control") || "no-cache, must-revalidate";
+    cacheHeaders.set("X-Origin-Cache-Control", origCc);
+    cacheHeaders.set("Cache-Control", `public, max-age=${ttlSec}`);
+    cacheHeaders.set("X-Edge-Cached-At", String(Date.now()));
+    cacheHeaders.set("X-Edge-Cache-Ttl", String(ttlSec));
+    cacheHeaders.delete("X-Edge-Cache");
+    const cacheResp = new Response(clone.body, { status: 200, headers: cacheHeaders });
+    const putPromise = Promise.resolve(cache.put(cacheKey, cacheResp)).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
+  } catch (_) {
+    // Cache API errors must never fail responses.
+  }
+}
+
+async function proxyToVpsOrigin(request, env, ctx = null) {
   const originRaw = String(env?.VPS_ORIGIN_URL || "").trim().replace(/\/+$/, "");
   const buildSha = String(env?.WORKER_BUILD_SHA || APP_VERSION);
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -2854,6 +2940,14 @@ async function proxyToVpsOrigin(request, env) {
     };
   }
   const reqUrl = new URL(request.url);
+  const edgeTtlSec = getVpsProxyEdgeTtlSec(request, reqUrl);
+  const edgeCacheKey = edgeTtlSec > 0 ? buildVpsProxyEdgeCacheKey(request.url) : null;
+  if (edgeCacheKey) {
+    const cachedHit = await matchVpsProxyEdgeCache(request, edgeCacheKey, buildSha);
+    if (cachedHit) {
+      return { fallbackEligible: false, response: cachedHit };
+    }
+  }
   const targetUrl = `${originRaw}${reqUrl.pathname}${reqUrl.search}`;
   const fwdHeaders = new Headers();
   const inm = request.headers.get("If-None-Match");
@@ -2883,12 +2977,16 @@ async function proxyToVpsOrigin(request, env) {
       outHeaders.set("Cache-Control", "no-store");
     }
     outHeaders.set("X-Desk-Proxy", "vps-origin");
+    outHeaders.set("X-Edge-Cache", edgeCacheKey ? "MISS" : "BYPASS");
     outHeaders.set("X-Spa-Etag", getHtmlEtag());
     outHeaders.set("X-Worker-Build-Sha", buildSha);
     const resp = new Response(request.method === "HEAD" || upstream.status === 304 ? null : upstream.body, {
       status: upstream.status,
       headers: outHeaders,
     });
+    if (edgeCacheKey && upstream.status === 200) {
+      await putVpsProxyEdgeCache(edgeCacheKey, resp, edgeTtlSec, ctx);
+    }
     const isTransient5xx = upstream.status === 502 || upstream.status === 503 || upstream.status === 504;
     return { fallbackEligible: isTransient5xx, response: resp };
   } catch (err) {
@@ -2957,7 +3055,7 @@ export default {
       if (path.startsWith("/api/")) {
         let proxyFallbackTag = "";
         if (String(env?.VPS_ORIGIN_URL || "").trim()) {
-          const proxied = await proxyToVpsOrigin(request, env);
+          const proxied = await proxyToVpsOrigin(request, env, ctx);
           if (!proxied.fallbackEligible || !env?.DESK_STATE) {
             return proxied.response;
           }
