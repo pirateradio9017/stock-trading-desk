@@ -121,9 +121,15 @@ def test_lmt_not_hijacked_by_rtx_side_leg_and_reconciles_nonzero_mainline_action
     )
     reconciled = _reconcile_mainline_actions_with_setups([m1, m4_gold], [setup_bound])
     by_id = {m.id: m for m in reconciled}
-    assert by_id["M4"].action.startswith("已配4%底仓跟踪，")
+    assert by_id["M4"].action.startswith("参考配比4%，")
+    assert "已配" not in by_id["M4"].action
     assert not by_id["M4"].action.startswith("0%观察")
     assert by_id["M1"].action == "10%底仓跟踪"
+
+    from src.research.analyst import sanitize_assumed_holding_phrasing
+    cleaned_alloc = sanitize_assumed_holding_phrasing("已配1%底仓跟踪，突破806.34后验证加仓条件；已配置 4% 防御")
+    assert "已配" not in cleaned_alloc
+    assert "参考配比 1%" in cleaned_alloc and "参考配比 4%" in cleaned_alloc
 
 
 def test_find_primary_matched_company_blocks_ashare_and_other_protagonist_and_reports_true_symbol() -> None:

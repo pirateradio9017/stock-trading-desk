@@ -281,6 +281,8 @@ def sanitize_assumed_holding_phrasing(text: str) -> str:
     out = re.sub(r"已为持仓", "模型参考轻仓", out)
     out = re.sub(r"(?<![机构基金外资北向主力空])(?:已持仓|已建仓)\s*(\d+(?:\.\d+)?%)", r"模型参考仓位 \1", out)
     out = re.sub(r"(?<![机构基金外资北向主力空])(?:已持仓|已建仓)", "模型参考轻仓", out)
+    out = re.sub(r"(?<![机构基金外资北向主力空])已配置?\s*(\d+(?:\.\d+)?%)\s*底仓跟踪", r"参考配比 \1 跟踪", out)
+    out = re.sub(r"(?<![机构基金外资北向主力空])已配置?\s*(\d+(?:\.\d+)?%)", r"参考配比 \1", out)
     out = re.sub(r"就继续拿|继续拿", "可继续跟踪", out)
     out = re.sub(r"盘中继续持有|盘中持有观察|持有观察|继续持有", "盘中顺势观察", out)
     out = re.sub(r"顺势持有", "继续跟踪", out)
@@ -1269,7 +1271,7 @@ def build_research_context(
             zero_ml_watch.append(f"{m.id} {m.title}（锚点 {anchor} · {trig}）")
         lines.append("\n=== 12. 模型建议非零配置明细（非实盘持仓）与 0% 观察主线盯盘焦点（写 meta.stance 必守 SSOT） ===")
         lines.append(
-            f"  模型建议非零配置（总计 {total_prev_pct}%，仅模型研究参考权重，系统未对接实盘，严禁写成“已持仓/已为持仓/已建仓/继续拿”）: "
+            f"  模型建议非零配置（总计 {total_prev_pct}%，仅模型研究参考权重，系统未对接实盘，严禁写成“已配/已配置/已持仓/已为持仓/已建仓/继续拿”）: "
             + (" + ".join(nonzero_ledger) if nonzero_ledger else "0% 全现金观望")
         )
         if zero_ml_watch:
@@ -1290,7 +1292,7 @@ _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科
    - `mainlines`(严格5条`M1..M5`，必须按`score`严格降序排列、`M1`分最高)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时须淘汰`score<45`或连续量价否决的弱势旧主线，从正向候补/强势轮动主题中晋升≥2股高流动性共振新主线（锚点≥$5无量价否决，高波题材未站稳BBI禁重仓），严禁20~30分回避线长期占席。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`；成分股须按轮动主题归组（`MRVL`归属光模块/高速互联随`LITE`/`COHR`，禁混入ASIC线）。
    - `candidates`(严格6条`C1..C6`)：C1–C4≥4席正向替补(禁抄M1–M5锚点；并购最多1席仅`watch`非C1)；C5–C6≤2席`demote`(连跌超3日清退)；每条≥2代码。`upgrade`(`sage`)仅限`r5≥+2.5%`且`r20≥+6.0%`(20D负或并购禁`upgrade`)；`watch`(`ochre`)写突破条件；`demote`(`terra`)写翻转前提。
    - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/自身近5期中位折价/SEC(ETF禁捏造PE，严禁将自身近5期历史快照中位误写为“同业中位”)；`catalyst_thesis`紧扣当下实时价与防守位。
-3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；系统未对接实盘，所有非零权重仅为模型参考配置，严禁写“已持仓/已为持仓/已建仓/继续拿/盘中持有观察/持有观察/继续持有”或假定用户已买入；COHR 中文简称统一用“高意”（勿用“相干公司”）；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
+3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；系统未对接实盘，所有非零权重仅为模型参考配置，严禁写“已配/已配置/已持仓/已为持仓/已建仓/继续拿/盘中持有观察/持有观察/继续持有”或假定用户已买入；COHR 中文简称统一用“高意”（勿用“相干公司”）；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
 4. **字段契约**：
    - `meta`：`badge`(时段+态势)、`headline`(当下核心异动，禁`NQ=F/GC=F/ASML.AS`裸代码)、`plain_guide`(首屏2-3句口语)、`market_brief`(必填3-4条编号当下增量，禁复述`plain_guide`)、`regime`/`stance`(须与模型建议非零配置明细一致，禁写成实盘已持仓，0%观察股仅作主线进攻盯盘焦点)、`vix_note`/`tnx_note`/`btc_note`(极简短评不复述主数字)。
    - `mainlines[]`：`score`(10-98)、`status`(当下实况)、`summary`(折叠层估值/同业/SEC补充，不复述`plain`)、`reasoning`必填`hypothesis`/`confirmation`/`invalidation`/`uncertainty`4子字段。

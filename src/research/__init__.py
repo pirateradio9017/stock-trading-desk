@@ -991,7 +991,7 @@ def _reconcile_mainline_actions_with_setups(
         if bound_pct > 0 and _MAINLINE_ZERO_ACTION_RE.match(act):
             pct_i = int(round(bound_pct))
             rest = _MAINLINE_ZERO_ACTION_RE.sub("", act, count=1).strip()
-            new_act = f"已配{pct_i}%底仓跟踪，{rest}" if rest else f"已配{pct_i}%底仓跟踪"
+            new_act = f"参考配比{pct_i}%，{rest}" if rest else f"参考配比{pct_i}%跟踪"
             out.append(m.model_copy(update={"action": new_act}))
         else:
             out.append(m)
