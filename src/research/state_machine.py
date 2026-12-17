@@ -64,6 +64,70 @@ _TIER_LABELS: dict[str, tuple[str, Literal["sage", "ochre", "slate"]]] = {
     "watch": ("强化跟踪", "ochre"),
     "demote": ("弱化/淘汰", "slate"),
 }
+_LINKED_ML_ID_RE = re.compile(r"^(M[1-5])\b", re.IGNORECASE)
+_CORE_TITLE_CLEAN_RE = re.compile(r"[\s·•\-—–:：/()（）\[\]【】,，、.。]+")
+
+
+def sanitize_candidate_tier_label(tier_label: str, name: str, tier: str) -> str:
+    """Prevent candidate.tier_label from echoing the sector name or staying empty."""
+    default_label = _TIER_LABELS.get(tier, ("强化跟踪", "ochre"))[0]
+    raw_lbl = (tier_label or "").strip()
+    raw_name = (name or "").strip()
+    if not raw_lbl:
+        return default_label
+    if raw_name and (
+        raw_lbl == raw_name
+        or _CORE_TITLE_CLEAN_RE.sub("", raw_lbl) == _CORE_TITLE_CLEAN_RE.sub("", raw_name)
+    ):
+        return default_label
+    return raw_lbl
+
+
+def _titles_share_core_prefix(cand_name: str, ml_title: str) -> bool:
+    c_clean = _CORE_TITLE_CLEAN_RE.sub("", (cand_name or "").strip())
+    m_clean = _CORE_TITLE_CLEAN_RE.sub("", (ml_title or "").strip())
+    if len(c_clean) < 3 or len(m_clean) < 3:
+        return False
+    if m_clean.startswith(c_clean) or c_clean.startswith(m_clean):
+        return True
+    prefix_len = 0
+    for ch_a, ch_b in zip(c_clean, m_clean):
+        if ch_a == ch_b:
+            prefix_len += 1
+        else:
+            break
+    return prefix_len >= 4
+
+
+def is_candidate_duplicate_of_mainline(
+    cand: CandidateItem,
+    mainlines: list[MainlineItem],
+) -> bool:
+    """Detect whether a C1-C6 candidate duplicates an active M1-M5 mainline via roster, anchor, or linked_to."""
+    c_syms = {s.upper() for s in _extract_syms(cand.stocks)}
+    ml_by_id = {str(m.id or "").strip().upper(): m for m in mainlines}
+    ml_anchors = {(m.anchor_sym or "").strip().upper() for m in mainlines if m.anchor_sym}
+
+    # 1) Direct linked_to -> active M1-M5 with same core title prefix OR any shared member stock
+    m_link = _LINKED_ML_ID_RE.match((cand.linked_to or "").strip())
+    if m_link:
+        target_ml = ml_by_id.get(m_link.group(1).upper())
+        if target_ml is not None:
+            t_syms = {(target_ml.anchor_sym or "").strip().upper(), *(s.upper() for s in _extract_syms(target_ml.stocks))} - {""}
+            if _titles_share_core_prefix(cand.name, target_ml.title) or bool(c_syms & t_syms):
+                return True
+
+    # 2) Anchor / >=50% roster overlap / title prefix + shared stock against any active mainline
+    for m in mainlines:
+        m_syms = {(m.anchor_sym or "").strip().upper(), *(s.upper() for s in _extract_syms(m.stocks))} - {""}
+        if c_syms and m_syms:
+            if c_syms & ml_anchors and len(c_syms & ml_anchors) * 2 >= min(2, len(c_syms)):
+                return True
+            if len(c_syms & m_syms) * 2 >= min(len(c_syms), len(m_syms)):
+                return True
+            if _titles_share_core_prefix(cand.name, m.title) and bool(c_syms & m_syms):
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -1200,6 +1264,7 @@ def evolve_state(
             else:
                 final_label = c.tier_label.strip() if keep_custom else tier_label
                 final_tone = c.tone if keep_custom else ("terra" if tier == "demote" else default_tone)
+            final_label = sanitize_candidate_tier_label(final_label, c.name, tier)
             log_text = c.history_log.strip() or f"{et_today_iso} 初始纳入候补观察（5D {r5:+.2f}% / 20D {r20:+.2f}%）"
             if tier != c.tier:
                 log_text = re.sub(r"纳入升级候选", "转入降级/防守观察", log_text)
@@ -1434,6 +1499,7 @@ def evolve_state(
                 if is_buyout and re.search(r"晋升|主攻", final_c_label):
                     final_c_label = "并购套利观察"
                     final_c_tone = "ochre"
+            final_c_label = sanitize_candidate_tier_label(final_c_label, prev_c.name, tier)
 
             log_text = (
                 matched_c.history_log.strip()
@@ -1671,7 +1737,10 @@ def evolve_state(
                 should_replace = True
             elif not is_buyout and tradable_syms and not has_live_quote:
                 should_replace = True
-            elif c.tier != "demote" and overlap_with_ml >= 0.5 and len(tradable_set) >= 1:
+            elif c.tier != "demote" and (
+                (overlap_with_ml >= 0.5 and len(tradable_set) >= 1)
+                or is_candidate_duplicate_of_mainline(c, rebalanced_mainlines)
+            ):
                 should_replace = True
             elif c.tier == "demote" and (prev_demote_age >= 3 or demote_seen >= 2):
                 should_replace = True
@@ -1737,6 +1806,7 @@ def evolve_state(
             if is_buyout and re.search(r"晋升|主攻", final_rebal_label):
                 final_rebal_label = "并购套利观察"
                 final_rebal_tone = "ochre"
+        final_rebal_label = sanitize_candidate_tier_label(final_rebal_label, c.name, tier)
         prev_log = (matched_prev_c.history_log if matched_prev_c else "").strip()
         step_note = f"{et_today_iso}:{final_rebal_label}(5D {r5:+.1f}%)"
         combined_log = f"{prev_log} -> {step_note}" if prev_log and step_note not in prev_log else (c.history_log.strip() or step_note)

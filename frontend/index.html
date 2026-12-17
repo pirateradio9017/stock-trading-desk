@@ -636,6 +636,59 @@
       background: rgba(180, 122, 29, 0.14); color: #7A4F0B; font-family: var(--mono);
       font-size: 10px; font-weight: 700; vertical-align: 1px;
     }
+    .setup-cap-strip {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+      margin-top: -2px;
+    }
+    .setup-cap-chip {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2.5px 8px; border-radius: 7px;
+      background: rgba(184, 125, 43, 0.12); border: 1px solid rgba(184, 125, 43, 0.30);
+      color: #6E470A; font-size: 11px; font-weight: 600; line-height: 1.35;
+    }
+    .setup-cap-chip.is-blindbox {
+      background: rgba(184, 74, 57, 0.10); border-color: rgba(184, 74, 57, 0.30);
+      color: #8A2F22;
+    }
+    .setup-toolbar-controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    }
+    .setup-sort-group {
+      display: inline-flex; align-items: center; gap: 3px;
+      padding: 2px; border-radius: 999px;
+      background: var(--sub); border: 1px solid var(--border);
+    }
+    .setup-sort-group .f-btn {
+      border: 0; background: transparent; padding: 3.5px 10px; font-size: 11.5px;
+    }
+    .setup-sort-group .f-btn.active {
+      background: var(--sage); color: #FFF;
+    }
+    .setup-group-head {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 6px 12px; border-radius: 10px;
+      background: var(--sub); border: 1px solid var(--border);
+      border-left: 3px solid var(--sage);
+      margin-top: 4px;
+    }
+    .setup-group-head:first-child { margin-top: 0; }
+    .setup-group-head.group-standalone { border-left-color: var(--slate); }
+    .setup-group-head.group-avoid { border-left-color: var(--terra); background: #FCF8F7; }
+    .setup-group-title {
+      display: inline-flex; align-items: center; gap: 7px;
+      font-size: 12.5px; font-weight: 700; color: var(--ink);
+    }
+    .setup-group-cnt {
+      font-family: var(--mono); font-size: 11px; font-weight: 700;
+      padding: 1px 7px; border-radius: 999px;
+      background: rgba(30,35,32,.07); color: var(--ink);
+    }
+    .setup-group-sub { font-size: 11.5px; color: var(--muted); }
+    .redteam-muted-note {
+      font-size: 11.5px; color: var(--muted); padding: 6px 9px; border-radius: 8px;
+      background: var(--sub); border: 1px solid var(--border);
+    }
 
     .setup-head-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
     .setup-inline-px { font-family: var(--mono); font-size: 13.5px; font-weight: 700; color: var(--ink); }
@@ -976,12 +1029,6 @@
       display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; min-width: 0;
     }
     .ml-pulse-grid[data-count="1"] { grid-template-columns: minmax(0, 1fr); }
-    @media (min-width: 920px) {
-      .ml-pulse-grid[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    }
-    @media (min-width: 721px) and (max-width: 919px) {
-      .ml-pulse-grid[data-count="3"] .ml-pulse-item:last-child { grid-column: 1 / -1; }
-    }
     .ml-pulse-item {
       position: relative; appearance: none; width: 100%; text-align: left; font: inherit; color: inherit; cursor: pointer;
       display: flex; flex-direction: column; gap: 3.5px; min-width: 0;
@@ -1036,44 +1083,27 @@
     .m-session-pill { font-size: 11px; padding: 1px 7px; font-family: var(--mono); }
     .pre-tag { font-size: 10px; font-weight: 700; color: var(--ochre); background: var(--ochre-bg); padding: 1px 5px; border-radius: 4px; }
 
-    @media (max-width: 880px) {
-      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .grid-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    /* Standard 3-Tier Responsive Breakpoints: >1024px Desktop / 640px-1024px Tablet / <640px Mobile */
+    @media (min-width: 1025px) {
+      .ml-pulse-grid[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (min-width: 640px) and (max-width: 1024px) {
+      .grid-4, .grid-3, .grid-2, .grid-cards, .cal-grid, .ml-pulse-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .ml-pulse-grid[data-count="3"] .ml-pulse-item:last-child { grid-column: 1 / -1; }
       .plot-key { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
-    @media (min-width: 560px) and (max-width: 720px) {
-      #heroContainer .gate-timeline:not(.is-single) {
-        display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-        gap: 9px; padding-left: 0;
-      }
-      #heroContainer .gate-timeline:not(.is-single)::before { display: none; }
-      #heroContainer .gate-timeline:not(.is-single) .gate-item {
-        background: rgba(255,255,255,.58); border: 1px solid rgba(71,98,122,.14);
-        border-radius: 9px; padding: 8px 10px; gap: 4px;
-      }
-      #heroContainer .gate-timeline:not(.is-single) .gate-item.is-next {
-        background: #FFFFFF; border-color: rgba(46,111,94,.26);
-        box-shadow: inset 3px 0 0 var(--sage); padding-left: 12px;
-      }
-      #heroContainer .gate-timeline:not(.is-single) .gate-item.is-past {
-        box-shadow: inset 3px 0 0 var(--ochre); padding-left: 12px;
-      }
-      #heroContainer .gate-timeline:not(.is-single) .gate-item::before { display: none; }
-      #heroContainer .gate-timeline:not(.is-single) .gate-item + .gate-item {
-        padding-top: 8px; border-top: 1px solid rgba(71,98,122,.14);
-      }
-    }
-    @media (max-width: 720px) {
-      .hero-grid, .cal-grid, .ml-pulse-grid { grid-template-columns: minmax(0, 1fr); }
-    }
-    @media (max-width: 640px) {
+    @media (max-width: 639.98px) {
       .wrap { padding: 14px 12px 44px; }
       .hdr h1 { font-size: 20px; padding-left: 8px; }
       .time-row { gap: 5px; margin-top: 8px; }
       .sync-pill { padding: 3.5px 8px; font-size: 10.5px; gap: 4px; }
       .sync-dot { width: 6px; height: 6px; }
       .card { padding: 15px 14px; border-radius: 16px; }
-      .grid-4, .grid-3, .grid-2, .grid-cards { grid-template-columns: minmax(0, 1fr); }
+      .hero-grid, .cal-grid, .ml-pulse-grid, .grid-4, .grid-3, .grid-2, .grid-cards {
+        grid-template-columns: minmax(0, 1fr);
+      }
       .hero-top { gap: 6px 8px; margin-bottom: 8px; }
       .hero-top > .pill,
       .link-card .pill,
@@ -1180,15 +1210,21 @@
               <h2 class="sec-title" id="setupHeading" tabindex="-1">个股优选与组合仓位配置</h2>
               <p class="sec-sub" id="setupCoverage" role="status">正在读取组合仓位配比与个股攻守推演</p>
             </div>
-            <div class="f-row" id="setupCategories" aria-label="按战术类型筛选">
-              <button type="button" class="f-btn active" data-setup-category="all">全部</button>
-              <button type="button" class="f-btn" data-setup-category="actionable">★ 买区内可击球</button>
-              <button type="button" class="f-btn" data-setup-category="leader">右侧主升</button>
-              <button type="button" class="f-btn" data-setup-category="dip">错杀回撤</button>
-              <button type="button" class="f-btn" data-setup-category="hedge">防御对冲</button>
-              <button type="button" class="f-btn" data-setup-category="spec">高波观察</button>
-              <button type="button" class="f-btn" data-setup-category="watch">观察等待</button>
-              <button type="button" class="f-btn" data-setup-category="avoid">风险警示</button>
+            <div class="setup-toolbar-controls">
+              <div class="setup-sort-group" id="setupSortToggle" role="group" aria-label="个股剧本排序方式">
+                <button type="button" class="f-btn active" data-setup-sort="mainline" aria-pressed="true">按主线优先</button>
+                <button type="button" class="f-btn" data-setup-sort="score" aria-pressed="false">按总分排序</button>
+              </div>
+              <div class="f-row" id="setupCategories" aria-label="按战术类型筛选">
+                <button type="button" class="f-btn active" data-setup-category="all">全部</button>
+                <button type="button" class="f-btn" data-setup-category="actionable">★ 买区内可击球</button>
+                <button type="button" class="f-btn" data-setup-category="leader">右侧主升</button>
+                <button type="button" class="f-btn" data-setup-category="dip">错杀回撤</button>
+                <button type="button" class="f-btn" data-setup-category="hedge">防御对冲</button>
+                <button type="button" class="f-btn" data-setup-category="spec">高波观察</button>
+                <button type="button" class="f-btn" data-setup-category="watch">观察等待</button>
+                <button type="button" class="f-btn" data-setup-category="avoid">风险警示</button>
+              </div>
             </div>
           </div>
           <div id="setupPlot" class="chart-box" style="margin-bottom:12px;"></div>
@@ -1379,6 +1415,7 @@
         candFilter: "all",
         mainlineFilter: "",
         setupCategory: "all",
+        setupSortMode: "mainline", // "mainline" | "score"
         setupPlotMode: "conviction", // "conviction" | "pe"
         quoteRibbonExpanded: false,
         historyExpanded: false,
@@ -2485,12 +2522,18 @@
 
         const alerts = Array.isArray(STORE.state.quant_alerts) ? STORE.state.quant_alerts : [];
         const redTeam = STORE.state.red_team_review;
+        const redTeamStatus = STORE.state.red_team_status && typeof STORE.state.red_team_status === "object"
+          ? STORE.state.red_team_status
+          : null;
 
         const warnAlertCnt = alerts.filter(a => a.severity === "high" || a.severity === "warn").length;
         const rtVerdictCn = v => ({ PASS: "通过", WARN: "警示", CHALLENGE: "质疑" }[String(v || "").toUpperCase()] || v || "--");
+        const rtUi = resolveRedTeamUiState(redTeam, redTeamStatus);
         const auditBadges = [];
         if (warnAlertCnt) auditBadges.push(`<span class="q-chip warn" style="margin-left:6px;">风控提醒 ${warnAlertCnt}</span>`);
-        if (redTeam) auditBadges.push(`<span class="q-chip ${redTeam.verdict === "PASS" ? "ok" : redTeam.verdict === "CHALLENGE" ? "warn" : "mid"}" style="margin-left:6px;">红队 ${esc(rtVerdictCn(redTeam.verdict))}</span>`);
+        if (rtUi.showBadge) {
+          auditBadges.push(`<span class="q-chip ${rtUi.badgeTone}" style="margin-left:6px;">${esc(rtUi.badgeText)}</span>`);
+        }
 
         const alertsHtml = alerts.length ? `
           <div>
@@ -2504,10 +2547,10 @@
 
         const redTeamHtml = redTeam ? `
           <div class="redteam-box">
-            <strong>异构红队冷审（${esc(redTeam.reviewer_engine)} / ${esc(redTeam.reviewer_model)} · ${esc(rtVerdictCn(redTeam.verdict))}）：</strong>
+            <strong>异构红队冷审（${esc(redTeam.reviewer_engine)} / ${esc(redTeam.reviewer_model)} · ${esc(rtVerdictCn(redTeam.verdict))}${rtUi.carriedSuffix}）：</strong>
             <span>${fmtHtml(redTeam.summary)}</span>
             ${Array.isArray(redTeam.challenges) && redTeam.challenges.length ? `<ul>${redTeam.challenges.map(c => `<li>${fmtHtml(c)}</li>`).join("")}</ul>` : ""}
-          </div>` : "";
+          </div>` : (rtUi.drawerNote ? `<div class="redteam-muted-note">${esc(rtUi.drawerNote)}</div>` : "");
 
         const vixNoteRaw = meta.vix_note || "波动率监控";
         const vixNoteNumM = String(vixNoteRaw).match(/VIX[^0-9]{0,6}(\d+(?:\.\d+)?)/i);
@@ -3372,6 +3415,94 @@
         return { score: 50, tier: "C" };
       }
 
+      function resolveRedTeamUiState(redTeam, redTeamStatus) {
+        const stObj = redTeamStatus && typeof redTeamStatus === "object" ? redTeamStatus : null;
+        const st = String(stObj?.status || "").toUpperCase();
+        const isStale = Boolean(stObj?.stale);
+        const basisBatch = stObj?.basis_batch_id || null;
+        const verdictMap = { PASS: "通过", WARN: "警示", CHALLENGE: "质疑" };
+        if (redTeam) {
+          const v = String(redTeam.verdict || "").toUpperCase();
+          return {
+            showBadge: true,
+            isWarning: v === "CHALLENGE" || isStale,
+            badgeTone: v === "PASS" ? "ok" : (v === "CHALLENGE" || isStale) ? "warn" : "mid",
+            badgeText: `红队 ${verdictMap[v] || redTeam.verdict || "--"}`,
+            carriedSuffix: st === "CARRIED_FORWARD" ? " · 延续上轮" : "",
+            drawerNote: "",
+          };
+        }
+        if (st === "DISABLED_BY_CONFIG" && !isStale && !basisBatch) {
+          return {
+            showBadge: false,
+            isWarning: false,
+            badgeTone: "",
+            badgeText: "",
+            carriedSuffix: "",
+            drawerNote: "异构红队冷审：已按配置关闭（非异常，由六维自审独立兜底）。",
+          };
+        }
+        if (st === "RUN_FAILED" || isStale) {
+          return {
+            showBadge: true,
+            isWarning: true,
+            badgeTone: "warn",
+            badgeText: "红队待复核",
+            carriedSuffix: "",
+            drawerNote: "异构红队冷审：本轮未完成或参考批次已过期，请结合六维自审判断。",
+          };
+        }
+        return {
+          showBadge: false,
+          isWarning: false,
+          badgeTone: "",
+          badgeText: "",
+          carriedSuffix: "",
+          drawerNote: "",
+        };
+      }
+
+      function classifySetupDisplayGroup(row) {
+        if (!row) return "standalone";
+        if (row.category === "avoid" || row.execution_status === "VETO_AVOID") return "avoid";
+        const bind = String(row.mainline_binding_status || "").toUpperCase();
+        if (bind === "BOUND") return "mainline";
+        if (bind === "UNBOUND_STANDALONE") return "standalone";
+        const ml = String(row.mainline || "").trim();
+        if (/^M[1-5](?:\b|$)/i.test(ml)) return "mainline";
+        return "standalone";
+      }
+
+      function orderSetupsForDisplay(rows, sortMode = "mainline") {
+        const list = Array.isArray(rows) ? rows : [];
+        const groupOrder = { mainline: 0, standalone: 1, avoid: 2 };
+        const scoreOf = (r) => {
+          const s = numOrNull(r?.conviction_score);
+          if (s !== null) return s;
+          return fallbackConviction(r || {}).score;
+        };
+        return list
+          .map((row, origIdx) => ({
+            row,
+            origIdx,
+            group: classifySetupDisplayGroup(row),
+            score: scoreOf(row),
+          }))
+          .sort((a, b) => {
+            if (sortMode === "mainline") {
+              const ga = groupOrder[a.group] ?? 1;
+              const gb = groupOrder[b.group] ?? 1;
+              if (ga !== gb) return ga - gb;
+            }
+            if (b.score !== a.score) return b.score - a.score;
+            const ra = numOrNull(a.row?.rank) ?? 9999;
+            const rb = numOrNull(b.row?.rank) ?? 9999;
+            if (ra !== rb) return ra - rb;
+            return a.origIdx - b.origIdx;
+          })
+          .map(item => item.row);
+      }
+
       function renderSetupRadar() {
         const allRows = Array.isArray(STORE.state?.setups) ? STORE.state.setups : [];
         const ml = (STORE.state?.mainlines || []).find(r => r.id === STORE.mainlineFilter);
@@ -3387,13 +3518,20 @@
         for (const r of byMl) { if (r.category !== "watch" && r.category in catCounts) catCounts[r.category]++; }
         if (STORE.setupCategory !== "all" && !catCounts[STORE.setupCategory]) STORE.setupCategory = "all";
 
-        const visible = byMl.filter(r => {
+        const filteredVisible = byMl.filter(r => {
           if (STORE.setupCategory === "all") return true;
           if (STORE.setupCategory === "actionable") return isSetupActionable(r);
           if (STORE.setupCategory === "watch") return isSetupWatchCard(r);
           return r.category === STORE.setupCategory;
         });
+        const visible = orderSetupsForDisplay(filteredVisible, STORE.setupSortMode);
         updateHeroQuickJump();
+
+        document.querySelectorAll("[data-setup-sort]").forEach(b => {
+          const active = b.dataset.setupSort === STORE.setupSortMode;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", active ? "true" : "false");
+        });
 
         document.querySelectorAll("[data-setup-category]").forEach(b => {
           const cat = b.dataset.setupCategory;
@@ -3557,7 +3695,31 @@
         const qm = quoteMap();
         const cardsEl = document.getElementById("setupCards");
         const openDetails = captureOpenDetails(cardsEl);
+        const SETUP_GROUP_META = {
+          mainline: { title: "主线核心剧本（M1–M5 主攻）", sub: "绑定核心主线 · 按信任度降序", cls: "group-mainline" },
+          standalone: { title: "独立配置与防御对冲", sub: "跨资产压舱与独立逻辑", cls: "group-standalone" },
+          avoid: { title: "风险警示与观察风向标", sub: "0% 规避 · 严防接刀", cls: "group-avoid" },
+        };
+        const groupCounts = { mainline: 0, standalone: 0, avoid: 0 };
+        if (STORE.setupSortMode === "mainline") {
+          for (const r of visible) groupCounts[classifySetupDisplayGroup(r)]++;
+        }
+        const showGroupHeaders = STORE.setupSortMode === "mainline"
+          && Object.values(groupCounts).filter(c => c > 0).length > 1;
+        let lastRenderedGroup = "";
         cardsEl.innerHTML = visible.length ? visible.map((row, idx) => {
+          const grpKey = classifySetupDisplayGroup(row);
+          let groupHeaderHtml = "";
+          if (showGroupHeaders && grpKey !== lastRenderedGroup) {
+            lastRenderedGroup = grpKey;
+            const gm = SETUP_GROUP_META[grpKey] || SETUP_GROUP_META.standalone;
+            groupHeaderHtml = `
+              <div class="setup-group-head ${gm.cls}" data-setup-group="${esc(grpKey)}">
+                <span class="setup-group-title">${esc(gm.title)}<span class="setup-group-cnt">${groupCounts[grpKey]} 只</span></span>
+                <span class="setup-group-sub">${esc(gm.sub)}</span>
+              </div>
+            `;
+          }
           const v = row.valuation || {};
           const dd = numOrNull(row.drawdown_52w_pct);
           const pe = numOrNull(v.forward_pe);
@@ -3581,11 +3743,23 @@
             ? row.cap_reasons
             : (Array.isArray(row.pillars?.cap_reasons) ? row.pillars.cap_reasons : []);
           const isScoreCapped = rawConvScore !== null && fb.score !== null && rawConvScore > fb.score && capReasons.length > 0;
+          const hasRiskCapReasons = capReasons.length > 0;
           const capSummaryPill = isScoreCapped
             ? ` <span class="summary-cap-pill" title="${esc(`原始锐度 ${rawConvScore}分 → 风控封顶 ${fb.score}分（${capReasons.join(" / ")}）`)}">原始${rawConvScore}→封顶${fb.score}</span>`
-            : "";
+            : (hasRiskCapReasons
+              ? ` <span class="summary-cap-pill" title="${esc(capReasons.join(" / "))}">风控封顶</span>`
+              : "");
           const capBannerHtml = isScoreCapped
             ? `<div class="cap-transparent-badge">原始锐度 <strong>${rawConvScore}分</strong> → 风控封顶 <strong>${fb.score}分</strong>（${esc(capReasons.join(" / "))}）</div>`
+            : (hasRiskCapReasons
+              ? `<div class="cap-transparent-badge">风控封顶约束：${esc(capReasons.join(" / "))}</div>`
+              : "");
+          const faceCapReasons = capReasons.filter(r => /财报盲盒|降级席|封顶/.test(String(r || "")));
+          const cardFaceCapHtml = faceCapReasons.length
+            ? `<div class="setup-cap-strip">${faceCapReasons.map(r => {
+                const isBb = /财报盲盒/.test(String(r));
+                return `<span class="setup-cap-chip${isBb ? " is-blindbox" : ""}">⚠ ${esc(r)}</span>`;
+              }).join("")}</div>`
             : "";
 
           let pillarHtml = "";
@@ -3681,8 +3855,10 @@
           const mlMapObj = Object.fromEntries((STORE.state?.mainlines || []).map(m => [m.id, `${m.id} ${m.title}`]));
           const mlTagTxt = row.mainline_title || mlMapObj[row.mainline] || row.mainline || "";
           const posPct = numOrNull(row.position_pct) ?? 0;
-          const posTone = row.position_tone || (posPct >= 10 ? "sage" : posPct > 0 ? "ochre" : (fb.tier === "D" || row.category === "avoid" ? "terra" : "slate"));
-          const posLabel = row.position_label || (posPct > 0 ? `${row.category_label || "配置"} (${posPct}%)` : (fb.tier === "D" ? "0% 规避 / 严禁接刀" : "场外观望 (0%)"));
+          const isBlindboxCard = String(row.position_label || "").includes("财报盲盒")
+            || capReasons.some(r => String(r || "").includes("财报盲盒"));
+          const posTone = row.position_tone || (isBlindboxCard ? "ochre" : (posPct >= 10 ? "sage" : posPct > 0 ? "ochre" : (fb.tier === "D" || row.category === "avoid" ? "terra" : "slate")));
+          const posLabel = row.position_label || (isBlindboxCard ? "0% 财报盲盒禁开新仓" : (posPct > 0 ? `${row.category_label || "配置"} (${posPct}%)` : (fb.tier === "D" ? "0% 规避 / 严禁接刀" : "场外观望 (0%)")));
           const valScore = numOrNull(row.valuation_score);
           const valTag = humanizeCopy(row.valuation_tag || (pe !== null ? `远期 PE ${pe.toFixed(1)}x${disc !== null ? ` · 较历史中位${disc >= 0 ? "折价 " + disc.toFixed(0) : "溢价 " + Math.abs(disc).toFixed(0)}%` : ""}` : (row.category_label || "")));
           const valSubtitle = valTag ? `${valTag}${valScore !== null ? ` · 估值分 ${Math.round(valScore)}` : ""}` : "";
@@ -3818,7 +3994,7 @@
           }
           const extRiskBannerHtml = `<div class="setup-ext-risk-banner${extRiskIsBreach ? " is-breach" : ""}" data-setup-ext-risk${extRiskHtml ? "" : " hidden"}>${extRiskHtml}</div>`;
 
-          return `
+          return `${groupHeaderHtml}
             <article class="setup-card tier-${fb.tier.toLowerCase()}" tabindex="-1" data-setup-idx="${idx}" data-setup-sym="${esc(row.symbol)}" data-inv="${inv !== null ? inv : ""}" data-tgt="${tgt !== null ? tgt : ""}" data-bz-low="${ezLow !== null ? ezLow : ""}" data-bz-high="${ezHigh !== null ? ezHigh : ""}" data-reg-px="${regCloseRef !== null ? regCloseRef : (numOrNull(row.last_price) ?? "")}">
               <div class="setup-top">
                 <div class="setup-title-wrap">
@@ -3830,6 +4006,7 @@
                 <span class="pill ${toneCls(posTone)} setup-pos-pill">${esc(posLabel)}</span>
               </div>
               ${valSubtitle ? `<div class="setup-val-line">${esc(valSubtitle)}</div>` : ""}
+              ${cardFaceCapHtml}
               <div class="setup-kpi-grid">
                 <div class="sk-col">
                   <span class="sk-lbl">现价</span>
@@ -5258,6 +5435,12 @@
           STORE.setupCategory = "all";
           renderMomentum(); renderMainlines(); renderSetupRadar();
           document.getElementById("setupHeading")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          return;
+        }
+        const sortBtn = ev.target.closest("[data-setup-sort]");
+        if (sortBtn) {
+          STORE.setupSortMode = sortBtn.dataset.setupSort === "score" ? "score" : "mainline";
+          renderSetupRadar();
           return;
         }
         const catBtn = ev.target.closest("[data-setup-category]");

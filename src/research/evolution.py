@@ -373,9 +373,95 @@ def _classify_eval_outcome(
     return "NEUTRAL", "区间拉锯待突破"
 
 
-_ENTRY_ZONE_RANGE_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*[–—\-~至]\s*\$?(\d+(?:\.\d+)?)")
+_ENTRY_ZONE_RANGE_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*[–—\-~～至]\s*\$?(\d+(?:\.\d+)?)")
 _ENTRY_ZONE_PRICE_RE = re.compile(r"\$(\d+(?:\.\d+)?)")
-_WATCH_ONLY_ZONE_RE = re.compile(r"耐心等待|观望|禁手|回避")
+_WATCH_ONLY_ZONE_RE = re.compile(r"耐心等待|观望|禁手|回避|失效|暂停")
+
+
+def _parse_explicit_buy_zone_range(entry_zone: str | None) -> tuple[float | None, float | None]:
+    """Parse an explicit two-sided numeric buy zone range (low < high) from `entry_zone`.
+
+    Strictly excludes single-point cues (e.g. '忌追高 · 待回踩 BBI $430.61') and avoid/wait zones ('禁手回避').
+    """
+    ez = (entry_zone or "").strip()
+    if not ez or _WATCH_ONLY_ZONE_RE.search(ez):
+        return None, None
+    m_rng = _ENTRY_ZONE_RANGE_RE.search(ez)
+    if not m_rng:
+        return None, None
+    try:
+        a, b = float(m_rng.group(1)), float(m_rng.group(2))
+    except ValueError:
+        return None, None
+    if not (math.isfinite(a) and math.isfinite(b) and a > 0 and b > 0):
+        return None, None
+    lo, hi = min(a, b), max(a, b)
+    if hi <= lo:
+        return None, None
+    return round(lo, 4), round(hi, 4)
+
+
+def _simulate_disciplined_limit_track(
+    ser: SymbolSeries,
+    window_idx: list[int],
+    *,
+    bzh: float,
+    stop_px: float | None,
+    tgt_px: float | None,
+    has_op: bool,
+    has_hl: bool,
+) -> tuple[str, float | None, float | None, float | None, Literal["WIN", "LOSS", "NEUTRAL", "VETO_SAVED", "VETO_MISSED"] | None]:
+    """Read-only simulation of Disciplined Limit Execution track (never alters main track or weights)."""
+    if not window_idx or not math.isfinite(bzh) or bzh <= 0:
+        return "NO_BUY_ZONE", None, None, None, None
+    idx0 = window_idx[0]
+    op0 = (
+        float(ser.opens[idx0])
+        if (has_op and ser.opens[idx0] is not None and math.isfinite(ser.opens[idx0]) and ser.opens[idx0] > 0)
+        else None
+    )
+    lo0 = float(ser.lows[idx0]) if has_hl else float(ser.closes[idx0])
+    disc_entry_px: float | None = None
+    if op0 is not None and op0 <= bzh:
+        disc_status = "FILLED_IN_ZONE"
+        disc_entry_px = op0
+    elif lo0 <= bzh:
+        disc_status = "FILLED_IN_ZONE"
+        disc_entry_px = bzh
+    else:
+        return "SKIPPED_ABOVE_ZONE", None, None, None, None
+
+    d_hit: Literal["stop", "target"] | None = None
+    d_exit: float | None = None
+    for d_pos, d_idx in enumerate(window_idx):
+        d_hi = float(ser.highs[d_idx]) if has_hl else float(ser.closes[d_idx])
+        d_lo = float(ser.lows[d_idx]) if has_hl else float(ser.closes[d_idx])
+        d_cl = float(ser.closes[d_idx])
+        d_op = float(ser.opens[d_idx]) if (has_op and ser.opens[d_idx] is not None) else None
+        if d_pos == 0 and (op0 is None or op0 > bzh):
+            # Filled via intraday pullback to limit price bzh: do not count opening gap or pre-fill high as target hit
+            d_op = disc_entry_px
+            d_hi = max(disc_entry_px, d_cl)
+        h_type, _, f_px, _, _ = _simulate_barrier_exit_on_bar(
+            entry_px=disc_entry_px,
+            stop_px=stop_px,
+            tgt_px=tgt_px,
+            bar_open=d_op,
+            bar_high=d_hi,
+            bar_low=d_lo,
+            bar_close=d_cl,
+            has_hl=has_hl,
+        )
+        if h_type is not None and f_px is not None:
+            d_hit = h_type
+            d_exit = f_px
+            break
+    if d_exit is None:
+        d_exit = float(ser.closes[window_idx[-1]])
+    disc_exit_px = round(d_exit, 4)
+    disc_ret_pct = round((d_exit / disc_entry_px - 1.0) * 100.0, 2)
+    disc_outcome, _ = _classify_eval_outcome("setup_long", disc_ret_pct, None, barrier_hit_type=d_hit)
+    return disc_status, round(disc_entry_px, 4), disc_exit_px, disc_ret_pct, disc_outcome
 
 
 def _parse_setup_buy_zone_bounds(
@@ -1051,6 +1137,78 @@ def enrich_fixed_horizon_returns(
     return out
 
 
+def enrich_disciplined_limit_backfill(
+    entries: list[dict[str, Any]],
+    market: MarketSnapshot,
+) -> list[dict[str, Any]]:
+    """Idempotently backfill read-only Disciplined Limit track on settled setup_long entries with explicit entry_zone ranges.
+
+    Strictly read-only with respect to main-track fields (`outcome`, `return_pct`, `exit_price`, `excess_vs_spy_pct`)
+    and playbook calibration weights.
+    """
+    smap = getattr(market, "series_map", None) or {}
+    out: list[dict[str, Any]] = []
+    for raw in entries:
+        item = dict(raw)
+        if item.get("status") != "graded" or item.get("kind") != "setup_long":
+            out.append(item)
+            continue
+
+        raw_bzh = item.get("buy_zone_high")
+        has_valid_bzh = isinstance(raw_bzh, (int, float)) and math.isfinite(raw_bzh) and float(raw_bzh) > 0
+        cur_disc_status = str(item.get("disciplined_execution_status") or "")
+        if has_valid_bzh and cur_disc_status in ("FILLED_IN_ZONE", "SKIPPED_ABOVE_ZONE"):
+            out.append(item)
+            continue
+
+        bzl: float | None = item.get("buy_zone_low") if isinstance(item.get("buy_zone_low"), (int, float)) else None
+        bzh: float | None = float(raw_bzh) if has_valid_bzh else None
+        if bzh is None:
+            parsed_lo, parsed_hi = _parse_explicit_buy_zone_range(item.get("entry_zone"))
+            if parsed_hi is None:
+                out.append(item)
+                continue
+            bzh = parsed_hi
+            if bzl is None:
+                bzl = parsed_lo
+
+        sym = str(item.get("symbol") or "").upper()
+        ser = smap.get(sym)
+        if ser is None or not ser.dates:
+            out.append(item)
+            continue
+        completed = _completed_future_indices(item, ser, market.fetched_at_utc)
+        if not completed:
+            out.append(item)
+            continue
+
+        window_idx = completed[:EVAL_HORIZON_SESSIONS]
+        has_hl = len(ser.highs) == len(ser.closes) and len(ser.lows) == len(ser.closes)
+        has_op = len(ser.opens) == len(ser.closes)
+        stop_px = item.get("stop_price")
+        tgt_px = item.get("horizon_target_price") if item.get("horizon_target_price") is not None else item.get("target_price")
+        disc_status, disc_entry_px, disc_exit_px, disc_ret_pct, disc_outcome = _simulate_disciplined_limit_track(
+            ser,
+            window_idx,
+            bzh=bzh,
+            stop_px=stop_px,
+            tgt_px=tgt_px,
+            has_op=has_op,
+            has_hl=has_hl,
+        )
+        if not has_valid_bzh:
+            item["buy_zone_high"] = bzh
+        if item.get("buy_zone_low") is None and bzl is not None:
+            item["buy_zone_low"] = bzl
+        item["disciplined_execution_status"] = disc_status
+        item["disciplined_entry_price"] = disc_entry_px
+        item["disciplined_exit_price"] = disc_exit_px
+        item["disciplined_return_pct"] = disc_ret_pct
+        item["disciplined_outcome"] = disc_outcome
+        out.append(item)
+    return out
+
+
 def _completed_future_indices(
     entry: dict[str, Any],
     series: SymbolSeries | None,
@@ -1380,63 +1538,36 @@ def _grade_single_entry(
     disc_ret_pct: float | None = None
     disc_outcome: str | None = None
     raw_bzh = entry.get("buy_zone_high")
-    if (
-        kind == "setup_long"
-        and isinstance(raw_bzh, (int, float))
-        and math.isfinite(raw_bzh)
-        and float(raw_bzh) > 0
-        and window_idx
-    ):
-        bzh = float(raw_bzh)
-        idx0 = window_idx[0]
-        op0 = float(ser.opens[idx0]) if (has_op and ser.opens[idx0] is not None and math.isfinite(ser.opens[idx0]) and ser.opens[idx0] > 0) else None
-        lo0 = float(ser.lows[idx0]) if has_hl else float(ser.closes[idx0])
-        hi0 = float(ser.highs[idx0]) if has_hl else float(ser.closes[idx0])
-        cl0 = float(ser.closes[idx0])
-        if op0 is not None and op0 <= bzh:
-            disc_status = "FILLED_IN_ZONE"
-            disc_entry_px = op0
-        elif lo0 <= bzh:
-            disc_status = "FILLED_IN_ZONE"
-            disc_entry_px = bzh
-        else:
-            disc_status = "SKIPPED_ABOVE_ZONE"
-
-        if disc_status == "FILLED_IN_ZONE" and disc_entry_px is not None and disc_entry_px > 0:
-            d_hit: Literal["stop", "target"] | None = None
-            d_exit: float | None = None
-            for d_pos, d_idx in enumerate(window_idx):
-                d_hi = float(ser.highs[d_idx]) if has_hl else float(ser.closes[d_idx])
-                d_lo = float(ser.lows[d_idx]) if has_hl else float(ser.closes[d_idx])
-                d_cl = float(ser.closes[d_idx])
-                d_op = float(ser.opens[d_idx]) if (has_op and ser.opens[d_idx] is not None) else None
-                if d_pos == 0 and (op0 is None or op0 > bzh):
-                    # Filled via intraday pullback to limit price bzh: do not count opening gap or pre-fill high as target hit
-                    d_op = disc_entry_px
-                    d_hi = max(disc_entry_px, d_cl)
-                h_type, _, f_px, _, _ = _simulate_barrier_exit_on_bar(
-                    entry_px=disc_entry_px,
-                    stop_px=stop_px,
-                    tgt_px=tgt_px,
-                    bar_open=d_op,
-                    bar_high=d_hi,
-                    bar_low=d_lo,
-                    bar_close=d_cl,
-                    has_hl=has_hl,
-                )
-                if h_type is not None and f_px is not None:
-                    d_hit = h_type
-                    d_exit = f_px
-                    break
-            if d_exit is None:
-                d_exit = float(ser.closes[window_idx[-1]])
-            disc_exit_px = round(d_exit, 4)
-            disc_ret_pct = round((d_exit / disc_entry_px - 1.0) * 100.0, 2)
-            disc_outcome, _ = _classify_eval_outcome(kind, disc_ret_pct, None, barrier_hit_type=d_hit)
+    resolved_bzl: float | None = entry.get("buy_zone_low") if isinstance(entry.get("buy_zone_low"), (int, float)) else None
+    resolved_bzh: float | None = (
+        float(raw_bzh)
+        if (isinstance(raw_bzh, (int, float)) and math.isfinite(raw_bzh) and float(raw_bzh) > 0)
+        else None
+    )
+    if kind == "setup_long" and resolved_bzh is None:
+        parsed_lo, parsed_hi = _parse_explicit_buy_zone_range(entry.get("entry_zone"))
+        if parsed_hi is not None:
+            resolved_bzh = parsed_hi
+            if resolved_bzl is None:
+                resolved_bzl = parsed_lo
+    if kind == "setup_long" and resolved_bzh is not None and resolved_bzh > 0 and window_idx:
+        disc_status, disc_entry_px, disc_exit_px, disc_ret_pct, disc_outcome = _simulate_disciplined_limit_track(
+            ser,
+            window_idx,
+            bzh=resolved_bzh,
+            stop_px=stop_px,
+            tgt_px=tgt_px,
+            has_op=has_op,
+            has_hl=has_hl,
+        )
 
     updated = dict(entry)
     if kind == "setup_long" and horizon_tgt_px is not None:
         updated["horizon_target_price"] = horizon_tgt_px
+    if kind == "setup_long" and resolved_bzh is not None and updated.get("buy_zone_high") is None:
+        updated["buy_zone_high"] = resolved_bzh
+    if kind == "setup_long" and resolved_bzl is not None and updated.get("buy_zone_low") is None:
+        updated["buy_zone_low"] = resolved_bzl
     updated.update(
         {
             "status": "graded",
@@ -1602,7 +1733,12 @@ def recalculate_ledger_entries(
         else:
             graded["recalc_note"] = f"已按v{EVOLUTION_RULES_VERSION}规则完整重算"
         recalculated.append(graded)
-    return _annotate_mainline_continuation_overlaps(enrich_fixed_horizon_returns(recalculated, market))
+    return _annotate_mainline_continuation_overlaps(
+        enrich_disciplined_limit_backfill(
+            enrich_fixed_horizon_returns(recalculated, market),
+            market,
+        )
+    )
 
 
 def _truncated_series(series: SymbolSeries, end_exclusive: int) -> SymbolSeries:

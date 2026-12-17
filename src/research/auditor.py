@@ -35,9 +35,19 @@ from src.models.schemas import (
 from src.research.analyst import (
     find_primary_matched_company,
     is_macro_relevant_to_mainline,
+    is_negative_evidence_headline,
     sanitize_assumed_holding_phrasing as _sanitize_assumed_holding_phrasing,
 )
-from src.research.setups import sanitize_peer_median_misattribution
+from src.research.setups import (
+    DEMOTE_SECTOR_CAP_REASON,
+    EARNINGS_BLINDBOX_CAP_REASON,
+    build_demoted_sector_symbol_map,
+    extract_earnings_blindbox_map,
+    has_independent_catalyst_exemption,
+    sanitize_earnings_blindbox_copy,
+    sanitize_peer_median_misattribution,
+)
+from src.research.state_machine import sanitize_candidate_tier_label
 from src.research.quant_signals import (
     compute_symbol_quant_profile,
     evaluate_quant_guard,
@@ -1119,6 +1129,15 @@ def _evaluate_mainline_citation(
                 preferred_anchor=m.anchor_sym,
             )
             if matched_sym:
+                if m.action_tone != "terra" and is_negative_evidence_headline(rec.get("title", "")):
+                    return CitationAudit(
+                        url_syntax_valid=True,
+                        source_traceability="current_cycle_verified",
+                        claim_support="unverified_relevance",
+                        matched_symbol=matched_sym,
+                        matched_event_date=ev_date,
+                        note="新闻标题命中辟谣/负向极性词（如否认/取消/下调/遭调查等），禁作看多主线正向催化证实。",
+                    )
                 num_ok, num_errs = _verify_claim_numbers_and_dates(claim_context, rec["text"], ev_date)
                 if num_ok is False:
                     return CitationAudit(
@@ -1264,15 +1283,19 @@ def _audit_evidence_items(
                 )
                 if matched_news_sym:
                     matched_sym = matched_news_sym
-                    num_ok, num_errs = _verify_claim_numbers_and_dates(
-                        f"{ev.text} {ev.as_of or ''}", rec["text"], ev_date, strict_missing_source_nums=bool(rec.get("excerpt"))
-                    )
-                    if num_ok is False:
+                    if m.action_tone != "terra" and is_negative_evidence_headline(rec.get("title", "")):
                         support = "unverified_relevance"
-                        note = f"同文档数值/日期核验冲突：{'；'.join(num_errs)}"
+                        note = "新闻标题命中辟谣/负向极性词，禁作看多主线正向催化证实。"
                     else:
-                        support = "company_catalyst_supported"
-                        note = None
+                        num_ok, num_errs = _verify_claim_numbers_and_dates(
+                            f"{ev.text} {ev.as_of or ''}", rec["text"], ev_date, strict_missing_source_nums=bool(rec.get("excerpt"))
+                        )
+                        if num_ok is False:
+                            support = "unverified_relevance"
+                            note = f"同文档数值/日期核验冲突：{'；'.join(num_errs)}"
+                        else:
+                            support = "company_catalyst_supported"
+                            note = None
                 elif is_macro_relevant_to_mainline(f"{rec['text']} {ev.text}", rec.get("tag", ""), claim_context):
                     support = "macro_inferred"
                     note = ev.inference_note or f"跨行业宏观线索：需经宏观传导推断环节关联至 {m.anchor_sym}。"
@@ -1597,6 +1620,104 @@ def _sanitize_closed_day_next_gate(next_gate: str, now_utc: datetime) -> tuple[s
 _UNVERIFIED_URL_PREFIX = "【原引用未匹配本轮采集，以下论述待核验；链接仅作查阅入口】"
 
 
+_VETO_OFFENSIVE_PHRASE_RE = re.compile(
+    r"防守位不破.{0,12}(?:维持进攻|进攻|看多|多头)|"
+    r"不破.{0,10}维持进攻|"
+    r"重点进攻盯盘|作为进攻(?:锚点|焦点|主攻)|"
+    r"维持进攻(?:节奏|姿态)?|进攻盯盘|核心进攻盯盘",
+    re.IGNORECASE,
+)
+_VETO_NEGATION_GUARD_RE = re.compile(r"非进攻|禁进攻|不做进攻|不作为进攻|仅作情绪风向标|风控回避")
+
+
+def _audit_meta_veto_offensive_consistency(
+    text: str,
+    setups: list[Any],
+    watch_gates: list[WatchGate],
+    mainlines: list[MainlineItem],
+) -> tuple[str, list[str]]:
+    """Block portraying VETO_AVOID setups outside watch_gates as offensive watch anchors in meta narratives."""
+    if not text or not text.strip() or not setups:
+        return text, []
+
+    watch_gate_syms = {
+        str(getattr(g, "symbol", "") or "").strip().upper()
+        for g in (watch_gates or [])
+        if getattr(g, "symbol", None)
+    }
+    veto_syms: list[str] = []
+    for s in setups:
+        sym = str(getattr(s, "symbol", "") or "").strip().upper()
+        if not sym or sym in watch_gate_syms:
+            continue
+        is_veto = (
+            getattr(s, "category", None) == "avoid"
+            or getattr(s, "execution_status", None) == "VETO_AVOID"
+            or getattr(s, "conviction_tier", None) == "D"
+        )
+        if is_veto and sym not in veto_syms:
+            veto_syms.append(sym)
+    if not veto_syms:
+        return text, []
+
+    # Build canonical watch_gates / M1-M5 aligned offensive anchor summary
+    aligned_bits: list[str] = []
+    for ml in (mainlines or [])[:5]:
+        anc = str(getattr(ml, "anchor_sym", "") or "").strip().upper()
+        if not anc or anc in veto_syms:
+            continue
+        if watch_gate_syms and anc not in watch_gate_syms:
+            continue
+        if ml.flip is not None and ml.accel is not None:
+            aligned_bits.append(f"{anc}(守${float(ml.flip):.2f}/破${float(ml.accel):.2f})")
+        else:
+            aligned_bits.append(anc)
+        if len(aligned_bits) >= 2:
+            break
+    if not aligned_bits and watch_gate_syms:
+        aligned_bits = sorted(watch_gate_syms)[:2]
+    aligned_anchor_txt = " / ".join(aligned_bits) if aligned_bits else "M1–M5 有效主线锚点"
+
+    # Split preserving delimiters so unaffected clauses stay verbatim
+    clauses: list[tuple[str, str]] = []
+    buf: list[str] = []
+    for ch in text:
+        if ch in "，,。；;！？!\n":
+            clauses.append(("".join(buf), ch))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        clauses.append(("".join(buf), ""))
+
+    rebuilt: list[str] = []
+    hit_syms: list[str] = []
+    changed = False
+    for raw_clause, delim in clauses:
+        clause = raw_clause.strip()
+        if not clause or _VETO_NEGATION_GUARD_RE.search(clause) or not _VETO_OFFENSIVE_PHRASE_RE.search(clause):
+            rebuilt.append(raw_clause + delim)
+            continue
+        matched_vetos = [
+            sym
+            for sym in veto_syms
+            if _text_mentions_any_sym(clause, {sym})
+        ]
+        if not matched_vetos:
+            rebuilt.append(raw_clause + delim)
+            continue
+        changed = True
+        for sym in matched_vetos:
+            if sym not in hit_syms:
+                hit_syms.append(sym)
+        veto_str = "/".join(matched_vetos)
+        lead_ws = raw_clause[: len(raw_clause) - len(raw_clause.lstrip())]
+        replacement = f"{veto_str} 处于风控回避状态仅作情绪风向标观察，进攻防守锚点对齐 {aligned_anchor_txt}"
+        rebuilt.append(lead_ws + replacement + delim)
+
+    return ("".join(rebuilt) if changed else text), hit_syms
+
+
 def audit_and_repair_state(
     state: StateResponse,
     bundle: IngestionBundle,
@@ -1885,6 +2006,29 @@ def audit_and_repair_state(
                             f"M{idx}: 联动晋升主线信源至本轮已核验催化证据 ({best_ev.matched_symbol or m.anchor_sym})"
                         )
                         break
+
+        # If bullish mainline primary URL hit negative/debunking polarity and was NOT promoted to positive evidence,
+        # fall back to the anchor's generic market quote page rather than keeping debunking news as primary proof.
+        cur_src_url = updates.get("source_url", candidate_for_cite.source_url)
+        cur_src_rec = current_source_index.get(cur_src_url)
+        if (
+            m.action_tone != "terra"
+            and citation_audit.claim_support == "unverified_relevance"
+            and cur_src_rec is not None
+            and cur_src_rec.get("kind") in ("news", "edgar_stream")
+            and is_negative_evidence_headline(cur_src_rec.get("title", ""))
+        ):
+            anchor_fb = (m.anchor_sym or "").strip().upper() or "SPY"
+            quote_anchor_url = f"https://finance.yahoo.com/quote/{anchor_fb}"
+            updates["source_url"] = quote_anchor_url
+            citation_audit = _evaluate_mainline_citation(
+                candidate_for_cite.model_copy(update={"source_url": quote_anchor_url}),
+                current_source_index,
+                prior_verified_urls,
+                was_unmatched_before_repair=False,
+                now_et_date=now_et_date,
+            )
+            repairs.append(f"M{idx}: 主线原信源标题命中辟谣/负向极性词且无正向替代催化，已回退至行情锚 {anchor_fb}")
         updates["citation_audit"] = citation_audit
 
         # Text hygiene
@@ -2055,6 +2199,12 @@ def audit_and_repair_state(
             quant_repaired = True
             for tn in theme_notes:
                 repairs.append(f"C{idx}({c.name[:16]}): {tn}")
+        eff_c_tier = str(updates.get("tier", c.tier))
+        eff_c_label = str(updates.get("tier_label", c.tier_label) or "")
+        safe_c_label = sanitize_candidate_tier_label(eff_c_label, c.name, eff_c_tier)
+        if safe_c_label != eff_c_label:
+            updates["tier_label"] = safe_c_label
+            repairs.append(f"C{idx}({c.name[:16]}): 拦截复读板块名的 tier_label '{eff_c_label}' -> '{safe_c_label}'")
         repaired_candidates.append(c.model_copy(update=updates) if updates else c)
 
     # --- Macro URL & non-empty field check ---
@@ -2275,6 +2425,31 @@ def audit_and_repair_state(
         if synced_gates != list(state.meta.watch_gates):
             meta_updates["watch_gates"] = synced_gates[:10]
 
+    eff_watch_gates = list(meta_updates.get("watch_gates", state.meta.watch_gates))
+    for f_name in ("plain_guide", "headline"):
+        cur_txt = str(meta_updates.get(f_name, getattr(state.meta, f_name, "")) or "")
+        if cur_txt and state.setups:
+            fixed_txt, veto_hits = _audit_meta_veto_offensive_consistency(
+                cur_txt,
+                state.setups,
+                eff_watch_gates,
+                repaired_mainlines,
+            )
+            if fixed_txt != cur_txt:
+                meta_updates[f_name] = fixed_txt
+                repairs.append(
+                    f"meta.{f_name}: 拦截首屏盯盘将 VETO_AVOID 标的({','.join(veto_hits)})描述为进攻锚点，已对齐 watch_gates"
+                )
+
+    combined_calendar = list(repaired_calendar) + [
+        ev for ev in (bundle.primary.calendar_events or []) if ev not in repaired_calendar
+    ]
+    aud_blindbox_map = extract_earnings_blindbox_map(bundle.market, combined_calendar)
+    aud_demoted_map = build_demoted_sector_symbol_map(
+        repaired_candidates,
+        getattr(bundle.market, "series_map", None) or {},
+    )
+
     repaired_setups = []
     for st in state.setups:
         st_upd: dict[str, Any] = {}
@@ -2295,6 +2470,81 @@ def audit_and_repair_state(
                 if sfixed != sval:
                     st_upd[sf] = sfixed
                     repairs.append(f"setup.{st.symbol}.{sf}: 将假定实盘持仓措辞修正为模型参考跟踪口径")
+
+        # Deterministic T-0 / T-1 earnings blindbox safety net in auditor
+        sym_u = str(st.symbol or "").strip().upper()
+        eb_info = aud_blindbox_map.get(sym_u)
+        if eb_info is not None and st.category != "avoid" and st.conviction_tier != "D":
+            eb_win, eb_day, eb_sess = eb_info
+            eb_changed = False
+            cur_score = st_upd.get("conviction_score", st.conviction_score)
+            if cur_score is not None and int(cur_score) > 58:
+                st_upd["conviction_score"] = 58
+                eb_changed = True
+            cur_tier = st_upd.get("conviction_tier", st.conviction_tier)
+            if cur_tier in ("A", "B"):
+                st_upd["conviction_tier"] = "C"
+                st_upd["conviction_label"] = "C级 · 等待确认信号"
+                eb_changed = True
+            cur_pos = float(st_upd.get("position_pct", st.position_pct) or 0.0)
+            if cur_pos > 0.0:
+                st_upd["position_pct"] = 0.0
+                st_upd["position_label"] = "0% 财报盲盒禁开新仓"
+                st_upd["position_tone"] = "ochre"
+                eb_changed = True
+            if st.risk_guide is not None and st.risk_guide.eligible:
+                st_upd["risk_guide"] = st.risk_guide.model_copy(
+                    update={
+                        "eligible": False,
+                        "risk_cap_notional_pct": 0.0,
+                        "allocated_notional_pct": 0.0,
+                        "suggested_notional_pct": 0.0,
+                        "implied_risk_pct": 0.0,
+                    }
+                )
+                eb_changed = True
+            cur_caps = list(st_upd.get("cap_reasons", st.cap_reasons) or [])
+            if EARNINGS_BLINDBOX_CAP_REASON not in cur_caps:
+                cur_caps.append(EARNINGS_BLINDBOX_CAP_REASON)
+                st_upd["cap_reasons"] = cur_caps
+                if st.pillars is not None:
+                    st_upd["pillars"] = st.pillars.model_copy(update={"cap_reasons": list(cur_caps)})
+                eb_changed = True
+            for sf in ("summary", "action_plan", "catalyst_note"):
+                sval = str(st_upd.get(sf, getattr(st, sf, "")) or "")
+                sfixed = sanitize_earnings_blindbox_copy(sval, window_tag=eb_win, earnings_day=eb_day, session_str=eb_sess)
+                if sfixed != sval:
+                    st_upd[sf] = sfixed
+                    eb_changed = True
+            if eb_changed:
+                repairs.append(f"setup.{sym_u}: 审计兜底触发 {eb_win} 财报盲盒风控门控(≤58/0%仓位/清洗赌财报文案)")
+
+        # Deterministic demoted-sector peer conflict safety net in auditor
+        if sym_u in aud_demoted_map and st.category != "avoid" and st.conviction_tier != "D":
+            exempt_txt = f"{st_upd.get('catalyst_note', st.catalyst_note)} {st_upd.get('summary', st.summary)}"
+            if not has_independent_catalyst_exemption(exempt_txt, in_earnings_blindbox=(eb_info is not None)):
+                dem_changed = False
+                cur_exec = st_upd.get("execution_status", st.execution_status)
+                if cur_exec == "IN_ENTRY_ZONE":
+                    st_upd["execution_status"] = "ABOVE_ENTRY_ZONE_WAIT"
+                    dem_changed = True
+                cur_score = st_upd.get("conviction_score", st.conviction_score)
+                if cur_score is not None and int(cur_score) > 65:
+                    st_upd["conviction_score"] = 65
+                    if st_upd.get("conviction_tier", st.conviction_tier) == "A":
+                        st_upd["conviction_tier"] = "B"
+                        st_upd["conviction_label"] = "B级 · 右侧试错观察"
+                    dem_changed = True
+                cur_caps = list(st_upd.get("cap_reasons", st.cap_reasons) or [])
+                if DEMOTE_SECTOR_CAP_REASON not in cur_caps:
+                    cur_caps.append(DEMOTE_SECTOR_CAP_REASON)
+                    st_upd["cap_reasons"] = cur_caps
+                    if st.pillars is not None:
+                        st_upd["pillars"] = st.pillars.model_copy(update={"cap_reasons": list(cur_caps)})
+                    dem_changed = True
+                if dem_changed:
+                    repairs.append(f"setup.{sym_u}: 所属板块({aud_demoted_map[sym_u]})列降级席，审计兜底防补跌封顶(≤65)")
+
         repaired_setups.append(st.model_copy(update=st_upd) if st_upd else st)
 
     repaired_state = state.model_copy(

@@ -2591,6 +2591,18 @@ _EVIDENCE_CATALYST_KW_RE = re.compile(
     re.IGNORECASE,
 )
 
+NEGATIVE_EVIDENCE_POLARITY_RE = re.compile(
+    r"否认|辟谣|不实|取消|终止|下调|遭调查|败诉|"
+    r"\b(?:denies|denied|refutes|refuted|debunked|false\s+report|cancels|canceled|cancelled|"
+    r"terminates|terminated|downgrades|downgraded|under\s+investigation|loses\s+lawsuit)\b",
+    re.IGNORECASE,
+)
+
+
+def is_negative_evidence_headline(title: str) -> bool:
+    """Return True when a news headline contains debunking/negative-polarity keywords."""
+    return bool(NEGATIVE_EVIDENCE_POLARITY_RE.search(title or ""))
+
 
 def _mainline_evidence(
     anchor: str,
@@ -2598,6 +2610,8 @@ def _mainline_evidence(
     bundle: IngestionBundle,
     stocks: str = "",
     mainline_context: str = "",
+    *,
+    action_tone: str = "sage",
 ) -> list[ResearchEvidence]:
     evidence: list[ResearchEvidence] = []
     quote = bundle.market.get_quote(anchor)
@@ -2721,28 +2735,47 @@ def _mainline_evidence(
             kw_title_hits = min(len(_EVIDENCE_CATALYST_KW_RE.findall(headline)), 2)
             kw_sum_hit = 1 if _EVIDENCE_CATALYST_KW_RE.search(report.summary or "") else 0
             tier_bonus = 10 if getattr(report, "tier", "") in {"official", "primary", "wire"} else 0
-            cand_score = (
-                100
-                + (25 if matched_sym == anchor.upper() else 0)
-                + (20 if chip_release else 0)
-                + (15 if report.link == url else 0)
-                + (10 * imp_val)
-                + (15 * kw_title_hits)
-                + (8 * kw_sum_hit)
-                + tier_bonus
-            )
-            cand_ev = ResearchEvidence(
-                kind="report",
-                text=report.title[:450],
-                source=report.source[:120],
-                as_of=report.pub_date_cn,
-                source_url=report.link,
-                url_valid=True,
-                source_traceable="current_cycle",
-                claim_support="company_catalyst_supported",
-                matched_symbol=matched_sym,
-                inference_note=None,
-            )
+            is_bullish_ml = str(action_tone or "sage") != "terra"
+            is_neg_polarity = is_bullish_ml and is_negative_evidence_headline(headline)
+            if is_neg_polarity:
+                # Debunking/negative headlines MUST NEVER be promoted as bullish company_catalyst_supported
+                # and must rank strictly below real positive evidence.
+                cand_score = 10 + imp_val
+                cand_ev = ResearchEvidence(
+                    kind="report",
+                    text=report.title[:450],
+                    source=report.source[:120],
+                    as_of=report.pub_date_cn,
+                    source_url=report.link,
+                    url_valid=True,
+                    source_traceable="current_cycle",
+                    claim_support="unverified_relevance",
+                    matched_symbol=matched_sym,
+                    inference_note="新闻标题命中辟谣/负向极性词，禁作看多主线正向催化证实。",
+                )
+            else:
+                cand_score = (
+                    100
+                    + (25 if matched_sym == anchor.upper() else 0)
+                    + (20 if chip_release else 0)
+                    + (15 if report.link == url else 0)
+                    + (10 * imp_val)
+                    + (15 * kw_title_hits)
+                    + (8 * kw_sum_hit)
+                    + tier_bonus
+                )
+                cand_ev = ResearchEvidence(
+                    kind="report",
+                    text=report.title[:450],
+                    source=report.source[:120],
+                    as_of=report.pub_date_cn,
+                    source_url=report.link,
+                    url_valid=True,
+                    source_traceable="current_cycle",
+                    claim_support="company_catalyst_supported",
+                    matched_symbol=matched_sym,
+                    inference_note=None,
+                )
         elif report.link == url:
             imp_val = min(int(getattr(report, "importance", 1) or 1), 3)
             if is_macro_relevant_to_mainline(body_blob, report.tag, mainline_context):
@@ -3030,6 +3063,7 @@ def draft_to_state_response(
                         bundle,
                         dm.stocks,
                         mainline_context=f"{dm.title} {chain_txt} {dm.plain} {dm.summary}",
+                        action_tone=dm.action_tone,
                     ),
                 ),
                 technicals=(
@@ -3048,7 +3082,11 @@ def draft_to_state_response(
         syms = _extract_syms(dc.stocks)
         _, r5, r20 = _basket_stats(market, syms)
         default_label, default_tone = _TIER_META[dc.tier]
-        tier_label = dc.tier_label.strip() if dc.tier_label and dc.tier_label.strip() else default_label
+        raw_tier_label = (dc.tier_label or "").strip()
+        if not raw_tier_label or raw_tier_label == (dc.name or "").strip():
+            tier_label = default_label
+        else:
+            tier_label = raw_tier_label
         tone = dc.tone if dc.tone is not None else ("terra" if dc.tier == "demote" else default_tone)
         cand_item = CandidateItem(
             id=f"C{idx}",

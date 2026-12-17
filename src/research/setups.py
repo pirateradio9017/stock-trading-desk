@@ -14,14 +14,17 @@ from src.config import (
     ROTATION_THEMES,
     SYMBOL_NAME_MAP,
     TZ_ET,
+    get_next_us_trading_day,
     get_us_trade_date,
     is_23h_trading_active,
     is_bond_hedge_etf,
     is_cash_like_etf,
+    is_us_trading_day,
 )
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
 from src.models.schemas import (
     AnchorReview,
+    CalendarEvent,
     CandidateItem,
     ConvictionPillars,
     MainlineItem,
@@ -44,6 +47,219 @@ from src.research.state_machine import GovernanceDecision
 _DEFENSIVE_REFERENCES = {"XLE", "LMT", "XLP", "XLU", "TLT", "GLD", "SHY", "IEF", "AGG"}
 _PEER_MEDIAN_PREFIXED_RE = re.compile(r"(?:较|对|相对|比)\s*同业(?:估值|P/?E|市盈率)?中位数?")
 _PEER_MEDIAN_BARE_RE = re.compile(r"同业(?:估值|P/?E|市盈率)?中位数?")
+_PE_OR_DISCOUNT_TAG_RE = re.compile(
+    r"P/?E|市盈率|折价|低估|便宜|安全垫|估值洼地|估值优势",
+    flags=re.IGNORECASE,
+)
+
+EARNINGS_BLINDBOX_CAP_REASON = "财报盲盒窗口封顶(≤58·防隔夜跳空)"
+DEMOTE_SECTOR_CAP_REASON = "所属板块列降级席·防补跌封顶(≤65)"
+
+_EARNINGS_CAL_NON_TICKERS = frozenset(
+    {"SEC", "ET", "USD", "EPS", "FOMC", "CPI", "PCE", "GDP", "PMI", "NFP", "ISM", "ADP", "NYSE", "BLS", "BEA", "UTC"}
+)
+_EARNINGS_GAMBLE_RE = re.compile(
+    r"(?:可|建议|宜|适合)?(?:"
+    r"逢低积极(?:配置|布局|买入)|逢低重仓|满仓(?:博弈|配置)?|"
+    r"积极(?:配置|介入|布局)|重仓(?:配置|布局|介入|买入|博弈|参与)?|"
+    r"大胆(?:介入|买入|布局|配置)|押注财报|博弈财报|提前埋伏|先手重仓|直接开仓|加仓博弈"
+    r")",
+    flags=re.IGNORECASE,
+)
+_INDEPENDENT_CATALYST_EXEMPT_RE = re.compile(
+    r"FDA\s*(?:获批|批准|突破)|临床(?:三期|3期|二期|2期)?(?:达标|成功|阳性)|获批上市|"
+    r"业绩超预期|财报超预期|上调(?:全年|季度)?指引|重大合同|重磅大单|正式收购协议|并购协议",
+    flags=re.IGNORECASE,
+)
+
+_SECTOR_DOMAIN_SPECS: tuple[tuple[tuple[str, ...], frozenset[str], frozenset[str]], ...] = (
+    (("量子",), frozenset({"equity_quantum"}), frozenset({"IONQ", "RGTI", "QBTS", "QUBT", "ARQQ"})),
+    (("网安", "网络安全", "零信任"), frozenset({"equity_cyber"}), frozenset({"PANW", "CRWD", "FTNT", "NET", "ZS", "S"})),
+    (("晶圆", "代工", "光刻", "半导体设备"), frozenset({"equity_semi", "equity_eu_semi"}), frozenset({"TSM", "ASML", "ASML.AS", "AMAT", "LRCX", "KLAC"})),
+    (("光模块", "光通信", "高速互联", "CPO"), frozenset({"equity_optical"}), frozenset({"COHR", "LITE", "MRVL", "AAOI", "FN"})),
+    (("存储", "HBM", "内存", "闪存", "硬盘"), frozenset({"equity_storage"}), frozenset({"MU", "WDC", "STX", "SNDK"})),
+    (("算力", "芯片", "GPU", "ASIC", "半导体"), frozenset({"equity_ai"}), frozenset({"SOXX", "SMH", "NVDA", "AVGO", "AMD", "ANET", "ARM", "QCOM"})),
+    (("大型科技", "科技巨头", "硬件终端", "平台生态"), frozenset({"equity_tech"}), frozenset({"AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA"})),
+    (("软件", "云计算", "SaaS", "AI应用"), frozenset({"equity_software"}), frozenset({"SNOW", "CRM", "NOW", "DDOG", "PLTR", "ADBE", "ORCL", "APP"})),
+    (("电力", "电网", "核电", "公用事业", "发电", "燃气轮机"), frozenset({"equity_power"}), frozenset({"XLU", "VST", "CEG", "GEV", "VRT", "OKLO", "SMR", "CCJ"})),
+    (("新云", "云算力", "AI云", "算力云"), frozenset({"equity_cloud_power"}), frozenset({"NBIS", "CRWV", "IREN"})),
+    (("消费", "必需消费", "零售"), frozenset(), frozenset({"XLP", "WMT", "COST", "PG", "KO"})),
+    (
+        ("医药", "生物医药", "创新药", "生科", "生物科技", "医疗", "制药"),
+        frozenset({"equity_biotech"}),
+        frozenset(
+            {
+                "LLY", "IBB", "XBI", "MRNA", "UNH", "JNJ", "EW",
+                "BIIB", "GILD", "AMGN", "VRTX", "REGN", "PFE", "BMY", "ABBV", "AZN", "NVO", "SMMT", "ALNY", "ARGX", "BNTX",
+            }
+        ),
+    ),
+    (("利率", "美债", "长债", "地产", "住房", "建筑", "银行", "金融"), frozenset({"equity_housing", "equity_financial"}), frozenset({"TLT", "ITB", "XHB", "XLF", "KBE", "DHI"})),
+    (("黄金", "贵金属", "金矿", "稀土", "铜", "矿"), frozenset({"equity_materials"}), frozenset({"GLD", "GDX", "NEM", "SLV", "FCX", "MP"})),
+    (("能源", "原油", "油气", "石油", "油价", "油股"), frozenset({"equity_energy"}), frozenset({"XLE", "XOP", "XOM", "CVX"})),
+    (("军工", "国防", "防务", "航天", "航空"), frozenset({"equity_defense", "equity_space_defense"}), frozenset({"LMT", "RTX", "NOC", "GD", "ITA"})),
+    (("加密", "比特币", "数字资产"), frozenset({"equity_crypto"}), frozenset({"COIN", "MSTR", "BTC-USD"})),
+)
+
+
+def _extract_earnings_symbol_from_calendar_event(ev: CalendarEvent) -> str | None:
+    title = str(getattr(ev, "title", "") or "")
+    tag = str(getattr(ev, "tag", "") or "")
+    desc = str(getattr(ev, "desc", "") or "")
+    is_earn = ("财报" in tag) or ("财报" in title) or ("季报" in title) or ("earnings" in title.lower())
+    if not is_earn:
+        return None
+    m_earn = re.search(r"财报发布[：:]\s*([A-Z]{1,5}(?:\.[A-Z])?)\b", title)
+    if m_earn:
+        return m_earn.group(1).upper()
+    for tok in re.findall(r"(?<![A-Z0-9])([A-Z]{1,5}(?:\.[A-Z])?)(?![A-Z0-9])", title):
+        if tok not in _EARNINGS_CAL_NON_TICKERS and not re.fullmatch(r"M[1-5]", tok):
+            return tok
+    m_desc = re.search(r"\(([A-Z]{1,5}(?:\.[A-Z])?)\)", desc)
+    if m_desc and m_desc.group(1) not in _EARNINGS_CAL_NON_TICKERS:
+        return m_desc.group(1).upper()
+    return None
+
+
+def extract_earnings_blindbox_map(
+    market: MarketSnapshot,
+    calendar_events: list[CalendarEvent] | None = None,
+) -> dict[str, tuple[str, str, str]]:
+    """Map US symbols with earnings in T-0 (current trade day) or T-1 (next US trade day) window.
+
+    Returns `{SYMBOL: (window_tag, earnings_day_iso, session_str)}` where `window_tag` is `"T-0"` or `"T-1"`.
+    """
+    et_today = market.fetched_at_utc.astimezone(TZ_ET).date()
+    trade_day = get_us_trade_date(market.fetched_at_utc)
+    t0_day = trade_day if is_us_trading_day(trade_day) else get_next_us_trading_day(trade_day, strict=False)
+    t1_day = get_next_us_trading_day(t0_day, strict=True)
+
+    def _classify_day(raw_day: str | None) -> tuple[str | None, str | None]:
+        if not raw_day:
+            return None, None
+        try:
+            ev_day = date.fromisoformat(str(raw_day)[:10])
+        except ValueError:
+            return None, None
+        if ev_day == t0_day or (is_us_trading_day(et_today) and ev_day == et_today):
+            return "T-0", ev_day.isoformat()
+        if ev_day == t1_day:
+            return "T-1", ev_day.isoformat()
+        return None, None
+
+    out: dict[str, tuple[str, str, str]] = {}
+    for ev in calendar_events or []:
+        sym = _extract_earnings_symbol_from_calendar_event(ev)
+        if not sym:
+            continue
+        w_tag, day_iso = _classify_day(getattr(ev, "day", None))
+        if w_tag and day_iso:
+            sess = str(getattr(ev, "time", "") or "").strip()
+            if sym not in out or (out[sym][0] == "T-1" and w_tag == "T-0"):
+                out[sym] = (w_tag, day_iso, sess)
+
+    valuations_map = getattr(market, "valuations", None) or {}
+    for raw_sym, val in valuations_map.items():
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            continue
+        w_tag, day_iso = _classify_day(getattr(val, "earnings_day", None))
+        if w_tag and day_iso:
+            sess = str(getattr(val, "earnings_session", "") or "").strip()
+            if sym not in out or (out[sym][0] == "T-1" and w_tag == "T-0"):
+                out[sym] = (w_tag, day_iso, sess)
+    return out
+
+
+def sanitize_earnings_blindbox_copy(
+    text: str,
+    *,
+    window_tag: str,
+    earnings_day: str,
+    session_str: str = "",
+) -> str:
+    """Scrub earnings-gambling phrasing and deterministically append overnight gap risk warning."""
+    cleaned = (text or "").strip()
+    if cleaned:
+        cleaned = _EARNINGS_GAMBLE_RE.sub("暂禁开新仓观察", cleaned)
+        cleaned = re.sub(r"并\s*暂禁开新仓观察", "，暂禁开新仓观察", cleaned)
+        cleaned = re.sub(r"(?:暂禁开新仓观察[，,、\s]*){2,}", "暂禁开新仓观察", cleaned)
+    sess_bit = f" {session_str}" if session_str and "待定" not in session_str else ""
+    alert = (
+        f"【{window_tag}财报盲盒警示({earnings_day}{sess_bit})】"
+        "财报披露前禁赌方向/禁开新仓，严防隔夜业绩跳空缺口，待财报落地与次日量价确认后再重评。"
+    )
+    if "财报盲盒警示" in cleaned or ("跳空" in cleaned and "禁开新仓" in cleaned):
+        return cleaned
+    if not cleaned:
+        return alert
+    return f"{cleaned.rstrip('。；;')}。{alert}"
+
+
+def has_independent_catalyst_exemption(
+    text: str,
+    *,
+    in_earnings_blindbox: bool = False,
+) -> bool:
+    """Return True when a symbol has explicit independent event/earnings-beat catalyst exempting sector demote cap."""
+    if in_earnings_blindbox:
+        return False
+    return bool(_INDEPENDENT_CATALYST_EXEMPT_RE.search(text or ""))
+
+
+def build_demoted_sector_symbol_map(
+    candidates: list[CandidateItem] | None,
+    series_map: dict[str, SymbolSeries] | None = None,
+) -> dict[str, str]:
+    """Map symbols belonging to or sharing a theme with any `tier == 'demote'` candidate sector."""
+    if not candidates:
+        return {}
+    demoted_cands = [c for c in candidates if getattr(c, "tier", None) == "demote"]
+    if not demoted_cands:
+        return {}
+
+    smap = series_map or {}
+    out: dict[str, str] = {}
+
+    for cand in demoted_cands:
+        label = f"{cand.id} {cand.name}".strip()
+        cand_syms = {
+            entry.partition(":")[0].strip().upper()
+            for entry in _split_stock_entries(cand.stocks)
+            if entry.partition(":")[0].strip()
+        }
+        cand_blob = f"{cand.name} {cand.stocks}"
+
+        # 1) Direct members + overlapping ROTATION_THEMES baskets
+        theme_members: set[str] = set(cand_syms)
+        for theme_name, members in ROTATION_THEMES.items():
+            mem_u = {m.upper() for m in members}
+            if (cand.name and (cand.name in theme_name or theme_name in cand.name)) or bool(cand_syms & mem_u):
+                theme_members.update(mem_u)
+
+        # 2) Domain keyword / spec_category matches
+        matched_cats: set[str] = set()
+        matched_kws: set[str] = set()
+        for kws, cats, domain_syms in _SECTOR_DOMAIN_SPECS:
+            if any(k in cand_blob for k in kws) or bool(cand_syms & domain_syms):
+                matched_cats.update(cats)
+                matched_kws.update(kws)
+                theme_members.update(domain_syms)
+
+        for sym_u in theme_members:
+            if sym_u and sym_u not in out:
+                out[sym_u] = label
+
+        for raw_sym, ser in smap.items():
+            sym_u = raw_sym.upper()
+            if sym_u in out:
+                continue
+            spec_cat = getattr(ser.spec, "category", "")
+            spec_name = getattr(ser.spec, "name", "") or SYMBOL_NAME_MAP.get(sym_u, "")
+            if (spec_cat and spec_cat in matched_cats) or (matched_kws and any(k in spec_name for k in matched_kws)):
+                out[sym_u] = label
+
+    return out
 
 
 def sanitize_peer_median_misattribution(text: str) -> str:
@@ -1239,19 +1455,22 @@ def _build_valuation_tag_and_score(
     if safe_llm_val_tag:
         if own_hist:
             safe_llm_val_tag = sanitize_peer_median_misattribution(safe_llm_val_tag)
-        ok_tag, _ = _validate_setup_llm_copy_against_valuation(
-            safe_llm_val_tag, valuation, is_equity=is_equity
-        )
-        if not ok_tag:
+        if jump_flagged and _PE_OR_DISCOUNT_TAG_RE.search(safe_llm_val_tag):
             safe_llm_val_tag = ""
+        else:
+            ok_tag, _ = _validate_setup_llm_copy_against_valuation(
+                safe_llm_val_tag, valuation, is_equity=is_equity
+            )
+            if not ok_tag:
+                safe_llm_val_tag = ""
 
     if ah_chg is not None and ah_chg <= -5.5 and ah_session in ("AFTER_HOURS", "PRE_MARKET"):
-        pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
+        pe_bit = f"{pe:.1f}x 远期PE · " if (pe and not jump_flagged) else ""
         sess_cn = "盘前" if ah_session == "PRE_MARKET" else "盘后"
-        return safe_llm_val_tag or f"财报/{sess_cn}破位警示 ({pe_bit}{sess_cn}跌{abs(ah_chg):.1f}%)", 28
+        return f"财报/{sess_cn}破位警示 ({pe_bit}{sess_cn}跌{abs(ah_chg):.1f}%)", 28
     if ah_chg is not None and ah_chg <= -6.0 and ah_session == "NIGHT_SESSION":
-        pe_bit = f"{pe:.1f}x 远期PE · " if pe else ""
-        return safe_llm_val_tag or f"23H夜盘重挫警示 ({pe_bit}夜盘跌{abs(ah_chg):.1f}% · 待盘前量能确认)", 30
+        pe_bit = f"{pe:.1f}x 远期PE · " if (pe and not jump_flagged) else ""
+        return f"23H夜盘重挫警示 ({pe_bit}夜盘跌{abs(ah_chg):.1f}% · 待盘前量能确认)", 30
 
     if is_cash_like_etf(sym, series.spec.category):
         return "现金流动性压舱锚 (超短债 T-Bills · 无波段盈亏比)", 75
@@ -1261,9 +1480,9 @@ def _build_valuation_tag_and_score(
 
     if category == "avoid" or ice_veto:
         if sym in {"ITB", "XHB", "DHI"} and tnx_yield is not None and tnx_yield >= 4.5:
-            return safe_llm_val_tag or f"高利率周期陷阱 (10Y美债{tnx_yield:.2f}%锁死需求)", 31
+            return f"高利率周期陷阱 (10Y美债{tnx_yield:.2f}%锁死需求)", 31
         reason = quant_profile.ice_veto_reasons[0] if (quant_profile and quant_profile.ice_veto_reasons) else "量价结构走弱"
-        return safe_llm_val_tag or f"风险回避警示 ({reason})", 32
+        return f"风险回避警示 ({reason})", 32
 
     if not is_equity:
         score = 78 if category == "hedge" else 72
@@ -1626,6 +1845,8 @@ def _setup(
     force_avoid_reason: str = "",
     llm_hint: dict[str, Any] | None = None,
     mainline_accel: float | None = None,
+    earnings_blindbox: tuple[str, str, str] | None = None,
+    demoted_sector_label: str = "",
 ) -> ResearchSetup:
     sym = series.spec.sym
     market_date = market.fetched_at_utc.astimezone(TZ_ET).date()
@@ -2011,6 +2232,60 @@ def _setup(
                 }
             )
 
+    # Deterministic T-0 / T-1 earnings blindbox hard gate: block pre-earnings gambling & overnight gap exposure
+    earnings_blindbox_active = bool(
+        has_price
+        and earnings_blindbox is not None
+        and category != "avoid"
+        and conv_tier != "D"
+        and not is_cash_like_etf(sym, series.spec.category)
+        and not is_crypto_observation_only(sym, series.spec.category)
+    )
+    if earnings_blindbox_active and earnings_blindbox is not None:
+        eb_window, eb_day, eb_sess = earnings_blindbox
+        conv_score = min(conv_score, 58)
+        if conv_tier in ("A", "B"):
+            conv_tier = "C"
+            conv_label = _CONVICTION_TIER_LABELS["C"]
+        if EARNINGS_BLINDBOX_CAP_REASON not in cap_reasons:
+            cap_reasons.append(EARNINGS_BLINDBOX_CAP_REASON)
+        if risk_guide is not None:
+            eb_note_tail = f"{eb_window} 财报盲盒窗口({eb_day})禁开新仓，严防隔夜跳空缺口。"
+            base_rg_note = (risk_guide.note or "").strip()
+            new_rg_note = base_rg_note if "财报盲盒" in base_rg_note else (f"{base_rg_note.rstrip('。')}；{eb_note_tail}" if base_rg_note else eb_note_tail)
+            risk_guide = risk_guide.model_copy(
+                update={
+                    "eligible": False,
+                    "risk_cap_notional_pct": 0.0,
+                    "allocated_notional_pct": 0.0,
+                    "suggested_notional_pct": 0.0,
+                    "implied_risk_pct": 0.0,
+                    "note": new_rg_note,
+                }
+            )
+
+    # Deterministic demoted-sector peer cap: stocks sharing a demoted candidate sector cannot get IN_ENTRY_ZONE
+    # or outrank active mainline anchors unless backed by an explicit independent event/earnings-beat catalyst.
+    demote_sector_capped = False
+    if (
+        has_price
+        and demoted_sector_label
+        and not force_avoid_reason
+        and category != "avoid"
+        and conv_tier != "D"
+        and not is_cash_like_etf(sym, series.spec.category)
+        and not is_crypto_observation_only(sym, series.spec.category)
+    ):
+        exempt_blob = f"{hint_thesis} {summary}"
+        if not has_independent_catalyst_exemption(exempt_blob, in_earnings_blindbox=earnings_blindbox_active):
+            demote_sector_capped = True
+            conv_score = min(conv_score, 65)
+            if conv_tier == "A":
+                conv_tier = "B"
+                conv_label = _CONVICTION_TIER_LABELS["B"]
+            if DEMOTE_SECTOR_CAP_REASON not in cap_reasons:
+                cap_reasons.append(DEMOTE_SECTOR_CAP_REASON)
+
     entry_zone, action_plan = _build_setup_action_plan(
         sym=sym,
         spec_category=series.spec.category,
@@ -2091,6 +2366,12 @@ def _setup(
     ):
         prec_n = 4 if ah_price < 10 else 2
         catalyst_note = f"【23H夜盘实时 ${ah_price:.{prec_n}f} ({ah_chg:+.2f}%)】{catalyst_note}".strip()
+
+    if earnings_blindbox_active and earnings_blindbox is not None:
+        eb_window, eb_day, eb_sess = earnings_blindbox
+        summary = sanitize_earnings_blindbox_copy(summary, window_tag=eb_window, earnings_day=eb_day, session_str=eb_sess)
+        action_plan = sanitize_earnings_blindbox_copy(action_plan, window_tag=eb_window, earnings_day=eb_day, session_str=eb_sess)
+        catalyst_note = sanitize_earnings_blindbox_copy(catalyst_note, window_tag=eb_window, earnings_day=eb_day, session_str=eb_sess)
 
     # Compute deterministic execution_status & extended-hours chase risk preview
     execution_status: str | None = None
@@ -2187,6 +2468,9 @@ def _setup(
                     "max_safe_position_pct_at_ext_price": max_safe_pos,
                     "note": f"扩展盘现价 ${ah_price:.2f} 高于常规参考价 ${price:.2f}，追价止损距扩大至 {chase_stop_pct:.2f}%，切勿直接沿用常规价仓位。",
                 }
+
+        if demote_sector_capped and execution_status == "IN_ENTRY_ZONE":
+            execution_status = "ABOVE_ENTRY_ZONE_WAIT"
 
     if has_price and pillars is not None and cap_reasons != pillars.cap_reasons:
         pillars = pillars.model_copy(update={"cap_reasons": list(cap_reasons)})
@@ -2519,6 +2803,9 @@ def _allocate_portfolio_positions(
             elif it.execution_status in {"STOP_BREACHED", "STOP_BREACHED_INVALIDATED"}:
                 pos_label = "0% 破位失效"
                 tone = "terra"
+            elif EARNINGS_BLINDBOX_CAP_REASON in (it.cap_reasons or []):
+                pos_label = "0% 财报盲盒禁开新仓"
+                tone = "ochre"
             elif it.category == "avoid" or it.conviction_tier == "D":
                 clean_avoid = raw_role if (raw_role and ("0%" in raw_role or "规避" in raw_role)) else "0% 规避 / 严禁接刀"
                 pos_label = clean_avoid if clean_avoid.startswith("0%") else f"0% {clean_avoid}"
@@ -2576,11 +2863,14 @@ def build_setups(
     candidates: list[CandidateItem] | None = None,
     llm_setup_hints: dict[str, dict[str, Any]] | None = None,
     target_portfolio_pct: int | None = None,
+    calendar_events: list[CalendarEvent] | None = None,
     max_items: int = 12,
 ) -> list[ResearchSetup]:
     """Evaluate universe, ensure mainline + multi-archetype diversity, and sort by Real-Money Conviction."""
     smap = getattr(market, "series_map", None) or {}
     rrg_map = compute_theme_rrg_map(market) if smap else {}
+    earnings_blindbox_map = extract_earnings_blindbox_map(market, calendar_events)
+    demoted_sector_map = build_demoted_sector_symbol_map(candidates, smap)
     ml_scores = {line.id: line.score for line in mainlines}
     ml_titles = {line.id: f"{line.id} {line.title}" for line in mainlines}
     ownership = {line.anchor_sym.upper(): line.id for line in reversed(mainlines)}
@@ -2676,18 +2966,21 @@ def build_setups(
                 force_avoid_reason=force_avoid_map.get(sym, ""),
                 llm_hint=hints.get(sym),
                 mainline_accel=top_anchor_accel.get(sym.upper()),
+                earnings_blindbox=earnings_blindbox_map.get(sym.upper()),
+                demoted_sector_label=demoted_sector_map.get(sym.upper(), ""),
             )
         )
 
-    def _sort_key(item: ResearchSetup) -> tuple[int, int, int, float, str]:
+    def _sort_key(item: ResearchSetup) -> tuple[int, int, int, int, float, str]:
         is_avoid = item.category == "avoid" or item.conviction_tier == "D"
         is_cash = is_cash_like_etf(item.symbol)
         # Track 0: non-avoid real stocks/sector ETFs; Track 1: cash-like ETF park; Track 2: avoid/veto cards
         track = 2 if is_avoid else (1 if is_cash else 0)
+        demote_penalty = 1 if (DEMOTE_SECTOR_CAP_REASON in (item.cap_reasons or [])) else 0
         eligible_flag = 1 if (item.risk_guide and item.risk_guide.eligible) else 0
         score_val = item.conviction_score if item.conviction_score is not None else -1
         rr_val = item.reward_risk if item.reward_risk is not None else -1.0
-        return (track, -score_val, -eligible_flag, -rr_val, item.symbol)
+        return (track, demote_penalty, -score_val, -eligible_flag, -rr_val, item.symbol)
 
     all_evaluated.sort(key=_sort_key)
 

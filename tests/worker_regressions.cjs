@@ -2,6 +2,8 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const nodeCrypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 let source = fs.readFileSync(path.join(__dirname, '../worker/src/index.js'), 'utf8');
 const calJsonPath = path.join(__dirname, '../src/us_market_calendar.json');
@@ -45,6 +47,12 @@ const ctx = vm.createContext({
   Headers,
   Date,
   Intl,
+  TextEncoder,
+  TextDecoder,
+  Uint8Array,
+  CompressionStream,
+  DecompressionStream,
+  crypto: globalThis.crypto || nodeCrypto.webcrypto,
   setTimeout,
   clearTimeout,
   AbortController,
@@ -182,18 +190,83 @@ process.on('beforeExit', () => {
 
   // --- New performance, caching, ETag/304, SWR, concurrency & timeout fallback assertions ---
 
-  // 1. HTML `/` ETag + 304 + HEAD + Cache-Control
+  // 1. HTML `/` SHA-256 ETag + gzip pre-compression + no-transform + weak/strong/multi If-None-Match 304 + HEAD
+  const testIndexHtml = '<!doctype html><html><body>test</body></html>';
+  const expectedHtmlSha16 = nodeCrypto.createHash('sha256').update(testIndexHtml, 'utf8').digest('hex').slice(0, 16);
+  const expectedHtmlEtag = `W/"${expectedHtmlSha16}"`;
   const rootRes = await ctx.worker.fetch(new Request('https://test/'), env, {});
   assert.equal(rootRes.status, 200);
-  assert.equal(rootRes.headers.get('cache-control'), 'public, max-age=0, must-revalidate');
+  assert.equal(rootRes.headers.get('cache-control'), 'public, max-age=0, must-revalidate, no-transform');
+  assert.equal(rootRes.headers.get('vary'), 'Accept-Encoding');
   assert.equal(rootRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.equal(rootRes.headers.get('content-encoding'), null);
   const htmlEtag = rootRes.headers.get('etag');
-  assert.ok(htmlEtag && htmlEtag.startsWith('W/"html-'));
-  const root304 = await ctx.worker.fetch(new Request('https://test/', { headers: { 'If-None-Match': htmlEtag } }), env, {});
+  assert.equal(htmlEtag, expectedHtmlEtag);
+  assert.equal(rootRes.headers.get('x-spa-etag'), expectedHtmlEtag);
+  assert.equal(await rootRes.text(), testIndexHtml);
+
+  const rootGzipRes = await ctx.worker.fetch(
+    new Request('https://test/', { headers: { 'Accept-Encoding': 'gzip, deflate, br' } }),
+    env,
+    {}
+  );
+  assert.equal(rootGzipRes.status, 200);
+  assert.equal(rootGzipRes.headers.get('content-encoding'), 'gzip');
+  assert.equal(rootGzipRes.headers.get('cache-control'), 'public, max-age=0, must-revalidate, no-transform');
+  assert.equal(rootGzipRes.headers.get('etag'), expectedHtmlEtag);
+  assert.equal(rootGzipRes.headers.get('x-spa-etag'), expectedHtmlEtag);
+  const gzipBuf = Buffer.from(await rootGzipRes.arrayBuffer());
+  assert.equal(zlib.gunzipSync(gzipBuf).toString('utf8'), testIndexHtml);
+
+  const rootGzipRejected = await ctx.worker.fetch(
+    new Request('https://test/', { headers: { 'Accept-Encoding': 'gzip;q=0, identity' } }),
+    env,
+    {}
+  );
+  assert.equal(rootGzipRejected.status, 200);
+  assert.equal(rootGzipRejected.headers.get('content-encoding'), null);
+
+  // Weak ETag, strong ETag, and multi-value If-None-Match all return 304 (0 bytes)
+  const root304 = await ctx.worker.fetch(
+    new Request('https://test/', { headers: { 'If-None-Match': htmlEtag, 'Accept-Encoding': 'gzip' } }),
+    env,
+    {}
+  );
   assert.equal(root304.status, 304);
   assert.equal(await root304.text(), '');
-  const rootHead = await ctx.worker.fetch(new Request('https://test/', { method: 'HEAD' }), env, {});
+  assert.equal(root304.headers.get('etag'), expectedHtmlEtag);
+
+  const root304Strong = await ctx.worker.fetch(
+    new Request('https://test/', { headers: { 'If-None-Match': `"${expectedHtmlSha16}"` } }),
+    env,
+    {}
+  );
+  assert.equal(root304Strong.status, 304);
+  assert.equal(await root304Strong.text(), '');
+
+  const root304Multi = await ctx.worker.fetch(
+    new Request('https://test/', { headers: { 'If-None-Match': `"stale-tag", W/"${expectedHtmlSha16}", "other"` } }),
+    env,
+    {}
+  );
+  assert.equal(root304Multi.status, 304);
+  assert.equal(await root304Multi.text(), '');
+
+  const root200Mismatch = await ctx.worker.fetch(
+    new Request('https://test/', { headers: { 'If-None-Match': 'W/"0000000000000000"' } }),
+    env,
+    {}
+  );
+  assert.equal(root200Mismatch.status, 200);
+
+  const rootHead = await ctx.worker.fetch(
+    new Request('https://test/', { method: 'HEAD', headers: { 'Accept-Encoding': 'gzip' } }),
+    env,
+    {}
+  );
   assert.equal(rootHead.status, 200);
+  assert.equal(rootHead.headers.get('etag'), expectedHtmlEtag);
+  assert.equal(rootHead.headers.get('content-encoding'), 'gzip');
   assert.equal(await rootHead.text(), '');
 
   // 2. `/api/state` edge cache + normalized cache-buster `?t=` + 304 + force bypass + 503 uncached
@@ -1963,6 +2036,52 @@ process.on('beforeExit', () => {
       assert.ok(tdHtml.includes('★ 买区内可击球'));
       assert.ok(tdHtml.includes('id="heroQuickJumpSetups"'));
       assert.ok(tdHtml.includes('id="heroWatchGateStrip"'));
+
+      // 7. Setup mainline-first ordering, Red Team DISABLED_BY_CONFIG quiet state, card risk badges & 3-tier breakpoints
+      const mOrder = tdHtml.match(/function fallbackConviction\(row\) \{[\s\S]*?function orderSetupsForDisplay\(rows, sortMode = "mainline"\) \{[\s\S]*?\n      \}/);
+      assert.ok(mOrder, 'Expected resolveRedTeamUiState/classifySetupDisplayGroup/orderSetupsForDisplay in frontend/index.html');
+      const ordCtx = vm.createContext({
+        numOrNull: (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null),
+      });
+      vm.runInContext(mOrder[0], ordCtx);
+
+      const sampleSetups = [
+        { symbol: 'AGG', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'hedge', conviction_score: 82, rank: 1 },
+        { symbol: 'SHY', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'hedge', conviction_score: 80, rank: 2 },
+        { symbol: 'BIIB', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'dip', conviction_score: 79, rank: 3 },
+        { symbol: 'AMT', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'hedge', conviction_score: 78, rank: 4 },
+        { symbol: 'AVGO', mainline_binding_status: 'BOUND', mainline: 'M1', category: 'leader', conviction_score: 72, rank: 6 },
+        { symbol: 'NVDA', mainline_binding_status: 'BOUND', mainline: 'M1', category: 'leader', conviction_score: 76, rank: 5 },
+        { symbol: 'BAD1', mainline_binding_status: 'BOUND', mainline: 'M2', category: 'avoid', conviction_score: 25, rank: 7 },
+        { symbol: 'BAD2', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'avoid', conviction_score: 30, rank: 8 },
+      ];
+      const byMainline = ordCtx.orderSetupsForDisplay(sampleSetups, 'mainline').map((r) => r.symbol);
+      assert.deepEqual(
+        Array.from(byMainline),
+        ['NVDA', 'AVGO', 'AGG', 'SHY', 'BIIB', 'AMT', 'BAD2', 'BAD1'],
+        'Default mainline-first order must place BOUND M1-M5 first, UNBOUND_STANDALONE middle, avoid last'
+      );
+      const byScore = ordCtx.orderSetupsForDisplay(sampleSetups, 'score').map((r) => r.symbol);
+      assert.deepEqual(
+        Array.from(byScore),
+        ['AGG', 'SHY', 'BIIB', 'AMT', 'NVDA', 'AVGO', 'BAD2', 'BAD1'],
+        'Score mode must sort flatly by conviction_score descending'
+      );
+
+      const rtDisabled = ordCtx.resolveRedTeamUiState(null, { status: 'DISABLED_BY_CONFIG', stale: false, basis_batch_id: null });
+      assert.equal(rtDisabled.showBadge, false);
+      assert.equal(rtDisabled.isWarning, false);
+      const rtFailed = ordCtx.resolveRedTeamUiState(null, { status: 'RUN_FAILED', stale: true, basis_batch_id: '' });
+      assert.equal(rtFailed.showBadge, true);
+      assert.equal(rtFailed.isWarning, true);
+      const rtPass = ordCtx.resolveRedTeamUiState({ verdict: 'PASS', summary: 'ok' }, { status: 'COMPLETED', stale: false });
+      assert.equal(rtPass.showBadge, true);
+      assert.equal(rtPass.badgeTone, 'ok');
+
+      const mediaMatches = [...tdHtml.matchAll(/@media\s*\([^)]+\)(?:\s+and\s+\([^)]+\))?/g)].map((m) => m[0]);
+      assert.equal(mediaMatches.length, 3, `Expected exactly 3 standard responsive @media breakpoints, got ${mediaMatches.length}: ${JSON.stringify(mediaMatches)}`);
+      assert.ok(tdHtml.includes('data-setup-sort="mainline"') && tdHtml.includes('data-setup-sort="score"'));
+      assert.ok(tdHtml.includes('0% 财报盲盒禁开新仓') && tdHtml.includes('setup-cap-strip'));
     }
 
     const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');

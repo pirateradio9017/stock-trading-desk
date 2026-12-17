@@ -382,25 +382,12 @@ def _deduplicate_candidates_against_mainlines(
     mainlines: list[MainlineItem],
     fallback_candidates: list[object],
 ) -> list[object]:
-    """Ensure C1-C6 substitute bench never clones active M1-M5 mainlines (e.g. C5/C6 duplicating M5/M4)."""
+    """Ensure C1-C6 substitute bench never clones active M1-M5 mainlines (e.g. C1/C5 duplicating M5/M4)."""
     from src.models.schemas import CandidateItem
-
-    ml_anchors = {(m.anchor_sym or "").strip().upper() for m in mainlines if m.anchor_sym}
-    ml_sets = [
-        set([m.anchor_sym.strip().upper(), *_parse_syms_from_stocks_field(m.stocks)]) - {""}
-        for m in mainlines
-    ]
+    from src.research.state_machine import is_candidate_duplicate_of_mainline
 
     def _overlaps_mainline(cand: CandidateItem) -> bool:
-        c_syms = set(_parse_syms_from_stocks_field(cand.stocks))
-        if not c_syms:
-            return False
-        if c_syms & ml_anchors and len(c_syms & ml_anchors) * 2 >= min(2, len(c_syms)):
-            return True
-        for m_set in ml_sets:
-            if m_set and len(c_syms & m_set) * 2 >= min(len(c_syms), len(m_set)):
-                return True
-        return False
+        return is_candidate_duplicate_of_mainline(cand, mainlines)
 
     kept: list[CandidateItem] = []
     seen_names: set[str] = set()
@@ -430,6 +417,21 @@ def _deduplicate_candidates_against_mainlines(
         kept.append(raw_c)
         if len(kept) >= 6:
             break
+
+    if len(kept) < 6:
+        for raw_c in list(fallback_candidates):
+            if not isinstance(raw_c, CandidateItem):
+                continue
+            if _overlaps_mainline(raw_c):
+                continue
+            c_syms = set(_parse_syms_from_stocks_field(raw_c.stocks))
+            if raw_c.name.strip() not in seen_names and not _overlaps_kept(c_syms):
+                seen_names.add(raw_c.name.strip())
+                if c_syms:
+                    kept_sym_sets.append(c_syms)
+                kept.append(raw_c)
+                if len(kept) >= 6:
+                    break
 
     if len(kept) < 6:
         for raw_c in list(fallback_candidates) + list(candidates):
@@ -1241,6 +1243,7 @@ async def run_research_cycle(
         candidates=candidates,
         llm_setup_hints=eff_setup_hints,  # type: ignore[arg-type]
         target_portfolio_pct=synthesis.portfolio_pct,
+        calendar_events=list(evolved.calendar or []) or list(bundle.primary.calendar_events or []),
     )
     reconciled_mls = _reconcile_mainline_actions_with_setups(evolved.mainlines, initial_setups)
     if reconciled_mls != evolved.mainlines:
@@ -1316,6 +1319,7 @@ async def run_research_cycle(
             candidates=audited_state.candidates,
             llm_setup_hints=eff_setup_hints,  # type: ignore[arg-type]
             target_portfolio_pct=synthesis.portfolio_pct,
+            calendar_events=list(audited_state.calendar or []) or list(bundle.primary.calendar_events or []),
         )
         rebuilt_mls = _reconcile_mainline_actions_with_setups(audited_state.mainlines, rebuilt_setups)
         if rebuilt_mls != audited_state.mainlines:
@@ -1412,12 +1416,20 @@ async def run_research_cycle(
         red_team_review = _carry_forward_red_team_review(prev_state, now_utc)
         carried_review = red_team_review is not None
         if env_verifier in {"0", "false", "no", "off"}:
-            red_team_status = {
-                "status": "CARRIED_FORWARD" if carried_review else "DISABLED_BY_CONFIG",
-                "reason": "disabled_by_env",
-                "basis_batch_id": str((prev_state.evolution.publish_batch_id if (prev_state and prev_state.evolution) else "") or ""),
-                "stale": not carried_review,
-            }
+            if carried_review:
+                red_team_status = {
+                    "status": "CARRIED_FORWARD",
+                    "reason": "disabled_by_env",
+                    "basis_batch_id": str((prev_state.evolution.publish_batch_id if (prev_state and prev_state.evolution) else "") or ""),
+                    "stale": False,
+                }
+            else:
+                red_team_status = {
+                    "status": "DISABLED_BY_CONFIG",
+                    "reason": "disabled_by_env",
+                    "basis_batch_id": None,
+                    "stale": False,
+                }
         else:
             red_team_status = {
                 "status": "CARRIED_FORWARD" if carried_review else "NOT_SCHEDULED",

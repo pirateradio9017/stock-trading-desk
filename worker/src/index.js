@@ -294,14 +294,18 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "strict-origin-when-cross-origin",
 };
 
-const CACHE_CONTROL_HTML = "public, max-age=0, must-revalidate";
+const CACHE_CONTROL_HTML = "public, max-age=0, must-revalidate, no-transform";
 const CACHE_CONTROL_STATE = "no-cache, must-revalidate";
 const CACHE_CONTROL_LIVE = "no-cache, must-revalidate";
 const CACHE_CONTROL_NEWS = "no-cache, must-revalidate";
 
 const ISOLATE_CACHE = new Map();
 const IN_FLIGHT = new Map();
+let cachedHtmlSha256 = null;
 let cachedHtmlEtag = null;
+let htmlEtagPromise = null;
+let cachedHtmlGzip = null;
+let htmlGzipPromise = null;
 
 const ET_PARTS_FMT = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
@@ -322,7 +326,11 @@ function resetWorkerCaches() {
   ISOLATE_CACHE.clear();
   IN_FLIGHT.clear();
   ISOLATE_WATERMARK.clear();
+  cachedHtmlSha256 = null;
   cachedHtmlEtag = null;
+  htmlEtagPromise = null;
+  cachedHtmlGzip = null;
+  htmlGzipPromise = null;
 }
 
 function fnv1aHex(str) {
@@ -342,11 +350,78 @@ function makeWeakEtag(prefix, body) {
   return `W/"${prefix}-${fnv1aHex(body)}"`;
 }
 
-function getHtmlEtag() {
-  if (!cachedHtmlEtag) {
-    cachedHtmlEtag = makeWeakEtag("html", String(INDEX_HTML || ""));
+async function computeSha256Hex16(text) {
+  const bytes = new TextEncoder().encode(String(text || ""));
+  const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
+  const arr = new Uint8Array(digestBuf);
+  let hex = "";
+  for (let i = 0; i < 8; i++) {
+    hex += arr[i].toString(16).padStart(2, "0");
   }
-  return cachedHtmlEtag;
+  return hex;
+}
+
+async function ensureHtmlEtag() {
+  if (cachedHtmlEtag) return cachedHtmlEtag;
+  if (!htmlEtagPromise) {
+    htmlEtagPromise = computeSha256Hex16(String(INDEX_HTML || ""))
+      .then((sha16) => {
+        cachedHtmlSha256 = sha16;
+        cachedHtmlEtag = `W/"${sha16}"`;
+        return cachedHtmlEtag;
+      })
+      .catch(() => {
+        cachedHtmlSha256 = fnv1aHex(String(INDEX_HTML || "")).slice(0, 16);
+        cachedHtmlEtag = `W/"${cachedHtmlSha256}"`;
+        return cachedHtmlEtag;
+      })
+      .finally(() => {
+        htmlEtagPromise = null;
+      });
+  }
+  return htmlEtagPromise;
+}
+
+function getHtmlEtag() {
+  if (cachedHtmlEtag) return cachedHtmlEtag;
+  return makeWeakEtag("html", String(INDEX_HTML || ""));
+}
+
+function getHtmlSha256() {
+  return cachedHtmlSha256 || "";
+}
+
+async function ensureHtmlGzip() {
+  if (cachedHtmlGzip) return cachedHtmlGzip;
+  if (typeof CompressionStream === "undefined") return null;
+  if (!htmlGzipPromise) {
+    htmlGzipPromise = (async () => {
+      const rawBytes = new TextEncoder().encode(String(INDEX_HTML || ""));
+      const stream = new Response(rawBytes).body.pipeThrough(new CompressionStream("gzip"));
+      const buf = await new Response(stream).arrayBuffer();
+      cachedHtmlGzip = new Uint8Array(buf);
+      return cachedHtmlGzip;
+    })()
+      .catch(() => null)
+      .finally(() => {
+        htmlGzipPromise = null;
+      });
+  }
+  return htmlGzipPromise;
+}
+
+function acceptsGzip(request) {
+  const ae = String(request?.headers?.get("Accept-Encoding") || "").toLowerCase();
+  if (!ae) return false;
+  return ae.split(",").some((part) => {
+    const [encRaw, ...params] = part.trim().split(";");
+    if (encRaw.trim() !== "gzip") return false;
+    for (const p of params) {
+      const m = p.trim().match(/^q\s*=\s*([0-9.]+)$/);
+      if (m && Number(m[1]) === 0) return false;
+    }
+    return true;
+  });
 }
 
 function normalizeEtagValue(tag) {
@@ -3023,14 +3098,16 @@ export default {
         return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...CORS_HEADERS } });
       }
 
+      const htmlEtag = await ensureHtmlEtag();
+
       if (path === "/" || path === "/index.html") {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return jsonResponse({ ok: false, detail: "Method Not Allowed" }, 405);
         }
-        const htmlEtag = getHtmlEtag();
         const headers = {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": CACHE_CONTROL_HTML,
+          "Vary": "Accept-Encoding",
           "ETag": htmlEtag,
           "X-Spa-Etag": htmlEtag,
           "X-Worker-Build-Sha": String(env?.WORKER_BUILD_SHA || APP_VERSION),
@@ -3041,6 +3118,17 @@ export default {
         if (etagMatches(request.headers.get("If-None-Match"), htmlEtag)) {
           headers["X-Desk-Cache"] = "MEM-304";
           return new Response(null, { status: 304, headers });
+        }
+        if (acceptsGzip(request)) {
+          const gzipBytes = await ensureHtmlGzip();
+          if (gzipBytes && gzipBytes.byteLength > 0) {
+            headers["Content-Encoding"] = "gzip";
+            headers["Content-Length"] = String(gzipBytes.byteLength);
+            const respInit = request.method === "HEAD"
+              ? { status: 200, headers }
+              : { status: 200, headers, encodeBody: "manual" };
+            return new Response(request.method === "HEAD" ? null : gzipBytes, respInit);
+          }
         }
         return new Response(request.method === "HEAD" ? null : INDEX_HTML, {
           status: 200,
@@ -3102,6 +3190,8 @@ export default {
             {
               ok: true,
               version: APP_VERSION,
+              build_sha: buildSha,
+              spa_sha256: getHtmlSha256(),
               serverTimeUtc: formatUtcIso(new Date()),
               stateUpdatedAt,
               stateAgeMinutes,
