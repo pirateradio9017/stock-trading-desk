@@ -22,7 +22,15 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from src.config import TZ_CN, TZ_ET, get_market_close, get_us_trade_date, is_us_trading_day
+from src.config import (
+    TZ_CN,
+    TZ_ET,
+    get_market_close,
+    get_us_trade_date,
+    is_bond_hedge_etf,
+    is_cash_like_etf,
+    is_us_trading_day,
+)
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
 from src.models.schemas import (
     EvolutionCohortStats,
@@ -90,16 +98,16 @@ def ledger_path_for(state_path: Path) -> Path:
     return state_path.parent / "evolution_ledger.json"
 
 
-def _is_excluded_crypto_setup_entry(entry: dict[str, Any]) -> bool:
-    """Exclude crypto observation-only symbols from setup_* ledger entries consistently across write/read/reconcile."""
-    return (
-        str(entry.get("kind") or "").startswith("setup_")
-        and is_crypto_observation_only(str(entry.get("symbol") or ""))
-    )
+def _is_excluded_setup_entry(entry: dict[str, Any]) -> bool:
+    """Exclude crypto observation-only and cash-like ETF symbols from setup_* ledger entries consistently."""
+    if not str(entry.get("kind") or "").startswith("setup_"):
+        return False
+    sym = str(entry.get("symbol") or "")
+    return is_crypto_observation_only(sym) or is_cash_like_etf(sym)
 
 
 def _filter_ledger_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [x for x in entries if isinstance(x, dict) and not _is_excluded_crypto_setup_entry(x)]
+    return [x for x in entries if isinstance(x, dict) and not _is_excluded_setup_entry(x)]
 
 
 def _load_raw_ledger(path: Path) -> list[dict[str, Any]]:
@@ -325,6 +333,8 @@ def _classify_setup_playbook_key(
 ) -> str:
     if ice_veto or category == "avoid":
         return "ice_veto_guard"
+    if category == "hedge":
+        return "defensive_hedge"
     if spring:
         return "spring_reversal"
     if vcp_or_pivot:
@@ -333,8 +343,6 @@ def _classify_setup_playbook_key(
         return "leader_momentum"
     if category == "dip":
         return "deep_value_dip"
-    if category == "hedge":
-        return "defensive_hedge"
     return "leader_momentum"
 
 
@@ -579,10 +587,15 @@ def _extract_entries_from_state(
             continue
 
         is_veto = m.action_tone == "terra" or has_ml_ice_veto
+        ml_spec_cat = ser.spec.category if ser is not None else ""
         pb_key = (
             "ice_veto_guard"
             if is_veto
-            else ("defensive_hedge" if sym in _DEFENSIVE_SYMS else "leader_momentum")
+            else (
+                "defensive_hedge"
+                if (sym in _DEFENSIVE_SYMS or is_bond_hedge_etf(sym, ml_spec_cat))
+                else "leader_momentum"
+            )
         )
         signal_key = f"{recorded_date}:mainline:{sym}"
         ml_pub_utc = market.fetched_at_utc.astimezone(timezone.utc)
@@ -668,7 +681,7 @@ def _extract_entries_from_state(
         ser_s = smap.get(sym)
         spec_cat = ser_s.spec.category if ser_s is not None else ""
         px = s.last_price
-        if px is None or px <= 0 or is_crypto_observation_only(sym, spec_cat):
+        if px is None or px <= 0 or is_crypto_observation_only(sym, spec_cat) or is_cash_like_etf(sym, spec_cat):
             continue
         ice_v = bool(s.technicals and s.technicals.ice_veto)
         spring = bool(s.technicals and s.technicals.liquidity_sweep_bull)
@@ -676,7 +689,8 @@ def _extract_entries_from_state(
         pos_pct = round(float(s.position_pct or 0.0), 2)
 
         if s.conviction_tier in ("A", "B") and s.risk_guide and s.risk_guide.eligible:
-            pb_key = _classify_setup_playbook_key(s.category, False, spring, vcp_piv)
+            effective_cat = "hedge" if is_bond_hedge_etf(sym, spec_cat) else s.category
+            pb_key = _classify_setup_playbook_key(effective_cat, False, spring, vcp_piv)
             signal_key = f"{recorded_date}:setup:{sym}"
             pub_utc_dt = market.fetched_at_utc.astimezone(timezone.utc)
             pub_et_dt = pub_utc_dt.astimezone(TZ_ET)
@@ -1037,17 +1051,102 @@ def enrich_fixed_horizon_returns(
     return out
 
 
+def _completed_future_indices(
+    entry: dict[str, Any],
+    series: SymbolSeries | None,
+    as_of_utc: datetime | None,
+) -> list[int]:
+    """Return indices of completed OHLCV bars after recorded_date (or >= first_tradable_date for pre-market)."""
+    if series is None or not series.dates:
+        return []
+    rec_date = str(entry.get("recorded_date") or "")
+    first_tradable = str(entry.get("first_tradable_date") or "").strip()
+    if not rec_date and not first_tradable:
+        return []
+    return [
+        i
+        for i, d in enumerate(series.dates)
+        if ((d >= first_tradable) if first_tradable else (d > rec_date))
+        and series.closes[i] is not None
+        and math.isfinite(series.closes[i])
+        and series.closes[i] > 0
+        and _is_bar_completed(d, series, as_of_utc)
+    ]
+
+
+def _is_legacy_v23_horizon_candidate(entry: dict[str, Any]) -> bool:
+    if (
+        entry.get("status") != "graded"
+        or entry.get("kind") != "setup_long"
+        or entry.get("horizon_target_price") is not None
+        or entry.get("recalc_status") == "unrecalculable"
+    ):
+        return False
+    # Fresh v2.3-graded setup_long entries with no valid target_price legitimately have horizon_target_price=None.
+    if entry.get("rules_version") == EVOLUTION_RULES_VERSION and not _has_valid_v23_horizon_target_inputs(entry):
+        return False
+    return True
+
+
+def _has_valid_v23_horizon_target_inputs(entry: dict[str, Any]) -> bool:
+    ep = entry.get("entry_price")
+    tp = entry.get("target_price")
+    return (
+        isinstance(ep, (int, float))
+        and isinstance(tp, (int, float))
+        and math.isfinite(ep)
+        and math.isfinite(tp)
+        and float(tp) > float(ep) > 0
+    )
+
+
+def _needs_v23_horizon_backfill(entry: dict[str, Any], market: MarketSnapshot) -> bool:
+    """Return True iff a legacy graded setup_long lacks horizon_target_price and has valid inputs + >=3 completed bars."""
+    if not _is_legacy_v23_horizon_candidate(entry):
+        return False
+    if not _has_valid_v23_horizon_target_inputs(entry):
+        return False
+    sym = str(entry.get("symbol") or "").upper()
+    rec_date = str(entry.get("recorded_date") or "")
+    if not sym or not rec_date:
+        return False
+    smap = getattr(market, "series_map", None) or {}
+    ser = smap.get(sym)
+    return len(_completed_future_indices(entry, ser, market.fetched_at_utc)) >= EVAL_HORIZON_SESSIONS
+
+
+def _mark_unrecalculable_preserve_graded(entry: dict[str, Any], note: str) -> dict[str, Any]:
+    """Preserve settled status/return/outcome untouched while tagging recalc_status='unrecalculable'."""
+    upd = dict(entry)
+    upd["recalc_status"] = "unrecalculable"
+    if not upd.get("recalc_note"):
+        upd["recalc_note"] = note
+    return upd
+
+
 def _grade_single_entry(
     entry: dict[str, Any],
     market: MarketSnapshot,
     *,
     force_regrade: bool = False,
 ) -> dict[str, Any]:
-    """Deterministically grade an open ledger entry over a fixed 3-completed-session window (v2.1)."""
+    """Deterministically grade an open ledger entry over a fixed 3-completed-session window (v2.3)."""
     if entry.get("status") == "graded" and not force_regrade:
-        if entry.get("excess_vs_spy_pct") is not None or not entry.get("benchmark_missing_dates"):
-            return entry
-        return _backfill_graded_benchmark(entry, market)
+        if _is_legacy_v23_horizon_candidate(entry):
+            if _needs_v23_horizon_backfill(entry, market):
+                force_regrade = True
+            else:
+                upd = _mark_unrecalculable_preserve_graded(
+                    entry,
+                    "缺少有效目标位或标的满3期历史K线，保留原已结算结果不变",
+                )
+                if upd.get("excess_vs_spy_pct") is not None or not upd.get("benchmark_missing_dates"):
+                    return upd
+                return _backfill_graded_benchmark(upd, market)
+        else:
+            if entry.get("excess_vs_spy_pct") is not None or not entry.get("benchmark_missing_dates"):
+                return entry
+            return _backfill_graded_benchmark(entry, market)
 
     sym = str(entry.get("symbol") or "").upper()
     rec_date = str(entry.get("recorded_date") or "")
@@ -1064,16 +1163,7 @@ def _grade_single_entry(
     has_op = len(ser.opens) == len(ser.closes)
     # For pre-market signals (first_tradable_date == recorded_date), include that day's completed bar (d >= first_tradable_date)
     # so intraday stop/target hits on signal day are never skipped; otherwise strictly after recorded_date (H4).
-    first_tradable = str(entry.get("first_tradable_date") or "").strip()
-    completed_future_indices = [
-        i
-        for i, d in enumerate(ser.dates)
-        if ((d >= first_tradable) if first_tradable else (d > rec_date))
-        and ser.closes[i] is not None
-        and math.isfinite(ser.closes[i])
-        and ser.closes[i] > 0
-        and _is_bar_completed(d, ser, market.fetched_at_utc)
-    ]
+    completed_future_indices = _completed_future_indices(entry, ser, market.fetched_at_utc)
     if not completed_future_indices:
         return entry
 
@@ -1447,19 +1537,56 @@ def _backfill_graded_benchmark(entry: dict[str, Any], market: MarketSnapshot) ->
 def recalculate_ledger_entries(
     entries: list[dict[str, Any]],
     market: MarketSnapshot,
+    *,
+    force_all: bool = True,
 ) -> list[dict[str, Any]]:
-    """Re-evaluate a historical ledger copy under v2.0 rules, marking un-recalculable items explicitly."""
+    """Grade/re-evaluate ledger entries under v2.3 rules with strict safety guards against reopening settled history.
+
+    - `force_all=False` (production cycle path): grades open calls, auto-backfills legacy graded `setup_long`
+      missing `horizon_target_price` via `_needs_v23_horizon_backfill`, and safely preserves un-backfillable
+      settled history as `status="graded"` with `recalc_status="unrecalculable"`.
+    - `force_all=True` (explicit bulk recalculation): forces re-evaluation of every entry passing the same
+      completed-bar and target-input safety guard; un-recalculable graded entries stay `graded` untouched.
+    """
     smap = getattr(market, "series_map", None) or {}
+    filtered = _filter_ledger_entries(entries)
     recalculated: list[dict[str, Any]] = []
-    for raw in entries:
+    for raw in filtered:
         item = dict(raw)
+        if not force_all:
+            recalculated.append(_grade_single_entry(item, market, force_regrade=False))
+            continue
+
         sym = str(item.get("symbol") or "").upper()
         rec_date = str(item.get("recorded_date") or "")
         entry_px = item.get("entry_price")
         ser = smap.get(sym)
-        has_signal = bool(sym and rec_date and isinstance(entry_px, (int, float)) and entry_px > 0)
-        has_series = bool(ser is not None and ser.dates and any(d > rec_date for d in ser.dates))
-        if not has_signal or not has_series:
+        has_signal = bool(
+            sym and rec_date and isinstance(entry_px, (int, float)) and math.isfinite(entry_px) and float(entry_px) > 0
+        )
+        completed = _completed_future_indices(item, ser, market.fetched_at_utc) if has_signal else []
+        if item.get("status") == "graded":
+            if not has_signal or len(completed) < EVAL_HORIZON_SESSIONS:
+                recalculated.append(
+                    _mark_unrecalculable_preserve_graded(
+                        item,
+                        "缺少原始信号要素或标的满3期历史K线，保留原已结算结果不变",
+                    )
+                )
+                continue
+            if (
+                item.get("kind") == "setup_long"
+                and item.get("horizon_target_price") is None
+                and not _has_valid_v23_horizon_target_inputs(item)
+            ):
+                recalculated.append(
+                    _mark_unrecalculable_preserve_graded(
+                        item,
+                        "缺少有效目标位（target_price > entry_price），保留原已结算结果不变",
+                    )
+                )
+                continue
+        elif not has_signal or not completed:
             item["recalc_status"] = "unrecalculable"
             item["recalc_note"] = "缺少原始信号要素或标的完整历史行情，保留无法重算标记"
             recalculated.append(item)
@@ -1471,7 +1598,7 @@ def recalculate_ledger_entries(
             miss_txt = f"（缺日 {','.join(miss)}）" if miss else ""
             graded["recalc_note"] = f"已按v{EVOLUTION_RULES_VERSION}重算绝对收益与胜负；缺少日期匹配的同序列基准{miss_txt}，超额收益置空"
         elif graded.get("status") == "open":
-            graded["recalc_note"] = f"按v{EVOLUTION_RULES_VERSION}已完成3期规则尚未满期（原记录提前结算已退回在途）"
+            graded["recalc_note"] = f"按v{EVOLUTION_RULES_VERSION}已完成3期规则尚未满期"
         else:
             graded["recalc_note"] = f"已按v{EVOLUTION_RULES_VERSION}规则完整重算"
         recalculated.append(graded)
@@ -1557,7 +1684,7 @@ def _run_causal_walkforward_replay(
         cat = series.spec.category
         if not (cat.startswith("equity_") or cat.endswith("etf")):
             continue
-        if is_crypto_observation_only(sym, cat):
+        if is_crypto_observation_only(sym, cat) or is_cash_like_etf(sym, cat):
             continue
 
         n_raw = len(series.closes)
@@ -1617,10 +1744,15 @@ def _run_causal_walkforward_replay(
             kind: Literal["setup_long", "setup_veto"] = "setup_long"
             stance = ""
 
+            is_bond_hedge = is_bond_hedge_etf(sym, cat)
             if prof.ice_veto:
                 pb_key = "ice_veto_guard"
                 kind = "setup_veto"
                 stance = "量价否决"
+            elif is_bond_hedge:
+                if prof.above_bbi is True:
+                    pb_key = "defensive_hedge"
+                    stance = "防御顺势"
             elif prof.liquidity_sweep_bull:
                 pb_key = "spring_reversal"
                 stance = "Spring扫损"
@@ -2425,12 +2557,7 @@ def evaluate_and_calibrate_evolution(
                 harvested = _extract_entries_from_state(prev_state, market, prev_et_date)
                 entries = _merge_cycle_calls(entries, harvested)
 
-    graded_entries = _annotate_mainline_continuation_overlaps(
-        enrich_fixed_horizon_returns(
-            [_grade_single_entry(e, market) for e in entries],
-            market,
-        )
-    )
+    graded_entries = recalculate_ledger_entries(entries, market, force_all=False)
     if persist and graded_entries:
         _save_raw_ledger(l_path, graded_entries)
 
@@ -2489,12 +2616,7 @@ def prepare_cycle_predictions(
         # Never pollute prediction ledger with duplicate calls on weekends or NYSE full-day holidays.
         merged = list(entries)
 
-    graded_entries = _annotate_mainline_continuation_overlaps(
-        enrich_fixed_horizon_returns(
-            [_grade_single_entry(e, market) for e in merged],
-            market,
-        )
-    )
+    graded_entries = recalculate_ledger_entries(merged, market, force_all=False)
     ledger_payload = build_ledger_payload(graded_entries, publish_batch_id=batch_id)
 
     resolved_replay = (

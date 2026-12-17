@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from src.config import CORR_LABELS, SymbolSpec, is_us_trading_day
@@ -37,15 +38,21 @@ from src.models.schemas import (
 from src.research.auditor import audit_and_repair_state
 from src.research.evolution import (
     EVOLUTION_RULES_VERSION,
+    _classify_setup_playbook_key,
     _compute_calibrations_and_summary,
     _extract_entries_from_state,
     _grade_single_entry,
     _merge_cycle_calls,
     _run_causal_walkforward_replay,
     build_ledger_payload,
+    evaluate_and_calibrate_evolution,
+    ledger_path_for,
+    prepare_cycle_predictions,
     recalculate_ledger_entries,
     reconcile_state_and_ledger,
 )
+from src.research.macro_regime_signals import build_macro_regime_signals
+from src.storage import atomic_write_json_file
 
 
 def _trading_dates(count: int, *, end: date) -> list[str]:
@@ -95,7 +102,7 @@ def _make_minimal_state(
     theme_comparison: list[ThemeComparison] | None = None,
     mainlines: list[MainlineItem] | None = None,
 ) -> StateResponse:
-    default_ml = mainlines or [
+    default_ml = mainlines if mainlines is not None else [
         MainlineItem(
             id="M1",
             title="芯片设计与计算",
@@ -749,3 +756,502 @@ def test_phase2_2_slow_rrg_lag_candidate_sync_and_plunge_guard() -> None:
     assert "正向替补" not in c_gold.tier_label
     assert "领涨象限" not in c_gold.tier_label
     assert c_gold.tier_label in ("高位回撤观察", "转弱清退观察")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.3 Patch: Idempotent v2.3 horizon backfill + Cash/Bond ETF cleanroom
+# ---------------------------------------------------------------------------
+
+
+def test_phase2_3_legacy_graded_setup_long_auto_backfill_and_unrecalculable_guard(
+    tmp_path: Path,
+) -> None:
+    """Pipeline auto-backfills legacy graded setup_long lacking horizon_target_price without ever reopening unbackfillable history."""
+    from src.research.evolution import _needs_v23_horizon_backfill
+
+    dates = _trading_dates(42, end=date(2026, 12, 16))
+    rec_date = dates[-4]  # 3 completed future sessions: dates[-3], dates[-2], dates[-1]
+    now_utc = datetime(2026, 12, 16, 22, 0, tzinfo=timezone.utc)
+
+    nvda_closes = [100.0 + ((i % 3) - 1) * 0.5 for i in range(38)] + [100.0, 102.0, 104.5, 99.0]
+    nvda_opens = [c - 0.3 for c in nvda_closes]
+    nvda_highs = [c + 1.5 for c in nvda_closes]
+    nvda_lows = [c - 1.5 for c in nvda_closes]
+    nvda_opens[-3], nvda_highs[-3], nvda_lows[-3] = 100.5, 103.5, 98.5
+    nvda_opens[-2], nvda_highs[-2], nvda_lows[-2] = 102.0, 106.5, 101.5
+    nvda_opens[-1], nvda_highs[-1], nvda_lows[-1] = 103.0, 103.5, 98.5
+
+    spy_closes = [500.0] * 42
+    spy_ser = SymbolSeries(
+        spec=SymbolSpec("SPY", "标普500 ETF", "index_etf", "US"),
+        dates=dates,
+        opens=spy_closes,
+        highs=[501.0] * 42,
+        lows=[499.0] * 42,
+        closes=spy_closes,
+        volumes=[50_000_000.0] * 42,
+        quote=QuoteItem(sym="SPY", name="标普500 ETF", price=500.0, tsUtc="2026-12-16T21:00:00Z"),
+    )
+    nvda_ser = SymbolSeries(
+        spec=SymbolSpec("NVDA", "英伟达", "equity_ai", "US"),
+        dates=dates,
+        opens=nvda_opens,
+        highs=nvda_highs,
+        lows=nvda_lows,
+        closes=nvda_closes,
+        volumes=[40_000_000.0] * 42,
+        quote=QuoteItem(sym="NVDA", name="英伟达", price=99.0, tsUtc="2026-12-16T21:00:00Z"),
+    )
+    # Only 2 completed future sessions after dates[-3] -> must NOT reopen graded entry!
+    short_ser = SymbolSeries(
+        spec=SymbolSpec("SHORTBAR", "短K线测试", "equity_ai", "US"),
+        dates=dates[-3:],
+        opens=[100.0, 101.0, 102.0],
+        highs=[101.0, 102.0, 103.0],
+        lows=[99.0, 100.0, 101.0],
+        closes=[100.0, 101.0, 101.8],
+        volumes=[10_000_000.0] * 3,
+        quote=QuoteItem(sym="SHORTBAR", name="短K线测试", price=101.8, tsUtc="2026-12-16T21:00:00Z"),
+    )
+    market = _make_snapshot({"SPY": spy_ser, "NVDA": nvda_ser, "SHORTBAR": short_ser}, now_utc=now_utc)
+
+    legacy_ok = {
+        "call_id": f"{rec_date}:setup_long:NVDA",
+        "signal_key": f"{rec_date}:setup:NVDA",
+        "publish_batch_id": "batch-legacy",
+        "signal_version": 1,
+        "scoring_role": "primary_first_call",
+        "rules_version": "2.2",
+        "recorded_date": rec_date,
+        "evaluated_date": dates[-1],
+        "kind": "setup_long",
+        "playbook_key": "leader_momentum",
+        "symbol": "NVDA",
+        "label": "#1 英伟达",
+        "stance": "A级 · 顺势主攻",
+        "position_pct": 10.0,
+        "conviction_tier": "A",
+        "entry_price": 100.0,
+        "stop_price": 96.0,
+        "target_price": 125.0,
+        "exit_price": 99.0,
+        "return_pct": -1.0,
+        "excess_vs_spy_pct": -1.0,
+        "barrier_outcome": "time_exit",
+        "outcome": "LOSS",
+        "benchmark_symbol": "SPY",
+        "benchmark_entry_date": rec_date,
+        "benchmark_entry_price": 500.0,
+        "status": "graded",
+    }
+    legacy_missing_sym = {
+        **legacy_ok,
+        "call_id": f"{rec_date}:setup_long:DELISTED",
+        "signal_key": f"{rec_date}:setup:DELISTED",
+        "symbol": "DELISTED",
+        "exit_price": 97.5,
+        "return_pct": -2.5,
+        "excess_vs_spy_pct": -2.5,
+        "outcome": "LOSS",
+    }
+    legacy_short_bars = {
+        **legacy_ok,
+        "call_id": f"{dates[-3]}:setup_long:SHORTBAR",
+        "signal_key": f"{dates[-3]}:setup:SHORTBAR",
+        "recorded_date": dates[-3],
+        "symbol": "SHORTBAR",
+        "exit_price": 101.8,
+        "return_pct": 1.8,
+        "excess_vs_spy_pct": 1.8,
+        "outcome": "WIN",
+    }
+    legacy_bad_target = {
+        **legacy_ok,
+        "call_id": f"{dates[-5]}:setup_long:NVDA",
+        "signal_key": f"{dates[-5]}:setup:NVDA",
+        "recorded_date": dates[-5],
+        "target_price": 95.0,  # target_price <= entry_price -> invalid
+        "exit_price": 101.2,
+        "return_pct": 1.2,
+        "excess_vs_spy_pct": 1.2,
+        "outcome": "WIN",
+    }
+
+    assert _needs_v23_horizon_backfill(legacy_ok, market) is True
+    assert _needs_v23_horizon_backfill(legacy_missing_sym, market) is False
+    assert _needs_v23_horizon_backfill(legacy_short_bars, market) is False
+    assert _needs_v23_horizon_backfill(legacy_bad_target, market) is False
+
+    state_path = tmp_path / "state.json"
+    seed_entries = [legacy_ok, legacy_missing_sym, legacy_short_bars, legacy_bad_target]
+    atomic_write_json_file(ledger_path_for(state_path), build_ledger_payload(seed_entries, publish_batch_id="seed"))
+
+    # Production pipeline pass 1: auto-backfills NVDA, preserves unbackfillable graded entries safely
+    state = _make_minimal_state(setups=[], mainlines=[])
+    summary1, ledger1 = prepare_cycle_predictions(
+        state,
+        market,
+        state_path=state_path,
+        replay_entries=[],
+        publish_batch_id="batch-p23-1",
+    )
+    by_cid = {e["call_id"]: e for e in ledger1["entries"]}
+
+    nv = by_cid[legacy_ok["call_id"]]
+    assert nv["status"] == "graded"
+    assert nv["rules_version"] == "2.3"
+    assert nv["horizon_target_price"] is not None and nv["horizon_target_price"] < 107.5
+    assert nv["barrier_resolution"] == "TARGET_HIT"
+    assert nv["outcome"] == "WIN"
+    assert nv["recalc_status"] == "ok"
+
+    for orig in (legacy_missing_sym, legacy_short_bars, legacy_bad_target):
+        got = by_cid[orig["call_id"]]
+        assert got["status"] == "graded", f"{orig['call_id']} must NOT reopen to open"
+        assert got["return_pct"] == orig["return_pct"]
+        assert got["outcome"] == orig["outcome"]
+        assert got["exit_price"] == orig["exit_price"]
+        assert got["recalc_status"] == "unrecalculable"
+
+    rec1 = reconcile_state_and_ledger({"evolution": summary1.model_dump(mode="json")}, ledger1)
+    assert rec1["matched"] is True, rec1["issues"]
+
+    # Persist and run pass 2 -> strictly idempotent hash & zero re-attempts
+    atomic_write_json_file(ledger_path_for(state_path), ledger1)
+    summary2, ledger2 = prepare_cycle_predictions(
+        state,
+        market,
+        state_path=state_path,
+        replay_entries=[],
+        publish_batch_id="batch-p23-2",
+    )
+    assert ledger2["ledger_sha256"] == ledger1["ledger_sha256"]
+    assert summary2.ledger_sha256 == summary1.ledger_sha256
+
+    # Direct recalculate_ledger_entries(force_all=True) shares the same guard (never downgrades graded -> open)
+    forced = recalculate_ledger_entries([legacy_short_bars, legacy_bad_target], market)
+    assert all(e["status"] == "graded" and e["recalc_status"] == "unrecalculable" for e in forced)
+
+
+def test_phase2_3_cash_like_etf_cleanroom_across_ledger_extract_replay_and_reconcile(
+    tmp_path: Path,
+) -> None:
+    """BIL/SGOV cash-like ETFs are purged from ledger, extraction, and causal replay while GEM still reads BIL."""
+    dates = _trading_dates(42, end=date(2026, 12, 16))
+    rec_date = dates[-4]
+    now_utc = datetime(2026, 12, 16, 22, 0, tzinfo=timezone.utc)
+
+    spy_ser = SymbolSeries(
+        spec=SymbolSpec("SPY", "标普500 ETF", "index_etf", "US"),
+        dates=dates,
+        opens=[500.0] * 42,
+        highs=[502.0] * 42,
+        lows=[498.0] * 42,
+        closes=[500.0] * 42,
+        volumes=[50_000_000.0] * 42,
+        quote=QuoteItem(sym="SPY", name="标普500 ETF", price=500.0, tsUtc="2026-12-16T21:00:00Z"),
+    )
+    bil_closes = [91.40 + i * 0.004 for i in range(42)]
+    bil_ser = SymbolSeries(
+        spec=SymbolSpec("BIL", "1-3月短债现金 ETF", "cash_etf", "US"),
+        dates=dates,
+        opens=bil_closes,
+        highs=[c + 0.02 for c in bil_closes],
+        lows=[c - 0.02 for c in bil_closes],
+        closes=bil_closes,
+        volumes=[8_000_000.0] * 42,
+        quote=QuoteItem(sym="BIL", name="1-3月短债现金 ETF", price=bil_closes[-1], tsUtc="2026-12-16T21:00:00Z"),
+    )
+    sgov_closes = [100.10 + i * 0.005 for i in range(42)]
+    sgov_ser = SymbolSeries(
+        spec=SymbolSpec("SGOV", "0-3月短债现金 ETF", "cash_etf", "US"),
+        dates=dates,
+        opens=sgov_closes,
+        highs=[c + 0.02 for c in sgov_closes],
+        lows=[c - 0.02 for c in sgov_closes],
+        closes=sgov_closes,
+        volumes=[6_000_000.0] * 42,
+        quote=QuoteItem(sym="SGOV", name="0-3月短债现金 ETF", price=sgov_closes[-1], tsUtc="2026-12-16T21:00:00Z"),
+    )
+    nvda_closes = [100.0 + i * 0.5 for i in range(42)]
+    nvda_ser = SymbolSeries(
+        spec=SymbolSpec("NVDA", "英伟达", "equity_ai", "US"),
+        dates=dates,
+        opens=[c - 0.2 for c in nvda_closes],
+        highs=[c + 1.5 for c in nvda_closes],
+        lows=[c - 1.0 for c in nvda_closes],
+        closes=nvda_closes,
+        volumes=[40_000_000.0] * 42,
+        quote=QuoteItem(sym="NVDA", name="英伟达", price=nvda_closes[-1], tsUtc="2026-12-16T21:00:00Z"),
+    )
+    market = _make_snapshot(
+        {"SPY": spy_ser, "BIL": bil_ser, "SGOV": sgov_ser, "NVDA": nvda_ser},
+        now_utc=now_utc,
+    )
+
+    def _mk_setup(sym: str, name: str, px: float) -> ResearchSetup:
+        return ResearchSetup(
+            symbol=sym,
+            name=name,
+            mainline="M1",
+            category="hedge" if sym in ("BIL", "SGOV") else "leader",
+            category_label="宏观防御",
+            summary="测试标的",
+            valuation=SetupValuation(note="测试"),
+            last_price=px,
+            invalidation_price=round(px * 0.96, 2),
+            target_price=round(px * 1.06, 2),
+            reward_risk=1.5,
+            source_url=f"https://finance.yahoo.com/quote/{sym}/",
+            evidence_status="available",
+            scenario_note="观察",
+            technicals=QuantTechnicals(atr14=1.5, above_bbi=True, macd_state="bull"),
+            risk_guide=ReferenceRiskGuide(eligible=True),
+            rank=1,
+            conviction_score=80,
+            conviction_tier="B",
+            conviction_label="B级 · 右侧试错观察",
+            position_pct=5.0,
+        )
+
+    state = _make_minimal_state(
+        setups=[
+            _mk_setup("BIL", "1-3月短债现金 ETF", 91.51),
+            _mk_setup("SGOV", "0-3月短债现金 ETF", 100.20),
+            _mk_setup("NVDA", "英伟达", nvda_closes[-1]),
+        ],
+        mainlines=[],
+    )
+
+    extracted = _extract_entries_from_state(state, market, dates[-1], publish_batch_id="batch-cash")
+    extracted_syms = {e["symbol"] for e in extracted}
+    assert "BIL" not in extracted_syms
+    assert "SGOV" not in extracted_syms
+    assert "NVDA" in extracted_syms
+
+    replay_recs = _run_causal_walkforward_replay(market, window_days=15, horizon=3)
+    replay_syms = {r["symbol"] for r in replay_recs}
+    assert "BIL" not in replay_syms
+    assert "SGOV" not in replay_syms
+
+    # Seed historical ledger containing legacy BIL & SGOV entries + 1 NVDA entry
+    state_path = tmp_path / "state.json"
+    raw_legacy_ledger = {
+        "version": 2,
+        "rules_version": "2.3",
+        "scoring_basis": "first_published_per_day",
+        "publish_batch_id": "seed-bil",
+        "entries": [
+            {
+                "call_id": f"{rec_date}:setup_long:BIL",
+                "signal_key": f"{rec_date}:setup:BIL",
+                "publish_batch_id": "seed-bil",
+                "signal_version": 1,
+                "scoring_role": "primary_first_call",
+                "rules_version": "2.3",
+                "recorded_date": rec_date,
+                "evaluated_date": dates[-1],
+                "kind": "setup_long",
+                "playbook_key": "defensive_hedge",
+                "symbol": "BIL",
+                "entry_price": 91.51,
+                "exit_price": 91.54,
+                "horizon_target_price": 95.4655,
+                "return_pct": 0.03,
+                "excess_vs_spy_pct": 1.33,
+                "position_pct": 3.0,
+                "conviction_tier": "B",
+                "outcome": "WIN",
+                "status": "graded",
+            },
+            {
+                "call_id": f"{rec_date}:setup_long:SGOV",
+                "signal_key": f"{rec_date}:setup:SGOV",
+                "publish_batch_id": "seed-bil",
+                "signal_version": 1,
+                "scoring_role": "primary_first_call",
+                "rules_version": "2.3",
+                "recorded_date": rec_date,
+                "evaluated_date": dates[-1],
+                "kind": "setup_long",
+                "playbook_key": "defensive_hedge",
+                "symbol": "SGOV",
+                "entry_price": 100.15,
+                "exit_price": 100.18,
+                "horizon_target_price": 104.0,
+                "return_pct": 0.03,
+                "excess_vs_spy_pct": 1.33,
+                "position_pct": 3.0,
+                "conviction_tier": "B",
+                "outcome": "WIN",
+                "status": "graded",
+            },
+            {
+                "call_id": f"{rec_date}:setup_long:NVDA",
+                "signal_key": f"{rec_date}:setup:NVDA",
+                "publish_batch_id": "seed-bil",
+                "signal_version": 1,
+                "scoring_role": "primary_first_call",
+                "rules_version": "2.3",
+                "recorded_date": rec_date,
+                "evaluated_date": dates[-1],
+                "kind": "setup_long",
+                "playbook_key": "leader_momentum",
+                "symbol": "NVDA",
+                "entry_price": nvda_closes[-4],
+                "exit_price": nvda_closes[-1],
+                "horizon_target_price": nvda_closes[-4] + 3.0,
+                "return_pct": 1.5,
+                "excess_vs_spy_pct": 1.5,
+                "position_pct": 8.0,
+                "conviction_tier": "A",
+                "outcome": "WIN",
+                "status": "graded",
+            },
+        ],
+    }
+    atomic_write_json_file(ledger_path_for(state_path), raw_legacy_ledger)
+
+    summary, ledger_payload = prepare_cycle_predictions(
+        state,
+        market,
+        state_path=state_path,
+        publish_batch_id="batch-cash-clean",
+    )
+    assert all(e["symbol"] not in ("BIL", "SGOV") for e in ledger_payload["entries"])
+    assert all(r.symbol not in ("BIL", "SGOV") for r in summary.recent_graded)
+    assert summary.live_setup_stats is not None
+    assert summary.live_setup_stats.total == 1
+
+    rec = reconcile_state_and_ledger({"evolution": summary.model_dump(mode="json")}, ledger_payload)
+    assert rec["matched"] is True, rec["issues"]
+
+    # Also verify evaluate_and_calibrate_evolution cleans legacy BIL/SGOV
+    ev_summary, _ = evaluate_and_calibrate_evolution(market, None, state_path=state_path, persist=False)
+    assert all(r.symbol not in ("BIL", "SGOV") for r in ev_summary.recent_graded)
+
+    # GEM macro regime still reads BIL from market.series_map normally
+    macro_bundle = build_macro_regime_signals(market)
+    assert macro_bundle is not None and "BIL" in market.series_map
+
+
+def test_phase2_3_bond_hedge_etf_playbook_priority_over_spring_and_vcp() -> None:
+    """Bond/Treasury hedge ETFs (SHY/AGG/IEF/TLT) classify as defensive_hedge even when vcp_or_pivot or spring is True."""
+    assert _classify_setup_playbook_key("hedge", False, True, True) == "defensive_hedge"
+    assert _classify_setup_playbook_key("hedge", False, False, True) == "defensive_hedge"
+    assert _classify_setup_playbook_key("hedge", False, True, False) == "defensive_hedge"
+    assert _classify_setup_playbook_key("hedge", True, True, True) == "ice_veto_guard"
+
+    dates = _trading_dates(42, end=date(2026, 12, 16))
+    now_utc = datetime(2026, 12, 16, 22, 0, tzinfo=timezone.utc)
+
+    spy_ser = SymbolSeries(
+        spec=SymbolSpec("SPY", "标普500 ETF", "index_etf", "US"),
+        dates=dates,
+        opens=[500.0] * 42,
+        highs=[502.0] * 42,
+        lows=[498.0] * 42,
+        closes=[500.0] * 42,
+        volumes=[50_000_000.0] * 42,
+        quote=QuoteItem(sym="SPY", name="标普500 ETF", price=500.0, tsUtc="2026-12-16T21:00:00Z"),
+    )
+    # SHY tight rising channel above BBI with narrow VCP-like range and a bullish sweep bar
+    shy_closes = [82.0 + i * 0.03 for i in range(42)]
+    shy_opens = [c - 0.01 for c in shy_closes]
+    shy_highs = [c + 0.04 for c in shy_closes]
+    shy_lows = [c - 0.04 for c in shy_closes]
+    shy_ser = SymbolSeries(
+        spec=SymbolSpec("SHY", "1-3年美债 ETF", "rates_etf", "US"),
+        dates=dates,
+        opens=shy_opens,
+        highs=shy_highs,
+        lows=shy_lows,
+        closes=shy_closes,
+        volumes=[3_000_000.0] * 42,
+        quote=QuoteItem(sym="SHY", name="1-3年美债 ETF", price=shy_closes[-1], tsUtc="2026-12-16T21:00:00Z"),
+    )
+    agg_closes = [98.0 + i * 0.04 for i in range(42)]
+    agg_ser = SymbolSeries(
+        spec=SymbolSpec("AGG", "美国综合债 ETF", "rates_etf", "US"),
+        dates=dates,
+        opens=[c - 0.02 for c in agg_closes],
+        highs=[c + 0.06 for c in agg_closes],
+        lows=[c - 0.06 for c in agg_closes],
+        closes=agg_closes,
+        volumes=[5_000_000.0] * 42,
+        quote=QuoteItem(sym="AGG", name="美国综合债 ETF", price=agg_closes[-1], tsUtc="2026-12-16T21:00:00Z"),
+    )
+    ief_closes = [94.0 + i * 0.05 for i in range(42)]
+    ief_ser = SymbolSeries(
+        spec=SymbolSpec("IEF", "7-10年美债 ETF", "rates_etf", "US"),
+        dates=dates,
+        opens=[c - 0.02 for c in ief_closes],
+        highs=[c + 0.08 for c in ief_closes],
+        lows=[c - 0.08 for c in ief_closes],
+        closes=ief_closes,
+        volumes=[4_000_000.0] * 42,
+        quote=QuoteItem(sym="IEF", name="7-10年美债 ETF", price=ief_closes[-1], tsUtc="2026-12-16T21:00:00Z"),
+    )
+    market = _make_snapshot(
+        {"SPY": spy_ser, "SHY": shy_ser, "AGG": agg_ser, "IEF": ief_ser},
+        now_utc=now_utc,
+    )
+
+    shy_setup = ResearchSetup(
+        symbol="SHY",
+        name="1-3年美债 ETF",
+        mainline="M1",
+        category="hedge",
+        category_label="宏观防御",
+        summary="短端美债对冲",
+        valuation=SetupValuation(note="利率对冲"),
+        last_price=shy_closes[-1],
+        invalidation_price=round(shy_closes[-1] - 0.5, 2),
+        target_price=round(shy_closes[-1] + 1.0, 2),
+        reward_risk=2.0,
+        source_url="https://finance.yahoo.com/quote/SHY/",
+        evidence_status="available",
+        scenario_note="防守对冲",
+        technicals=QuantTechnicals(
+            atr14=0.12,
+            above_bbi=True,
+            macd_state="bull",
+            vcp_squeeze=True,
+            liquidity_sweep_bull=True,
+        ),
+        risk_guide=ReferenceRiskGuide(eligible=True),
+        rank=1,
+        conviction_score=76,
+        conviction_tier="B",
+        conviction_label="B级 · 防御对冲",
+        position_pct=6.0,
+    )
+    ief_mainline = MainlineItem(
+        id="M1",
+        title="利率避险与美债对冲",
+        action="防御配置",
+        action_tone="sage",
+        first_seen="2026-12-10",
+        score=75,
+        status="稳步走强",
+        chain="美债收益率回落 | 避险资金回流中久期美债 | 观察利率拐点 | 严守防守位",
+        stocks="IEF:7-10年美债 ETF, SHY:1-3年美债 ETF, AGG:美国综合债 ETF",
+        anchor_sym="IEF",
+        accel=98.0,
+        flip=92.0,
+        spark=[94.0, 94.5, 95.0, 96.0],
+        plain="利率避险对冲维持偏强。",
+        summary="债市避险结构清晰。",
+        watch_points="关注 $92.00 防守位。",
+        source_url="https://finance.yahoo.com/quote/IEF/",
+    )
+    state = _make_minimal_state(setups=[shy_setup], mainlines=[ief_mainline])
+    extracted = _extract_entries_from_state(state, market, dates[-1], publish_batch_id="batch-bond")
+    by_kind_sym = {(e["kind"], e["symbol"]): e for e in extracted}
+    assert by_kind_sym[("setup_long", "SHY")]["playbook_key"] == "defensive_hedge"
+    assert by_kind_sym[("mainline", "IEF")]["playbook_key"] == "defensive_hedge"
+
+    replay_recs = _run_causal_walkforward_replay(market, window_days=15, horizon=3)
+    bond_long_replays = [r for r in replay_recs if r["symbol"] in ("SHY", "AGG", "IEF") and r["kind"] == "setup_long"]
+    assert bond_long_replays, "Expected defensive_hedge causal replay records for above-BBI bond hedge ETFs"
+    assert all(r["playbook_key"] == "defensive_hedge" for r in bond_long_replays), bond_long_replays
