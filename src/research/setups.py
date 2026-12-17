@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from datetime import date, time, timedelta
 from statistics import median
 from typing import Any, Literal
@@ -54,6 +55,292 @@ _PE_OR_DISCOUNT_TAG_RE = re.compile(
 
 EARNINGS_BLINDBOX_CAP_REASON = "财报盲盒窗口封顶(≤58·防隔夜跳空)"
 DEMOTE_SECTOR_CAP_REASON = "所属板块列降级席·防补跌封顶(≤65)"
+
+# SSOT thresholds for forward P/E single-step jump anomaly detection (shared across setups, analyst, auditor)
+PE_JUMP_STEP_THRESHOLD = 0.40
+PE_JUMP_EARNINGS_WINDOW_DAYS = 7
+PE_JUMP_SPLIT_RATIO_THRESHOLD = 0.25
+PE_JUMP_PROMPT_MASK = "远期PE口径跳变待核（禁引折价）"
+
+_PE_COMPARE_AND_DISCOUNT_TAIL = (
+    r"(?:[\s，,、/]*?"
+    r"(?:(?:较|对|相对|比|vs\.?|对比|相比)\s*"
+    r"(?:自身|历史|近\d+期|自身近\d+期)?(?:历史|中位|均值|均线)?\s*(?:\d+(?:\.\d+)?\s*(?:x|倍)?)?\s*)?"
+    r"(?:(?:深度?|极端|显著|大幅|明显|严重|高位|低位|合理)?(?:折价|深折|低估)(?:\s*\d+(?:\.\d+)?%?)?|"
+    r"(?:具备|拥有|提供|构成|带来|形成)?\s*(?:深度|明显|显著|强)?(?:低估|估值)?安全垫|"
+    r"估值洼地|估值优势|便宜)"
+    r")*"
+)
+_PE_STANDALONE_DISCOUNT_CLAIM_RE = re.compile(
+    r"(?:(?:具备|拥有|提供|构成|带来|形成)\s*)?"
+    r"(?:(?:较|对|相对|比)\s*(?:自身|历史|近\d+期|自身近\d+期)?(?:历史|中位|均值)?\s*(?:\d+(?:\.\d+)?\s*(?:x|倍)?)?\s*"
+    r"(?:深度?|极端|显著|大幅|明显)?(?:深折|折价)(?:\s*\d+(?:\.\d+)?%?)?|"
+    r"(?:深度|极端|显著|大幅)折价(?:\s*\d+(?:\.\d+)?%?)?|"
+    r"深折(?:\s*\d+(?:\.\d+)?%?)?|"
+    r"深度低估|"
+    r"(?:低估|估值)安全垫|"
+    r"估值洼地)"
+)
+_PE_PRE_TICKER_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{1,5}(?:\.[A-Z])?)(?![A-Za-z0-9])")
+
+
+def is_bound_mainline_setup(mainline: str | None, binding_status: str | None = None) -> bool:
+    """SSOT predicate: True iff a setup is bound to an active M1-M5 mainline (exempt from standalone demote cap)."""
+    ml_u = str(mainline or "").strip().upper()
+    if not ml_u or ml_u == "INDEPENDENT":
+        return False
+    if binding_status is not None and str(binding_status).strip().upper() != "BOUND":
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class PeJumpAnomalyInfo:
+    """Single-source-of-truth result for single-step forward P/E jump anomaly detection."""
+
+    is_anomaly: bool
+    forward_pe: float | None = None
+    prev_snapshot_pe: float | None = None
+    reference_pe: float | None = None
+    jump_pct: float | None = None
+    note: str = ""
+
+
+def detect_forward_pe_jump_anomaly(
+    fund_data: Any | None,
+    series: SymbolSeries | None,
+    market_date: date,
+) -> PeJumpAnomalyInfo:
+    """Detect unexplained single-step forward P/E jump (>40% vs prior snapshot without recent earnings or split)."""
+    if fund_data is None:
+        return PeJumpAnomalyInfo(is_anomaly=False)
+    forward_pe = getattr(fund_data, "forward_pe", None)
+    hist_raw = getattr(fund_data, "historical_forward_pe", None) or ()
+    hist = tuple(float(x) for x in hist_raw if x is not None and math.isfinite(float(x)) and float(x) > 0)
+    reference = round(median(hist), 2) if len(hist) >= 3 else None
+    if forward_pe is None or not math.isfinite(float(forward_pe)) or float(forward_pe) <= 0 or not hist:
+        return PeJumpAnomalyInfo(
+            is_anomaly=False,
+            forward_pe=float(forward_pe) if (forward_pe is not None and math.isfinite(float(forward_pe))) else None,
+            reference_pe=reference,
+        )
+    fpe = float(forward_pe)
+    prev_snapshot_pe = hist[0]
+    step_jump = abs(fpe - prev_snapshot_pe) / prev_snapshot_pe
+    if step_jump <= PE_JUMP_STEP_THRESHOLD:
+        return PeJumpAnomalyInfo(
+            is_anomaly=False,
+            forward_pe=fpe,
+            prev_snapshot_pe=prev_snapshot_pe,
+            reference_pe=reference,
+        )
+
+    has_recent_earnings = False
+    earnings_day = getattr(fund_data, "earnings_day", None)
+    if earnings_day:
+        try:
+            e_day = date.fromisoformat(str(earnings_day)[:10])
+            has_recent_earnings = abs((market_date - e_day).days) <= PE_JUMP_EARNINGS_WINDOW_DAYS
+        except ValueError:
+            has_recent_earnings = False
+
+    has_split_event = False
+    if series is not None and len(series.closes) >= 2 and len(series.adj_closes) == len(series.closes):
+        c_prev, c_cur = series.closes[-2], series.closes[-1]
+        a_prev, a_cur = series.adj_closes[-2], series.adj_closes[-1]
+        if c_prev > 0 and c_cur > 0 and a_prev > 0 and a_cur > 0:
+            raw_ratio = c_cur / c_prev
+            adj_ratio = a_cur / a_prev
+            if adj_ratio > 0 and abs(raw_ratio / adj_ratio - 1.0) > PE_JUMP_SPLIT_RATIO_THRESHOLD:
+                has_split_event = True
+
+    if has_recent_earnings or has_split_event:
+        return PeJumpAnomalyInfo(
+            is_anomaly=False,
+            forward_pe=fpe,
+            prev_snapshot_pe=prev_snapshot_pe,
+            reference_pe=reference,
+        )
+
+    jump_pct = ((fpe / prev_snapshot_pe) - 1.0) * 100.0
+    note = (
+        f" 口径波动提示：当期远期PE({fpe:.1f}x)较上一快照({prev_snapshot_pe:.1f}x)"
+        f"单次跳变 {jump_pct:+.1f}%（无近期财报/拆股事件），暂停低估满分加分。"
+    )
+    return PeJumpAnomalyInfo(
+        is_anomaly=True,
+        forward_pe=fpe,
+        prev_snapshot_pe=prev_snapshot_pe,
+        reference_pe=reference,
+        jump_pct=round(jump_pct, 2),
+        note=note,
+    )
+
+
+def collect_pe_jump_anomalies(market: MarketSnapshot) -> dict[str, PeJumpAnomalyInfo]:
+    """Return `{SYMBOL: PeJumpAnomalyInfo}` for all symbols hitting SSOT forward P/E jump anomaly."""
+    valuations_map = getattr(market, "valuations", None) or {}
+    if not valuations_map:
+        return {}
+    smap = getattr(market, "series_map", None) or {}
+    market_date = market.fetched_at_utc.astimezone(TZ_ET).date()
+    out: dict[str, PeJumpAnomalyInfo] = {}
+    for raw_sym, val in valuations_map.items():
+        sym_u = str(raw_sym or "").strip().upper()
+        if not sym_u:
+            continue
+        ser = smap.get(raw_sym) or smap.get(sym_u)
+        info = detect_forward_pe_jump_anomaly(val, ser, market_date)
+        if info.is_anomaly:
+            out[sym_u] = info
+    return out
+
+
+def _pe_number_matches_anomaly(num_val: float, target_pe: float) -> bool:
+    return abs(num_val - target_pe) <= max(0.15, target_pe * 0.025)
+
+
+def sanitize_pe_jump_anomaly_text(
+    text: str,
+    pe_anomalies: dict[str, PeJumpAnomalyInfo],
+    *,
+    context_symbols: set[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Scrub anomalous forward P/E numbers and discount/cushion phrasing for pe_jump_anomaly symbols.
+
+    Returns `(cleaned_text, hit_symbols)`. Idempotent and preserves non-anomalous peer valuations intact.
+    """
+    if not text or not pe_anomalies:
+        return text, []
+
+    cleaned = text
+    hits: list[str] = []
+    ctx_syms = {s.strip().upper() for s in (context_symbols or set()) if s and s.strip()}
+
+    for sym, info in sorted(pe_anomalies.items()):
+        target_pe = info.forward_pe
+        if target_pe is None or not math.isfinite(target_pe) or target_pe <= 0:
+            continue
+        cn_name = str(SYMBOL_NAME_MAP.get(sym) or "").strip()
+        alias_parts = [rf"(?<![A-Za-z0-9]){re.escape(sym)}(?![A-Za-z0-9])"]
+        if cn_name and len(cn_name) >= 2 and cn_name.upper() != sym:
+            alias_parts.append(re.escape(cn_name))
+        alias_pat = "|".join(alias_parts)
+        sym_hit = False
+
+        # Pass 1: Explicit symbol/name + anomalous PE token (+ optional comparison & discount tail)
+        sym_pe_re = re.compile(
+            rf"(?P<prefix>(?:{alias_pat})[\s:：(\（的当前]*)"
+            rf"(?P<pe_body>"
+            rf"(?:(?:远期|预期|前瞻)?\s*(?:P/?E|市盈率)\s*[=:：]?\s*(?P<num1>\d+(?:\.\d+)?)\s*(?:x|倍)?)"
+            rf"|(?:(?P<num2>\d+(?:\.\d+)?)\s*(?:x|倍)(?:\s*(?:远期|预期|前瞻)?\s*(?:P/?E|市盈率))?)"
+            rf")"
+            rf"(?P<tail>{_PE_COMPARE_AND_DISCOUNT_TAIL})",
+            flags=re.IGNORECASE,
+        )
+
+        def _repl_sym_pe(m: re.Match[str], _tpe: float = target_pe) -> str:
+            nonlocal sym_hit
+            raw_num = m.group("num1") or m.group("num2")
+            try:
+                val = float(raw_num)
+            except (TypeError, ValueError):
+                return m.group(0)
+            if not _pe_number_matches_anomaly(val, _tpe):
+                return m.group(0)
+            sym_hit = True
+            return f"{m.group('prefix')}{PE_JUMP_PROMPT_MASK}"
+
+        cleaned = sym_pe_re.sub(_repl_sym_pe, cleaned)
+
+        # Pass 2: Anomalous PE (+ optional discount tail) immediately preceding symbol/name (e.g. '7.3x深折的NVDA')
+        pre_sym_pe_re = re.compile(
+            rf"(?P<pe_body>"
+            rf"(?:(?:远期|预期|前瞻)?\s*(?:P/?E|市盈率)\s*[=:：]?\s*(?P<num1>\d+(?:\.\d+)?)\s*(?:x|倍)?)"
+            rf"|(?:(?P<num2>\d+(?:\.\d+)?)\s*(?:x|倍)(?:\s*(?:远期|预期|前瞻)?\s*(?:P/?E|市盈率))?)"
+            rf")"
+            rf"(?P<tail>{_PE_COMPARE_AND_DISCOUNT_TAIL})"
+            rf"(?P<suffix>\s*的?\s*(?:{alias_pat}))",
+            flags=re.IGNORECASE,
+        )
+
+        def _repl_pre_sym_pe(m: re.Match[str], _tpe: float = target_pe) -> str:
+            nonlocal sym_hit
+            raw_num = m.group("num1") or m.group("num2")
+            try:
+                val = float(raw_num)
+            except (TypeError, ValueError):
+                return m.group(0)
+            if not _pe_number_matches_anomaly(val, _tpe):
+                return m.group(0)
+            sym_hit = True
+            return f"{PE_JUMP_PROMPT_MASK}{m.group('suffix')}"
+
+        cleaned = pre_sym_pe_re.sub(_repl_pre_sym_pe, cleaned)
+
+        # Pass 3: Explicit symbol/name followed within same clause by discount/undervaluation claim (without repeating PE)
+        sym_disc_re = re.compile(
+            rf"(?P<prefix>(?:{alias_pat})[^。；;|，,\n]{{0,24}}?)"
+            rf"(?P<claim>{_PE_STANDALONE_DISCOUNT_CLAIM_RE.pattern})",
+            flags=re.IGNORECASE,
+        )
+
+        def _repl_sym_disc(m: re.Match[str], _sym: str = sym) -> str:
+            nonlocal sym_hit
+            pref = m.group("prefix")
+            # Do not cross another ticker in the same clause, and stay idempotent if already masked
+            if PE_JUMP_PROMPT_MASK in pref or "禁引折价" in pref or "口径跳变待核" in pref:
+                return m.group(0)
+            other_tickers = [t.upper() for t in _PE_PRE_TICKER_RE.findall(pref) if t.upper() != _sym]
+            if other_tickers:
+                return m.group(0)
+            sym_hit = True
+            return f"{pref}{PE_JUMP_PROMPT_MASK}"
+
+        cleaned = sym_disc_re.sub(_repl_sym_disc, cleaned)
+
+        # Pass 4: Context-scoped anomalous PE token when `sym` is in mainline context OR mentioned elsewhere in text
+        if sym in ctx_syms or re.search(alias_pat, cleaned, flags=re.IGNORECASE):
+            ctx_pe_re = re.compile(
+                rf"(?P<pe_body>"
+                rf"(?:(?:远期|预期|前瞻)?\s*(?:P/?E|市盈率)\s*[=:：]?\s*(?P<num1>\d+(?:\.\d+)?)\s*(?:x|倍)?)"
+                rf"|(?:(?P<num2>\d+(?:\.\d+)?)\s*(?:x|倍)(?:\s*(?:远期|预期|前瞻)?\s*(?:P/?E|市盈率))?)"
+                rf")"
+                rf"(?P<tail>{_PE_COMPARE_AND_DISCOUNT_TAIL})",
+                flags=re.IGNORECASE,
+            )
+
+            def _repl_ctx_pe(m: re.Match[str], _tpe: float = target_pe, _sym: str = sym) -> str:
+                nonlocal sym_hit
+                raw_num = m.group("num1") or m.group("num2")
+                try:
+                    val = float(raw_num)
+                except (TypeError, ValueError):
+                    return m.group(0)
+                if not _pe_number_matches_anomaly(val, _tpe):
+                    return m.group(0)
+                # Guard: if another non-anomalous ticker immediately precedes this PE in the same clause, leave it alone
+                win_start = max(0, m.start() - 28)
+                clause_prefix = m.string[win_start : m.start()].split("，")[-1].split(",")[-1].split("；")[-1].split("|")[-1]
+                prev_tickers = [t.upper() for t in _PE_PRE_TICKER_RE.findall(clause_prefix)]
+                if prev_tickers and prev_tickers[-1] != _sym and prev_tickers[-1] not in pe_anomalies:
+                    return m.group(0)
+                sym_hit = True
+                return PE_JUMP_PROMPT_MASK
+
+            cleaned = ctx_pe_re.sub(_repl_ctx_pe, cleaned)
+
+        if sym_hit:
+            hits.append(sym)
+
+    # Collapse accidental consecutive duplicate masks from overlapping clauses
+    if hits:
+        cleaned = re.sub(
+            rf"(?:{re.escape(PE_JUMP_PROMPT_MASK)}[\s，,、/]*){{2,}}",
+            PE_JUMP_PROMPT_MASK,
+            cleaned,
+        )
+    return cleaned, hits
 
 _EARNINGS_CAL_NON_TICKERS = frozenset(
     {"SEC", "ET", "USD", "EPS", "FOMC", "CPI", "PCE", "GDP", "PMI", "NFP", "ISM", "ADP", "NYSE", "BLS", "BEA", "UTC"}
@@ -1890,41 +2177,14 @@ def _setup(
     fund_data = valuations_map.get(sym)
     forward_pe: float | None = None
     discount: float | None = None
-    pe_jump_anomaly = False
-    jump_note = ""
+    jump_info = detect_forward_pe_jump_anomaly(fund_data, series, market_date)
+    pe_jump_anomaly = jump_info.is_anomaly
+    jump_note = jump_info.note
     if fund_data is not None:
         forward_pe = fund_data.forward_pe
         count = len(fund_data.historical_forward_pe)
-        reference = round(median(fund_data.historical_forward_pe), 2) if count >= 3 else None
+        reference = jump_info.reference_pe
         discount = round(100 * (1 - forward_pe / reference), 2) if forward_pe and reference else None
-        if forward_pe is not None and forward_pe > 0 and fund_data.historical_forward_pe:
-            prev_snapshot_pe = fund_data.historical_forward_pe[0]
-            if prev_snapshot_pe and prev_snapshot_pe > 0:
-                step_jump = abs(forward_pe - prev_snapshot_pe) / prev_snapshot_pe
-                if step_jump > 0.40:
-                    has_recent_earnings = False
-                    if fund_data.earnings_day:
-                        try:
-                            e_day = date.fromisoformat(str(fund_data.earnings_day)[:10])
-                            has_recent_earnings = abs((market_date - e_day).days) <= 7
-                        except ValueError:
-                            has_recent_earnings = False
-                    has_split_event = False
-                    if len(series.closes) >= 2 and len(series.adj_closes) == len(series.closes):
-                        c_prev, c_cur = series.closes[-2], series.closes[-1]
-                        a_prev, a_cur = series.adj_closes[-2], series.adj_closes[-1]
-                        if c_prev > 0 and c_cur > 0 and a_prev > 0 and a_cur > 0:
-                            raw_ratio = c_cur / c_prev
-                            adj_ratio = a_cur / a_prev
-                            if adj_ratio > 0 and abs(raw_ratio / adj_ratio - 1.0) > 0.25:
-                                has_split_event = True
-                    if not has_recent_earnings and not has_split_event:
-                        pe_jump_anomaly = True
-                        jump_pct = ((forward_pe / prev_snapshot_pe) - 1.0) * 100.0
-                        jump_note = (
-                            f" 口径波动提示：当期远期PE({forward_pe:.1f}x)较上一快照({prev_snapshot_pe:.1f}x)"
-                            f"单次跳变 {jump_pct:+.1f}%（无近期财报/拆股事件），暂停低估满分加分。"
-                        )
         base_note = (
             f"Yahoo Finance 同一公司最近 {count} 个有效历史快照中位数。估值差随盈利预期变化。"
             if discount is not None
@@ -2264,11 +2524,14 @@ def _setup(
                 }
             )
 
-    # Deterministic demoted-sector peer cap: stocks sharing a demoted candidate sector cannot get IN_ENTRY_ZONE
-    # or outrank active mainline anchors unless backed by an explicit independent event/earnings-beat catalyst.
+    # Deterministic demoted-sector peer cap: applies ONLY to standalone (UNBOUND_STANDALONE) symbols.
+    # Symbols explicitly bound to an active M1-M5 mainline (BOUND) are deterministically exempted from
+    # cross-pool candidate demote caps and execution-status downgrades.
+    is_independent = not is_bound_mainline_setup(mainline_id)
     demote_sector_capped = False
     if (
         has_price
+        and is_independent
         and demoted_sector_label
         and not force_avoid_reason
         and category != "avoid"
@@ -2475,7 +2738,6 @@ def _setup(
     if has_price and pillars is not None and cap_reasons != pillars.cap_reasons:
         pillars = pillars.model_copy(update={"cap_reasons": list(cap_reasons)})
 
-    is_independent = mainline_id == "INDEPENDENT"
     resolved_ml_title = mainline_title if not is_independent else "独立相对强弱/防御标的（非M1–M5主线归属）"
     raw_hint_name = str(hint.get("name_zh") or hint.get("cn_name") or hint.get("name") or "").strip()
     hint_is_code_only = bool(
@@ -2877,17 +3139,19 @@ def build_setups(
     valid_mainline_ids = {line.id for line in mainlines}
     hints = {k.upper(): v for k, v in (llm_setup_hints or {}).items()}
 
-    # Build demoted / explicitly avoided symbol map from C1-C6 and terra mainlines
-    force_avoid_map: dict[str, str] = {}
+    # Build demoted / explicitly avoided symbol maps from bearish terra mainlines vs C1-C6 demote candidates.
+    # Candidate demote rows only force-avoid standalone symbols; symbols bound to active M1-M5 mainlines are exempt.
+    terra_avoid_map: dict[str, str] = {}
+    cand_demote_avoid_map: dict[str, str] = {}
     for line in mainlines:
         if line.action_tone == "terra" and line.score <= 38:
-            force_avoid_map[line.anchor_sym.upper()] = f"主线定性为「{line.action}」，受宏观/基本面逆风压制，维持 0% 规避。"
+            terra_avoid_map[line.anchor_sym.upper()] = f"主线定性为「{line.action}」，受宏观/基本面逆风压制，维持 0% 规避。"
     for cand in candidates or []:
         if cand.tier == "demote":
             for entry in _split_stock_entries(cand.stocks):
                 sym_c = entry.partition(":")[0].strip().upper()
-                if sym_c and sym_c not in force_avoid_map:
-                    force_avoid_map[sym_c] = f"列入 {cand.id}「{cand.tier_label or '降级淘汰席'}」：{cand.plain}"
+                if sym_c and sym_c not in cand_demote_avoid_map:
+                    cand_demote_avoid_map[sym_c] = f"列入 {cand.id}「{cand.tier_label or '降级淘汰席'}」：{cand.plain}"
 
     # Collect curated US-traded security universe (exclude unvetted random screener noise unless in mainlines/candidates/hints)
     candidate_symbols: list[tuple[str, str]] = []
@@ -2952,6 +3216,9 @@ def build_setups(
         if series is None:
             continue
         ml_label = ml_titles.get(ml_id, "")
+        eff_force_avoid = terra_avoid_map.get(sym, "") or (
+            "" if is_bound_mainline_setup(ml_id) else cand_demote_avoid_map.get(sym, "")
+        )
         all_evaluated.append(
             _setup(
                 series,
@@ -2963,7 +3230,7 @@ def build_setups(
                 rrg_quadrant=_symbol_rrg_quadrant(sym, rrg_map),
                 sec_fundamentals=sec_fundamentals,
                 calibration_map=calibration_map,
-                force_avoid_reason=force_avoid_map.get(sym, ""),
+                force_avoid_reason=eff_force_avoid,
                 llm_hint=hints.get(sym),
                 mainline_accel=top_anchor_accel.get(sym.upper()),
                 earnings_blindbox=earnings_blindbox_map.get(sym.upper()),
@@ -3100,8 +3367,10 @@ def build_anchor_reviews(
                 and anchor_closes[anchor_days[-1]] <= line.flip
             )
             alt_val = (getattr(market, "valuations", None) or {}).get(symbol)
+            alt_jump = detect_forward_pe_jump_anomaly(alt_val, alternative, market_date)
             alt_has_cushion = bool(
                 alt_val
+                and not alt_jump.is_anomaly
                 and alt_val.forward_pe
                 and len(alt_val.historical_forward_pe) >= 3
                 and alt_val.forward_pe <= median(alt_val.historical_forward_pe) * 0.85

@@ -78,7 +78,12 @@ from src.research.quant_signals import (
     sync_directional_ruler_text,
 )
 from src.research.rotation import THEMES as ROTATION_THEMES, ranked_baskets
-from src.research.setups import build_anchor_reviews
+from src.research.setups import (
+    PE_JUMP_PROMPT_MASK,
+    build_anchor_reviews,
+    collect_pe_jump_anomalies,
+    sanitize_pe_jump_anomaly_text,
+)
 from src.research.state_machine import GovernanceDecision, evaluate_mainline_breadth
 
 logger = logging.getLogger(__name__)
@@ -958,6 +963,7 @@ def build_research_context(
             rrg_q = row.get("rrg_quadrant")
             rrg_note = f" RRG={rrg_q}({row.get('rrg_rs_ratio')}/{row.get('rrg_rs_momentum')})" if rrg_q else ""
             lines.append(f"  {row['as_of']} {row['name']}({','.join(row['members'][:4])}): {row['plain']} 20D{row['r20']:+.1f}%{rrg_note}")
+    pe_anomalies = collect_pe_jump_anomalies(market)
     if prev_state is not None:
         lines.append("\n=== 2. 上一期主线骨架（防抖与连续叙事参考） ===")
         for m in prev_state.mainlines:
@@ -972,8 +978,16 @@ def build_research_context(
             lines.append(
                 f"  {m.id} {m.title} | anchor={m.anchor_sym} | score={m.score}{breadth_note} | first={m.first_seen} | {m.stocks}"
             )
+            m_chain_src = m.chain
+            m_summary_src = m.summary
+            m_watch_src = m.watch_points
+            if pe_anomalies:
+                m_ctx_syms = {str(m.anchor_sym or "").strip().upper(), *{s.upper() for s in _extract_syms(m.stocks)}}
+                m_chain_src, _ = sanitize_pe_jump_anomaly_text(m_chain_src, pe_anomalies, context_symbols=m_ctx_syms)
+                m_summary_src, _ = sanitize_pe_jump_anomaly_text(m_summary_src, pe_anomalies, context_symbols=m_ctx_syms)
+                m_watch_src, _ = sanitize_pe_jump_anomaly_text(m_watch_src, pe_anomalies, context_symbols=m_ctx_syms)
             lines.append(
-                f"    链:{m.chain[:150]} | 论点:{m.summary[:180]} | 节点:{m.watch_points[:120]}"
+                f"    链:{m_chain_src[:150]} | 论点:{m_summary_src[:180]} | 节点:{m_watch_src[:120]}"
             )
         lines.append("  上期候补: " + "; ".join(f"{c.id}:{c.name}({c.tier})" for c in prev_state.candidates))
         for review in build_anchor_reviews(prev_state.mainlines, market, decision):
@@ -1108,15 +1122,19 @@ def build_research_context(
             dominant_fresh = top_ft
             lines.append(f"  (默认报价新鲜度: {dominant_fresh}；若与默认不同则在行尾单列)")
     for q, fresh_tag in zip(sector_quotes_valid, fresh_tags_sec4):
-        valuation = market.valuations.get(q.sym)
-        current_pe = valuation.forward_pe if valuation is not None else None
-        samples = valuation.historical_forward_pe if valuation is not None else ()
-        reference = median(samples) if len(samples) >= 3 else None
-        val_info = (
-            f" PE={current_pe:.1f}x"
-            + (f"(自身近{len(samples)}期中位{reference:.1f})" if reference is not None else "")
-            if current_pe is not None else ""
-        )
+        sym_u = q.sym.upper()
+        valuation = market.valuations.get(q.sym) or market.valuations.get(sym_u)
+        if sym_u in pe_anomalies:
+            val_info = f" {PE_JUMP_PROMPT_MASK}"
+        else:
+            current_pe = valuation.forward_pe if valuation is not None else None
+            samples = valuation.historical_forward_pe if valuation is not None else ()
+            reference = median(samples) if len(samples) >= 3 else None
+            val_info = (
+                f" PE={current_pe:.1f}x"
+                + (f"(自身近{len(samples)}期中位{reference:.1f})" if reference is not None else "")
+                if current_pe is not None else ""
+            )
         ah_note = f" | {ext_notes[q.sym]}" if q.sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision, q.ahSession)
         s_obj = market.series_map.get(q.sym)
         dd_note = (
@@ -3368,6 +3386,8 @@ def _extract_llm_gate_snapshot(
         }
     )
 
+    pe_jump_anomaly_syms = sorted(collect_pe_jump_anomalies(market).keys())
+
     fp_payload = json.dumps(
         {
             "session": session,
@@ -3375,6 +3395,7 @@ def _extract_llm_gate_snapshot(
             "top4_themes": sorted(top4_themes),
             "session_top_theme": session_top_theme,
             "latest_sec_accessions": latest_sec_accessions,
+            "pe_jump_anomaly_syms": pe_jump_anomaly_syms,
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -3388,6 +3409,7 @@ def _extract_llm_gate_snapshot(
         "top4_themes": top4_themes,
         "session_top_theme": session_top_theme,
         "latest_sec_accessions": latest_sec_accessions,
+        "pe_jump_anomaly_syms": pe_jump_anomaly_syms,
         "fingerprint": fingerprint,
     }
 
@@ -3608,6 +3630,19 @@ def should_reuse_prev_llm_synthesis(
         new_sec = [x for x in cur_sec if x not in prev_sec_set]
         if new_sec:
             return False, f"new_sec_filing:{new_sec[0]}"
+
+    # (g0f) Forward P/E jump anomaly symbol set changed since last LLM synthesis (prevent stale valuation cache reuse)
+    prev_pe_anomalies = gate_record.get("pe_jump_anomaly_syms")
+    cur_pe_anomalies = snap.get("pe_jump_anomaly_syms") or []
+    if isinstance(prev_pe_anomalies, list):
+        prev_pe_norm = sorted({str(x).strip().upper() for x in prev_pe_anomalies if str(x).strip()})
+        if prev_pe_norm != cur_pe_anomalies:
+            return (
+                False,
+                f"pe_jump_anomaly_changed:{','.join(prev_pe_norm) or 'NONE'}->{','.join(cur_pe_anomalies) or 'NONE'}",
+            )
+    elif cur_pe_anomalies:
+        return False, f"pe_jump_anomaly_emerged:{','.join(cur_pe_anomalies)}"
 
     # (g1) Benchmark displacement check
     prev_benchmarks = gate_record.get("benchmarks")

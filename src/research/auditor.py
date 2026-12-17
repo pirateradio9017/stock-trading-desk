@@ -42,9 +42,12 @@ from src.research.setups import (
     DEMOTE_SECTOR_CAP_REASON,
     EARNINGS_BLINDBOX_CAP_REASON,
     build_demoted_sector_symbol_map,
+    collect_pe_jump_anomalies,
     extract_earnings_blindbox_map,
     has_independent_catalyst_exemption,
+    is_bound_mainline_setup,
     sanitize_earnings_blindbox_copy,
+    sanitize_pe_jump_anomaly_text,
     sanitize_peer_median_misattribution,
 )
 from src.research.state_machine import sanitize_candidate_tier_label
@@ -1770,6 +1773,7 @@ def audit_and_repair_state(
     ruler_repaired = False
     url_repaired = False
     allowed_story_syms = _build_allowed_story_symbols(bundle)
+    aud_pe_anomalies = collect_pe_jump_anomalies(bundle.market)
 
     for idx, m in enumerate(state.mainlines[:5], start=1):
         updates: dict[str, Any] = {}
@@ -2070,6 +2074,75 @@ def audit_and_repair_state(
         fact_repairs = _audit_mainline_price_and_bbi_facts(m, bundle, updates, idx)
         if fact_repairs:
             repairs.extend(fact_repairs)
+
+        if aud_pe_anomalies:
+            ml_ctx_syms = {
+                str(m.anchor_sym or "").strip().upper(),
+                *_extract_syms_any_sep(updates.get("stocks", m.stocks)),
+            }
+            for f_name in ("chain", "plain", "summary", "status", "watch_points"):
+                cur_val = str(updates.get(f_name, getattr(m, f_name, "")) or "")
+                if not cur_val:
+                    continue
+                sanitized_val, hit_syms = sanitize_pe_jump_anomaly_text(
+                    cur_val,
+                    aud_pe_anomalies,
+                    context_symbols=ml_ctx_syms,
+                )
+                if sanitized_val != cur_val:
+                    updates[f_name] = sanitized_val
+                    repairs.append(
+                        f"M{idx}.{f_name}: 拦截远期PE单次异常跳变({','.join(hit_syms)})脏估值/深折表述，已替换为中性口径跳变待核提示"
+                    )
+            cur_reasoning = updates.get("reasoning", m.reasoning)
+            if cur_reasoning is not None:
+                r_upd: dict[str, Any] = {}
+                r_hits: list[str] = []
+                for rf in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
+                    r_val = getattr(cur_reasoning, rf, None)
+                    if r_val:
+                        r_clean, rh = sanitize_pe_jump_anomaly_text(
+                            r_val,
+                            aud_pe_anomalies,
+                            context_symbols=ml_ctx_syms,
+                        )
+                        if r_clean != r_val:
+                            r_upd[rf] = r_clean
+                            r_hits.extend(rh)
+                if cur_reasoning.evidence:
+                    new_evs = []
+                    ev_changed = False
+                    for ev in cur_reasoning.evidence:
+                        ev_upd: dict[str, Any] = {}
+                        if ev.text:
+                            ev_txt, eh = sanitize_pe_jump_anomaly_text(
+                                ev.text,
+                                aud_pe_anomalies,
+                                context_symbols=ml_ctx_syms,
+                            )
+                            if ev_txt != ev.text:
+                                ev_upd["text"] = ev_txt
+                                r_hits.extend(eh)
+                                ev_changed = True
+                        if ev.inference_note:
+                            ev_note, enh = sanitize_pe_jump_anomaly_text(
+                                ev.inference_note,
+                                aud_pe_anomalies,
+                                context_symbols=ml_ctx_syms,
+                            )
+                            if ev_note != ev.inference_note:
+                                ev_upd["inference_note"] = ev_note
+                                r_hits.extend(enh)
+                                ev_changed = True
+                        new_evs.append(ev.model_copy(update=ev_upd) if ev_upd else ev)
+                    if ev_changed:
+                        r_upd["evidence"] = new_evs
+                if r_upd:
+                    updates["reasoning"] = cur_reasoning.model_copy(update=r_upd)
+                    uniq_r_hits = sorted(set(r_hits))
+                    repairs.append(
+                        f"M{idx}.reasoning: 拦截远期PE单次异常跳变({','.join(uniq_r_hits)})脏估值/深折表述，已替换为中性口径跳变待核提示"
+                    )
 
         repaired_mainlines.append(m.model_copy(update=updates) if updates else m)
 
@@ -2395,6 +2468,18 @@ def audit_and_repair_state(
                 meta_updates[f_name] = scrubbed
                 repairs.append(f"meta.{f_name}: 清洗泄露的内部机器枚举标记为中文展示口径")
 
+    if aud_pe_anomalies:
+        for f_name in ("headline", "plain_guide", "market_brief", "stance", "regime", "self_review"):
+            val = str(meta_updates.get(f_name, getattr(state.meta, f_name, "")) or "")
+            if not val:
+                continue
+            sanitized_meta, hit_syms = sanitize_pe_jump_anomaly_text(val, aud_pe_anomalies)
+            if sanitized_meta != val:
+                meta_updates[f_name] = sanitized_meta
+                repairs.append(
+                    f"meta.{f_name}: 拦截远期PE单次异常跳变({','.join(hit_syms)})脏估值/深折表述，已替换为中性口径跳变待核提示"
+                )
+
     eff_updated_at = meta_updates.get("updated_at", state.meta.updated_at)
     if state.meta.updatedAt != eff_updated_at:
         meta_updates["updatedAt"] = eff_updated_at
@@ -2519,8 +2604,14 @@ def audit_and_repair_state(
             if eb_changed:
                 repairs.append(f"setup.{sym_u}: 审计兜底触发 {eb_win} 财报盲盒风控门控(≤58/0%仓位/清洗赌财报文案)")
 
-        # Deterministic demoted-sector peer conflict safety net in auditor
-        if sym_u in aud_demoted_map and st.category != "avoid" and st.conviction_tier != "D":
+        # Deterministic demoted-sector peer conflict safety net in auditor (standalone UNBOUND symbols only;
+        # active M1-M5 BOUND mainline stocks are deterministically exempted from cross-pool candidate demote cap).
+        if (
+            not is_bound_mainline_setup(st.mainline, st.mainline_binding_status)
+            and sym_u in aud_demoted_map
+            and st.category != "avoid"
+            and st.conviction_tier != "D"
+        ):
             exempt_txt = f"{st_upd.get('catalyst_note', st.catalyst_note)} {st_upd.get('summary', st.summary)}"
             if not has_independent_catalyst_exemption(exempt_txt, in_earnings_blindbox=(eb_info is not None)):
                 dem_changed = False
