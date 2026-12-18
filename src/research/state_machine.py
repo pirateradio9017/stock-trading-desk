@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from src.config import (
+    ROTATION_THEMES,
     SYMBOL_SPEC_MAP,
     TZ_CN,
     TZ_ET,
@@ -39,7 +40,12 @@ from src.models.schemas import (
     RulerStatus,
     StateResponse,
 )
-from src.research.quant_signals import compute_atr_ruler, compute_symbol_quant_profile, resolve_tactical_ruler
+from src.research.quant_signals import (
+    compute_atr_ruler,
+    compute_symbol_quant_profile,
+    compute_theme_rrg_map,
+    resolve_tactical_ruler,
+)
 from src.storage import atomic_write_json_file, resolve_committed_artifact_path
 
 logger = logging.getLogger(__name__)
@@ -60,27 +66,99 @@ _OFFENSIVE_ACTION_RE = re.compile(r"(?:核心|重仓|全线|积极|防守).{0,2}
 _OFFENSIVE_OR_SPLIT_ACTION_RE = re.compile(r"(?:核心|重仓|全线|积极|防守).{0,2}主攻|积极进攻|分化观察")
 
 _TIER_LABELS: dict[str, tuple[str, Literal["sage", "ochre", "slate"]]] = {
-    "upgrade": ("准备升级", "sage"),
+    "upgrade": ("晋升预备", "sage"),
     "watch": ("强化跟踪", "ochre"),
     "demote": ("弱化/淘汰", "slate"),
 }
 _LINKED_ML_ID_RE = re.compile(r"^(M[1-5])\b", re.IGNORECASE)
 _CORE_TITLE_CLEAN_RE = re.compile(r"[\s·•\-—–:：/()（）\[\]【】,，、.。]+")
+_CAND_LEGACY_UPGRADE_LABEL_RE = re.compile(r"(?:已)?晋升(?:事件)?主攻")
+_CAND_LAGGING_FORBIDDEN_LABEL_RE = re.compile(r"晋升|主攻|领涨象限")
 
 
 def sanitize_candidate_tier_label(tier_label: str, name: str, tier: str) -> str:
-    """Prevent candidate.tier_label from echoing the sector name or staying empty."""
+    """Prevent candidate.tier_label from echoing the sector name, using legacy '已晋升主攻', or staying empty."""
     default_label = _TIER_LABELS.get(tier, ("强化跟踪", "ochre"))[0]
     raw_lbl = (tier_label or "").strip()
     raw_name = (name or "").strip()
     if not raw_lbl:
         return default_label
+    if _CAND_LEGACY_UPGRADE_LABEL_RE.search(raw_lbl):
+        raw_lbl = _CAND_LEGACY_UPGRADE_LABEL_RE.sub("晋升预备", raw_lbl) if tier == "upgrade" else default_label
     if raw_name and (
         raw_lbl == raw_name
         or _CORE_TITLE_CLEAN_RE.sub("", raw_lbl) == _CORE_TITLE_CLEAN_RE.sub("", raw_name)
     ):
         return default_label
     return raw_lbl
+
+
+def _build_theme_rrg_rows(
+    market: MarketSnapshot,
+    draft_state: StateResponse,
+) -> list[dict[str, object]]:
+    """Build candidate-matchable theme RRG rows from live market history and draft theme_comparison."""
+    rrg_map = compute_theme_rrg_map(market)
+    rows: list[dict[str, object]] = []
+    seen_names: set[str] = set()
+    for tname, members in ROTATION_THEMES.items():
+        info = rrg_map.get(tname)
+        if info and info.get("quadrant"):
+            rows.append(
+                {
+                    "name": tname,
+                    "members": tuple(members),
+                    "rrg_quadrant": str(info["quadrant"]).upper(),
+                }
+            )
+            seen_names.add(tname)
+    for tc in draft_state.theme_comparison or ():
+        quad = str(tc.rrg_quadrant or "").upper()
+        if quad and tc.name not in seen_names:
+            rows.append(
+                {
+                    "name": tc.name,
+                    "members": tuple(tc.members or ()),
+                    "rrg_quadrant": quad,
+                }
+            )
+            seen_names.add(tc.name)
+    return rows
+
+
+def _resolve_candidate_rrg_quadrant(
+    name: str,
+    stocks: str,
+    theme_rrg_rows: list[dict[str, object]],
+) -> str:
+    """Resolve matched standard theme RRG quadrant for a candidate card."""
+    if not theme_rrg_rows:
+        return ""
+    cname = str(name or "").strip()
+    if cname:
+        for row in theme_rrg_rows:
+            tname = str(row.get("name") or "").strip()
+            if tname and tname == cname:
+                return str(row.get("rrg_quadrant") or "").upper()
+        for row in theme_rrg_rows:
+            tname = str(row.get("name") or "").strip()
+            if tname and (tname in cname or (len(cname) >= 4 and cname in tname)):
+                return str(row.get("rrg_quadrant") or "").upper()
+    cand_syms = set(_extract_syms(stocks or ""))
+    if len(cand_syms) >= 2:
+        best_quad = ""
+        best_overlap = 0
+        for row in theme_rrg_rows:
+            members = {str(s).strip().upper() for s in (row.get("members") or ()) if str(s).strip()}
+            if not members:
+                continue
+            ov = len(cand_syms & members)
+            if ov >= 2 and ov * 2 >= len(cand_syms) and ov * 2 >= len(members) and ov > best_overlap:
+                best_overlap = ov
+                best_quad = str(row.get("rrg_quadrant") or "").upper()
+        if best_quad:
+            return best_quad
+    return ""
 
 
 def _titles_share_core_prefix(cand_name: str, ml_title: str) -> bool:
@@ -1217,6 +1295,7 @@ def evolve_state(
     cn_ts = now_utc.astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M UTC+8")
     et_short = format_et_short(now_utc)
     updated_at_full = f"{et_short} · {decision.badge_suffix}"[:120]
+    theme_rrg_rows = _build_theme_rrg_rows(market, draft_state)
 
     meta = draft_state.meta.model_copy(
         update={
@@ -1261,16 +1340,22 @@ def evolve_state(
         for idx, c in enumerate(draft_state.candidates[:6], start=1):
             is_buyout = _is_ma_buyout_candidate(c.name, c.stocks, c.plain)
             r5, r20 = _compute_basket_returns(c.stocks, market, c.r5, c.r20, is_buyout=is_buyout)
+            tradable_syms = _extract_tradable_syms_for_returns(c.stocks)
+            rrg_lagging = _resolve_candidate_rrg_quadrant(c.name, c.stocks, theme_rrg_rows) == "LAGGING"
             tier = c.tier
             oversold_bounce = False
+            rrg_lagging_demoted = False
             if r5 <= -6.0 and r20 <= -12.0:
                 tier = "demote"
             elif is_buyout and tier == "upgrade":
                 tier = "watch"
+            elif tier == "upgrade" and rrg_lagging:
+                tier = "watch"
+                rrg_lagging_demoted = True
             elif tier == "upgrade" and r20 < 0.0:
                 tier = "watch"
                 oversold_bounce = r5 >= 5.0
-            elif tier == "upgrade" and r5 < 0.0:
+            elif tier == "upgrade" and (len(tradable_syms) < 2 or r5 < 2.5 or r20 < 6.0):
                 tier = "watch"
             tier_label, default_tone = _TIER_LABELS[tier]
             keep_custom = (tier == c.tier and bool(c.tier_label.strip()))
@@ -1278,6 +1363,11 @@ def evolve_state(
                 tier != c.tier or not c.tier_label.strip() or re.search(r"晋升|主攻", c.tier_label)
             ):
                 final_label = "并购套利观察"
+                final_tone = "ochre"
+            elif rrg_lagging_demoted or (
+                rrg_lagging and tier == "watch" and _CAND_LAGGING_FORBIDDEN_LABEL_RE.search(str(c.tier_label or ""))
+            ):
+                final_label = "底部初拐观察" if r5 >= 3.0 else "强化跟踪"
                 final_tone = "ochre"
             elif oversold_bounce:
                 final_label = "超跌反抽观察"
@@ -1289,7 +1379,7 @@ def evolve_state(
             log_text = c.history_log.strip() or f"{et_today_iso} 初始纳入候补观察（5D {r5:+.2f}% / 20D {r20:+.2f}%）"
             if tier != c.tier:
                 log_text = re.sub(r"纳入升级候选", "转入降级/防守观察", log_text)
-                log_text = f"{log_text} -> {et_today_iso}:量化规则调整为{tier_label}(5D {r5:+.1f}%/20D {r20:+.1f}%)"
+                log_text = f"{log_text} -> {et_today_iso}:量化规则调整为{final_label}(5D {r5:+.1f}%/20D {r20:+.1f}%)"
             evolved_candidates.append(
                 c.model_copy(
                     update={
@@ -1480,11 +1570,16 @@ def evolve_state(
             if day_advanced:
                 stale = stale + 1 if abs(r5) < 1.5 else 0
             tier = prev_c.tier
+            rrg_lagging = _resolve_candidate_rrg_quadrant(prev_c.name, eff_stocks, theme_rrg_rows) == "LAGGING"
             oversold_bounce = False
-            # Guardrails that apply even during locked window: buyout-capped targets, oversold bounces (r20 < 0),
-            # sub-threshold baskets, or negative-momentum baskets cannot retain a green 'upgrade' badge.
+            rrg_lagging_demoted = False
+            # Guardrails that apply even during locked window: buyout-capped targets, RRG LAGGING themes,
+            # oversold bounces (r20 < 0), sub-threshold baskets, or negative-momentum baskets cannot retain 'upgrade'.
             if is_buyout and tier == "upgrade":
                 tier = "watch"
+            elif tier == "upgrade" and rrg_lagging:
+                tier = "watch"
+                rrg_lagging_demoted = True
             elif tier == "upgrade" and r20 < 0.0:
                 tier = "watch"
                 oversold_bounce = r5 >= 5.0
@@ -1500,6 +1595,9 @@ def evolve_state(
             if is_buyout and tier == "watch":
                 final_c_label = "并购套利观察"
                 final_c_tone: Literal["sage", "ochre", "terra", "slate"] = "ochre"
+            elif rrg_lagging_demoted:
+                final_c_label = "底部初拐观察" if r5 >= 3.0 else "强化跟踪"
+                final_c_tone = "ochre"
             elif oversold_bounce:
                 final_c_label = "超跌反抽观察"
                 final_c_tone = "ochre"
@@ -1519,6 +1617,9 @@ def evolve_state(
                 )
                 if is_buyout and re.search(r"晋升|主攻", final_c_label):
                     final_c_label = "并购套利观察"
+                    final_c_tone = "ochre"
+                elif rrg_lagging and tier == "watch" and _CAND_LAGGING_FORBIDDEN_LABEL_RE.search(final_c_label):
+                    final_c_label = "底部初拐观察" if r5 >= 3.0 else "强化跟踪"
                     final_c_tone = "ochre"
             final_c_label = sanitize_candidate_tier_label(final_c_label, prev_c.name, tier)
 
@@ -1787,7 +1888,10 @@ def evolve_state(
             stale = 0
 
         avg_1d = _compute_basket_1d_avg(c.stocks, market)
+        rrg_lagging = _resolve_candidate_rrg_quadrant(c.name, c.stocks, theme_rrg_rows) == "LAGGING"
+        was_prev_upgrade = matched_prev_c is not None and matched_prev_c.tier == "upgrade"
         oversold_bounce = False
+        rrg_lagging_demoted = False
 
         tier = c.tier
         if stale >= 5 or (r5 <= -6.0 and r20 <= -12.0):
@@ -1798,14 +1902,29 @@ def evolve_state(
             if tier == "upgrade":
                 tier = "watch"
         elif tier == "upgrade":
-            # Bidirectional pullback: revoke 'upgrade' when r20<0 (oversold bounce), single-stock only,
-            # momentum fades, or basket sells off
-            if r20 < 0.0:
+            # Plan A RRG gate + split new-vs-retained thresholds:
+            # RRG LAGGING never stays 'upgrade'; brand-new upgrades must clear r5>=2.5 & r20>=6.0;
+            # retained upgrades get gentler pullback hysteresis (r5>=1.5 & r20>=2.0).
+            if rrg_lagging:
+                tier = "watch"
+                rrg_lagging_demoted = True
+            elif r20 < 0.0:
                 tier = "watch"
                 oversold_bounce = r5 >= 5.0
-            elif len(tradable_syms) < 2 or r5 < 1.5 or r20 < 2.0 or stale >= 2 or (avg_1d is not None and avg_1d <= -3.0):
-                tier = "watch"
-        elif r5 >= 2.5 and r20 >= 6.0 and stale == 0 and len(tradable_syms) >= 2 and (avg_1d is None or avg_1d > -2.5):
+            elif was_prev_upgrade:
+                if len(tradable_syms) < 2 or r5 < 1.5 or r20 < 2.0 or stale >= 2 or (avg_1d is not None and avg_1d <= -3.0):
+                    tier = "watch"
+            else:
+                if len(tradable_syms) < 2 or r5 < 2.5 or r20 < 6.0 or stale >= 2 or (avg_1d is not None and avg_1d <= -2.5):
+                    tier = "watch"
+        elif (
+            not rrg_lagging
+            and r5 >= 2.5
+            and r20 >= 6.0
+            and stale == 0
+            and len(tradable_syms) >= 2
+            and (avg_1d is None or avg_1d > -2.5)
+        ):
             tier = "upgrade"
 
         if is_buyout:
@@ -1818,6 +1937,11 @@ def evolve_state(
         if is_buyout and tier == "watch":
             final_rebal_label = "并购套利观察"
             final_rebal_tone: Literal["sage", "ochre", "terra", "slate"] = "ochre"
+        elif rrg_lagging_demoted or (
+            rrg_lagging and tier == "watch" and _CAND_LAGGING_FORBIDDEN_LABEL_RE.search(str(c.tier_label or ""))
+        ):
+            final_rebal_label = "底部初拐观察" if r5 >= 3.0 else "强化跟踪"
+            final_rebal_tone = "ochre"
         elif oversold_bounce:
             final_rebal_label = "超跌反抽观察"
             final_rebal_tone = "ochre"
@@ -1830,7 +1954,13 @@ def evolve_state(
         final_rebal_label = sanitize_candidate_tier_label(final_rebal_label, c.name, tier)
         prev_log = (matched_prev_c.history_log if matched_prev_c else "").strip()
         step_note = f"{et_today_iso}:{final_rebal_label}(5D {r5:+.1f}%)"
-        combined_log = f"{prev_log} -> {step_note}" if prev_log and step_note not in prev_log else (c.history_log.strip() or step_note)
+        if prev_log:
+            combined_log = f"{prev_log} -> {step_note}" if step_note not in prev_log else prev_log
+        elif tier != c.tier and c.history_log.strip():
+            base_log = c.history_log.strip()
+            combined_log = f"{base_log} -> {step_note}" if step_note not in base_log else base_log
+        else:
+            combined_log = c.history_log.strip() or step_note
         while len(combined_log) > 200 and " -> " in combined_log:
             combined_log = combined_log.split(" -> ", 1)[1]
         if len(combined_log) > 200:

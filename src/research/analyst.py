@@ -85,7 +85,7 @@ from src.research.setups import (
     collect_pe_jump_anomalies,
     sanitize_pe_jump_anomaly_text,
 )
-from src.research.state_machine import GovernanceDecision, evaluate_mainline_breadth
+from src.research.state_machine import GovernanceDecision, evaluate_mainline_breadth, sanitize_candidate_tier_label
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +101,7 @@ DEFAULT_DEEPSEEK_PRO_MODEL = "deepseek-v4-pro"
 DEFAULT_DEEPSEEK_FALLBACK_MODEL = "deepseek-flash"
 
 _TIER_META: dict[CandidateTier, tuple[str, Tone]] = {
-    "upgrade": ("准备升级", "sage"),
+    "upgrade": ("晋升预备", "sage"),
     "watch": ("强化跟踪", "ochre"),
     "demote": ("弱化/淘汰", "slate"),
 }
@@ -155,7 +155,7 @@ class _DraftMainline(BaseModel):
 class _DraftCandidate(BaseModel):
     id: Literal["C1", "C2", "C3", "C4", "C5", "C6"]
     tier: CandidateTier
-    tier_label: str = Field(default="", description="鲜明战术席位短标签，如'已晋升主攻'、'已晋升卫星仓'、'突破观察席'、'并购折价观察'、'降级淘汰席'")
+    tier_label: str = Field(default="", description="鲜明战术席位短标签，如'晋升预备'、'已晋升卫星仓'、'突破观察席'、'并购折价观察'、'降级淘汰席'（候补席禁写'已晋升主攻'）")
     tone: Tone | None = Field(default=None, description="sage=晋升/偏多，ochre=突破或套利观察，terra=降级淘汰/规避风险，slate=中性")
     name: str = Field(description="鲜活的战术席位主题名，直指核心交易矛盾，如'HBM存储与高赔率龙头'、'光模块并购被收购方'、'巨额换股摊薄并购方'、'国会芯片听证风暴中心'")
     linked_to: str = Field(description="关联主线编号与简名（如 'M1 AI算力与半导体供应链'）；若与 M1–M5 无直接产业链关联，必须填 '独立观察'，严禁将无关板块塞给 M5")
@@ -1367,7 +1367,7 @@ _SYSTEM_PROMPT = """你是服务资深美股交易员的买方宏观对冲与科
 2. **深度推演**：
    - 捕捉极化分化、夜盘反转与宏观分母脉冲；`chain`用` | `分隔4步(每步25-45字)：①增量事实反差；②跨市场/期指印证；③资金迁徙机制；④估值安全垫与防守/突破位。
    - `mainlines`(严格5条`M1..M5`，必须按`score`严格降序排列、`M1`分最高)：`allow_structural_rebalance=False`保`anchor_sym`稳定，将`★`异动(≥2股且超额≥1.5pp)串入传导链；`True`时须淘汰`score<45`或连续量价否决的弱势旧主线，从正向候补/强势轮动主题中晋升≥2股高流动性共振新主线（锚点≥$5无量价否决，高波题材未站稳BBI禁重仓），严禁20~30分回避线长期占席。`stocks`写3-4组`SYM:生态位`英文逗号分隔(括号禁逗号)，首位=`anchor_sym`；成分股须按轮动主题归组（`MRVL`归属光模块/高速互联随`LITE`/`COHR`，禁混入ASIC线）。
-   - `candidates`(严格6条`C1..C6`)：C1–C4≥4席正向替补(禁抄M1–M5锚点；并购最多1席仅`watch`非C1)；C5–C6≤2席`demote`(连跌超3日清退)；每条≥2代码。`upgrade`(`sage`)仅限`r5≥+2.5%`且`r20≥+6.0%`(20D负或并购禁`upgrade`)；`watch`(`ochre`)写突破条件；`demote`(`terra`)写翻转前提。
+   - `candidates`(严格6条`C1..C6`)：C1–C4≥4席正向替补(禁抄M1–M5锚点；并购最多1席仅`watch`非C1)；C5–C6≤2席`demote`(连跌超3日清退)；每条≥2代码。`upgrade`(`sage`)仅限`r5≥+2.5%`且`r20≥+6.0%`且`RRG≠LAGGING`(20D负、RRG落后或并购禁`upgrade`，候补席标签用`晋升预备`禁写`已晋升主攻`)；`watch`(`ochre`)写突破条件；`demote`(`terra`)写翻转前提。
    - `setup_picks`(8–10只)：正权重`alloc_pct`之和=`meta.portfolio_pct`，否决/破位/淘汰=`0`；`valuation_tag`仅引实测PE/自身近5期中位折价/SEC(ETF禁捏造PE，严禁将自身近5期历史快照中位误写为“同业中位”)；`catalyst_thesis`紧扣当下实时价与防守位。
 3. **风控与可读性**：`flip < 现价 < accel`；触发量价否决禁给`action_tone="sage"`；`linkage`4条引6x6相关与30D剪刀差；`history_note`写1)2)3)演进。禁八股复读、禁泄内部枚举(`OFF_HOURS`/`NIGHT_SESSION`/`chain_id`)；系统未对接实盘，所有非零权重仅为模型参考配置，严禁写“已配/已配置/已持仓/已为持仓/已建仓/继续拿/盘中持有观察/持有观察/继续持有”或假定用户已买入；COHR 中文简称统一用“高意”（勿用“相干公司”）；单字段精炼(`plain`/`catalyst_thesis`40–75字，`history_note.detail`100–180字)防截断。
 4. **字段契约**：
@@ -3057,6 +3057,7 @@ def _mainline_evidence(
 
 
 _CAND_PLUNGE_FORBIDDEN_LABEL_RE = re.compile(r"正向替补|领涨象限|晋升|主攻")
+_CAND_LAGGING_FORBIDDEN_LABEL_RE = re.compile(r"晋升|主攻|领涨象限")
 _CAND_DEMOTE_HINT_RE = re.compile(r"清退|淘汰|破位|连续走弱|跑输")
 
 
@@ -3174,6 +3175,26 @@ def reconcile_candidate_with_theme_comparison(
             new_label = "转弱清退观察" if (eff_tier == "demote" or plain_hint_demote) else "高位回撤观察"
             updates["tier_label"] = new_label
             notes.append(f"修正慢速 RRG 滞后标签 '{eff_label}' -> '{new_label}'")
+    elif orig_rrg == "LAGGING":
+        eff_tier = str(updates.get("tier", cand.tier))
+        eff_label = str(updates.get("tier_label", cand.tier_label) or "")
+        if eff_tier == "upgrade" or _CAND_LAGGING_FORBIDDEN_LABEL_RE.search(eff_label):
+            if eff_tier == "upgrade":
+                updates["tier"] = "watch"
+                eff_tier = "watch"
+            new_label = (
+                "弱化/淘汰"
+                if eff_tier == "demote"
+                else ("底部初拐观察" if eff_r5 >= 3.0 else "强化跟踪")
+            )
+            if eff_tier == "watch":
+                updates["tone"] = "ochre"
+                updates["tier_label"] = new_label
+            elif _CAND_LAGGING_FORBIDDEN_LABEL_RE.search(eff_label):
+                updates["tier_label"] = new_label
+            notes.append(
+                f"RRG 落后(LAGGING)象限禁止 upgrade/主攻，降级为 {eff_tier}('{updates.get('tier_label', eff_label)}')"
+            )
 
     return updates, notes
 
@@ -3315,7 +3336,7 @@ def draft_to_state_response(
         if not raw_tier_label or raw_tier_label == (dc.name or "").strip():
             tier_label = default_label
         else:
-            tier_label = raw_tier_label
+            tier_label = sanitize_candidate_tier_label(raw_tier_label, dc.name, dc.tier)
         tone = dc.tone if dc.tone is not None else ("terra" if dc.tier == "demote" else default_tone)
         cand_item = CandidateItem(
             id=f"C{idx}",

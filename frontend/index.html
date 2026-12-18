@@ -1259,7 +1259,7 @@
           </div>
           <div class="f-row" id="candidateFilterBar" style="margin-bottom:14px;">
             <button type="button" class="f-btn active" data-cfilter="all">全部 (0)</button>
-            <button type="button" class="f-btn" data-cfilter="upgrade">晋升观察 (0)</button>
+            <button type="button" class="f-btn" data-cfilter="upgrade">晋升预备 (0)</button>
             <button type="button" class="f-btn" data-cfilter="watch">继续观察 (0)</button>
             <button type="button" class="f-btn" data-cfilter="demote">转弱观察 (0)</button>
           </div>
@@ -4477,7 +4477,7 @@
           watch: all.filter(c => c.tier === "watch").length,
           demote: all.filter(c => c.tier === "demote").length,
         };
-        const lbls = { all: `全部 (${cnt.all})`, upgrade: `↑ 晋升主攻 (${cnt.upgrade})`, watch: `● 跟踪观察 (${cnt.watch})`, demote: `↓ 降级淘汰 (${cnt.demote})` };
+        const lbls = { all: `全部 (${cnt.all})`, upgrade: `↑ 晋升预备 (${cnt.upgrade})`, watch: `● 跟踪观察 (${cnt.watch})`, demote: `↓ 降级淘汰 (${cnt.demote})` };
         document.querySelectorAll("[data-cfilter]").forEach(b => {
           const k = b.dataset.cfilter;
           b.textContent = lbls[k] || "";

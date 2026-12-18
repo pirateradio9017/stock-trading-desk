@@ -888,9 +888,9 @@
     },
     {
       "id": "C6",
-      "tier": "upgrade",
-      "tier_label": "准备升级",
-      "tone": "sage",
+      "tier": "watch",
+      "tier_label": "强化跟踪",
+      "tone": "ochre",
       "name": "算力租赁高 Beta 反弹观察",
       "linked_to": "M3",
       "stocks": "CRWV:CoreWeave, NBIS:Nebius, IREN:IREN",
@@ -900,7 +900,7 @@
       "rule": "须待 VIX 回落至 20 下方且篮子连续 3 日放量企稳，否则维持弱化/淘汰监控。",
       "first_seen": "2026-11-27",
       "stale_days": 0,
-      "history_log": "2026-11-27 定量初评：5D +1.35% / 20D +5.00% -> 准备升级",
+      "history_log": "2026-11-27 定量初评：5D +1.35% / 20D +5.00% -> 晋升预备 -> 2026-11-27:量化规则调整为强化跟踪(5D +1.4%/20D +5.0%)",
       "as_of": "2026-11-27",
       "excess5": null
     }
