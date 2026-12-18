@@ -165,7 +165,7 @@ def _replace_bundle_quote(bundle: IngestionBundle, sym: str, new_q: QuoteItem) -
 
 
 def test_prefix_cache_rank_places_static_sections_before_live_ticks() -> None:
-    static_secs = ("10", "8", "2b", "6", "4b", "2")
+    static_secs = ("10", "8", "6", "4b", "2", "2b")
     dynamic_secs = ("7", "4c", "4", "5", "3", "3b", "9", "11", "1", "0", "12")
     max_static = max(_PREFIX_CACHE_SECTION_RANK[s] for s in static_secs)
     min_dynamic = min(_PREFIX_CACHE_SECTION_RANK[s] for s in dynamic_secs)

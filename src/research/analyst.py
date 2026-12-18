@@ -747,10 +747,10 @@ _BRIEFING_SECTION_HEADER_RE = re.compile(r"^===\s*(\d+[a-z]?)\.", re.MULTILINE)
 _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "10": 10,
     "8": 20,
-    "2b": 25,
     "6": 30,
     "4b": 35,
     "2": 50,
+    "2b": 55,
     "7": 60,
     "4c": 65,
     "4": 75,
