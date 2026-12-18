@@ -438,10 +438,10 @@ def test_fp_cache_broken_by_score_inversion_build_sha_and_anchor_move(
 
     monkeypatch.delenv("DESK_LLM_HEARTBEAT_ACTIVE_MIN", raising=False)
     monkeypatch.delenv("DESK_LLM_HEARTBEAT_NIGHT_MIN", raising=False)
-    assert _llm_heartbeat_minutes("INTRADAY") == 25
-    assert _llm_heartbeat_minutes("PRE_MARKET") == 25
-    assert _llm_heartbeat_minutes("NIGHT_SESSION") == 45
-    assert _llm_heartbeat_minutes("AFTER_HOURS") == 45
+    assert _llm_heartbeat_minutes("INTRADAY") == 45
+    assert _llm_heartbeat_minutes("PRE_MARKET") == 45
+    assert _llm_heartbeat_minutes("NIGHT_SESSION") == 90
+    assert _llm_heartbeat_minutes("AFTER_HOURS") == 90
 
     t0 = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
     _, res0, _ = _seed_initial_cycle(tmp_path, monkeypatch, t0)
@@ -463,14 +463,27 @@ def test_fp_cache_broken_by_score_inversion_build_sha_and_anchor_move(
     )
     assert ok_base is True and reason_base.startswith("fp_cache_reuse:")
 
-    # (a) Score inversion (>= 5 pts) breaks fp-cache
-    inv_mls = list(prev_state.mainlines)
-    inv_mls[0] = inv_mls[0].model_copy(update={"score": 68})
-    inv_mls[1] = inv_mls[1].model_copy(update={"score": 90})
-    inverted_state = prev_state.model_copy(update={"mainlines": inv_mls})
+    # (a) In locked window, M1-M3 cap-induced low score must NOT infinite-bust fp-cache,
+    # while un-reordered non-locked tail M4/M5 score inversion (>= 5 pts) still wakes LLM.
+    inv_m12_mls = list(prev_state.mainlines)
+    inv_m12_mls[0] = inv_m12_mls[0].model_copy(update={"score": 68})
+    inv_m12_mls[1] = inv_m12_mls[1].model_copy(update={"score": 90})
+    inverted_m12_state = prev_state.model_copy(update={"mainlines": inv_m12_mls})
+    ok_inv12, reason_inv12 = should_reuse_prev_llm_synthesis(
+        _make_calm_intraday_bundle(t15),
+        inverted_m12_state,
+        dec15,
+        gate_path=gate_path,
+    )
+    assert ok_inv12 is True and reason_inv12.startswith("fp_cache_reuse:")
+
+    inv_m45_mls = list(prev_state.mainlines)
+    inv_m45_mls[3] = inv_m45_mls[3].model_copy(update={"score": 52})
+    inv_m45_mls[4] = inv_m45_mls[4].model_copy(update={"score": 62})
+    inverted_m45_state = prev_state.model_copy(update={"mainlines": inv_m45_mls})
     ok_inv, reason_inv = should_reuse_prev_llm_synthesis(
         _make_calm_intraday_bundle(t15),
-        inverted_state,
+        inverted_m45_state,
         dec15,
         gate_path=gate_path,
     )

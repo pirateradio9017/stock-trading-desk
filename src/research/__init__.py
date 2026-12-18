@@ -49,7 +49,7 @@ from src.research.quant_signals import (
     sync_directional_ruler_text,
 )
 from src.research.rotation import THEMES, overseas_watch, ranked_baskets, rotation_candidates
-from src.research.setups import build_anchor_reviews, build_setups
+from src.research.setups import EARNINGS_BLINDBOX_CAP_REASON, build_anchor_reviews, build_setups
 from src.research.state_machine import (
     GovernanceDecision,
     MainlineBreadthStats,
@@ -402,7 +402,8 @@ def _deduplicate_candidates_against_mainlines(
                 return True
         return False
 
-    for raw_c in list(candidates) + list(fallback_candidates):
+    # Pass 1: Prioritize LLM-authored non-overlapping candidates
+    for raw_c in list(candidates):
         if not isinstance(raw_c, CandidateItem):
             continue
         if _overlaps_mainline(raw_c):
@@ -418,6 +419,7 @@ def _deduplicate_candidates_against_mainlines(
         if len(kept) >= 6:
             break
 
+    # Pass 2: Backfill remaining slots (<6) with RRG-aligned quantitative candidates
     if len(kept) < 6:
         for raw_c in list(fallback_candidates):
             if not isinstance(raw_c, CandidateItem):
@@ -425,8 +427,9 @@ def _deduplicate_candidates_against_mainlines(
             if _overlaps_mainline(raw_c):
                 continue
             c_syms = set(_parse_syms_from_stocks_field(raw_c.stocks))
-            if raw_c.name.strip() not in seen_names and not _overlaps_kept(c_syms):
-                seen_names.add(raw_c.name.strip())
+            norm_name = raw_c.name.strip()
+            if norm_name not in seen_names and not _overlaps_kept(c_syms):
+                seen_names.add(norm_name)
                 if c_syms:
                     kept_sym_sets.append(c_syms)
                 kept.append(raw_c)
@@ -700,7 +703,24 @@ def _build_ledger_aligned_stance(
     else:
         alloc_detail = "全现金观望"
 
-    watch_bits: list[str] = []
+    def _is_defensive_anchor(anchor_sym: str) -> bool:
+        if not anchor_sym:
+            return False
+        st_match = next(
+            (s for s in setups if str(getattr(s, "symbol", "") or "").strip().upper() == anchor_sym),
+            None,
+        )
+        if st_match is None:
+            return False
+        return bool(
+            EARNINGS_BLINDBOX_CAP_REASON in (getattr(st_match, "cap_reasons", None) or [])
+            or str(getattr(st_match, "category", "") or "") == "avoid"
+            or str(getattr(st_match, "conviction_tier", "") or "") == "D"
+            or str(getattr(st_match, "execution_status", "") or "") == "VETO_AVOID"
+        )
+
+    offensive_bits: list[str] = []
+    defensive_bits: list[str] = []
     if mainlines:
         core_mls = [m for m in mainlines if str(getattr(m, "id", "")).upper() in {"M1", "M2", "M3"}]
         if not core_mls:
@@ -717,7 +737,11 @@ def _build_ledger_aligned_stance(
                 trig = f"守${float(flip):.2f}"
             else:
                 trig = "等放量突破"
-            watch_bits.append(f"{m.id} {anchor} {trig}" if anchor else f"{m.id} {trig}")
+            bit = f"{m.id} {anchor} {trig}" if anchor else f"{m.id} {trig}"
+            if _is_defensive_anchor(anchor):
+                defensive_bits.append(bit)
+            else:
+                offensive_bits.append(bit)
     else:
         zero_mls = [ml for ml in ("M1", "M2", "M3", "M4", "M5") if ml_alloc[ml] == 0]
         zero_syms = [
@@ -726,34 +750,59 @@ def _build_ledger_aligned_stance(
             if int(round(float(getattr(s, "position_pct", 0.0) or 0.0))) <= 0
             and str(getattr(s, "category", "") or "") != "avoid"
             and str(getattr(s, "conviction_tier", "") or "") != "D"
+            and EARNINGS_BLINDBOX_CAP_REASON not in (getattr(s, "cap_reasons", None) or [])
         ]
         if zero_mls:
-            watch_bits.append(f"{'/'.join(zero_mls[:3])}暂0%观望")
+            offensive_bits.append(f"{'/'.join(zero_mls[:3])}暂0%观望")
         if zero_syms:
-            watch_bits.append("/".join(zero_syms[:3]) + "待触发")
+            offensive_bits.append("/".join(zero_syms[:3]) + "待触发")
 
-    watch_focus = " / ".join(watch_bits) if watch_bits else "M1–M3核心锚点待右侧放量触发"
+    if offensive_bits and defensive_bits:
+        return (
+            f"当前配置 {total_alloc}%（{alloc_detail}）"
+            f"· 主线进攻盯盘（{' / '.join(offensive_bits)}）"
+            f"· 事件/防守观察（{' / '.join(defensive_bits)}）"
+        )
+    if defensive_bits and not offensive_bits:
+        return f"当前配置 {total_alloc}%（{alloc_detail}）· 事件/防守观察（{' / '.join(defensive_bits)}）"
+    watch_focus = " / ".join(offensive_bits) if offensive_bits else "M1–M3核心锚点待右侧放量触发"
     return f"当前配置 {total_alloc}%（{alloc_detail}）· 主线进攻盯盘（{watch_focus}）"
 
 
-def _sync_stance_watch_prices(clean_stance: str, mainlines: list[MainlineItem] | None) -> str:
+def _sync_stance_watch_prices(
+    clean_stance: str,
+    mainlines: list[MainlineItem] | None,
+    *,
+    defensive_anchors: set[str] | None = None,
+) -> str:
     if not mainlines:
         return clean_stance
+    def_set = defensive_anchors or set()
     core_mls = [m for m in mainlines if str(getattr(m, "id", "")).upper() in {"M1", "M2", "M3"}] or list(mainlines[:3])
-    w_bits = [
-        f"{m.id} {str(m.anchor_sym or '').strip().upper()} "
-        + (f"破${float(m.accel):.2f}/守${float(m.flip):.2f}" if (m.accel is not None and m.flip is not None) else "等放量突破")
-        for m in core_mls[:3]
-    ]
-    if w_bits:
-        cfoc = " / ".join(w_bits)
+    off_bits: list[str] = []
+    def_bits: list[str] = []
+    for m in core_mls[:3]:
+        anc = str(m.anchor_sym or "").strip().upper()
+        bit = (
+            f"{m.id} {anc} "
+            + (f"破${float(m.accel):.2f}/守${float(m.flip):.2f}" if (m.accel is not None and m.flip is not None) else "等放量突破")
+        )
+        if anc and anc in def_set:
+            def_bits.append(bit)
+        else:
+            off_bits.append(bit)
+    if off_bits:
+        cfoc = " / ".join(off_bits)
         clean_stance = re.sub(r"((?:主线)?进攻盯盘\s*)[（(][^）)]*[）)]", lambda mo: f"{mo.group(1)}（{cfoc}）", clean_stance)
-        for m in core_mls[:3]:
-            anc = str(m.anchor_sym or "").strip().upper()
-            if anc and m.accel is not None:
-                clean_stance = re.sub(rf"(\b{re.escape(anc)}\b[^/；;。，,\n]{{0,18}}?(?:破|突破)\s*\$?)\d+(?:\.\d+)?", rf"\g<1>{float(m.accel):.2f}", clean_stance)
-            if anc and m.flip is not None:
-                clean_stance = re.sub(rf"(\b{re.escape(anc)}\b[^；;。，,\n]{{0,28}}?(?:守|防守)\s*\$?)\d+(?:\.\d+)?", rf"\g<1>{float(m.flip):.2f}", clean_stance)
+    if def_bits:
+        dfoc = " / ".join(def_bits)
+        clean_stance = re.sub(r"(事件/防守观察\s*)[（(][^）)]*[）)]", lambda mo: f"{mo.group(1)}（{dfoc}）", clean_stance)
+    for m in core_mls[:3]:
+        anc = str(m.anchor_sym or "").strip().upper()
+        if anc and m.accel is not None:
+            clean_stance = re.sub(rf"(\b{re.escape(anc)}\b[^/；;。，,\n]{{0,18}}?(?:破|突破)\s*\$?)\d+(?:\.\d+)?", rf"\g<1>{float(m.accel):.2f}", clean_stance)
+        if anc and m.flip is not None:
+            clean_stance = re.sub(rf"(\b{re.escape(anc)}\b[^；;。，,\n]{{0,28}}?(?:守|防守)\s*\$?)\d+(?:\.\d+)?", rf"\g<1>{float(m.flip):.2f}", clean_stance)
     return clean_stance
 
 
@@ -919,6 +968,24 @@ def _reconcile_stance_clause_with_allocations(
                 has_bucket_alloc_conflict = True
                 break
 
+    defensive_anchors: set[str] = {
+        str(getattr(s, "symbol", "") or "").strip().upper()
+        for s in setups
+        if str(getattr(s, "symbol", "") or "").strip()
+        and (
+            EARNINGS_BLINDBOX_CAP_REASON in (getattr(s, "cap_reasons", None) or [])
+            or str(getattr(s, "category", "") or "") == "avoid"
+            or str(getattr(s, "conviction_tier", "") or "") == "D"
+            or str(getattr(s, "execution_status", "") or "") == "VETO_AVOID"
+        )
+    }
+    has_defensive_in_offensive_watch = False
+    m_off_watch = re.search(r"(?:主线)?进攻盯盘\s*[（(]([^）)]*)[）)]", clean_stance)
+    if m_off_watch and defensive_anchors:
+        off_u = m_off_watch.group(1).upper()
+        if any(re.search(rf"(?<![A-Z0-9]){re.escape(sym)}(?![A-Z0-9])", off_u) for sym in defensive_anchors):
+            has_defensive_in_offensive_watch = True
+
     if (
         has_ml_conflict
         or missing_holding
@@ -926,11 +993,12 @@ def _reconcile_stance_clause_with_allocations(
         or has_total_alloc_conflict
         or has_symbol_alloc_conflict
         or has_bucket_alloc_conflict
+        or has_defensive_in_offensive_watch
     ):
         return _build_ledger_aligned_stance(setups, mainlines=mainlines), True
 
     # (6) Guarantee M1-M3 offensive watch trigger prices (破$/守$) when mainlines provide valid rulers
-    synced_stance = _sync_stance_watch_prices(clean_stance, mainlines)
+    synced_stance = _sync_stance_watch_prices(clean_stance, mainlines, defensive_anchors=defensive_anchors)
     if _STANCE_PROMPT_ECHO_RE.search(synced_stance):
         return _build_ledger_aligned_stance(setups, mainlines=mainlines), True
 
@@ -1045,8 +1113,9 @@ def _normalize_mainlines_rank_order(
     *,
     allow_structural_rebalance: bool,
     hysteresis_margin: int = 5,
+    setups: list[Any] | None = None,
 ) -> tuple[list[MainlineItem], list[CandidateItem]]:
-    """Enforce descending M1..M5 score ordering with lock-window hysteresis and sync candidate linked_to."""
+    """Enforce descending M1..M5 score ordering with lock-window hysteresis (always keeping M4 >= M5) and sync candidate linked_to."""
     if not mainlines:
         return list(mainlines), list(candidates)
 
@@ -1077,6 +1146,9 @@ def _normalize_mainlines_rank_order(
                     break
             if not promoted:
                 break
+        # Non-locked tail slots (M4, M5) must never remain score-inverted after caps/deductions
+        if len(ordered) >= 5 and int(ordered[3].score) < int(ordered[4].score):
+            ordered[3], ordered[4] = ordered[4], ordered[3]
 
     id_map: dict[str, str] = {}
     renumbered_mainlines: list[MainlineItem] = []
@@ -1086,6 +1158,12 @@ def _normalize_mainlines_rank_order(
         if old_id:
             id_map[old_id] = new_id
         renumbered_mainlines.append(m.model_copy(update={"id": new_id}) if m.id != new_id else m)
+
+    if setups is not None and any(old_k != new_v for old_k, new_v in id_map.items()):
+        for idx_s, st in enumerate(setups):
+            old_ml = str(getattr(st, "mainline", "") or "").strip().upper()
+            if old_ml in id_map and id_map[old_ml] != old_ml:
+                setups[idx_s] = st.model_copy(update={"mainline": id_map[old_ml]})
 
     if not candidates or not any(old_k != new_v for old_k, new_v in id_map.items()):
         return renumbered_mainlines, list(candidates)
@@ -1191,7 +1269,7 @@ async def run_research_cycle(
     ranks = ranked_baskets(bundle.market)
     use_llm_candidates = (
         synthesis.engine_mode in ("deepseek", "gemini")
-        and len(evolved.candidates) == 6
+        and len(evolved.candidates) >= 1
         and any((c.r5 != 0.0 or c.r20 != 0.0) for c in evolved.candidates)
         and not all("QQQ:" in c.stocks and "SPY:" in c.stocks for c in evolved.candidates)
     )
@@ -1440,8 +1518,25 @@ async def run_research_cycle(
 
     final_mls = _clamp_mainlines_tactical_rulers(audited_state.mainlines, bundle.market)
     final_mls = _reconcile_mainline_actions_with_setups(final_mls, audited_state.setups)
-    if final_mls != audited_state.mainlines:
-        audited_state = audited_state.model_copy(update={"mainlines": final_mls})
+    final_setups = list(audited_state.setups)
+    final_mls, final_cands = _normalize_mainlines_rank_order(
+        final_mls,
+        audited_state.candidates,
+        allow_structural_rebalance=governance.allow_structural_rebalance,
+        setups=final_setups,
+    )
+    if (
+        final_mls != audited_state.mainlines
+        or final_cands != audited_state.candidates
+        or final_setups != audited_state.setups
+    ):
+        audited_state = audited_state.model_copy(
+            update={
+                "mainlines": final_mls,
+                "candidates": final_cands,
+                "setups": final_setups,
+            }
+        )
     meta_final = _sync_stance_with_setups(
         audited_state.meta.model_copy(
             update={

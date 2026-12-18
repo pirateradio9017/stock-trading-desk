@@ -1815,13 +1815,16 @@ process.on('beforeExit', () => {
       skipped_above_zone_count: 0,
     });
     assert.equal(discPending.mode, 'pending');
-    assert.equal(discPending.primaryText, '待首日限价结算');
-    assert.equal(discPending.skippedText, '偏离买区跳过 0 笔');
+    assert.equal(discPending.primaryText, '纪律限价买区样本采集中（首日落库，满 T+3 结算后自动展示对比）');
+    assert.equal(discPending.skippedText, '');
+    assert.equal(discPending.avgRetText, '');
+    assert.equal(discPending.deltaText, '');
     const discSkipOnly = discCtx.formatDisciplinedLimitStrip({
       live_disciplined_limit: { label: '实盘纪律限价买区', holding_sessions: 3, total: 0, wins: 0, losses: 0, neutral: 0, decided: 0, win_rate_pct: null, avg_return_pct: null },
       skipped_above_zone_count: 4,
     });
     assert.equal(discSkipOnly.mode, 'skipped_only');
+    assert.equal(discSkipOnly.primaryText, '纪律限价买区样本采集中（首日落库，满 T+3 结算后自动展示对比）');
     assert.equal(discSkipOnly.skippedText, '偏离买区跳过 4 笔');
     const discActive = discCtx.formatDisciplinedLimitStrip({
       live_setup_stats: { avg_return_pct: -2.38 },
@@ -2032,7 +2035,8 @@ process.on('beforeExit', () => {
         skipped_above_zone_count: 0,
       });
       assert.equal(coldWithSetups.mode, 'pending');
-      assert.ok(coldWithSetups.primaryText.includes('当期买区内 2 笔 · 偏离勿追 1 笔'), `Got: ${coldWithSetups.primaryText}`);
+      assert.equal(coldWithSetups.primaryText, '纪律限价买区样本采集中（首日落库，满 T+3 结算后自动展示对比）');
+      assert.ok(coldWithSetups.hintText.includes('当期买区内 2 笔 · 偏离勿追 1 笔'), `Got: ${coldWithSetups.hintText}`);
       assert.ok(tdHtml.includes('★ 买区内可击球'));
       assert.ok(tdHtml.includes('id="heroQuickJumpSetups"'));
       assert.ok(tdHtml.includes('id="heroWatchGateStrip"'));
@@ -2066,6 +2070,19 @@ process.on('beforeExit', () => {
         Array.from(byScore),
         ['AGG', 'SHY', 'BIIB', 'AMT', 'NVDA', 'AVGO', 'BAD2', 'BAD1'],
         'Score mode must sort flatly by conviction_score descending'
+      );
+
+      const allocMixSetups = [
+        { symbol: 'WATCH_M1', mainline_binding_status: 'BOUND', mainline: 'M1', category: 'leader', conviction_score: 86, position_pct: 0, rank: 1 },
+        { symbol: 'REAL_INDEP', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'hedge', conviction_score: 76, position_pct: 13, rank: 3 },
+        { symbol: 'REAL_M2', mainline_binding_status: 'BOUND', mainline: 'M2', category: 'leader', conviction_score: 74, position_pct: 8, rank: 2 },
+        { symbol: 'WATCH_INDEP', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'dip', conviction_score: 90, position_pct: 0, rank: 4 },
+      ];
+      const byAllocFirst = ordCtx.orderSetupsForDisplay(allocMixSetups, 'mainline').map((r) => r.symbol);
+      assert.deepEqual(
+        Array.from(byAllocFirst),
+        ['REAL_M2', 'REAL_INDEP', 'WATCH_M1', 'WATCH_INDEP'],
+        'Default mainline-first view must pin position_pct > 0 cards ahead of 0% watch cards'
       );
 
       const rtDisabled = ordCtx.resolveRedTeamUiState(null, { status: 'DISABLED_BY_CONFIG', stale: false, basis_batch_id: null });

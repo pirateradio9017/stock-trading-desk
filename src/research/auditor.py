@@ -2150,6 +2150,17 @@ def audit_and_repair_state(
     if leak_repairs:
         repairs.extend(leak_repairs)
 
+    # Keep non-locked tail mainlines (M4, M5) strictly descending after audit deductions/caps
+    m4_m5_id_remap: dict[str, str] = {}
+    if len(repaired_mainlines) >= 5 and int(repaired_mainlines[3].score) < int(repaired_mainlines[4].score):
+        old_m4, old_m5 = repaired_mainlines[3], repaired_mainlines[4]
+        repaired_mainlines[3] = old_m5.model_copy(update={"id": "M4"})
+        repaired_mainlines[4] = old_m4.model_copy(update={"id": "M5"})
+        m4_m5_id_remap = {"M4": "M5", "M5": "M4"}
+        repairs.append(
+            f"M4/M5分数顺序校准: 原M5({old_m5.anchor_sym} {old_m5.score}分)高于原M4({old_m4.anchor_sym} {old_m4.score}分)，已交换并同步重编ID与绑定映射"
+        )
+
     # --- Candidate consistency, quote-binding & epistemic lint ---
     from src.research.analyst import reconcile_candidate_with_theme_comparison
     from src.research.rotation import ranked_baskets
@@ -2258,8 +2269,18 @@ def audit_and_repair_state(
                         count=1,
                     )
                     updates["stocks"] = stocks_txt
+        cand_for_link = c.model_copy(update=updates) if updates else c
+        if m4_m5_id_remap and cand_for_link.linked_to:
+            remapped_lt = re.sub(
+                r"(?<![A-Za-z0-9_])(M[45])(?![A-Za-z0-9_])",
+                lambda mo: m4_m5_id_remap.get(mo.group(1), mo.group(1)),
+                str(cand_for_link.linked_to),
+            )
+            if remapped_lt != cand_for_link.linked_to:
+                updates["linked_to"] = remapped_lt
+                cand_for_link = c.model_copy(update=updates)
         fixed_linked_to, linked_changed = _sanitize_candidate_linked_to(
-            c.model_copy(update=updates) if updates else c,
+            cand_for_link,
             repaired_mainlines,
         )
         if linked_changed and fixed_linked_to != c.linked_to:
@@ -2538,6 +2559,10 @@ def audit_and_repair_state(
     repaired_setups = []
     for st in state.setups:
         st_upd: dict[str, Any] = {}
+        if m4_m5_id_remap:
+            old_st_ml = str(getattr(st, "mainline", "") or "").strip().upper()
+            if old_st_ml in m4_m5_id_remap:
+                st_upd["mainline"] = m4_m5_id_remap[old_st_ml]
         val_note = str(getattr(st.valuation, "note", "") or "")
         is_own_hist = ("同一公司" in val_note) or ("历史快照中位数" in val_note) or ("自身" in val_note and "中位" in val_note)
         if is_own_hist:

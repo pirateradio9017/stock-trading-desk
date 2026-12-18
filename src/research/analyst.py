@@ -46,7 +46,7 @@ from src.config import (
 from src.ingestion import IngestionBundle
 from src.ingestion.market_data import MarketSnapshot, _CATALYST_TICKER_CATALOG
 from src.ingestion.news_aggregator import US_MATERIAL_WAKE_TAGS, keyword_matches_text
-from src.ingestion.primary_sources import format_sec_filing_evidence
+from src.ingestion.primary_sources import filter_upcoming_calendar_events, format_sec_filing_evidence
 from src.storage import atomic_write_json_file
 from src.models.schemas import (
     AnalyticsData,
@@ -538,7 +538,7 @@ def _collect_context_urls(bundle: IngestionBundle) -> list[tuple[str, str]]:
         _add(f"SEC {f.sym} {f.form} ({f.filing_date})", f.url)
     for m in bundle.primary.macro_proxies:
         _add(f"Macro {m.chain_id}", m.source_url)
-    for ev in bundle.primary.calendar_events[:8]:
+    for ev in filter_upcoming_calendar_events(bundle.primary.calendar_events, bundle.fetched_at_utc)[:8]:
         _add(f"日历 {ev.title[:22]}", ev.source_url)
     for symbol, valuation in bundle.market.valuations.items():
         if valuation.forward_pe is not None:
@@ -584,7 +584,7 @@ def _collect_briefing_urls(
         _add(f"SEC {f.sym} {f.form}", f.url)
     for m in bundle.primary.macro_proxies:
         _add(f"Macro {m.chain_id}", m.source_url)
-    for ev in bundle.primary.calendar_events[:4]:
+    for ev in filter_upcoming_calendar_events(bundle.primary.calendar_events, bundle.fetched_at_utc)[:4]:
         _add(f"日历 {ev.title[:16]}", ev.source_url)
 
     # Place static quote URLs before volatile news links to maximize automatic prefix-cache stability
@@ -746,10 +746,10 @@ _BRIEFING_SECTION_HEADER_RE = re.compile(r"^===\s*(\d+b?)\.", re.MULTILINE)
 _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "10": 10,
     "8": 20,
-    "7": 30,
-    "6": 40,
-    "2": 50,
-    "11": 60,
+    "11": 30,
+    "2": 40,
+    "7": 50,
+    "6": 60,
     "4": 70,
     "5": 80,
     "3": 90,
@@ -1252,7 +1252,8 @@ def build_research_context(
     lines.append("</untrusted_external_data>")
 
     lines.append("\n=== 10. 未来日程（已核验官方日程） ===")
-    for ev in bundle.primary.calendar_events[:6]:
+    upcoming_calendar = filter_upcoming_calendar_events(bundle.primary.calendar_events, now_utc)
+    for ev in upcoming_calendar[:6]:
         lines.append(f"  {ev.day} {ev.time} | {ev.title} [{ev.tag}] — {ev.desc[:90]}")
 
     lines.append("\n=== 11. VERIFIED_URLS（source_url 须原样复制自本表或第8/9节所附链接） ===")
@@ -1260,13 +1261,22 @@ def build_research_context(
         lines.append(f"  - {label}: {url}")
 
     if prev_state is not None and (prev_state.setups or prev_state.mainlines):
+        from src.research.setups import EARNINGS_BLINDBOX_CAP_REASON, extract_earnings_blindbox_map
+
         nonzero_ledger = [
             f"{st.symbol}({int(round(st.position_pct))}%)"
             for st in prev_state.setups
             if float(st.position_pct or 0.0) > 0
         ]
         total_prev_pct = int(round(sum(float(st.position_pct or 0.0) for st in prev_state.setups if float(st.position_pct or 0.0) > 0)))
-        zero_ml_watch: list[str] = []
+        live_blindbox_map = extract_earnings_blindbox_map(market, upcoming_calendar)
+        prev_setup_by_sym = {
+            str(getattr(st, "symbol", "") or "").strip().upper(): st
+            for st in prev_state.setups
+            if str(getattr(st, "symbol", "") or "").strip()
+        }
+        offensive_ml_watch: list[str] = []
+        defensive_ml_watch: list[str] = []
         for m in [ml for ml in prev_state.mainlines if ml.id in {"M1", "M2", "M3"}][:3]:
             anchor = (m.anchor_sym or "").strip().upper()
             cln_a, cln_f = m.accel, m.flip
@@ -1286,14 +1296,36 @@ def build_research_context(
                 if ra_m is not None and rf_m is not None:
                     cln_a, cln_f = ra_m, rf_m
             trig = f"突破${cln_a:.2f}/防守${cln_f:.2f}" if (cln_a is not None and cln_f is not None) else "待放量确认"
-            zero_ml_watch.append(f"{m.id} {m.title}（锚点 {anchor} · {trig}）")
+            st_anchor = prev_setup_by_sym.get(anchor) if anchor else None
+            is_defensive_watch = bool(
+                (anchor and anchor in live_blindbox_map)
+                or (
+                    st_anchor is not None
+                    and (
+                        getattr(st_anchor, "category", None) == "avoid"
+                        or getattr(st_anchor, "conviction_tier", None) == "D"
+                        or getattr(st_anchor, "execution_status", None) == "VETO_AVOID"
+                        or (
+                            EARNINGS_BLINDBOX_CAP_REASON in (getattr(st_anchor, "cap_reasons", None) or [])
+                            and anchor in live_blindbox_map
+                        )
+                    )
+                )
+            )
+            entry_txt = f"{m.id} {m.title}（锚点 {anchor} · {trig}）"
+            if is_defensive_watch:
+                defensive_ml_watch.append(entry_txt)
+            else:
+                offensive_ml_watch.append(entry_txt)
         lines.append("\n=== 12. 模型建议非零配置明细（非实盘持仓）与 0% 观察主线盯盘焦点（写 meta.stance 必守 SSOT） ===")
         lines.append(
             f"  模型建议非零配置（总计 {total_prev_pct}%，仅模型研究参考权重，系统未对接实盘，严禁写成“已配/已配置/已持仓/已为持仓/已建仓/继续拿”）: "
             + (" + ".join(nonzero_ledger) if nonzero_ledger else "0% 全现金观望")
         )
-        if zero_ml_watch:
-            lines.append("  0%观察主线进攻盯盘焦点（M1–M3，禁误写为建议配置骨架或已持仓）: " + "；".join(zero_ml_watch))
+        if offensive_ml_watch:
+            lines.append("  0%观察主线进攻盯盘焦点（M1–M3，禁误写为建议配置骨架或已持仓）: " + "；".join(offensive_ml_watch))
+        if defensive_ml_watch:
+            lines.append("  0%事件/防守观察主线（盲盒/规避期禁写“主线进攻盯盘”，仅作事件与防守位观察）: " + "；".join(defensive_ml_watch))
 
     return _order_briefing_for_prefix_cache(
         "\n".join(lines),
@@ -3338,6 +3370,8 @@ def _extract_llm_gate_snapshot(
     bundle: IngestionBundle,
     *,
     mainlines: list[MainlineItem] | tuple[MainlineItem, ...] | None = None,
+    setups: list[Any] | tuple[Any, ...] | None = None,
+    setup_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Capture deterministic market fingerprint (benchmarks, anchor prices, top-4 themes, session leader) for LLM reuse gating."""
     market = bundle.market
@@ -3350,6 +3384,7 @@ def _extract_llm_gate_snapshot(
 
     anchor_prices: dict[str, float] = {}
     member_prices: dict[str, float] = {}
+    holding_prices: dict[str, float] = {}
     for m in (mainlines or ())[:5]:
         sym_a = str(getattr(m, "anchor_sym", "") or "").strip().upper()
         if sym_a and sym_a not in anchor_prices:
@@ -3364,6 +3399,21 @@ def _extract_llm_gate_snapshot(
             live_mpx = _live_gate_price(market.get_quote(sym_m), session)
             if live_mpx is not None:
                 member_prices[sym_m] = round(live_mpx, 6)
+
+    holding_syms: list[str] = []
+    for st in (setups or ()):
+        sym_s = str(getattr(st, "symbol", "") or "").strip().upper()
+        if sym_s and sym_s not in holding_syms:
+            holding_syms.append(sym_s)
+    if isinstance(setup_hints, dict):
+        for raw_hs in setup_hints.keys():
+            sym_s = str(raw_hs or "").strip().upper()
+            if sym_s and sym_s not in holding_syms:
+                holding_syms.append(sym_s)
+    for sym_h in holding_syms:
+        live_hpx = _live_gate_price(market.get_quote(sym_h), session)
+        if live_hpx is not None:
+            holding_prices[sym_h] = round(live_hpx, 6)
 
     ranks = ranked_baskets(market)
     top4_themes = [str(r["name"]) for r in ranks[:4] if r.get("name")]
@@ -3406,6 +3456,7 @@ def _extract_llm_gate_snapshot(
         "benchmarks": benchmarks,
         "anchor_prices": anchor_prices,
         "member_prices": member_prices,
+        "holding_prices": holding_prices,
         "top4_themes": top4_themes,
         "session_top_theme": session_top_theme,
         "latest_sec_accessions": latest_sec_accessions,
@@ -3422,10 +3473,16 @@ def _save_llm_gate_record(
     portfolio_pct: int | None,
     setup_hints: dict[str, dict[str, Any]] | None,
     mainlines: list[MainlineItem] | tuple[MainlineItem, ...] | None = None,
+    setups: list[Any] | tuple[Any, ...] | None = None,
     gate_path: Path | None = None,
 ) -> Path | None:
     path = _resolve_llm_gate_path(gate_path)
-    snap = _extract_llm_gate_snapshot(bundle, mainlines=mainlines)
+    snap = _extract_llm_gate_snapshot(
+        bundle,
+        mainlines=mainlines,
+        setups=setups,
+        setup_hints=setup_hints,
+    )
     base_model = model_used.split("+fp-cache", 1)[0].strip() or model_used
     record: dict[str, Any] = {
         "last_llm_utc": bundle.fetched_at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -3445,9 +3502,9 @@ def _save_llm_gate_record(
 
 def _llm_heartbeat_minutes(session: str) -> int:
     if session in {"PRE_MARKET", "INTRADAY"}:
-        return _env_gate_int("DESK_LLM_HEARTBEAT_ACTIVE_MIN", 25, minimum=5)
+        return _env_gate_int("DESK_LLM_HEARTBEAT_ACTIVE_MIN", 45, minimum=5)
     if session in {"NIGHT_SESSION", "AFTER_HOURS"}:
-        return _env_gate_int("DESK_LLM_HEARTBEAT_NIGHT_MIN", 45, minimum=10)
+        return _env_gate_int("DESK_LLM_HEARTBEAT_NIGHT_MIN", 90, minimum=10)
     return _env_gate_int("DESK_LLM_HEARTBEAT_IDLE_MIN", 180, minimum=15)
 
 
@@ -3501,10 +3558,13 @@ def should_reuse_prev_llm_synthesis(
         return False, "build_sha_changed"
 
     prev_mls = list(getattr(prev_state, "mainlines", None) or ())[:5]
-    for i in range(len(prev_mls)):
-        for j in range(i + 1, len(prev_mls)):
-            if int(prev_mls[i].score) + 5 <= int(prev_mls[j].score):
-                return False, "mainline_score_inversion"
+    if bool(getattr(decision, "allow_structural_rebalance", False)):
+        for i in range(len(prev_mls)):
+            for j in range(i + 1, len(prev_mls)):
+                if int(prev_mls[i].score) + 5 <= int(prev_mls[j].score):
+                    return False, "mainline_score_inversion"
+    elif len(prev_mls) >= 5 and int(prev_mls[3].score) + 5 <= int(prev_mls[4].score):
+        return False, "mainline_score_inversion"
 
     last_llm_utc = _parse_utc_iso(str(gate_record.get("last_llm_utc") or ""))
     if last_llm_utc is None:
@@ -3516,9 +3576,25 @@ def should_reuse_prev_llm_synthesis(
     if elapsed_min < -5.0 or elapsed_min >= heartbeat_min:
         return False, f"heartbeat_expired:{elapsed_min:.1f}m>={heartbeat_min}m"
 
-    snap = _extract_llm_gate_snapshot(bundle, mainlines=prev_mls)
+    snap = _extract_llm_gate_snapshot(bundle, mainlines=prev_mls, setups=getattr(prev_state, "setups", None))
 
-    # (g0a) All-session holding stop-loss breach check
+    def _lookup_prev_gate_price(sym_key: str, *price_maps: Any) -> float | None:
+        for mp in price_maps:
+            if not isinstance(mp, dict) or sym_key not in mp:
+                continue
+            try:
+                val = float(mp[sym_key])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val > 0:
+                return val
+        return None
+
+    prev_holding_prices = gate_record.get("holding_prices")
+    prev_anchor_prices = gate_record.get("anchor_prices")
+    prev_member_prices = gate_record.get("member_prices")
+
+    # (g0a) All-session holding stop-loss breach check (edge-triggered vs previous gate price)
     for st in getattr(prev_state, "setups", None) or ():
         pos_pct = float(getattr(st, "position_pct", 0.0) or 0.0)
         stop_px = getattr(st, "invalidation_price", None)
@@ -3529,9 +3605,11 @@ def should_reuse_prev_llm_synthesis(
             continue
         live_st_px = _live_gate_price(bundle.market.get_quote(sym_st), cur_session)
         if live_st_px is not None and live_st_px <= float(stop_px):
-            return False, f"holding_stop_breached:{sym_st}({live_st_px:.2f}<={float(stop_px):.2f})"
+            prev_st_px = _lookup_prev_gate_price(sym_st, prev_holding_prices, prev_anchor_prices, prev_member_prices)
+            if prev_st_px is None or prev_st_px > float(stop_px):
+                return False, f"holding_stop_breached:{sym_st}({live_st_px:.2f}<={float(stop_px):.2f})"
 
-    # (g0b) All-session mainline anchor crossing tactical flip / accel ruler
+    # (g0b) All-session mainline anchor crossing tactical flip / accel ruler (edge-triggered vs previous gate price)
     for m_prev in prev_mls:
         if getattr(m_prev, "ruler_status", None) not in (None, "anchored"):
             continue
@@ -3541,15 +3619,17 @@ def should_reuse_prev_llm_synthesis(
         live_m_px = _live_gate_price(bundle.market.get_quote(sym_m), cur_session)
         if live_m_px is None:
             continue
+        prev_m_px = _lookup_prev_gate_price(sym_m, prev_anchor_prices, prev_member_prices)
         flip_px = getattr(m_prev, "flip", None)
         accel_px = getattr(m_prev, "accel", None)
         if flip_px is not None and math.isfinite(flip_px) and flip_px > 0 and live_m_px <= float(flip_px):
-            return False, f"anchor_flip_breached:{sym_m}({live_m_px:.2f}<={float(flip_px):.2f})"
+            if prev_m_px is None or prev_m_px > float(flip_px):
+                return False, f"anchor_flip_breached:{sym_m}({live_m_px:.2f}<={float(flip_px):.2f})"
         if accel_px is not None and math.isfinite(accel_px) and accel_px > 0 and live_m_px >= float(accel_px):
-            return False, f"anchor_accel_crossed:{sym_m}({live_m_px:.2f}>={float(accel_px):.2f})"
+            if prev_m_px is None or prev_m_px < float(accel_px):
+                return False, f"anchor_accel_crossed:{sym_m}({live_m_px:.2f}>={float(accel_px):.2f})"
 
     # (g0d) Mainline anchor effective price displacement >= 2.5% since last real LLM synthesis
-    prev_anchor_prices = gate_record.get("anchor_prices")
     if isinstance(prev_anchor_prices, dict):
         for m_prev in prev_mls:
             sym_m = str(getattr(m_prev, "anchor_sym", "") or "").strip().upper()
@@ -4125,6 +4205,7 @@ async def synthesize_research_state(
                         portfolio_pct=draft.meta.portfolio_pct,
                         setup_hints=setup_hints or None,
                         mainlines=gate_mainlines,
+                        setups=prev_state.setups if prev_state is not None else None,
                         gate_path=gate_path,
                     )
                 return SynthesisOutput(

@@ -1674,6 +1674,67 @@ def _merge_earnings_events(
     return merged
 
 
+_CAL_TIME_RANGE_ET_RE = re.compile(r"(\d{1,2}):(\d{2})\s*[–\-~]\s*(\d{1,2}):(\d{2})\s*ET\b", re.IGNORECASE)
+_CAL_TIME_SINGLE_ET_RE = re.compile(r"(\d{1,2}):(\d{2})\s*ET\b", re.IGNORECASE)
+
+
+def is_calendar_event_expired(ev: CalendarEvent, now_utc: datetime) -> bool:
+    """Return True when a calendar event's scheduled ET release window has already passed."""
+    raw_day = str(getattr(ev, "day", "") or "").strip()[:10]
+    try:
+        ev_day = date.fromisoformat(raw_day)
+    except ValueError:
+        return False
+
+    now_et = now_utc.astimezone(TZ_ET)
+    today_et = now_et.date()
+    if ev_day < today_et:
+        return True
+    if ev_day > today_et:
+        return False
+
+    time_str = str(getattr(ev, "time", "") or "").strip()
+    if not time_str:
+        return False
+
+    # 1) Explicit ET time range (e.g. half-day '09:30–13:00 ET'): expires 30m after range end
+    m_rng = _CAL_TIME_RANGE_ET_RE.search(time_str)
+    if m_rng:
+        end_h, end_m = int(m_rng.group(3)), int(m_rng.group(4))
+        if 0 <= end_h <= 23 and 0 <= end_m <= 59:
+            ev_end_utc = datetime(ev_day.year, ev_day.month, ev_day.day, end_h, end_m, tzinfo=TZ_ET).astimezone(timezone.utc)
+            return ev_end_utc + timedelta(minutes=30) < now_utc.astimezone(timezone.utc)
+
+    # 2) Explicit ET release timestamp (e.g. '08:30 ET', '14:00 ET', '21:00 ET'): expires after +30m
+    m_single = _CAL_TIME_SINGLE_ET_RE.search(time_str)
+    if m_single:
+        hh, mm = int(m_single.group(1)), int(m_single.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            ev_utc = datetime(ev_day.year, ev_day.month, ev_day.day, hh, mm, tzinfo=TZ_ET).astimezone(timezone.utc)
+            return ev_utc + timedelta(minutes=30) < now_utc.astimezone(timezone.utc)
+
+    # 3) Session-tagged same-day releases (盘前 / 盘中 / 盘后)
+    low_t = time_str.lower()
+    et_mins = now_et.hour * 60 + now_et.minute
+    has_pre = ("盘前" in time_str) or any(tok in low_t for tok in ("bmo", "before market", "pre-market", "premarket"))
+    has_post = ("盘后" in time_str) or any(tok in low_t for tok in ("amc", "after market", "after-hours", "afterhours"))
+    if has_pre and not has_post:
+        return et_mins >= (9 * 60 + 35)
+    if has_post and not has_pre:
+        return et_mins >= (20 * 60)
+    if ("盘中" in time_str) or ("during market" in low_t):
+        return et_mins >= (16 * 60 + 30)
+    return False
+
+
+def filter_upcoming_calendar_events(
+    events: list[CalendarEvent] | tuple[CalendarEvent, ...] | None,
+    now_utc: datetime,
+) -> list[CalendarEvent]:
+    """Filter out past-date and same-day already-released calendar events."""
+    return [ev for ev in (events or []) if not is_calendar_event_expired(ev, now_utc)]
+
+
 def build_holiday_safe_calendar(
     now_utc: datetime,
     sec_filings: list[SecFilingSignal],
@@ -1844,6 +1905,7 @@ def build_holiday_safe_calendar(
             )
         )
 
+    events = filter_upcoming_calendar_events(events, now_utc)
     events.sort(key=lambda e: (e.day, e.time))
     return events
 

@@ -466,7 +466,7 @@ def _build_rotation_replacement_pool(
 ) -> list[CandidateItem]:
     """Build fresh non-overlapping rotation candidates from canonical 19 themes when rebalance slots go stale/duplicate."""
     from src.config import ROTATION_THEMES, SYMBOL_NAME_MAP
-    from src.research.rotation import ranked_baskets, rotation_candidates
+    from src.research.rotation import RULE as ROTATION_RULE, ranked_baskets, rotation_candidates
 
     ml_syms = {
         s.upper()
@@ -533,7 +533,7 @@ def _build_rotation_replacement_pool(
                     excess5=ex5,
                     first_seen=et_today_iso,
                     plain=f"5日等权 {r5:+.2f}%（相对标普 {ex5:+.2f}pp），20日 {r20:+.2f}%，由 19 大标准主题自动补位跟踪。",
-                    rule="关注板块内领涨标的放量承接与 BBI 防守位，站稳放量再提升跟踪级别。",
+                    rule=ROTATION_RULE,
                     history_log=f"{et_today_iso} 自动轮动补位（5D {r5:+.1f}%）",
                 ),
             )

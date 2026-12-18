@@ -10,7 +10,10 @@ from src.research.quant_signals import compute_theme_rrg_map
 
 from src.config import ROTATION_THEMES as THEMES
 
-RULE = "以标普500 ETF 为基准。1日、5日超额均为正，5日涨幅为正且过半成员5日跑赢，列入晋升观察；1日、5日超额均为负且5日下跌，列入转弱。"
+RULE = (
+    "以标普500 ETF 为基准并结合 JdK RRG 象限过滤：1日、5日超额与5日涨幅均为正，过半成员5日跑赢且 RRG 非落后(LAGGING)象限，列入晋升观察；"
+    "1日、5日超额均为负且5日下跌（或短周期急跌），列入转弱观察（慢速 RRG 领涨象限不豁免短周期转弱）。"
+)
 LABELS = {"upgrade": ("晋升观察", "sage"), "watch": ("继续观察", "ochre"), "demote": ("转弱观察", "slate")}
 
 
@@ -56,13 +59,14 @@ def ranked_baskets(market):
         r1, r5, r20 = map(mean, zip(*observations))
         rs1, rs5, rs20 = r1-base[0], r5-base[1], r20-base[2]
         breadth = sum(row[1] > base[1] for row in observations)
+        rrg = rrg_map.get(name) or {}
+        rrg_quad = str(rrg.get("quadrant") or "").upper()
         tier = "watch"
-        if min(rs1, rs5, r5) > 0 and breadth * 2 > len(active_members):
+        if min(rs1, rs5, r5) > 0 and breadth * 2 > len(active_members) and rrg_quad != "LAGGING":
             tier = "upgrade"
         elif max(rs1, rs5, r5) < 0:
             tier = "demote"
         score = .4 * rs1 + .45 * rs5 + .15 * rs20
-        rrg = rrg_map.get(name) or {}
         rows.append(dict(name=name, members=active_members, r5=round(r5, 2), r20=round(r20, 2),
                          tier=tier, score=score, as_of=dates[0], rs5=round(rs5, 2),
                          rrg_quadrant=rrg.get("quadrant"),

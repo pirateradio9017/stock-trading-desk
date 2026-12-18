@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from statistics import median
 from typing import Any, Literal
 from urllib.parse import quote as url_quote
@@ -408,53 +408,109 @@ def _extract_earnings_symbol_from_calendar_event(ev: CalendarEvent) -> str | Non
     return None
 
 
+_EARNINGS_EXPLICIT_ET_RE = re.compile(r"(\d{1,2}):(\d{2})\s*ET\b", re.IGNORECASE)
+
+
+def _is_earnings_already_released(ev_day: date, session_str: str, et_now: datetime) -> bool:
+    """Return True when a same-day (or past-day) earnings release window has already passed in ET."""
+    et_today = et_now.date()
+    if ev_day < et_today:
+        return True
+    if ev_day > et_today:
+        return False
+
+    sess = str(session_str or "").strip()
+    if not sess:
+        return False
+    low_s = sess.lower()
+    et_mins = et_now.hour * 60 + et_now.minute
+
+    m_et = _EARNINGS_EXPLICIT_ET_RE.search(sess)
+    if m_et:
+        hh, mm = int(m_et.group(1)), int(m_et.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            ev_dt = datetime(ev_day.year, ev_day.month, ev_day.day, hh, mm, tzinfo=TZ_ET)
+            if ev_dt + timedelta(minutes=30) <= et_now:
+                return True
+
+    has_pre = ("盘前" in sess) or any(tok in low_s for tok in ("bmo", "before market", "pre-market", "premarket"))
+    has_post = ("盘后" in sess) or any(tok in low_s for tok in ("amc", "after market", "after-hours", "afterhours"))
+    if has_pre and not has_post:
+        return et_mins >= (9 * 60 + 35)
+    if has_post and not has_pre:
+        return et_mins >= (20 * 60)
+    return False
+
+
 def extract_earnings_blindbox_map(
     market: MarketSnapshot,
     calendar_events: list[CalendarEvent] | None = None,
 ) -> dict[str, tuple[str, str, str]]:
-    """Map US symbols with earnings in T-0 (current trade day) or T-1 (next US trade day) window.
+    """Map US symbols with upcoming earnings in T-0 (current trade day) or T-1 (next US trade day) window.
 
     Returns `{SYMBOL: (window_tag, earnings_day_iso, session_str)}` where `window_tag` is `"T-0"` or `"T-1"`.
+    Same-day releases whose session window has already passed (盘前 >= 09:35 ET, 盘后 >= 20:00 ET) are excluded.
     """
-    et_today = market.fetched_at_utc.astimezone(TZ_ET).date()
+    et_now = market.fetched_at_utc.astimezone(TZ_ET)
+    et_today = et_now.date()
     trade_day = get_us_trade_date(market.fetched_at_utc)
     t0_day = trade_day if is_us_trading_day(trade_day) else get_next_us_trading_day(trade_day, strict=False)
     t1_day = get_next_us_trading_day(t0_day, strict=True)
 
-    def _classify_day(raw_day: str | None) -> tuple[str | None, str | None]:
+    # Pre-collect known non-empty session labels per (symbol, day_iso) across calendar and valuations
+    known_sessions: dict[tuple[str, str], str] = {}
+    for ev in calendar_events or []:
+        sym = _extract_earnings_symbol_from_calendar_event(ev)
+        raw_d = str(getattr(ev, "day", "") or "").strip()[:10]
+        sess = str(getattr(ev, "time", "") or "").strip()
+        if sym and raw_d and sess and (sym, raw_d) not in known_sessions:
+            known_sessions[(sym, raw_d)] = sess
+
+    valuations_map = getattr(market, "valuations", None) or {}
+    for raw_sym, val in valuations_map.items():
+        sym = str(raw_sym or "").strip().upper()
+        raw_d = str(getattr(val, "earnings_day", "") or "").strip()[:10]
+        sess = str(getattr(val, "earnings_session", "") or "").strip()
+        if sym and raw_d and sess and (sym, raw_d) not in known_sessions:
+            known_sessions[(sym, raw_d)] = sess
+
+    def _classify_day(raw_day: str | None, sym: str, sess: str) -> tuple[str | None, str | None, str]:
         if not raw_day:
-            return None, None
+            return None, None, sess
         try:
             ev_day = date.fromisoformat(str(raw_day)[:10])
         except ValueError:
-            return None, None
+            return None, None, sess
+        day_iso = ev_day.isoformat()
+        eff_sess = sess or known_sessions.get((sym, day_iso), "")
+        if _is_earnings_already_released(ev_day, eff_sess, et_now):
+            return None, None, eff_sess
         if ev_day == t0_day or (is_us_trading_day(et_today) and ev_day == et_today):
-            return "T-0", ev_day.isoformat()
+            return "T-0", day_iso, eff_sess
         if ev_day == t1_day:
-            return "T-1", ev_day.isoformat()
-        return None, None
+            return "T-1", day_iso, eff_sess
+        return None, None, eff_sess
 
     out: dict[str, tuple[str, str, str]] = {}
     for ev in calendar_events or []:
         sym = _extract_earnings_symbol_from_calendar_event(ev)
         if not sym:
             continue
-        w_tag, day_iso = _classify_day(getattr(ev, "day", None))
+        sess_raw = str(getattr(ev, "time", "") or "").strip()
+        w_tag, day_iso, eff_sess = _classify_day(getattr(ev, "day", None), sym, sess_raw)
         if w_tag and day_iso:
-            sess = str(getattr(ev, "time", "") or "").strip()
             if sym not in out or (out[sym][0] == "T-1" and w_tag == "T-0"):
-                out[sym] = (w_tag, day_iso, sess)
+                out[sym] = (w_tag, day_iso, eff_sess)
 
-    valuations_map = getattr(market, "valuations", None) or {}
     for raw_sym, val in valuations_map.items():
         sym = str(raw_sym or "").strip().upper()
         if not sym:
             continue
-        w_tag, day_iso = _classify_day(getattr(val, "earnings_day", None))
+        sess_raw = str(getattr(val, "earnings_session", "") or "").strip()
+        w_tag, day_iso, eff_sess = _classify_day(getattr(val, "earnings_day", None), sym, sess_raw)
         if w_tag and day_iso:
-            sess = str(getattr(val, "earnings_session", "") or "").strip()
             if sym not in out or (out[sym][0] == "T-1" and w_tag == "T-0"):
-                out[sym] = (w_tag, day_iso, sess)
+                out[sym] = (w_tag, day_iso, eff_sess)
     return out
 
 
@@ -2731,6 +2787,72 @@ def _setup(
                     "max_safe_position_pct_at_ext_price": max_safe_pos,
                     "note": f"扩展盘现价 ${ah_price:.2f} 高于常规参考价 ${price:.2f}，追价止损距扩大至 {chase_stop_pct:.2f}%，切勿直接沿用常规价仓位。",
                 }
+            elif (
+                execution_status not in {"VETO_AVOID", "CASH_PARK_ACTIVE", "STOP_BREACHED", "STOP_BREACHED_INVALIDATED"}
+                and ah_price is not None
+                and ah_price > 0
+                and price > 0
+                and ah_price < price * 0.99
+            ):
+                ext_gap_pct = round(((ah_price / price) - 1.0) * 100.0, 2)
+                breached_stop = low is not None and ah_price <= low
+                below_buy_zone = buy_zone_low is not None and ah_price < buy_zone_low
+                sharp_drop = ext_gap_pct <= -2.0
+                if breached_stop or below_buy_zone or sharp_drop:
+                    prec_s = 4 if price < 10 else 2
+                    stop_dist_pct = (
+                        round(((ah_price - low) / ah_price) * 100.0, 2)
+                        if (low is not None and ah_price > 0)
+                        else None
+                    )
+                    eff_r = float(risk_guide.effective_risk_pct) if (risk_guide and risk_guide.effective_risk_pct) else None
+                    max_safe_pos = (
+                        round(eff_r / (stop_dist_pct / 100.0), 2)
+                        if (eff_r and stop_dist_pct is not None and stop_dist_pct > 0)
+                        else None
+                    )
+                    if breached_stop:
+                        execution_status = "STOP_BREACHED_INVALIDATED"
+                        down_note = (
+                            f"扩展盘现价 ${ah_price:.{prec_s}f}（较常规收盘 {ext_gap_pct:+.2f}%）"
+                            f"已跌破失效止损位 ${low:.{prec_s}f}，原多头计划破位失效，严禁盲目接刀。"
+                        )
+                    elif below_buy_zone:
+                        if execution_status == "IN_ENTRY_ZONE":
+                            execution_status = "BELOW_BUY_ZONE_ABOVE_STOP"
+                        stop_hint = (
+                            f"，距止损位 ${low:.{prec_s}f} 仅余 {stop_dist_pct:.2f}%"
+                            if (low is not None and stop_dist_pct is not None)
+                            else ""
+                        )
+                        down_note = (
+                            f"扩展盘现价 ${ah_price:.{prec_s}f}（较常规收盘 {ext_gap_pct:+.2f}%）"
+                            f"已跌穿买区下沿 ${buy_zone_low:.{prec_s}f}{stop_hint}，须待常规盘开盘验证承接后再定。"
+                        )
+                    else:
+                        stop_hint = (
+                            f"，距止损位 ${low:.{prec_s}f} 约 {stop_dist_pct:.2f}%"
+                            if (low is not None and stop_dist_pct is not None)
+                            else ""
+                        )
+                        down_note = (
+                            f"扩展盘现价 ${ah_price:.{prec_s}f} 较常规收盘跳空回落 {ext_gap_pct:+.2f}%{stop_hint}，"
+                            "扩展盘流动性偏薄，切勿直接按常规收盘价执行。"
+                        )
+                    ext_risk_preview = {
+                        "price": round(ah_price, 4),
+                        "session": ah_session,
+                        "status": execution_status,
+                        "stop_loss": low,
+                        "quote_as_of": ah_ts_utc or (q.tsUtc if q else None),
+                        "reg_quote_as_of": q.tsUtc if q else None,
+                        "bar_date": latest or None,
+                        "ah_trade_date": ah_trade_date,
+                        "ext_gap_pct": ext_gap_pct,
+                        "stop_distance_pct_at_ext_price": stop_dist_pct,
+                        "max_safe_position_pct_at_ext_price": max_safe_pos,
+                        "note": down_note,
+                    }
 
         if demote_sector_capped and execution_status == "IN_ENTRY_ZONE":
             execution_status = "ABOVE_ENTRY_ZONE_WAIT"
@@ -3005,6 +3127,7 @@ def _allocate_portfolio_positions(
             else (0.0 if pct == 0 else None)
         )
         h = hints.get(it.symbol.upper()) or {}
+        is_obs_only_indep = bool(h.get("observation_only")) and str(it.mainline or "").upper() == "INDEPENDENT"
         raw_role = re.sub(r"\s*[（(]\s*\d+%?\s*[)）]\s*$", "", str(h.get("role_label") or "").strip()).strip()
         overheat = bool(it.technicals and (it.technicals.fly_overheat or it.technicals.fly_cmf_div))
 
@@ -3072,6 +3195,9 @@ def _allocate_portfolio_positions(
                 clean_avoid = raw_role if (raw_role and ("0%" in raw_role or "规避" in raw_role)) else "0% 规避 / 严禁接刀"
                 pos_label = clean_avoid if clean_avoid.startswith("0%") else f"0% {clean_avoid}"
                 tone = "terra"
+            elif is_obs_only_indep:
+                pos_label = "跨台观察 (0%·不占仓位)"
+                tone = "slate"
             else:
                 watch_role = (
                     raw_role
@@ -3082,6 +3208,13 @@ def _allocate_portfolio_positions(
                 tone = "slate"
 
         final_catalyst_note = it.catalyst_note
+        if is_obs_only_indep and "跨台观察" not in (final_catalyst_note or ""):
+            base_cat = (final_catalyst_note or "").strip()
+            final_catalyst_note = (
+                f"【跨台观察·不占仓位】{base_cat}"
+                if base_cat
+                else "【跨台观察·不占仓位】筛选台桥接引入的外部强势观察标的，仅作机会跟踪，不计入本台组合仓位预算。"
+            )
         if pct > 0:
             eff_rr = (
                 upd_rg.net_reward_risk

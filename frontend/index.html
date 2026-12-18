@@ -3485,11 +3485,13 @@
           .map((row, origIdx) => ({
             row,
             origIdx,
+            allocated: (numOrNull(row?.position_pct) ?? 0) > 0 ? 0 : 1,
             group: classifySetupDisplayGroup(row),
             score: scoreOf(row),
           }))
           .sort((a, b) => {
             if (sortMode === "mainline") {
+              if (a.allocated !== b.allocated) return a.allocated - b.allocated;
               const ga = groupOrder[a.group] ?? 1;
               const gb = groupOrder[b.group] ?? 1;
               if (ga !== gb) return ga - gb;
@@ -3982,6 +3984,14 @@
             const maxSafePosVal = numOrNull(extRisk.max_safe_position_pct_at_ext_price);
             if (extRiskIsBreach) {
               extRiskHtml = `<strong>⚠ ${esc(extSessCn)}破位失效：</strong>${esc(humanizeCopy(extRisk.note || "扩展盘现价已跌破防守止损位，暂停原多头计划。"))}`;
+            } else if (gapVal !== null && gapVal < 0) {
+              const downStopDistVal = numOrNull(extRisk.stop_distance_pct_at_ext_price);
+              const downMetrics = [
+                `跳空 ${gapVal.toFixed(2)}%`,
+                downStopDistVal !== null ? `距止损 ${downStopDistVal.toFixed(1)}%` : "",
+                maxSafePosVal !== null ? `安全仓位≤${maxSafePosVal.toFixed(1)}%` : "",
+              ].filter(Boolean).join(" · ");
+              extRiskHtml = `<strong>⚠ ${esc(extSessCn)}低开/破买区预警：</strong>${esc(humanizeCopy(extRisk.note || downMetrics || "扩展盘低于常规参考买区，须待常规盘承接验证。"))}`;
             } else {
               const metrics = [
                 gapVal !== null ? `跳空 ${gapVal > 0 ? "+" : ""}${gapVal.toFixed(2)}%` : "",
@@ -4659,31 +4669,20 @@
           const liveQueueText = (inZoneLiveCnt > 0 || chaseWaitLiveCnt > 0)
             ? `当期买区内 ${inZoneLiveCnt} 笔 · 偏离勿追 ${chaseWaitLiveCnt} 笔`
             : "";
-          if (skipped > 0) {
-            return {
-              mode: "skipped_only",
-              title,
-              badge,
-              primaryText: liveQueueText ? `买区成交 0 笔 · ${liveQueueText}` : "买区成交 0 笔",
-              avgRetText: "",
-              avgRetSign: 0,
-              deltaText: "",
-              deltaSign: 0,
-              skippedText,
-              hintText: "严格执行偏离买区·勿追，待回踩买区首单结算",
-            };
-          }
+          const collectingText = "纪律限价买区样本采集中（首日落库，满 T+3 结算后自动展示对比）";
           return {
-            mode: "pending",
+            mode: skipped > 0 ? "skipped_only" : "pending",
             title,
             badge,
-            primaryText: liveQueueText ? `待首日限价结算 · ${liveQueueText}` : "待首日限价结算",
+            primaryText: collectingText,
             avgRetText: "",
             avgRetSign: 0,
             deltaText: "",
             deltaSign: 0,
-            skippedText,
-            hintText: "仅计 Bar 1 开盘或盘中回踩触及买区上沿的剧本 · 与全量剧本并行对照",
+            skippedText: skipped > 0 ? skippedText : "",
+            hintText: liveQueueText || (skipped > 0
+              ? "严格执行偏离买区·勿追，待回踩买区首单结算"
+              : "仅计 Bar 1 开盘或盘中回踩触及买区上沿的剧本 · 与全量剧本并行对照"),
           };
         }
 
@@ -4755,7 +4754,7 @@
               <strong>${esc(discStrip.primaryText)}</strong>
               ${discStrip.avgRetText ? `<strong style="color:${discStrip.avgRetSign > 0 ? "var(--up)" : discStrip.avgRetSign < 0 ? "var(--down)" : "var(--ink)"};">${esc(discStrip.avgRetText)}</strong>` : ""}
               ${discStrip.deltaText ? `<span class="mono" style="font-weight:600;color:${discStrip.deltaSign > 0 ? "var(--up)" : discStrip.deltaSign < 0 ? "var(--down)" : "var(--muted)"};">${esc(discStrip.deltaText)}</span>` : ""}
-              <span class="evo-disc-skip">${esc(discStrip.skippedText)}</span>
+              ${discStrip.skippedText ? `<span class="evo-disc-skip">${esc(discStrip.skippedText)}</span>` : ""}
             </div>
             ${discStrip.hintText ? `<div class="evo-disc-hint">${esc(discStrip.hintText)}</div>` : ""}
           </div>
