@@ -603,3 +603,13 @@ def test_frontend_and_worker_spa_use_jin_sheng_yu_bei_label() -> None:
     assert "↑ 晋升主攻" not in html
     assert "↑ 晋升预备" in spa
     assert "↑ 晋升主攻" not in spa
+
+
+def test_non_upgrade_candidates_never_wear_jin_sheng_label() -> None:
+    """Watch/demote candidates never keep '晋升预备' so card badges stay 1:1 aligned with '↑ 晋升预备 (N)' filter."""
+    from src.research.state_machine import sanitize_candidate_tier_label
+
+    assert sanitize_candidate_tier_label("晋升预备", "生物医药与创新药", "watch") == "强化跟踪"
+    assert sanitize_candidate_tier_label("晋升预备", "能源与油气生产", "demote") == "弱化/淘汰"
+    assert sanitize_candidate_tier_label("晋升预备", "企业软件与AI应用", "upgrade") == "晋升预备"
+    assert sanitize_candidate_tier_label("已晋升主攻", "企业软件与AI应用", "upgrade") == "晋升预备"

@@ -85,6 +85,8 @@ def sanitize_candidate_tier_label(tier_label: str, name: str, tier: str) -> str:
         return default_label
     if _CAND_LEGACY_UPGRADE_LABEL_RE.search(raw_lbl):
         raw_lbl = _CAND_LEGACY_UPGRADE_LABEL_RE.sub("晋升预备", raw_lbl) if tier == "upgrade" else default_label
+    if tier != "upgrade" and "晋升" in raw_lbl:
+        return default_label
     if raw_name and (
         raw_lbl == raw_name
         or _CORE_TITLE_CLEAN_RE.sub("", raw_lbl) == _CORE_TITLE_CLEAN_RE.sub("", raw_name)
