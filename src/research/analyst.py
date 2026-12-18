@@ -747,18 +747,19 @@ _BRIEFING_SECTION_HEADER_RE = re.compile(r"^===\s*(\d+[a-z]?)\.", re.MULTILINE)
 _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "10": 10,
     "8": 20,
-    "6": 30,
-    "4b": 35,
-    "2": 50,
-    "2b": 55,
+    "4b": 25,
     "7": 60,
+    "6": 62,
     "4c": 65,
     "4": 75,
     "5": 85,
     "3": 95,
     "3b": 105,
+    "4d": 108,
     "9": 115,
     "11": 120,
+    "2": 125,
+    "2b": 130,
     "1": 140,
     "0": 150,
     "12": 160,
@@ -1169,15 +1170,25 @@ def build_research_context(
         }
     )
     quant_priority_syms = tuple((*_STATIC_QUANT_CORE_SYMS, *dynamic_quant_extras))[:36]
-    lines.extend(
-        format_quant_briefing_lines(
-            market,
-            fred_metrics=bundle.primary.fred_metrics,
-            symbols=quant_priority_syms,
-            fred_history=bundle.primary.fred_history,
-            sec_fundamentals=bundle.primary.sec_fundamentals,
-        )
+    dyn_extra_set = set(quant_priority_syms[len(_STATIC_QUANT_CORE_SYMS) :])
+    raw_quant_lines = format_quant_briefing_lines(
+        market,
+        fred_metrics=bundle.primary.fred_metrics,
+        symbols=quant_priority_syms,
+        fred_history=bundle.primary.fred_history,
+        sec_fundamentals=bundle.primary.sec_fundamentals,
     )
+    dyn_4d_lines: list[str] = []
+    in_4c = False
+    for q_line in raw_quant_lines:
+        if not in_4c and q_line.startswith("\n=== 4c."):
+            in_4c = True
+        if not in_4c and dyn_extra_set and q_line.startswith("  ") and ": " in q_line:
+            cand_sym = q_line[2 : q_line.index(": ")]
+            if cand_sym in dyn_extra_set:
+                dyn_4d_lines.append(q_line)
+                continue
+        lines.append(q_line)
     quality_movers = filter_quality_movers(market.movers)
     if quality_movers:
         mover_txts = [
@@ -1185,6 +1196,9 @@ def build_research_context(
             for m in quality_movers[:6]
         ]
         lines.append("  过滤仙股后的高流动性异动参考（>=$5且成交额达标）: " + "、".join(mover_txts))
+    if dyn_4d_lines:
+        lines.append("\n=== 4d. 动态焦点补充量化门控（同4b量价否决纪律 · 实测计算） ===")
+        lines.extend(dyn_4d_lines)
 
     if bundle.primary.apac_eu_summary:
         lines.append("\n=== 5. 亚太与欧洲盘面联动（含亚欧芯片龙头现货；注意 TWD/KRW/EUR 币种） ===")
