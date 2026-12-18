@@ -759,9 +759,9 @@ _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "3b": 105,
     "9": 115,
     "11": 120,
-    "12": 130,
     "1": 140,
     "0": 150,
+    "12": 160,
 }
 
 _STATIC_QUANT_CORE_SYMS: tuple[str, ...] = (
