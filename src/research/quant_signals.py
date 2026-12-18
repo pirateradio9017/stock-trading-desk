@@ -19,11 +19,14 @@ Ported and fused from the AI quant research team (`quant-research-desk` & `advis
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
 
 import numpy as np
 import pandas as pd
@@ -1120,7 +1123,30 @@ def resolve_tactical_ruler(
         return None, None, False
     px = float(price)
     prec = 4 if px < 10 else 2
-    eff_atr = atr14 if atr14 is not None else (getattr(quant_profile, "atr14", None) if quant_profile is not None else None)
+
+    # Single-Source-of-Truth scale sanity check: ensure series/quant_profile share the same price scale as `px`
+    eff_series = series
+    eff_profile = quant_profile
+    eff_atr = atr14
+    if series is not None:
+        raw_closes = getattr(series, "closes", None) or []
+        last_finite_close: float | None = None
+        for v in reversed(raw_closes):
+            if v is not None and not isinstance(v, bool) and math.isfinite(v) and float(v) > 0:
+                last_finite_close = float(v)
+                break
+        if last_finite_close is not None and abs(last_finite_close - px) / px > 0.25:
+            logger.warning(
+                "resolve_tactical_ruler: price/series scale mismatch (px=%.4f vs last_close=%.4f); "
+                "discarding mismatched series/profile and falling back to same-scale ATR ruler",
+                px,
+                last_finite_close,
+            )
+            eff_series = None
+            eff_profile = None
+            eff_atr = None
+    if eff_atr is None and eff_profile is not None:
+        eff_atr = getattr(eff_profile, "atr14", None)
     valid_atr = (
         eff_atr is not None
         and not isinstance(eff_atr, bool)
@@ -1150,18 +1176,18 @@ def resolve_tactical_ruler(
     else:
         w_lo = px * 1.015
         pa: float | None = None
-        poc = getattr(quant_profile, "poc_90d", None) if quant_profile is not None else None
+        poc = getattr(eff_profile, "poc_90d", None) if eff_profile is not None else None
         if poc is not None and math.isfinite(poc) and w_lo <= float(poc) <= up_ceil:
             pa = float(poc)
-        if pa is None and series is not None:
+        if pa is None and eff_series is not None:
             cs = [
                 float(v)
-                for v in (getattr(series, "closes", None) or [])[-20:]
+                for v in (getattr(eff_series, "closes", None) or [])[-20:]
                 if v is not None and math.isfinite(v) and w_lo <= float(v) <= up_ceil
             ]
             hs = [
                 float(v)
-                for v in (getattr(series, "highs", None) or [])[-15:]
+                for v in (getattr(eff_series, "highs", None) or [])[-15:]
                 if v is not None and math.isfinite(v) and w_lo <= float(v) <= up_ceil
             ]
             pa = max(cs) if cs else (max(hs) if hs else None)
@@ -1173,8 +1199,8 @@ def resolve_tactical_ruler(
         w_hi = min(px * 0.990, px - max(px * 0.015, (0.45 * atr_val) if atr_val is not None else px * 0.015))
         sups = [
             float(v)
-            for v in (getattr(quant_profile, "bbi", None), getattr(quant_profile, "avwap_low60", None))
-            if quant_profile is not None and v is not None and math.isfinite(v) and dn_floor <= float(v) <= w_hi
+            for v in (getattr(eff_profile, "bbi", None), getattr(eff_profile, "avwap_low60", None))
+            if eff_profile is not None and v is not None and math.isfinite(v) and dn_floor <= float(v) <= w_hi
         ]
         cf = round(max(sups) if sups else max(dn_floor, float(fb_f)), prec)
 
@@ -1183,7 +1209,24 @@ def resolve_tactical_ruler(
             ca = round(min(ca, float(fb_a), max(px * 1.015, cf + px * max_sp)), prec)
         else:
             cf = round(max(cf, float(fb_f), min(px * 0.985, ca - px * max_sp)), prec)
-    if not (0 < cf < px < ca) or (ca - cf) < max(0.01, px * 0.004):
+    max_dev_up = max(px * max_up, (3.0 * atr_val) if atr_val is not None else px * max_up)
+    max_dev_dn = max(px * max_dn, (3.0 * atr_val) if atr_val is not None else px * max_dn)
+    if (
+        not (0 < cf < px < ca)
+        or (ca - cf) < max(0.01, px * 0.004)
+        or (ca - px) > max_dev_up + 1e-6
+        or (px - cf) > max_dev_dn + 1e-6
+    ):
+        logger.warning(
+            "resolve_tactical_ruler: sanity guard triggered (px=%.4f ca=%.4f cf=%.4f atr=%s); "
+            "reverting to same-scale ATR ruler (%.4f / %.4f)",
+            px,
+            ca,
+            cf,
+            f"{atr_val:.4f}" if atr_val is not None else "None",
+            fb_a,
+            fb_f,
+        )
         ca, cf = round(float(fb_a), prec), round(float(fb_f), prec)
     tol = 0.0005 if px < 10 else 0.01
     rep_flag = ra is None or rf is None or abs(ca - round(ra, prec)) >= tol or abs(cf - round(rf, prec)) >= tol
@@ -1897,41 +1940,7 @@ def format_quant_briefing_lines(
     sec_fundamentals: dict[str, dict[str, Any]] | None = None,
     fred_history: dict[str, list[tuple[str, float]]] | None = None,
 ) -> list[str]:
-    """Format compact, deterministic quant signals (Macro internals, Breadth, RRG, Institutional signals, SEC quality)."""
-    macro_env = evaluate_macro_environment(market, fred_metrics=fred_metrics)
-    lines: list[str] = [
-        "\n=== 4b. 量化团队确定性风控与量价门控（严格因果 · 实测计算） ===",
-        f"  宏观风控环境: {macro_env.label}",
-        f"  利率/信用/广度明细: {' | '.join(macro_env.details)}",
-    ]
-    if macro_env.vix_term_ratio is not None:
-        lines.append(
-            f"  波动率期限结构: VIX/VIX3M = {macro_env.vix_term_ratio:.3f} "
-            f"({'现货倒挂·急性对冲压力' if macro_env.vix_term_ratio >= 1.0 else '正斜率·未倒挂'})"
-        )
-    if macro_env.rate_spread_10y_3m is not None:
-        lines.append(f"  短长端利差: 10Y-3M (^TNX-^IRX) = {macro_env.rate_spread_10y_3m:+.2f}%")
-
-    try:
-        from src.research.macro_regime_signals import (
-            build_macro_regime_signals,
-            format_macro_regime_prompt_lines,
-        )
-
-        m_reg = build_macro_regime_signals(market, fred_metrics=fred_metrics, fred_history=fred_history)
-        lines.extend(format_macro_regime_prompt_lines(m_reg))
-    except Exception:
-        pass
-
-    # Sector RRG relative rotation summary
-    rrg_map = compute_theme_rrg_map(market)
-    if rrg_map:
-        rrg_parts = [
-            f"{name}:{_RRG_ZH_MAP.get(info['quadrant'], info['quadrant'])}(RS={info['rs_ratio']:.1f}/Mom={info['rs_momentum']:.1f})"
-            for name, info in rrg_map.items()
-        ]
-        lines.append(f"  JdK RRG 板块轮动象限(vs SPY): {' | '.join(rrg_parts)}")
-
+    """Format compact, deterministic quant signals split into static daily profiles (4b) and live macro/RRG (4c)."""
     bench_series = market.series_map.get("SPY")
     sec_f = sec_fundamentals or {}
     target_syms = symbols or (
@@ -1939,7 +1948,10 @@ def format_quant_briefing_lines(
         "NVDA", "AVGO", "TSM", "ASML", "AMD", "LITE", "SOXX", "SMH",
         "IREN", "NBIS", "CRWV", "LMT", "COIN", "MSTR",
     )
-    lines.append("  核心标的量化诊断(默认量价通过，仅标否决):")
+    lines: list[str] = [
+        "\n=== 4b. 量化团队确定性风控与量价门控（严格因果 · 实测计算） ===",
+        "  核心标的量化诊断(默认量价通过，仅标否决):",
+    ]
     for sym in target_syms:
         s = market.series_map.get(sym)
         if not s or not s.quote or s.quote.price is None:
@@ -2013,6 +2025,40 @@ def format_quant_briefing_lines(
             parts.append("(" + "/".join(f_bits) + ")")
         if parts:
             lines.append(f"  {sym}: {' '.join(parts)}")
+
+    macro_env = evaluate_macro_environment(market, fred_metrics=fred_metrics)
+    lines.extend([
+        "\n=== 4c. 量化宏观风控环境与JdK RRG板块轮动 ===",
+        f"  宏观风控环境: {macro_env.label}",
+        f"  利率/信用/广度明细: {' | '.join(macro_env.details)}",
+    ])
+    if macro_env.vix_term_ratio is not None:
+        lines.append(
+            f"  波动率期限结构: VIX/VIX3M = {macro_env.vix_term_ratio:.3f} "
+            f"({'现货倒挂·急性对冲压力' if macro_env.vix_term_ratio >= 1.0 else '正斜率·未倒挂'})"
+        )
+    if macro_env.rate_spread_10y_3m is not None:
+        lines.append(f"  短长端利差: 10Y-3M (^TNX-^IRX) = {macro_env.rate_spread_10y_3m:+.2f}%")
+
+    try:
+        from src.research.macro_regime_signals import (
+            build_macro_regime_signals,
+            format_macro_regime_prompt_lines,
+        )
+
+        m_reg = build_macro_regime_signals(market, fred_metrics=fred_metrics, fred_history=fred_history)
+        lines.extend(format_macro_regime_prompt_lines(m_reg))
+    except Exception:
+        pass
+
+    # Sector RRG relative rotation summary
+    rrg_map = compute_theme_rrg_map(market)
+    if rrg_map:
+        rrg_parts = [
+            f"{name}:{_RRG_ZH_MAP.get(info['quadrant'], info['quadrant'])}(RS={info['rs_ratio']:.1f}/Mom={info['rs_momentum']:.1f})"
+            for name, info in rrg_map.items()
+        ]
+        lines.append(f"  JdK RRG 板块轮动象限(vs SPY): {' | '.join(rrg_parts)}")
 
     return lines
 

@@ -39,7 +39,7 @@ from src.models.schemas import (
     RulerStatus,
     StateResponse,
 )
-from src.research.quant_signals import compute_symbol_quant_profile, resolve_tactical_ruler
+from src.research.quant_signals import compute_atr_ruler, compute_symbol_quant_profile, resolve_tactical_ruler
 from src.storage import atomic_write_json_file, resolve_committed_artifact_path
 
 logger = logging.getLogger(__name__)
@@ -735,7 +735,8 @@ def _resolve_ruler_levels(
         )
 
     if price is not None and not is_fresh:
-        if a > 0 and f > 0 and a > f:
+        scale_lo, scale_hi = price * 0.50, price * 1.50
+        if a > 0 and f > 0 and a > f and scale_lo <= f < a <= scale_hi:
             return (
                 round(a, 2),
                 round(f, 2),
@@ -751,6 +752,7 @@ def _resolve_ruler_levels(
             and prev_mainline.accel > 0
             and prev_mainline.flip > 0
             and prev_mainline.accel > prev_mainline.flip
+            and scale_lo <= float(prev_mainline.flip) < float(prev_mainline.accel) <= scale_hi
         ):
             return (
                 round(float(prev_mainline.accel), 2),
@@ -758,6 +760,25 @@ def _resolve_ruler_levels(
                 "stale_unverified",
                 q.tsUtc if q else (prev_mainline.ruler_as_of or prev_synced_at),
                 f"过时报价未核验（{fresh_reason}）",
+            )
+        fb_a, fb_f = compute_atr_ruler(price, atr14=None, r5=q.r5 if q else None)
+        if fb_a is not None and fb_f is not None and (a > 0 or f > 0):
+            logger.warning(
+                "_resolve_ruler_levels: stale scale mismatch for %s (price=%.4f raw=%.4f/%.4f); "
+                "falling back to same-scale ATR ruler (%.4f/%.4f)",
+                anchor_sym,
+                price,
+                a,
+                f,
+                fb_a,
+                fb_f,
+            )
+            return (
+                round(float(fb_a), 2),
+                round(float(fb_f), 2),
+                "stale_unverified",
+                q.tsUtc if q else None,
+                f"过时报价同口径回退（{fresh_reason}）",
             )
         return None, None, "unverifiable", None, f"报价过时且无有效历史标尺（{fresh_reason}）"
 
