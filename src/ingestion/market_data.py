@@ -30,6 +30,7 @@ from src.config import (
     MACRO_REGIME_EXTRA_SYMBOLS,
     SCISSOR_SERIES,
     SYMBOL_NAME_MAP,
+    SYMBOL_SPEC_MAP,
     THEMATIC_BASKET_SYMBOLS,
     SymbolSpec,
     TZ_ET,
@@ -1459,6 +1460,9 @@ _NON_EQUITY_STOPWORDS = frozenset({
     "UST", "RRP", "TGA", "YCC", "UAE", "KSA", "GCC", "PRC", "ROK", "USA", "UK", "EU", "UN", "WHO",
     "CHF", "AUD", "CAD", "NZD", "SGD", "INR", "BRL", "MXN", "ZAR", "TRY", "PLN", "SEK", "NOK", "DKK",
     "USDT", "USDC", "HUD", "OSHA", "USDA", "USPS", "TSA", "NSA", "CIA", "FBI", "DHS", "DOT", "OMB", "CBO", "GAO",
+    # Major cryptocurrency tickers (prevent $TICKER regex from pulling crypto / shell collisions)
+    "SOL", "XRP", "BNB", "DOGE", "ADA", "AVAX", "LINK", "QNT", "SUI", "TON", "PEPE", "SHIB",
+    "HBAR", "LTC", "BCH", "UNI", "AAVE", "NEAR", "APT", "ARB", "XLM", "TRX", "ATOM", "ETC", "FIL",
 })
 
 
@@ -1771,6 +1775,47 @@ def discover_catalyst_symbols(
     return found
 
 
+_SPECULATIVE_MIN_AVG_DOLLAR_VOL_5D = 5_000_000.0
+
+
+def _passes_speculative_liquidity_gate(
+    series: SymbolSeries,
+    *,
+    min_avg_dollar_vol: float = _SPECULATIVE_MIN_AVG_DOLLAR_VOL_5D,
+    window: int = 5,
+) -> bool:
+    """Require valid price/volume and >=5M USD 5D average dollar volume for non-whitelisted speculative symbols."""
+    if (
+        series.quote is None
+        or series.quote.price is None
+        or not math.isfinite(series.quote.price)
+        or series.quote.price <= 0
+    ):
+        return False
+    if not series.closes or not series.volumes:
+        return False
+    k = min(len(series.closes), window)
+    if k <= 0 or len(series.volumes) < k:
+        return False
+    recent_closes = series.closes[-k:]
+    recent_vols = series.volumes[-k:]
+    dollar_vols: list[float] = []
+    positive_vol_days = 0
+    for raw_c, raw_v in zip(recent_closes, recent_vols):
+        c = _finite_or_none(raw_c)
+        v = _finite_or_none(raw_v)
+        if c is None or c <= 0 or v is None or v < 0:
+            return False
+        if v > 0:
+            positive_vol_days += 1
+        dollar_vols.append(c * v)
+    if not dollar_vols or positive_vol_days == 0:
+        return False
+    if k >= window and positive_vol_days < 3:
+        return False
+    return (sum(dollar_vols) / len(dollar_vols)) >= min_avg_dollar_vol
+
+
 async def enrich_snapshot_with_catalysts(
     market: MarketSnapshot,
     wire_texts: list[str],
@@ -1834,9 +1879,29 @@ async def enrich_snapshot_with_catalysts(
                 for sp in specs
             )
         )
+        accepted_fetched: list[SymbolSeries] = []
+        for res in fetched:
+            if res.quote is None or res.quote.price is None or res.quote.price <= 0:
+                continue
+            sym_u = res.spec.sym.upper()
+            is_whitelisted = (
+                sym_u in pinned_sym_set
+                or sym_u in SYMBOL_SPEC_MAP
+                or sym_u in _CATALYST_TICKER_CATALOG
+            )
+            if not is_whitelisted and not _passes_speculative_liquidity_gate(res):
+                logger.debug(
+                    "Dropped illiquid speculative catalyst symbol %s (price=%s, bars=%d, vols=%d)",
+                    res.spec.sym,
+                    res.quote.price,
+                    len(res.closes),
+                    len(res.volumes),
+                )
+                continue
+            accepted_fetched.append(res)
         added_eq_specs = [
             res.spec
-            for res in fetched
+            for res in accepted_fetched
             if res.quote is not None
             and res.quote.price is not None
             and res.quote.price > 0
@@ -1859,7 +1924,7 @@ async def enrich_snapshot_with_catalysts(
                 logger.debug("Catalyst equity valuation enrichment skipped: %s", exc)
 
     added_syms: list[str] = []
-    for res in fetched:
+    for res in accepted_fetched:
         if res.quote is not None and res.quote.price is not None and res.quote.price > 0:
             market.series_map[res.spec.sym] = res
             market.symbol_sparks[res.spec.sym] = _normalize_spark(res.closes, length=11)

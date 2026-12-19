@@ -11,15 +11,20 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from src.config import SymbolSpec
+from src.config import SYMBOL_SPEC_MAP, SymbolSpec
 from src.ingestion.market_data import (
+    _CATALYST_TICKER_CATALOG,
+    _NON_EQUITY_STOPWORDS,
     _YF_QUIET_TLS,
     _YFinanceNotFoundDowngradeFilter,
+    MarketSnapshot,
+    SymbolSeries,
     _fetch_single_symbol,
     _install_yfinance_log_filter,
     discover_catalyst_symbols,
+    enrich_snapshot_with_catalysts,
 )
-from src.models.schemas import MainlineItem, ResearchSetup, SetupValuation
+from src.models.schemas import MainlineItem, QuoteItem, ResearchSetup, SetupValuation
 from src.research import (
     _sync_stance_with_setups,
     build_deterministic_draft,
@@ -209,3 +214,94 @@ def test_news_fake_tickers_filtered_and_404_logs_downgraded(caplog: pytest.LogCa
     yf_mock.assert_not_called()
     bad_logs = [r for r in caplog.records if r.levelno >= logging.WARNING and "FAKEZZ" in r.getMessage()]
     assert bad_logs == []
+
+
+def test_discover_catalyst_symbols_blocks_crypto_cashtags() -> None:
+    crypto_stopwords = {
+        "BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "ADA", "AVAX", "LINK", "DOT",
+        "QNT", "SUI", "TON", "PEPE", "SHIB", "HBAR", "LTC", "BCH", "UNI", "AAVE",
+        "NEAR", "APT", "ARB", "XLM", "TRX", "ATOM", "ETC", "FIL",
+    }
+    assert crypto_stopwords.issubset(_NON_EQUITY_STOPWORDS)
+    assert crypto_stopwords.isdisjoint(SYMBOL_SPEC_MAP.keys())
+    assert crypto_stopwords.isdisjoint(_CATALYST_TICKER_CATALOG.keys())
+
+    wires = ["Weekend rally in $BTC, $SOL and $QNT lifts sentiment"]
+    found = discover_catalyst_symbols(set(), wires, [], max_count=10)
+    syms = {sp.sym for sp in found}
+    assert "BTC" not in syms
+    assert "SOL" not in syms
+    assert "QNT" not in syms
+
+
+def test_enrich_snapshot_with_catalysts_blocks_illiquid_speculative_shells() -> None:
+    now_utc = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+    market: MarketSnapshot = _make_test_bundle(now_utc).market
+    for sym in ("SHLL", "NOVL", "LIQD"):
+        assert sym not in market.series_map
+        assert sym not in SYMBOL_SPEC_MAP
+        assert sym not in _CATALYST_TICKER_CATALOG
+        assert sym not in _NON_EQUITY_STOPWORDS
+
+    dates = ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"]
+    fixture_series = {
+        "SHLL": SymbolSeries(
+            spec=SymbolSpec("SHLL", "SHLL", "equity_catalyst", region="US"),
+            dates=dates,
+            closes=[10.0] * 5,
+            volumes=[20_000.0] * 5,  # 5D avg dollar volume = $200,000 (< $5,000,000)
+            quote=QuoteItem(sym="SHLL", name="SHLL", price=10.0, chg=1.2, source="yahoo_v8", tsUtc="2026-12-19T10:00:00Z"),
+        ),
+        "NOVL": SymbolSeries(
+            spec=SymbolSpec("NOVL", "NOVL", "equity_catalyst", region="US"),
+            dates=dates,
+            closes=[25.0] * 5,
+            volumes=[],  # missing volume series
+            quote=QuoteItem(sym="NOVL", name="NOVL", price=25.0, chg=2.5, source="yahoo_v8", tsUtc="2026-12-19T10:00:00Z"),
+        ),
+        "LIQD": SymbolSeries(
+            spec=SymbolSpec("LIQD", "LIQD", "equity_catalyst", region="US"),
+            dates=dates,
+            closes=[50.0] * 5,
+            volumes=[100_000.0] * 5,  # 5D avg dollar volume = $5,000,000 (>= $5,000,000)
+            quote=QuoteItem(sym="LIQD", name="LIQD", price=50.0, chg=3.1, source="yahoo_v8", tsUtc="2026-12-19T10:00:00Z"),
+        ),
+    }
+
+    async def _fake_fetch(_client, _sem, sp: SymbolSpec, **_kwargs):
+        return fixture_series[sp.sym]
+
+    requested_val_syms: list[str] = []
+
+    async def _fake_vals(_client, _market_date, *, target_specs=None):
+        requested_val_syms.extend(sp.sym for sp in (target_specs or ()))
+        return {}
+
+    async def _fake_15m(*_args, **_kwargs):
+        return {}, {}
+
+    with (
+        patch("src.ingestion.market_data._fetch_single_symbol", side_effect=_fake_fetch),
+        patch("src.ingestion.market_data._fetch_equity_valuations", side_effect=_fake_vals),
+        patch("src.ingestion.market_data._enrich_intraday_15m_paths", side_effect=_fake_15m),
+    ):
+        enriched = asyncio.run(
+            enrich_snapshot_with_catalysts(
+                market,
+                ["Breaking movers: $SHLL, $NOVL and $LIQD react to news"],
+                now_utc=now_utc,
+                max_count=10,
+            )
+        )
+
+    cat_syms = {q.sym for q in enriched.catalyst_quotes}
+    live_syms = {q.sym for q in enriched.live.quotes}
+    for blocked in ("SHLL", "NOVL"):
+        assert blocked not in enriched.series_map
+        assert blocked not in cat_syms
+        assert blocked not in live_syms
+        assert blocked not in requested_val_syms
+    assert "LIQD" in enriched.series_map
+    assert "LIQD" in cat_syms
+    assert "LIQD" in live_syms
+    assert "LIQD" in requested_val_syms
