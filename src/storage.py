@@ -54,7 +54,17 @@ def atomic_write_text(path: Path, text: str) -> Path:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(tmp_path, path)
+        if os.name == "nt":
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, path)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.03 * (attempt + 1))
+        else:
+            os.replace(tmp_path, path)
     except Exception:
         try:
             if tmp_path.exists():
@@ -179,10 +189,29 @@ def resolve_committed_artifact_path(default_path: Path, kind: str) -> Path:
     return target
 
 
+def _prune_stale_tmp_files(directory: Path, *, max_age_sec: float = 3600.0) -> None:
+    """Best-effort cleanup of orphaned `.*.tmp` files left behind by prior SIGKILL/OOM crashes."""
+    if not directory.is_dir():
+        return
+    cutoff = time.time() - max_age_sec
+    try:
+        for entry in directory.iterdir():
+            if entry.is_file() and entry.name.startswith(".") and entry.name.endswith(".tmp"):
+                try:
+                    if entry.stat().st_mtime < cutoff:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def _prune_old_batches(data_dir: Path, *, active_batch_id: str, keep_batches: int) -> None:
+    _prune_stale_tmp_files(data_dir)
     batches_root = data_dir / BATCHES_DIRNAME
     if keep_batches <= 0 or not batches_root.is_dir():
         return
+    _prune_stale_tmp_files(batches_root)
     dirs = [d for d in batches_root.iterdir() if d.is_dir()]
     dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     kept = 0
@@ -235,22 +264,27 @@ def commit_research_batch(
         "ledger_relpath": f"{rel_dir}/evolution_ledger.json",
     }
 
+    # Pre-serialize and validate NaN-free JSON once outside the file lock to halve peak string RAM & lock hold time.
+    ledger_json = json.dumps(ledger_payload, ensure_ascii=False, indent=2, allow_nan=False)
+    state_json = json.dumps(state_payload, ensure_ascii=False, indent=2, allow_nan=False)
+    manifest_json = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False)
+
     with cross_process_write_lock(data_dir):
         batch_dir = data_dir / BATCHES_DIRNAME / safe_id
         batch_dir.mkdir(parents=True, exist_ok=True)
         # Stage ledger first, then state & manifest inside isolated batch directory.
-        atomic_write_json_file(batch_dir / "evolution_ledger.json", ledger_payload)
+        atomic_write_text(batch_dir / "evolution_ledger.json", ledger_json)
         if _fail_after_stage_hook is not None:
             _fail_after_stage_hook(batch_dir)
-        atomic_write_json_file(batch_dir / "state.json", state_payload)
-        atomic_write_json_file(batch_dir / "batch_manifest.json", manifest)
+        atomic_write_text(batch_dir / "state.json", state_json)
+        atomic_write_text(batch_dir / "batch_manifest.json", manifest_json)
 
         # Single atomic pointer flip makes the batch active.
-        atomic_write_json_file(data_dir / CURRENT_BATCH_FILENAME, manifest)
+        atomic_write_text(data_dir / CURRENT_BATCH_FILENAME, manifest_json)
 
         # Keep top-level files synchronized for legacy/direct readers.
-        atomic_write_json_file(data_dir / "state.json", state_payload)
-        atomic_write_json_file(data_dir / "evolution_ledger.json", ledger_payload)
+        atomic_write_text(data_dir / "state.json", state_json)
+        atomic_write_text(data_dir / "evolution_ledger.json", ledger_json)
 
         _prune_old_batches(data_dir, active_batch_id=safe_id, keep_batches=keep_batches)
 

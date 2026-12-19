@@ -114,7 +114,7 @@ def rotation_candidates(rows, mainlines, previous, today, *, market=None, limit:
         elif row["name"] == "住宅建筑与开发" and tnx_price is not None and tnx_price >= 4.5:
             plain += f" 注：10Y 美债仍处 {tnx_price:.2f}% 高位，利率敏感板块需防追高。"
         result.append(CandidateItem(id=f"C{i}", tier=row["tier"], tier_label=label, tone=tone,
-            name=row["name"], stocks=", ".join(f"{s}:{SYMBOL_NAME_MAP[s]}" for s in members),
+            name=row["name"], stocks=", ".join(f"{s}:{SYMBOL_NAME_MAP.get(s, s)}" for s in members),
             linked_to=linked if overlap else "独立观察", first_seen=prior.first_seen if prior else today,
             r5=row["r5"], r20=row["r20"], plain=plain, rule=RULE,
             as_of=row["as_of"], excess5=row["rs5"], history_log=f"{row['as_of']} · {transition}"))

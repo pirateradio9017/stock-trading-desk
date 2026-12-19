@@ -571,6 +571,8 @@ def _is_explicit_old_recap(title: str, publication_day: date) -> bool:
             year = int(matched["year"]) if matched["year"] else publication_day.year
             if not matched["year"] and publication_day.month == 1 and month == 12:
                 year -= 1
+            elif not matched["year"] and publication_day.month == 12 and month == 1:
+                year += 1
             event_day = date(year, month, int(matched["day"]))
     except ValueError:
         return False

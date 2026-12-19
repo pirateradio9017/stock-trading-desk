@@ -872,6 +872,9 @@ def is_cme_futures_open(dt: datetime | None = None) -> bool:
         return False
     if time(17, 0) <= t < time(18, 0):  # Mon-Thu daily maintenance break
         return False
+    if t >= time(18, 0) and get_us_holiday_name(d + timedelta(days=1)) in {"New Year's Day", "Good Friday", "Christmas Day"}:
+        # Evening before a full CME holiday closure (e.g. Thu 2026-12-31 >= 18:00 ET ahead of 2027-01-01 NYD)
+        return False
     hol = get_us_holiday_name(d)
     if hol in {"New Year's Day", "Good Friday", "Christmas Day"}:
         if t < time(18, 0):

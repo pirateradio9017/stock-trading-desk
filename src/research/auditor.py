@@ -52,6 +52,7 @@ from src.research.setups import (
 )
 from src.research.state_machine import sanitize_candidate_tier_label
 from src.research.quant_signals import (
+    compute_atr_ruler,
     compute_symbol_quant_profile,
     evaluate_quant_guard,
     resolve_tactical_ruler,
@@ -1511,7 +1512,7 @@ def _sort_same_day_next_gate_segments(next_gate: str) -> tuple[str, bool]:
             (i, (uniq_mo, uniq_dy, ts[2]) if (ts is not None and ts[0] == 0) else ts, seg)
             for i, ts, seg in parsed
         ]
-    elif len(date_keys) > 1 and any(ts is not None and ts[0] == 0 for _, ts, _ in parsed):
+    elif len(date_keys) > 1:
         return raw, False
 
     sorted_timed = sorted(
@@ -1868,8 +1869,17 @@ def audit_and_repair_state(
             updates["ruler_as_of"] = q.tsUtc
             updates["ruler_source"] = f"{q.source} 实测现价 {price:.2f}"
         elif q_has_price and not q_is_fresh and q is not None:
-            # Stale quote: NEVER certify as anchored to live price (H3)
-            if raw_accel is not None and raw_flip is not None and raw_accel > 0 and raw_flip > 0 and raw_accel > raw_flip:
+            # Stale quote: NEVER certify as anchored to live price (H3), and guard against split/cross-ticker scale mismatch
+            price_stale = float(q.price)
+            scale_lo, scale_hi = price_stale * 0.50, price_stale * 1.50
+            if (
+                raw_accel is not None
+                and raw_flip is not None
+                and raw_accel > 0
+                and raw_flip > 0
+                and raw_accel > raw_flip
+                and scale_lo <= raw_flip < raw_accel <= scale_hi
+            ):
                 updates["accel"] = round(raw_accel, 2)
                 updates["flip"] = round(raw_flip, 2)
                 updates["ruler_status"] = "stale_unverified"
@@ -1882,6 +1892,7 @@ def audit_and_repair_state(
                 and prev_m.accel > 0
                 and prev_m.flip > 0
                 and prev_m.accel > prev_m.flip
+                and scale_lo <= float(prev_m.flip) < float(prev_m.accel) <= scale_hi
             ):
                 updates["accel"] = round(float(prev_m.accel), 2)
                 updates["flip"] = round(float(prev_m.flip), 2)
@@ -1889,12 +1900,32 @@ def audit_and_repair_state(
                 updates["ruler_as_of"] = q.tsUtc
                 updates["ruler_source"] = f"过时报价未核验（{q_fresh_reason}）"
             else:
-                updates["accel"] = None
-                updates["flip"] = None
-                updates["ruler_status"] = "unverifiable"
-                updates["ruler_as_of"] = None
-                updates["ruler_source"] = f"报价过时且无有效历史标尺（{q_fresh_reason}）"
-                ruler_repaired = True
+                fb_a, fb_f = compute_atr_ruler(price_stale, atr14=None, r5=q.r5)
+                if fb_a is not None and fb_f is not None:
+                    rep_a_stale = round(float(fb_a), 2)
+                    rep_f_stale = round(float(fb_f), 2)
+                    updates["accel"] = rep_a_stale
+                    updates["flip"] = rep_f_stale
+                    updates["ruler_status"] = "stale_unverified"
+                    updates["ruler_as_of"] = q.tsUtc
+                    updates["ruler_source"] = f"过时报价未核验（{q_fresh_reason}）"
+                    for txt_field in ("action", "chain", "watch_points"):
+                        cur_txt = str(updates.get(txt_field, getattr(m, txt_field, "")) or "")
+                        if cur_txt:
+                            new_txt = sync_directional_ruler_text(cur_txt, raw_accel, raw_flip, rep_a_stale, rep_f_stale)
+                            if new_txt != cur_txt:
+                                updates[txt_field] = new_txt
+                    ruler_repaired = True
+                    repairs.append(
+                        f"M{idx}({m.anchor_sym}): 过时报价标尺跨量级失真 ({raw_accel}/{raw_flip} -> {rep_a_stale}/{rep_f_stale} @过时价 {price_stale:.2f})"
+                    )
+                else:
+                    updates["accel"] = None
+                    updates["flip"] = None
+                    updates["ruler_status"] = "unverifiable"
+                    updates["ruler_as_of"] = None
+                    updates["ruler_source"] = f"报价过时且无有效历史标尺（{q_fresh_reason}）"
+                    ruler_repaired = True
             warnings.append(f"M{idx}({m.anchor_sym}): 报价已过时（{q_fresh_reason}），不得标为本轮实测现价")
         else:
             # Missing current live quote: NEVER fabricate 105/95 placeholders or claim anchored to current price.
@@ -2287,7 +2318,17 @@ def audit_and_repair_state(
             updates["linked_to"] = fixed_linked_to
             repairs.append(f"C{idx}({c.name[:16]}): 纠正错挂关联主线 '{c.linked_to}' -> '{fixed_linked_to}'")
         cand_for_theme = c.model_copy(update=updates) if updates else c
-        theme_updates, theme_notes = reconcile_candidate_with_theme_comparison(cand_for_theme, theme_rows_for_cand)
+        was_prev_upg: bool | None = None
+        if prev_state is not None:
+            from src.research.state_machine import _match_candidate
+
+            matched_prev_cand = _match_candidate(cand_for_theme, list(prev_state.candidates or []))
+            was_prev_upg = bool(matched_prev_cand is not None and matched_prev_cand.tier == "upgrade")
+        theme_updates, theme_notes = reconcile_candidate_with_theme_comparison(
+            cand_for_theme,
+            theme_rows_for_cand,
+            was_prev_upgrade=was_prev_upg,
+        )
         if theme_updates:
             updates.update(theme_updates)
             quant_repaired = True

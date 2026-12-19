@@ -182,7 +182,7 @@ def classify_quote_freshness(
         return False, True, f"报价时间过时({stamp}，距今 {age_sec / 86400:.1f} 天)"
 
     # Off-hours / pre-market / after-hours / holiday: check per-market missed trading sessions (e.g. Dec 2 quote on Dec 5).
-    if region == "US" and not ("=" in sym_u or sym_u.endswith(".NYB")):
+    if region == "US":
         q_et_day = q_dt.astimezone(TZ_ET).date()
         missed_sessions = _us_trading_days_between(q_et_day, expected_us_day)
         if missed_sessions >= 2:

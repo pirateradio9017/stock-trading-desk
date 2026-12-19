@@ -2938,7 +2938,7 @@ function buildVpsProxyEdgeCacheKey(requestUrl) {
   return new Request(keyUrl.toString(), { method: "GET" });
 }
 
-async function matchVpsProxyEdgeCache(request, cacheKey, buildSha) {
+async function matchVpsProxyEdgeCache(request, cacheKey, buildSha, opts = null) {
   const cache = getDefaultCache();
   if (!cache || !cacheKey) return null;
   try {
@@ -2946,23 +2946,31 @@ async function matchVpsProxyEdgeCache(request, cacheKey, buildSha) {
     if (!hit || hit.status !== 200) return null;
     const cachedAt = Number(hit.headers.get("X-Edge-Cached-At") || 0);
     const ttlSec = Number(hit.headers.get("X-Edge-Cache-Ttl") || 0);
-    if (cachedAt > 0 && ttlSec > 0 && Date.now() > cachedAt + ttlSec * 1000) {
-      return null;
+    const allowStaleMaxSec = Number(opts?.allowStaleMaxSec || 0);
+    const nowMs = Date.now();
+    const isExpired = cachedAt > 0 && ttlSec > 0 && nowMs > cachedAt + ttlSec * 1000;
+    if (isExpired) {
+      if (allowStaleMaxSec <= 0 || nowMs > cachedAt + allowStaleMaxSec * 1000) {
+        return null;
+      }
     }
     const outHeaders = new Headers(hit.headers);
     const origCc = outHeaders.get("X-Origin-Cache-Control") || "no-cache, must-revalidate";
     outHeaders.delete("X-Origin-Cache-Control");
     outHeaders.delete("X-Edge-Cached-At");
     outHeaders.delete("X-Edge-Cache-Ttl");
-    outHeaders.set("Cache-Control", origCc);
-    outHeaders.set("X-Edge-Cache", "HIT");
-    outHeaders.set("X-Desk-Proxy", "vps-origin");
+    outHeaders.set("Cache-Control", isExpired ? "no-store" : origCc);
+    outHeaders.set("X-Edge-Cache", isExpired ? "STALE" : "HIT");
+    outHeaders.set("X-Desk-Proxy", isExpired ? "vps-stale-edge" : "vps-origin");
+    if (isExpired && cachedAt > 0) {
+      outHeaders.set("X-Edge-Stale-Age-Sec", String(Math.max(0, Math.round((nowMs - cachedAt) / 1000))));
+    }
     outHeaders.set("X-Spa-Etag", getHtmlEtag());
     outHeaders.set("X-Worker-Build-Sha", buildSha);
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) outHeaders.set(k, v);
     for (const [k, v] of Object.entries(CORS_HEADERS)) outHeaders.set(k, v);
     const etag = outHeaders.get("ETag");
-    if (etag && etagMatches(request.headers.get("If-None-Match"), etag)) {
+    if (!isExpired && etag && etagMatches(request.headers.get("If-None-Match"), etag)) {
       return new Response(null, { status: 304, headers: outHeaders });
     }
     return new Response(hit.body, { status: 200, headers: outHeaders });
@@ -2978,8 +2986,9 @@ async function putVpsProxyEdgeCache(cacheKey, resp, ttlSec, ctx) {
     const clone = resp.clone();
     const cacheHeaders = new Headers(clone.headers);
     const origCc = cacheHeaders.get("Cache-Control") || "no-cache, must-revalidate";
+    const storeSec = Math.max(ttlSec, 900);
     cacheHeaders.set("X-Origin-Cache-Control", origCc);
-    cacheHeaders.set("Cache-Control", `public, max-age=${ttlSec}`);
+    cacheHeaders.set("Cache-Control", `public, max-age=${storeSec}`);
     cacheHeaders.set("X-Edge-Cached-At", String(Date.now()));
     cacheHeaders.set("X-Edge-Cache-Ttl", String(ttlSec));
     cacheHeaders.delete("X-Edge-Cache");
@@ -3034,15 +3043,32 @@ async function proxyToVpsOrigin(request, env, ctx = null) {
   fwdHeaders.set("X-Forwarded-Proto", "https");
   if (originSecret) fwdHeaders.set("X-Desk-Origin-Secret", originSecret);
 
+  let timeoutTimer = null;
   try {
-    const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-      ? AbortSignal.timeout(WORKER_CONFIG.VPS_PROXY_TIMEOUT_MS)
-      : undefined;
+    let signal;
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      signal = AbortSignal.timeout(WORKER_CONFIG.VPS_PROXY_TIMEOUT_MS);
+    } else if (typeof AbortController === "function") {
+      const ctrl = new AbortController();
+      timeoutTimer = setTimeout(() => {
+        const err = new Error("VPS origin proxy timeout");
+        err.name = "TimeoutError";
+        ctrl.abort(err);
+      }, WORKER_CONFIG.VPS_PROXY_TIMEOUT_MS);
+      signal = ctrl.signal;
+    }
     const upstream = await fetch(targetUrl, {
       method: request.method,
       headers: fwdHeaders,
       signal,
     });
+    const isTransient5xx = upstream.status === 502 || upstream.status === 503 || upstream.status === 504;
+    if (isTransient5xx && !env?.DESK_STATE && edgeCacheKey) {
+      const staleHit = await matchVpsProxyEdgeCache(request, edgeCacheKey, buildSha, { allowStaleMaxSec: 900 });
+      if (staleHit) {
+        return { fallbackEligible: false, response: staleHit };
+      }
+    }
     const outHeaders = new Headers(upstream.headers);
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) outHeaders.set(k, v);
     if (reqUrl.pathname.startsWith("/api/")) {
@@ -3062,9 +3088,14 @@ async function proxyToVpsOrigin(request, env, ctx = null) {
     if (edgeCacheKey && upstream.status === 200) {
       await putVpsProxyEdgeCache(edgeCacheKey, resp, edgeTtlSec, ctx);
     }
-    const isTransient5xx = upstream.status === 502 || upstream.status === 503 || upstream.status === 504;
     return { fallbackEligible: isTransient5xx, response: resp };
   } catch (err) {
+    if (!env?.DESK_STATE && edgeCacheKey) {
+      const staleHit = await matchVpsProxyEdgeCache(request, edgeCacheKey, buildSha, { allowStaleMaxSec: 900 });
+      if (staleHit) {
+        return { fallbackEligible: false, response: staleHit };
+      }
+    }
     const msg = `VPS origin unreachable: ${err?.name || "error"}`;
     return {
       fallbackEligible: true,
@@ -3073,6 +3104,8 @@ async function proxyToVpsOrigin(request, env, ctx = null) {
         { status: 502, cacheControl: "no-store", request, workerBuildSha: buildSha }
       ),
     };
+  } finally {
+    if (timeoutTimer !== null) clearTimeout(timeoutTimer);
   }
 }
 
@@ -3204,6 +3237,7 @@ export default {
               rotThemes: Array.isArray(live?.session_rotation?.themes) ? live.session_rotation.themes.length : 0,
               newsCount: news ? news.count : 0,
               quotesCount: live ? live.count : 0,
+              llmUsage: stateObj?.build_meta?.llm_usage || null,
               cronDispatchConfigured: Boolean(String(env?.GH_DISPATCH_TOKEN || "").trim()),
               lastDispatchAt: dispatchMeta?.lastDispatchedAt || null,
               lastDispatchStatus: dispatchMeta?.lastStatus || null,

@@ -1083,6 +1083,23 @@
     .m-session-pill { font-size: 11px; padding: 1px 7px; font-family: var(--mono); }
     .pre-tag { font-size: 10px; font-weight: 700; color: var(--ochre); background: var(--ochre-bg); padding: 1px 5px; border-radius: 4px; }
 
+    .ladder-pin.is-clamped {
+      box-shadow: 0 0 0 2px var(--ochre-bg), 0 0 0 3.5px var(--ochre);
+    }
+    .ml-mini-ruler.is-clamped .ml-ruler-pin {
+      box-shadow: 0 0 0 1.5px var(--ochre);
+    }
+    .th-sort-btn {
+      appearance: none; border: 0; background: none; font: inherit; color: inherit;
+      display: inline-flex; align-items: center; gap: 3px; cursor: pointer;
+      padding: 0; white-space: nowrap; user-select: none;
+    }
+    .th-sort-btn:hover { color: var(--sage); }
+    .th-sort-btn.is-active { color: var(--sage); font-weight: 700; }
+    .th-sort-ind { font-family: var(--mono); font-size: 10px; opacity: 0.55; }
+    .th-sort-btn.is-active .th-sort-ind { opacity: 1; }
+    .card, details.comparison, [data-cand-id], [data-setup-sym], [data-macro-card] { scroll-margin-top: 68px; }
+
     /* Standard 3-Tier Responsive Breakpoints: >1024px Desktop / 640px-1024px Tablet / <640px Mobile */
     @media (min-width: 1025px) {
       .ml-pulse-grid[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -1097,9 +1114,9 @@
     @media (max-width: 639.98px) {
       .wrap { padding: 14px 12px 44px; }
       .hdr h1 { font-size: 20px; padding-left: 8px; }
-      .time-row { gap: 5px; margin-top: 8px; }
-      .sync-pill { padding: 3.5px 8px; font-size: 10.5px; gap: 4px; }
-      .sync-dot { width: 6px; height: 6px; }
+      .time-row { gap: 4px; margin-top: 8px; }
+      .sync-pill { padding: 3px 7px; font-size: 10px; gap: 3.5px; letter-spacing: -0.01em; }
+      .sync-dot { width: 5.5px; height: 5.5px; }
       .card { padding: 15px 14px; border-radius: 16px; }
       .hero-grid, .cal-grid, .ml-pulse-grid, .grid-4, .grid-3, .grid-2, .grid-cards {
         grid-template-columns: minmax(0, 1fr);
@@ -1413,6 +1430,7 @@
         newsErr: "",
         activeTab: "chains",
         candFilter: "all",
+        themeSort: { key: "default", asc: false },
         mainlineFilter: "",
         setupCategory: "all",
         setupSortMode: "mainline", // "mainline" | "score"
@@ -1493,6 +1511,31 @@
         return typeof v === "number" && Number.isFinite(v) ? v : null;
       }
 
+      function parseSortNum(v) {
+        if (typeof v === "number") return Number.isFinite(v) ? v : null;
+        if (typeof v === "string") {
+          const s = v.trim();
+          if (!s || s === "--" || s === "-" || s === "N/A" || s === "DATA_PENDING") return null;
+          const n = Number(s);
+          return Number.isFinite(n) ? n : null;
+        }
+        return null;
+      }
+
+      function cmpNumBottom(aVal, bVal, asc = false) {
+        const na = parseSortNum(aVal);
+        const nb = parseSortNum(bVal);
+        if (na === null && nb === null) return 0;
+        if (na === null) return 1;
+        if (nb === null) return -1;
+        return asc ? (na - nb) : (nb - na);
+      }
+
+      function formatVixTermCapText(vt) {
+        const cap = parseSortNum(vt && vt.budget_cap_pct);
+        return cap !== null ? `上限${Math.round(cap)}%` : "上限待定";
+      }
+
       /* Compress verbose fallback qualifiers into concise verification tags instead of silently deleting them (M8) */
       function stripSystemBoilerplate(raw) {
         return String(raw || "")
@@ -1524,10 +1567,16 @@
 
       const SESSION_ENUM_REPL = [
         [/(?<![A-Za-z0-9_])NIGHT_SESSION(?![A-Za-z0-9_])/gi, "夜盘", ["夜盘"]],
+        [/(?<![A-Za-z0-9_])OVERNIGHT(?![A-Za-z0-9_])/gi, "23H夜盘", ["夜盘"]],
         [/(?<![A-Za-z0-9_])PRE_MARKET(?![A-Za-z0-9_])/gi, "盘前", ["盘前"]],
         [/(?<![A-Za-z0-9_])AFTER_HOURS(?![A-Za-z0-9_])/gi, "盘后", ["盘后"]],
+        [/(?<![A-Za-z0-9_])CLOSED_WEEKEND(?![A-Za-z0-9_])/gi, "周末闭市", ["闭市", "休市"]],
+        [/(?<![A-Za-z0-9_])DAILY_PAUSE(?![A-Za-z0-9_])/gi, "休市窗口", ["闭市", "休市"]],
+        [/(?<![A-Za-z0-9_])TRANSITION_PAUSE(?![A-Za-z0-9_])/gi, "切换暂停", ["切换暂停", "休市"]],
         [/(?<![A-Za-z0-9_])OFF_HOURS(?![A-Za-z0-9_])/gi, "闭市", ["闭市", "休市"]],
+        [/(?<![A-Za-z0-9_])CLOSED(?![A-Za-z0-9_])/g, "闭市", ["闭市", "休市"]],
         [/(?<![A-Za-z0-9_])INTRADAY(?![A-Za-z0-9_])/g, "盘中", ["盘中"]],
+        [/(?<![A-Za-z0-9_])REGULAR(?![A-Za-z0-9_])/g, "盘中", ["盘中"]],
         [/(?<![A-Za-z0-9_])HOLIDAY(?![A-Za-z0-9_])/g, "休市", ["休市", "节假日"]],
         [/(?<![A-Za-z0-9_])HOLIDAY_LOCK(?![A-Za-z0-9_])/gi, "休市锁定", ["休市锁定"]],
         [/(?<![A-Za-z0-9_])INTRADAY_LOCK(?![A-Za-z0-9_])/gi, "盘中锁定", ["盘中锁定"]],
@@ -1550,7 +1599,12 @@
         if (val === null || val === undefined) return "";
         let s = normalizeCohrCnName(stripSystemBoilerplate(val))
           .replace(/^\[First_seen:[^\]]*\]\s*/g, "")
-          .replace(/[（(]\s*(?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|NIGHT_SESSION|OFF_HOURS|AFTER_HOURS|INTRADAY|HOLIDAY)\s*[）)]/g, "")
+          .replace(/[（(]\s*(?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|NIGHT_SESSION|OVERNIGHT|CLOSED_WEEKEND|DAILY_PAUSE|TRANSITION_PAUSE|OFF_HOURS|AFTER_HOURS|INTRADAY|REGULAR|HOLIDAY|CLOSED|DATA_PENDING)\s*[）)]/g, "")
+          .replace(/\bDATA_PENDING\b/g, "数据待补")
+          .replace(/\bBULL_HH_HL\b/g, "多头抬升结构")
+          .replace(/\bBEAR_LH_LL\b/g, "空头压低结构")
+          .replace(/\bBULL_BOS\b/g, "多头突破结构")
+          .replace(/\bBEAR_BOS\b/g, "空头破位结构")
           .replace(/对应\s*[MC]\d(?:\/[MC]\d)*(?:\s*[，,、。])?/g, "")
           .replace(/\b(\d+)D(?=\s*[+-]?\d|\s*[均涨跌回收跑走强弱])/g, "近$1日");
         for (const [re, cn, dups] of SESSION_ENUM_REPL) {
@@ -1659,8 +1713,21 @@
         });
       }
       function sessionCn(s) {
-        if (s === "OFF_HOURS" && isUsWeekendClosedNow()) return "周末闭市";
-        return { NIGHT_SESSION: "23H夜盘", PRE_MARKET: "盘前", INTRADAY: "盘中", AFTER_HOURS: "盘后", HOLIDAY: "休市", OFF_HOURS: "闭市" }[s] || "已同步";
+        if ((s === "OFF_HOURS" || s === "CLOSED") && isUsWeekendClosedNow()) return "周末闭市";
+        return {
+          NIGHT_SESSION: "23H夜盘",
+          OVERNIGHT: "23H夜盘",
+          PRE_MARKET: "盘前",
+          INTRADAY: "盘中",
+          REGULAR: "盘中",
+          AFTER_HOURS: "盘后",
+          HOLIDAY: "休市",
+          CLOSED_WEEKEND: "周末闭市",
+          DAILY_PAUSE: "休市窗口",
+          TRANSITION_PAUSE: "切换暂停",
+          CLOSED: "闭市",
+          OFF_HOURS: "闭市",
+        }[s] || "已同步";
       }
       function sessionStageLabel(s) {
         if (s === "NIGHT_SESSION") return "夜盘";
@@ -2341,12 +2408,65 @@
         return null;
       }
 
+      function resolveEngineTelemetryMeta() {
+        const h = STORE.health || null;
+        const bm = STORE.state?.build_meta || null;
+        const gate = h?.llmSynthesisGate || h?.llm_gate || bm?.llm_gate || null;
+        const usage = h?.llmUsage || bm?.llm_usage || gate?.last_usage || h?.lastLlmUsage || null;
+        const realUsage = (usage?.last_real_call && typeof usage.last_real_call === "object") ? usage.last_real_call : usage;
+        const reason = String(h?.lastPipelineReason || h?.lastDispatchReason || "").trim();
+        const status = String(h?.lastPipelineStatus || "").trim().toLowerCase();
+        const quietSkips = Number(h?.quietSkipsCount || 0);
+        const gateHits = Number(usage?.gate_hit_count ?? gate?.gate_hit_count ?? h?.gateHitCount ?? 0);
+        const ageMin = numOrNull(h?.stateAgeMinutes);
+        const isFpCache = (usage && typeof usage.fp_cache_reused === "boolean")
+          ? usage.fp_cache_reused
+          : /fp_cache/i.test(reason);
+        const isQuietSkip = status === "quiet_skip" || /quiet_skip/i.test(reason) || quietSkips > 0;
+        const batchId = bm?.data_batch_id ? String(bm.data_batch_id).slice(0, 22) : "";
+        const hitTok = numOrNull(realUsage?.prompt_cache_hit_tokens ?? realUsage?.cache_hit_tokens ?? realUsage?.cached_tokens);
+        const promptTok = numOrNull(realUsage?.prompt_tokens);
+        const hitRatio = numOrNull(realUsage?.cache_hit_ratio) ?? (hitTok !== null && promptTok && promptTok > 0 ? hitTok / promptTok : null);
+        const cacheRatioTxt = hitRatio !== null ? `前缀命中 ${Math.round(hitRatio * 100)}%` : "";
+        let chipText = "";
+        let chipTone = "";
+        let detailText = "";
+        if (h?.pipelineRunning) {
+          chipText = h.fastEventMode ? "事件快研推演中" : "DeepSeek推演中";
+          chipTone = "mid";
+          detailText = "后台正在执行新一轮大模型因果推演与六维自审。";
+        } else if (isFpCache) {
+          chipText = `指纹缓存复用${gateHits > 0 ? " · " + gateHits + "次" : ""}`;
+          chipTone = "ok";
+          detailText = `核心行情与事件指纹未超阈值，直接复用已审研报缓存（0 额外 DeepSeek 消耗${cacheRatioTxt ? " · 上轮" + cacheRatioTxt : ""}）。`;
+        } else if (isQuietSkip) {
+          chipText = `静默守恒${quietSkips > 0 ? " · 省" + quietSkips + "轮" : ""}`;
+          chipTone = "";
+          detailText = `闭市/平稳期启用静默守恒保护（已累计跳过 ${Math.max(1, quietSkips)} 轮冗余重算，保护 API 额度${cacheRatioTxt ? " · 上轮" + cacheRatioTxt : ""}）。`;
+        } else if (cacheRatioTxt) {
+          chipText = `DS ${cacheRatioTxt}`;
+          chipTone = hitRatio >= 0.4 ? "ok" : "";
+          detailText = `本轮 DeepSeek 推理${cacheRatioTxt}${promptTok ? `（输入 ${promptTok} tokens）` : ""}。`;
+        } else if (ageMin !== null && ageMin <= 45) {
+          chipText = `新近生成 (${ageMin}m)`;
+          chipTone = "ok";
+          detailText = `当前研报距今 ${ageMin} 分钟内新鲜定稿。`;
+        }
+        const tipExtras = [];
+        if (chipText) tipExtras.push(chipText);
+        if (cacheRatioTxt && !chipText.includes("前缀命中")) tipExtras.push(cacheRatioTxt);
+        if (batchId) tipExtras.push(`批次 ${batchId}`);
+        if (bm?.rules_version) tipExtras.push(`进化规则 v${bm.rules_version}`);
+        return { chipText, chipTone, detailText, tipSuffix: tipExtras.join(" · ") };
+      }
+
       /* Dual Honest Sync Pills */
       function updateSyncPill() {
         const calPill = document.getElementById("researchCalPill");
         const pill = document.getElementById("liveSyncPill");
         const dot = document.getElementById("liveSyncDot");
         const txt = document.getElementById("liveTimeText");
+        const engMeta = resolveEngineTelemetryMeta();
 
         if (STORE.health?.pipelineRunning) {
           calPill.className = "sync-pill stale";
@@ -2355,14 +2475,15 @@
         } else if (STORE.state) {
           const calShort = STORE.state.meta?.updated_at_short || "已读取";
           const calInfo = assessCalibrationStaleness(STORE.state);
+          const fullCalTip = [calInfo.tip, engMeta.tipSuffix].filter(Boolean).join(" | ");
           if (STORE.stateErr) {
             calPill.className = "sync-pill err";
             calPill.textContent = `研究校准 · ${calShort}（刷新失败·沿用缓存）`;
-            calPill.title = `${STORE.stateErr} | ${calInfo.tip}`;
+            calPill.title = `${STORE.stateErr} | ${fullCalTip}`;
           } else {
             calPill.className = "sync-pill " + (calInfo.stale ? "stale" : "slate");
             calPill.textContent = `研究校准 · ${calShort}`;
-            calPill.title = calInfo.tip;
+            calPill.title = fullCalTip;
           }
         } else if (STORE.stateErr) {
           calPill.className = "sync-pill err";
@@ -2529,11 +2650,18 @@
         const warnAlertCnt = alerts.filter(a => a.severity === "high" || a.severity === "warn").length;
         const rtVerdictCn = v => ({ PASS: "通过", WARN: "警示", CHALLENGE: "质疑" }[String(v || "").toUpperCase()] || v || "--");
         const rtUi = resolveRedTeamUiState(redTeam, redTeamStatus);
+        const engMeta = resolveEngineTelemetryMeta();
         const auditBadges = [];
         if (warnAlertCnt) auditBadges.push(`<span class="q-chip warn" style="margin-left:6px;">风控提醒 ${warnAlertCnt}</span>`);
         if (rtUi.showBadge) {
           auditBadges.push(`<span class="q-chip ${rtUi.badgeTone}" style="margin-left:6px;">${esc(rtUi.badgeText)}</span>`);
         }
+        if (engMeta.chipText) {
+          auditBadges.push(`<span class="q-chip ${engMeta.chipTone}" style="margin-left:6px;" title="${esc(engMeta.detailText)}">${esc(engMeta.chipText)}</span>`);
+        }
+        const engMetaLineHtml = engMeta.detailText
+          ? `<p class="muted" style="font-size:11.5px;margin:0 0 6px;"><strong>推演与缓存状态：</strong>${esc(engMeta.detailText)}${engMeta.tipSuffix ? `（${esc(engMeta.tipSuffix)}）` : ""}</p>`
+          : "";
 
         const alertsHtml = alerts.length ? `
           <div>
@@ -2614,9 +2742,10 @@
               <summary>展开完整导语与跨市场快报</summary>
               <div class="drawer-body">${briefHtml}</div>
             </details>` : ""}
-            ${meta.self_review || alerts.length || redTeam ? `<details class="quiet" data-drawer="audit"${auditOpen ? " open" : ""}>
+            ${meta.self_review || alerts.length || redTeam || engMetaLineHtml ? `<details class="quiet" data-drawer="audit"${auditOpen ? " open" : ""}>
               <summary>展开六维自审与风控告警${auditBadges.join("")}</summary>
               <div class="drawer-body">
+                ${engMetaLineHtml}
                 ${meta.self_review ? `<p><strong>六维自审：</strong>${fmtHtml(meta.self_review)}</p>` : ""}
                 ${alertsHtml}
                 ${redTeamHtml}
@@ -2911,7 +3040,7 @@
           const relTxt = mlId ? `联动 ${mlId}` : `${stage}新异动`;
           const isSelectedMl = Boolean(mlId && STORE.mainlineFilter === mlId);
           const sortedMembers = [...(t.members || [])].sort((a, b) =>
-            isLag ? (a.change - b.change) : (b.change - a.change)
+            cmpNumBottom(a?.change, b?.change, Boolean(isLag))
           );
           const driverStr = sortedMembers.slice(0, 2).map(p => `${p.sym} ${fmtShortPct(p.change)}`).join(" · ");
           const breadthStr = t.members.length > 2 ? ` · ${t.outperformers}/${t.members.length}跑赢` : "";
@@ -2983,7 +3112,7 @@
           if (day) rows.push({ sym, day, change: q.chg });
         }
         const day = rows.map(q => q.day).sort().pop();
-        const peers = rows.filter(q => q.day === day).sort((a, b) => b.change - a.change);
+        const peers = rows.filter(q => q.day === day).sort((a, b) => cmpNumBottom(a?.change, b?.change, false));
         if (peers.length < 2) return "";
         const top = peers[0], bottom = peers[peers.length - 1];
         const values = peers.map(q => (optical && q.sym === "LITE" ? "光通信 LITE" : q.sym) + " " + fmtChg(q.change)).join("、");
@@ -3015,10 +3144,38 @@
         }
         if (t.fly_overheat || t.fly_cmf_div) {
           add("overheat", '<span class="q-chip warn" title="短线偏离过热或高位资金背离">放飞过热</span>');
+        } else if (t.fly_chase_wait) {
+          add("chase_wait", '<span class="q-chip mid" title="短线涨幅偏快，等待回踩买区不追高">追高缓行</span>');
+        }
+        if (numOrNull(t.clenow_r2) !== null && t.clenow_r2 >= 0.45) {
+          const r2 = t.clenow_r2;
+          add("clenow", `<span class="q-chip ${r2 >= 0.65 ? "ok" : ""}" title="90日指数趋势拟合度 R²">趋势R² ${r2.toFixed(2)}</span>`);
+        }
+        if (t.smc_structure) {
+          const smcMap = {
+            BULL_HH_HL: ["ok", "多头结构"],
+            BULL_BOS: ["ok", "突破确认"],
+            BULL_CHOCH: ["ok", "多头反转"],
+            BEAR_LH_LL: ["warn", "空头结构"],
+            BEAR_BOS: ["warn", "破位警示"],
+            BEAR_CHOCH: ["mid", "结构转弱"],
+          };
+          if (smcMap[t.smc_structure]) {
+            const [sCls, sTxt] = smcMap[t.smc_structure];
+            add("smc", `<span class="q-chip ${sCls}">${sTxt}</span>`);
+          }
         }
         if (numOrNull(t.resid_ir60) !== null && Math.abs(t.resid_ir60) >= 0.6) {
           const ir = t.resid_ir60;
           add("ir", `<span class="q-chip ${ir >= 0.6 ? "ok" : "warn"}" title="60日剔除大盘Beta独立残差信息比">残差IR ${ir >= 0 ? "+" : ""}${ir.toFixed(1)}</span>`);
+        }
+        if (numOrNull(t.cmf20) !== null && Math.abs(t.cmf20) >= 0.08) {
+          const cmf = t.cmf20;
+          add("cmf20", `<span class="q-chip ${cmf >= 0.08 ? "ok" : "warn"}" title="20日蔡金资金流 CMF">资金流 ${cmf >= 0 ? "+" : ""}${cmf.toFixed(2)}</span>`);
+        }
+        if (numOrNull(t.zscore35) !== null && Math.abs(t.zscore35) >= 1.8) {
+          const zs = t.zscore35;
+          add("zscore35", `<span class="q-chip ${zs <= -1.8 ? "ok" : "mid"}" title="35日均值回归偏离度 Z-Score">偏离 ${zs >= 0 ? "+" : ""}${zs.toFixed(1)}σ</span>`);
         }
         if (t.macd_state) {
           const mMap = { bull: ["ok", "MACD多"], bear: ["warn", "MACD空"], neutral: ["", "MACD平"] };
@@ -3029,6 +3186,9 @@
           const proj = Boolean(t.vol_projected);
           add("vol_ratio", `<span class="q-chip">量比 ${t.vol_ratio.toFixed(2)}x${proj ? " 推算" : ""}</span>`);
         }
+        if (numOrNull(t.chandelier_22) !== null) {
+          add("chandelier", `<span class="q-chip" title="22日ATR吊灯移动护利位">吊灯 $${t.chandelier_22.toFixed(t.chandelier_22 < 10 ? 2 : 1)}</span>`);
+        }
         if (numOrNull(t.avwap_low60) !== null) {
           add("avwap", `<span class="q-chip">AVWAP $${t.avwap_low60.toFixed(t.avwap_low60 < 10 ? 2 : 0)}</span>`);
         }
@@ -3038,6 +3198,28 @@
         }
         const shown = chips.slice(0, maxCount);
         return shown.length ? `<div class="quant-strip">${shown.join("")}</div>` : "";
+      }
+
+      function computeMainlineRulerState(px, flip, accel) {
+        const f = Number(flip), a = Number(accel), p = numOrNull(px);
+        if (p === null || !Number.isFinite(f) || !Number.isFinite(a) || a === f) return null;
+        const loR = Math.min(f, a);
+        const hiR = Math.max(f, a);
+        const spanR = hiR - loR;
+        if (!Number.isFinite(spanR) || spanR <= 0 || loR <= 0) return null;
+        const scaleOutlier = p > hiR * 1.85 || p < loR * 0.45 || (hiR / loR) > 3.2;
+        const rawPct = ((p - loR) / spanR) * 100;
+        const isClamped = rawPct < 0 || rawPct > 100 || scaleOutlier;
+        const pctR = Math.max(4, Math.min(96, rawPct));
+        const isBull = a >= f;
+        const toneR = isBull
+          ? (p >= a ? "sage" : p <= f ? "terra" : "ochre")
+          : (p <= a ? "sage" : p >= f ? "terra" : "ochre");
+        const basePos = toneR === "sage" ? "已越确认位" : toneR === "terra" ? "跌破证伪位" : "区间蓄势";
+        const posTxt = scaleOutlier
+          ? `${basePos} · 跨度越界已钳制`
+          : (isClamped ? `${basePos} · 跳空越界已钳制` : basePos);
+        return { pctR, toneR, isClamped, posTxt };
       }
 
       function cleanMainlineSummary(rawSummary, hasReasoning) {
@@ -3121,18 +3303,10 @@
             const aTip = [m.ruler_as_of ? `现价时间 ${m.ruler_as_of}` : "", m.ruler_source || ""].filter(Boolean).join(" · ");
             const anchorEff = effectiveQuoteDisplay(qm[anchor]);
             const anchorPx = numOrNull(anchorEff?.price);
-            const loR = Math.min(Number(m.flip), Number(m.accel));
-            const hiR = Math.max(Number(m.flip), Number(m.accel));
-            const spanR = hiR - loR;
+            const rState = computeMainlineRulerState(anchorPx, m.flip, m.accel);
             let miniRulerHtml = "";
-            if (Number.isFinite(spanR) && spanR > 0 && anchorPx !== null) {
-              const pctR = Math.max(4, Math.min(96, ((anchorPx - loR) / spanR) * 100));
-              const isBullRuler = Number(m.accel) >= Number(m.flip);
-              const toneR = isBullRuler
-                ? (anchorPx >= Number(m.accel) ? "sage" : anchorPx <= Number(m.flip) ? "terra" : "ochre")
-                : (anchorPx <= Number(m.accel) ? "sage" : anchorPx >= Number(m.flip) ? "terra" : "ochre");
-              const posTxt = toneR === "sage" ? "已越确认位" : toneR === "terra" ? "跌破证伪位" : "区间蓄势";
-              miniRulerHtml = `<span class="ml-mini-ruler tone-${toneR}" data-ml-ruler-sym="${esc(anchor)}" data-ml-accel="${Number(m.accel)}" data-ml-flip="${Number(m.flip)}" title="主线迷你标尺 · ${esc(anchor)} 现价 ${esc(fmtPrice(anchor, anchorPx))}（${posTxt}）"><span class="ml-ruler-bar"><span class="ml-ruler-pin" style="left:${pctR.toFixed(1)}%;"></span></span></span>`;
+            if (rState) {
+              miniRulerHtml = `<span class="ml-mini-ruler tone-${rState.toneR}${rState.isClamped ? " is-clamped" : ""}" data-ml-ruler-sym="${esc(anchor)}" data-ml-accel="${Number(m.accel)}" data-ml-flip="${Number(m.flip)}" title="主线迷你标尺 · ${esc(anchor)} 现价 ${esc(fmtPrice(anchor, anchorPx))}（${rState.posTxt}）"><span class="ml-ruler-bar"><span class="ml-ruler-pin" style="left:${rState.pctR.toFixed(1)}%;"></span></span></span>`;
             }
             rulerHtml = `<span${aTip ? ` title="${esc(aTip)}"` : ""}>确认 <strong>${esc(fmtLvl(m.accel))}</strong> · 证伪 <strong>${esc(fmtLvl(m.flip))}</strong>${miniRulerHtml}</span>`;
           }
@@ -3232,18 +3406,12 @@
         document.querySelectorAll(".ml-mini-ruler[data-ml-ruler-sym]").forEach(el => {
           const sym = el.getAttribute("data-ml-ruler-sym");
           const eff = effectiveQuoteDisplay(qm[sym]);
-          const px = numOrNull(eff?.price);
-          const accel = Number(el.getAttribute("data-ml-accel"));
-          const flip = Number(el.getAttribute("data-ml-flip"));
-          if (px === null || !Number.isFinite(accel) || !Number.isFinite(flip) || accel === flip) return;
-          const loR = Math.min(flip, accel);
-          const hiR = Math.max(flip, accel);
-          const pctR = Math.max(4, Math.min(96, ((px - loR) / (hiR - loR)) * 100));
-          const isBull = accel >= flip;
-          const toneR = isBull ? (px >= accel ? "sage" : px <= flip ? "terra" : "ochre") : (px <= accel ? "sage" : px >= flip ? "terra" : "ochre");
-          el.className = `ml-mini-ruler tone-${toneR}`;
+          const rState = computeMainlineRulerState(eff?.price, el.getAttribute("data-ml-flip"), el.getAttribute("data-ml-accel"));
+          if (!rState) return;
+          el.className = `ml-mini-ruler tone-${rState.toneR}${rState.isClamped ? " is-clamped" : ""}`;
+          el.title = `主线迷你标尺 · ${sym} 现价 ${fmtPrice(sym, eff?.price)}（${rState.posTxt}）`;
           const pin = el.querySelector(".ml-ruler-pin");
-          if (pin) pin.style.left = pctR.toFixed(1) + "%";
+          if (pin) pin.style.left = rState.pctR.toFixed(1) + "%";
         });
         renderMainlineSessionPulse();
         requestAnimationFrame(() => refreshClamps(el));
@@ -3275,18 +3443,12 @@
         document.querySelectorAll(".ml-mini-ruler[data-ml-ruler-sym]").forEach(el => {
           const sym = el.getAttribute("data-ml-ruler-sym");
           const eff = effectiveQuoteDisplay(qm[sym]);
-          const px = numOrNull(eff?.price);
-          const accel = Number(el.getAttribute("data-ml-accel"));
-          const flip = Number(el.getAttribute("data-ml-flip"));
-          if (px === null || !Number.isFinite(accel) || !Number.isFinite(flip) || accel === flip) return;
-          const loR = Math.min(flip, accel);
-          const hiR = Math.max(flip, accel);
-          const pctR = Math.max(4, Math.min(96, ((px - loR) / (hiR - loR)) * 100));
-          const isBull = accel >= flip;
-          const toneR = isBull ? (px >= accel ? "sage" : px <= flip ? "terra" : "ochre") : (px <= accel ? "sage" : px >= flip ? "terra" : "ochre");
-          el.className = `ml-mini-ruler tone-${toneR}`;
+          const rState = computeMainlineRulerState(eff?.price, el.getAttribute("data-ml-flip"), el.getAttribute("data-ml-accel"));
+          if (!rState) return;
+          el.className = `ml-mini-ruler tone-${rState.toneR}${rState.isClamped ? " is-clamped" : ""}`;
+          el.title = `主线迷你标尺 · ${sym} 现价 ${fmtPrice(sym, eff?.price)}（${rState.posTxt}）`;
           const pin = el.querySelector(".ml-ruler-pin");
-          if (pin) pin.style.left = pctR.toFixed(1) + "%";
+          if (pin) pin.style.left = rState.pctR.toFixed(1) + "%";
         });
         renderMainlineSessionPulse();
       }
@@ -3806,8 +3968,13 @@
           }
 
           let pinPct = 50;
+          let isPinClamped = false;
           const hasBracket = lp !== null && inv !== null && tgt !== null && tgt > inv;
-          if (hasBracket) pinPct = Math.max(5, Math.min(95, (lp - inv) / (tgt - inv) * 100));
+          if (hasBracket) {
+            const rawPinPct = ((lp - inv) / (tgt - inv)) * 100;
+            isPinClamped = rawPinPct < 0 || rawPinPct > 100;
+            pinPct = Math.max(4, Math.min(96, rawPinPct));
+          }
           const pxValStr = lp !== null ? fmtPrice(row.symbol, lp) : "--";
           const pxHtml = (extTag ? `<span class="pre-tag${isNightDisp ? " is-night" : ""}" style="margin-right:3px;vertical-align:1px;">${esc(extTag)}</span>` : "") + esc(pxValStr);
 
@@ -3951,10 +4118,10 @@
           const hasBuyBand = Boolean(hasBracket && !isCashParkCard && ezLow !== null && ezHigh !== null && ezHigh >= ezLow && tgt > inv);
           let bzLeftPct = 0, bzWidthPct = 0;
           if (hasBuyBand) {
-            const rawL = Math.max(2, Math.min(95, ((ezLow - inv) / (tgt - inv)) * 100));
+            const rawL = Math.max(2, Math.min(94, ((ezLow - inv) / (tgt - inv)) * 100));
             const rawR = Math.max(rawL + 3.5, Math.min(98, ((ezHigh - inv) / (tgt - inv)) * 100));
             bzLeftPct = rawL;
-            bzWidthPct = Math.max(3.5, rawR - rawL);
+            bzWidthPct = Math.min(98 - bzLeftPct, Math.max(3.5, rawR - rawL));
           }
           const execStatusMap = {
             IN_ENTRY_ZONE: ["ok", "买区内可执行"],
@@ -4004,6 +4171,11 @@
           }
           const extRiskBannerHtml = `<div class="setup-ext-risk-banner${extRiskIsBreach ? " is-breach" : ""}" data-setup-ext-risk${extRiskHtml ? "" : " hidden"}>${extRiskHtml}</div>`;
 
+          const isScoutBridgeObs = Boolean(row.observation_only || /筛选台/.test(String(row.role_label || row.category_label || "")));
+          const bridgeObsPillHtml = isScoutBridgeObs
+            ? `<span class="q-chip" title="来自筛选台跨台联动观察池（严格观察仓 0%，不绕过交易台主线风控）">筛选台联动</span>`
+            : "";
+
           return `${groupHeaderHtml}
             <article class="setup-card tier-${fb.tier.toLowerCase()}" tabindex="-1" data-setup-idx="${idx}" data-setup-sym="${esc(row.symbol)}" data-inv="${inv !== null ? inv : ""}" data-tgt="${tgt !== null ? tgt : ""}" data-bz-low="${ezLow !== null ? ezLow : ""}" data-bz-high="${ezHigh !== null ? ezHigh : ""}" data-reg-px="${regCloseRef !== null ? regCloseRef : (numOrNull(row.last_price) ?? "")}">
               <div class="setup-top">
@@ -4011,6 +4183,7 @@
                   <span class="setup-sym">${esc(row.symbol)}</span>
                   ${mlTagTxt ? `<span class="setup-ml-tag" title="${esc(mlTagTxt)}">${esc(mlTagTxt)}</span>` : ""}
                   ${execPillHtml}
+                  ${bridgeObsPillHtml}
                   <a class="q-chip" href="https://stock-scout-desk.pirateradio9017.workers.dev/?sym=${encodeURIComponent(row.symbol)}&view=scout" target="_blank" rel="noopener" title="在筛选台打开单股K线、五柱体检与CIO三问">深诊 ↗</a>
                 </div>
                 <span class="pill ${toneCls(posTone)} setup-pos-pill">${esc(posLabel)}</span>
@@ -4042,7 +4215,7 @@
                 </div>
                 <div class="ladder-track" style="--pin:${pinPct.toFixed(1)}%;">
                   ${hasBuyBand ? `<div class="ladder-buy-band" style="left:${bzLeftPct.toFixed(1)}%;width:${bzWidthPct.toFixed(1)}%;" title="首屏理想买区 ${esc(fmtPrice(row.symbol, ezLow))}~${esc(fmtPrice(row.symbol, ezHigh))}"></div>` : ""}
-                  <div class="ladder-pin" style="left:${pinPct.toFixed(1)}%;"></div>
+                  <div class="ladder-pin${isPinClamped ? " is-clamped" : ""}" style="left:${pinPct.toFixed(1)}%;" title="${isPinClamped ? "现价已跳空越出[止损,目标]区间，标尺位置已钳制保护" : `现价 ${fmtPrice(row.symbol, lp)}`}"></div>
                 </div>
                 ${hasBuyBand ? `<div class="ladder-buy-meta"><span>理想买区 <strong style="color:var(--sage);">${esc(fmtPrice(row.symbol, ezLow))}~${esc(fmtPrice(row.symbol, ezHigh))}</strong></span><span>${esc(row.scenario_basis || "")}</span></div>` : ""}
               </div>` : (isCashParkCard ? `<div class="muted" style="font-size:11.5px;padding:6px 8px;border-radius:8px;background:rgba(30,35,32,.04);">现金流动性压舱轨道 · 不适用股票波段止盈/止损与盈亏比模型</div>` : "")}
@@ -4127,8 +4300,12 @@
           const pin = card.querySelector(".ladder-pin");
           const track = card.querySelector(".ladder-track");
           if (pin && Number.isFinite(inv) && Number.isFinite(tgt) && tgt > inv) {
-            const pct = Math.max(5, Math.min(95, (eff.price - inv) / (tgt - inv) * 100));
+            const rawPct = ((eff.price - inv) / (tgt - inv)) * 100;
+            const clamped = rawPct < 0 || rawPct > 100;
+            const pct = Math.max(4, Math.min(96, rawPct));
             pin.style.left = pct.toFixed(1) + "%";
+            pin.classList.toggle("is-clamped", clamped);
+            pin.title = clamped ? "现价已跳空越出[止损,目标]区间，标尺位置已钳制保护" : `现价 ${pxValStr}`;
             if (track) track.style.setProperty("--pin", pct.toFixed(1) + "%");
           }
           const asOfEl = card.querySelector("[data-setup-asof]");
@@ -4191,14 +4368,55 @@
       }
 
       /* Tab 2: Candidates & Rotation */
+      function resolveCandidateTierMeta(cand, rrgThemes) {
+        const themes = Array.isArray(rrgThemes) ? rrgThemes : (STORE.state?.theme_comparison || []).filter(t => t && t.rrg_quadrant);
+        const tRrg = matchCandidateTheme(cand, themes);
+        const isLagging = Boolean(tRrg && String(tRrg.rrg_quadrant || "").toUpperCase() === "LAGGING");
+        const rawTier = String(cand?.tier || "watch").toLowerCase();
+        const rawLabel = String(cand?.tier_label || "").trim();
+        let effTier = rawTier === "upgrade" || rawTier === "demote" ? rawTier : "watch";
+        if (effTier === "upgrade" && isLagging) {
+          effTier = "watch";
+        }
+        let tierLabel = rawLabel;
+        let tierTip = "";
+        if (effTier === "upgrade") {
+          tierLabel = "晋升预备";
+          if (rawLabel && rawLabel !== "晋升预备") {
+            tierTip = `候补晋升预备池（原标注：${rawLabel}；正式晋升主线须经盘后调仓窗口核准）`;
+          } else {
+            tierTip = "已满足动量与RRG门槛，进入主线晋升预备队列";
+          }
+        } else if (effTier === "watch") {
+          if (!tierLabel || /晋升/.test(tierLabel)) {
+            tierLabel = rawTier === "upgrade" && isLagging ? "跟踪观察" : "强化跟踪";
+          }
+          if (isLagging) {
+            tierTip = `关联主题处于 RRG 落后象限（${tRrg?.name || ""}），触发禁晋升门控，维持观察`;
+          }
+        } else {
+          if (!tierLabel || /晋升/.test(tierLabel)) {
+            tierLabel = "降级淘汰";
+          }
+        }
+        const effTone = effTier === "upgrade" ? "sage" : (effTier === "watch" ? "ochre" : "slate");
+        return { tRrg, isLagging, effTier, tierLabel, tierTip, effTone };
+      }
+
       function visibleCandidates() {
         const ord = { upgrade: 0, watch: 1, demote: 2 };
+        const rrgThemes = (STORE.state?.theme_comparison || []).filter(t => t && t.rrg_quadrant);
         return (STORE.state?.candidates || [])
-          .filter(c => STORE.candFilter === "all" || c.tier === STORE.candFilter)
+          .filter(c => {
+            if (STORE.candFilter === "all") return true;
+            return resolveCandidateTierMeta(c, rrgThemes).effTier === STORE.candFilter;
+          })
           .sort((a, b) => {
-            const td = (ord[a.tier] ?? 3) - (ord[b.tier] ?? 3);
+            const ta = resolveCandidateTierMeta(a, rrgThemes).effTier;
+            const tb = resolveCandidateTierMeta(b, rrgThemes).effTier;
+            const td = (ord[ta] ?? 3) - (ord[tb] ?? 3);
             if (td !== 0) return td;
-            return (numOrNull(b.r5) ?? -999) - (numOrNull(a.r5) ?? -999);
+            return cmpNumBottom(a?.r5, b?.r5, false);
           });
       }
 
@@ -4231,7 +4449,11 @@
         const quadEl = document.getElementById("candQuadSvg");
         const barEl = document.getElementById("candBarSvg");
         const tierColor = { upgrade: "#2E6F5E", watch: "#B87D2B", demote: "#47627A" };
-        const pts = rows.map(c => ({ id: c.id, name: c.name, x: numOrNull(c.r20), y: numOrNull(c.r5), color: tierColor[c.tier] || "#666F69" }))
+        const rrgThemes = (STORE.state?.theme_comparison || []).filter(t => t && t.rrg_quadrant);
+        const pts = rows.map(c => {
+          const effT = resolveCandidateTierMeta(c, rrgThemes).effTier;
+          return { id: c.id, name: c.name, x: numOrNull(c.r20), y: numOrNull(c.r5), color: tierColor[effT] || "#666F69" };
+        })
           .filter(p => p.x !== null && p.y !== null);
 
         if (pts.length) {
@@ -4341,7 +4563,7 @@
 
       function getActiveSessionRotation() {
         const samples = [STORE.state?.session_rotation, STORE.live?.session_rotation].filter(Boolean)
-          .sort((a, b) => Date.parse(b.sampled_utc) - Date.parse(a.sampled_utc));
+          .sort((a, b) => cmpNumBottom(Date.parse(a?.sampled_utc || ""), Date.parse(b?.sampled_utc || ""), false));
         const sig = samples[0] || null;
         const session = STORE.live?.marketSession || STORE.state?.session_rotation?.session || "";
         const active = ["NIGHT_SESSION", "PRE_MARKET", "INTRADAY"].includes(session);
@@ -4378,10 +4600,12 @@
           noteEl.textContent = `当下${stage}实时领涨为「${top.name}」（${fmtChg(top.change)}）；多日收盘动量榜首为「${historic.name}」（5日 ${fmtChg(historic.r5)}）。`;
         }
         const renderThemeRow = (t, idx) => {
-          const ordered = [...t.members].sort((a, b) => t.change >= 0 ? (b.change - a.change) : (a.change - b.change));
+          const ordered = [...(t.members || [])].sort((a, b) => cmpNumBottom(a?.change, b?.change, (numOrNull(t.change) ?? 0) < 0));
           const syms = ordered.map(p => p.sym);
           const symLabel = syms.length > 4 ? `${syms.slice(0, 4).join("/")}+${syms.length - 4}` : syms.join("/");
           const detailTip = ordered.map(p => `${p.sym} ${fmtChg(p.change)}`).join(" · ");
+          const tEx = numOrNull(t.excess);
+          const tExTxt = tEx !== null ? `超SPY ${tEx > 0 ? "+" : ""}${tEx.toFixed(2)}pp` : "超SPY --";
           return `
           <div class="session-rank-row${idx === 0 ? " is-top" : ""}" data-theme-name="${esc(t.name)}" title="${esc(detailTip)}">
             <span class="session-rank-name">
@@ -4391,7 +4615,7 @@
             </span>
             <span class="session-rank-vals">
               <span class="${chgCls(t.change)}">${esc(fmtChg(t.change))}</span>
-              <span class="muted">超SPY ${t.excess > 0 ? "+" : ""}${esc(Number(t.excess).toFixed(2))}pp</span>
+              <span class="muted">${esc(tExTxt)}</span>
             </span>
           </div>`;
         };
@@ -4422,7 +4646,8 @@
             pill.hidden = false;
             pill.className = `pill cand-live-pill ${chgCls(liveT.change)}`;
             pill.title = `关联实时轮动主题：${liveT.name}`;
-            pill.textContent = `${stage} ${fmtChg(liveT.change)} · 超SPY ${liveT.excess > 0 ? "+" : ""}${Number(liveT.excess).toFixed(2)}pp`;
+            const liveEx = numOrNull(liveT.excess);
+            pill.textContent = `${stage} ${fmtChg(liveT.change)}${liveEx !== null ? ` · 超SPY ${liveEx > 0 ? "+" : ""}${liveEx.toFixed(2)}pp` : ""}`;
           } else if (cand && sig) {
             const parsed = parseStocks(cand.stocks || "");
             const nonBuyout = parsed.filter(x => !/并购标的|被收购方|收购标的|洽购标的/.test(x.name || ""));
@@ -4445,6 +4670,16 @@
         });
       }
 
+      function sortThemeComparisonRows(themes, sortKey = "default", asc = false) {
+        const list = Array.isArray(themes) ? themes.map((t, i) => ({ t, i })) : [];
+        if (!sortKey || sortKey === "default") return list.map(x => x.t);
+        list.sort((a, b) => {
+          const d = cmpNumBottom(a.t?.[sortKey], b.t?.[sortKey], asc);
+          return d !== 0 ? d : (a.i - b.i);
+        });
+        return list.map(x => x.t);
+      }
+
       function renderCandidates() {
         document.getElementById("rotationNote").textContent = STORE.state?.rotation_note || "";
         renderSessionRotation();
@@ -4458,25 +4693,36 @@
         const hasRrg = themes.some(t => t.rrg_quadrant);
         const rrgByTheme = new Map(themes.filter(t => t.rrg_quadrant).map(t => [t.name, t]));
         comparison.parentElement.hidden = !themes.length;
-        comparison.innerHTML = `<table><thead><tr><th>主题 / 成员</th><th>5日</th><th>20日</th><th>5日超额</th>${hasRrg ? "<th>RRG象限</th>" : ""}</tr></thead><tbody>${themes.map(t => {
+        const tSk = STORE.themeSort?.key || "default";
+        const tAsc = Boolean(STORE.themeSort?.asc);
+        const sortedThemes = sortThemeComparisonRows(themes, tSk, tAsc);
+        const renderThemeSortTh = (key, label) => {
+          const active = tSk === key;
+          const ind = active ? (tAsc ? "↑" : "↓") : "⇅";
+          return `<th><button type="button" class="th-sort-btn${active ? " is-active" : ""}" data-theme-sort="${esc(key)}" title="按${esc(label)}排序（缺失项自动沉底）"><span>${esc(label)}</span><span class="th-sort-ind">${ind}</span></button></th>`;
+        };
+        comparison.innerHTML = `<table><thead><tr><th>主题 / 成员</th>${renderThemeSortTh("r5", "5日")}${renderThemeSortTh("r20", "20日")}${renderThemeSortTh("excess5", "5日超额")}${hasRrg ? "<th>RRG象限</th>" : ""}</tr></thead><tbody>${sortedThemes.map(t => {
           let rrgTd = "";
           if (hasRrg) {
             const [cls, lbl] = RRG_BADGE[t.rrg_quadrant] || ["", "--"];
             rrgTd = `<td><span class="q-chip ${cls}">${esc(lbl)}</span></td>`;
           }
-          return `<tr><td>${esc(t.name)}<small>${esc(t.members.join(" · "))}</small></td><td>${esc(fmtChg(t.r5))}</td><td>${esc(fmtChg(t.r20))}</td><td>${esc(Number(t.excess5).toFixed(2))}pp</td>${rrgTd}</tr>`;
+          const ex5 = numOrNull(t.excess5);
+          const ex5Txt = ex5 !== null ? `${ex5.toFixed(2)}pp` : "--";
+          const membersArr = Array.isArray(t.members) ? t.members : [];
+          return `<tr><td>${esc(t.name)}<small>${esc(membersArr.join(" · "))}</small></td><td>${esc(fmtChg(t.r5))}</td><td>${esc(fmtChg(t.r20))}</td><td>${esc(ex5Txt)}</td>${rrgTd}</tr>`;
         }).join("")}</tbody></table>`;
 
         const overseas = document.getElementById("overseasWatch");
         overseas.textContent = STORE.state?.overseas_watch ? "盘前海外映射 · " + STORE.state.overseas_watch : "";
         overseas.hidden = !overseas.textContent;
 
-        const cnt = {
-          all: all.length,
-          upgrade: all.filter(c => c.tier === "upgrade").length,
-          watch: all.filter(c => c.tier === "watch").length,
-          demote: all.filter(c => c.tier === "demote").length,
-        };
+        const rrgThemes = themes.filter(t => t.rrg_quadrant);
+        const cnt = { all: all.length, upgrade: 0, watch: 0, demote: 0 };
+        for (const c of all) {
+          const m = resolveCandidateTierMeta(c, rrgThemes);
+          cnt[m.effTier] = (cnt[m.effTier] || 0) + 1;
+        }
         const lbls = { all: `全部 (${cnt.all})`, upgrade: `↑ 晋升预备 (${cnt.upgrade})`, watch: `● 跟踪观察 (${cnt.watch})`, demote: `↓ 降级淘汰 (${cnt.demote})` };
         document.querySelectorAll("[data-cfilter]").forEach(b => {
           const k = b.dataset.cfilter;
@@ -4495,17 +4741,22 @@
             const pxTxt = (!hasInlinePx && eff && numOrNull(eff.price) !== null) ? ` ${fmtPrice(sym, eff.price)}` : "";
             return `${sym}:${name}${pxTxt}`;
           }).join(" · ");
-          const tRrg = matchCandidateTheme(c, themes.filter(t => t.rrg_quadrant));
+          const cMeta = resolveCandidateTierMeta(c, rrgThemes);
+          const tRrg = cMeta.tRrg;
           const rrgPill = tRrg && RRG_BADGE[tRrg.rrg_quadrant]
             ? `<span class="q-chip ${RRG_BADGE[tRrg.rrg_quadrant][0]}" title="${esc(`关联标准主题：${tRrg.name}`)}">RRG ${esc(RRG_BADGE[tRrg.rrg_quadrant][1])}</span>`
             : "";
+          const lagGatePill = (cMeta.isLagging && cMeta.effTier === "watch")
+            ? `<span class="q-chip warn" title="RRG 处于落后象限，触发禁晋升门控，维持跟踪观察">禁晋升观察</span>`
+            : "";
           return `
-            <article class="cand-card" data-cand-id="${esc(c.id)}" data-cand-name="${esc(c.name)}">
+            <article class="cand-card" data-cand-id="${esc(c.id)}" data-cand-name="${esc(c.name)}" data-eff-tier="${esc(cMeta.effTier)}">
               <div class="kpi-row" style="flex-wrap:wrap;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <span class="mini-tag">${esc(c.id)}</span>
-                  <span class="pill ${toneCls(c.tone)}">${esc(c.tier_label)}</span>
+                  <span class="pill ${toneCls(cMeta.effTone)}"${cMeta.tierTip ? ` title="${esc(cMeta.tierTip)}"` : ""}>${esc(cMeta.tierLabel)}</span>
                   ${rrgPill}
+                  ${lagGatePill}
                 </div>
                 <span class="faint" style="font-size:11.5px;">起线 ${esc(c.first_seen)}</span>
               </div>
@@ -4962,11 +5213,14 @@
             qPill.textContent = vt.status === "red_crisis" || yc.recession_steepening_alert ? "警戒收紧" : gm.state === "US_EQUITY" ? "顺风配置" : "中性观察";
             qPill.className = "pill " + (vtTone === "terra" || ycTone === "terra" ? "tone-terra" : gmTone === "sage" ? "tone-sage" : "tone-ochre");
           }
+          const vtRatio = parseSortNum(vt.ratio);
+          const vtVix = parseSortNum(vt.vix);
+          const vtVix3m = parseSortNum(vt.vix3m);
           qGrid.innerHTML = [
             `<div class="macro-kpi">
-              <div class="macro-kpi-top"><span>#74 VIX 期限结构（仅信号）</span><span class="pill tone-${vtTone}" style="padding:1px 6px;font-size:10.5px;">上限${Number(vt.budget_cap_pct || 100)}%</span></div>
-              <div class="macro-kpi-val">${vt.ratio != null ? "比值 " + Number(vt.ratio).toFixed(2) : "待补"}</div>
-              <div class="muted" style="font-size:11px;margin-top:2px;">${esc(vt.label || "")}${vt.vix != null ? ` · VIX ${Number(vt.vix).toFixed(1)}` : ""}${vt.vix3m != null ? ` / VIX3M ${Number(vt.vix3m).toFixed(1)}` : ""}</div>
+              <div class="macro-kpi-top"><span>#74 VIX 期限结构（仅信号）</span><span class="pill tone-${vtTone}" style="padding:1px 6px;font-size:10.5px;">${esc(formatVixTermCapText(vt))}</span></div>
+              <div class="macro-kpi-val">${vtRatio !== null ? "比值 " + vtRatio.toFixed(2) : "待补"}</div>
+              <div class="muted" style="font-size:11px;margin-top:2px;">${esc(vt.label || "")}${vtVix !== null ? ` · VIX ${vtVix.toFixed(1)}` : ""}${vtVix3m !== null ? ` / VIX3M ${vtVix3m.toFixed(1)}` : ""}</div>
             </div>`,
             `<div class="macro-kpi">
               <div class="macro-kpi-top"><span>#73* 美债曲线四象限</span><span class="pill tone-${ycTone}" style="padding:1px 6px;font-size:10.5px;">${esc(yieldCurveStateBadge(yc))}</span></div>
@@ -5139,6 +5393,8 @@
       const inFlight = { state: null, live: null, news: null, health: null };
       const inFlightStarted = { state: 0, live: 0, news: 0, health: 0 };
       const lastOkAt = { state: 0, live: 0, news: 0, health: 0 };
+      const lastAttemptAt = { state: 0, live: 0, news: 0, health: 0 };
+      const errStreak = { state: 0, live: 0, news: 0, health: 0 };
       const staleRetryTimer = { state: null, live: null };
       const reqVer = { state: 0, live: 0, news: 0, health: 0 };
       const etagCache = { state: "", live: "", news: "" };
@@ -5232,91 +5488,120 @@
         }, 3500);
       }
 
+      function markPollSuccess(key) {
+        const t = Date.now();
+        lastOkAt[key] = t;
+        lastAttemptAt[key] = t;
+        errStreak[key] = 0;
+      }
+
+      function markPollFailure(key) {
+        lastAttemptAt[key] = Date.now();
+        errStreak[key] = Math.min(8, (errStreak[key] || 0) + 1);
+      }
+
+      function isPollDue(key, baseIntervalMs, now) {
+        const streak = errStreak[key] || 0;
+        const backoffMs = streak > 0 ? Math.min(180000, 5000 * Math.pow(2, streak - 1)) : 0;
+        const effInterval = Math.max(baseIntervalMs, backoffMs);
+        const lastRef = Math.max(lastOkAt[key] || 0, lastAttemptAt[key] || 0);
+        return (now - lastRef) >= effInterval;
+      }
+
       async function fetchState(force = false) {
+        lastAttemptAt.state = Date.now();
         STORE.stateBusy = true; updateSyncPill();
         try {
           const r = await fetchJson("state", "/api/state", force, 14500);
           if (r.notModified) {
             STORE.stateSource = "network"; STORE.stateErr = "";
-            lastOkAt.state = Date.now();
+            markPollSuccess("state");
             return;
           }
           if (r.skip) return;
           if (!r.data?.meta || !Array.isArray(r.data.mainlines)) throw new Error("数据格式异常");
           if (!force && STORE.state && r.data?.serverSyncedAt && r.data.serverSyncedAt === STORE.state.serverSyncedAt) {
             STORE.stateSource = "network"; STORE.stateErr = "";
-            lastOkAt.state = Date.now();
+            markPollSuccess("state");
             return;
           }
           STORE.state = r.data; STORE.stateSource = "network"; STORE.stateErr = "";
-          lastOkAt.state = Date.now();
+          markPollSuccess("state");
           scheduleSaveCache(); applyState();
           if (/STALE|FALLBACK/i.test(r.cacheStatus || "")) scheduleStaleFollowup("state", fetchState);
         } catch (e) {
           if (inFlight.state) return;
+          markPollFailure("state");
           STORE.stateErr = `研究同步失败 (${e.message || "超时"})`;
           if (!STORE.state) renderHero();
         } finally { STORE.stateBusy = Boolean(inFlight.state); updateSyncPill(); }
       }
 
       async function fetchLive(force = false) {
+        lastAttemptAt.live = Date.now();
         STORE.liveBusy = true; updateSyncPill();
         try {
           const r = await fetchJson("live", "/api/live", force, force ? 15000 : 14500);
           if (r.notModified) {
             STORE.liveSource = "network"; STORE.liveErr = "";
-            lastOkAt.live = Date.now();
+            markPollSuccess("live");
             return;
           }
           if (r.skip) return;
           if (!Array.isArray(r.data?.quotes)) throw new Error("行情格式异常");
           STORE.live = r.data; STORE.liveSource = "network"; STORE.liveErr = "";
-          lastOkAt.live = Date.now();
+          markPollSuccess("live");
           scheduleSaveCache(); renderQuoteRibbon();
           if (STORE.state) { patchHeroKpis(); patchMainlinesLive(); patchSetupsLive(); renderSessionRotation(); patchCandidatesLive(); }
           if (/STALE|FALLBACK/i.test(r.cacheStatus || "")) scheduleStaleFollowup("live", fetchLive);
         } catch (e) {
           if (inFlight.live) return;
+          markPollFailure("live");
           STORE.liveErr = "行情同步失败";
           renderQuoteRibbon();
         } finally { STORE.liveBusy = Boolean(inFlight.live); updateSyncPill(); }
       }
 
       async function fetchNews(force = false) {
+        lastAttemptAt.news = Date.now();
         STORE.newsBusy = true; renderNews();
         try {
           const r = await fetchJson("news", "/api/news?limit=25", force, 14500);
           if (r.notModified) {
-            STORE.newsErr = ""; lastOkAt.news = Date.now();
+            STORE.newsErr = ""; markPollSuccess("news");
             return;
           }
           if (r.skip) return;
           if (Array.isArray(r.data?.items)) {
-            STORE.news = r.data; STORE.newsErr = ""; lastOkAt.news = Date.now(); scheduleSaveCache();
+            STORE.news = r.data; STORE.newsErr = ""; markPollSuccess("news"); scheduleSaveCache();
             if (STORE.state) renderMacro();
           }
         } catch (e) {
           if (inFlight.news) return;
+          markPollFailure("news");
           STORE.newsErr = "快讯同步失败";
         } finally { STORE.newsBusy = Boolean(inFlight.news); renderNews(); }
       }
 
       async function fetchHealth() {
+        lastAttemptAt.health = Date.now();
         try {
           const prevRunning = Boolean(STORE.health?.pipelineRunning);
           const prevStateAt = STORE.health?.stateUpdatedAt || "";
           const r = await fetchJson("health", "/api/health", false, 8000);
           if (r.skip || !r.data) return;
           STORE.health = r.data;
-          lastOkAt.health = Date.now();
+          markPollSuccess("health");
           updateSyncPill();
           renderBreakingPulseBanner();
-          const nowRunning = Boolean(r.data.pipelineRunning);
+          const nowRunning = Boolean(STORE.health?.pipelineRunning);
           const newStateAt = r.data.stateUpdatedAt || "";
           if ((prevRunning && !nowRunning) || (prevStateAt && newStateAt && newStateAt !== prevStateAt)) {
             fetchState(false);
           }
-        } catch (_) {}
+        } catch (_) {
+          if (!inFlight.health) markPollFailure("health");
+        }
       }
 
       async function refreshAll(force = false) {
@@ -5388,7 +5673,7 @@
           return;
         }
         if (ev.target.closest("[data-jump-setup-radar]")) {
-          if (STORE.tab !== "chains") switchTab("chains");
+          if (STORE.activeTab !== "chains") switchTab("chains");
           document.getElementById("setupRadar")?.scrollIntoView({ behavior: "smooth", block: "start" });
           return;
         }
@@ -5454,6 +5739,19 @@
         const cfBtn = ev.target.closest("[data-cfilter]");
         if (cfBtn) { STORE.candFilter = cfBtn.dataset.cfilter; renderCandidates(); return; }
 
+        const themeSortBtn = ev.target.closest("[data-theme-sort]");
+        if (themeSortBtn) {
+          const k = themeSortBtn.dataset.themeSort;
+          if (STORE.themeSort.key === k) {
+            STORE.themeSort.asc = !STORE.themeSort.asc;
+          } else {
+            STORE.themeSort.key = k;
+            STORE.themeSort.asc = false;
+          }
+          renderCandidates();
+          return;
+        }
+
         const candDot = ev.target.closest("[data-cand-focus]");
         if (candDot) {
           document.querySelectorAll(".cand-card.active-card").forEach(n => n.classList.remove("active-card"));
@@ -5479,6 +5777,16 @@
           document.querySelectorAll(".macro-card.active-card").forEach(n => n.classList.remove("active-card"));
           const card = document.querySelector(`[data-macro-card="${CSS.escape(macJump.dataset.macroJump || "")}"]`);
           if (card) { card.classList.add("active-card"); card.focus({ preventScroll: true }); card.scrollIntoView({ behavior: "smooth", block: "center" }); }
+        }
+      });
+
+      document.addEventListener("keydown", ev => {
+        if (ev.key === "Escape") {
+          const symNotice = document.getElementById("symFocusNotice");
+          if (symNotice) symNotice.remove();
+          document.querySelectorAll(".active-card, .is-focus").forEach(n => {
+            n.classList.remove("active-card", "is-focus");
+          });
         }
       });
 
@@ -5532,6 +5840,13 @@
       updateSyncPill();
       refreshAll(false);
 
+      function isMarketClosedBackoffSession(sess, nowMs) {
+        const s = String(sess || "").toUpperCase();
+        if (s === "HOLIDAY" || s === "CLOSED" || s === "CLOSED_WEEKEND") return true;
+        if ((s === "OFF_HOURS" || !s) && isUsWeekendClosedNow(new Date(nowMs))) return true;
+        return false;
+      }
+
       function watchdogTick() {
         if (document.hidden) return;
         const now = Date.now();
@@ -5542,21 +5857,34 @@
           || STORE.health?.pipelineRunning
           || clientPulse.active
         );
-        const isWkndClosed = sess === "OFF_HOURS" && isUsWeekendClosedNow(new Date(now));
+        const isClosedBackoff = isMarketClosedBackoffSession(sess, now);
+        const isWeekdayOffHours = !isClosedBackoff && (sess === "OFF_HOURS" || sess === "DAILY_PAUSE" || sess === "TRANSITION_PAUSE");
         const liveInterval = pulseMode
           ? 5000
-          : (["INTRADAY", "PRE_MARKET"].includes(sess)
-            ? 6000
-            : (["NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 12000 : (isWkndClosed ? 90000 : 25000)));
+          : (["INTRADAY", "REGULAR", "PRE_MARKET"].includes(sess)
+            ? 8000
+            : (["NIGHT_SESSION", "OVERNIGHT", "AFTER_HOURS"].includes(sess)
+              ? 15000
+              : (isClosedBackoff ? 240000 : (isWeekdayOffHours ? 120000 : 30000))));
         const stateInterval = pulseMode
           ? 8000
-          : (["PRE_MARKET", "INTRADAY", "NIGHT_SESSION", "AFTER_HOURS"].includes(sess) ? 18000 : 45000);
-        const newsInterval = pulseMode ? 10000 : (STORE.activeTab === "news" ? 25000 : 35000);
-        const healthInterval = pulseMode ? 8000 : 15000;
-        if (now - lastOkAt.live >= liveInterval) fetchLive(false);
-        if (now - lastOkAt.state >= stateInterval) fetchState(false);
-        if (now - lastOkAt.news >= newsInterval) fetchNews(false);
-        if (now - lastOkAt.health >= healthInterval) fetchHealth();
+          : (["PRE_MARKET", "INTRADAY", "REGULAR", "NIGHT_SESSION", "OVERNIGHT", "AFTER_HOURS"].includes(sess)
+            ? 25000
+            : (isClosedBackoff ? 300000 : 120000));
+        const newsInterval = pulseMode
+          ? 10000
+          : (isClosedBackoff
+            ? (STORE.activeTab === "news" ? 120000 : 300000)
+            : (isWeekdayOffHours
+              ? (STORE.activeTab === "news" ? 60000 : 180000)
+              : (STORE.activeTab === "news" ? 25000 : 60000)));
+        const healthInterval = pulseMode
+          ? 8000
+          : (isClosedBackoff ? 180000 : (isWeekdayOffHours ? 90000 : 25000));
+        if (isPollDue("live", liveInterval, now)) fetchLive(false);
+        if (isPollDue("state", stateInterval, now)) fetchState(false);
+        if (isPollDue("news", newsInterval, now)) fetchNews(false);
+        if (isPollDue("health", healthInterval, now)) fetchHealth();
       }
       setInterval(watchdogTick, 2500);
 
@@ -5566,10 +5894,12 @@
         const now = Date.now();
         if (now - lastResumeAt < 3000) return;
         lastResumeAt = now;
-        if (now - lastOkAt.live >= 6000) fetchLive(false);
-        if (now - lastOkAt.state >= 12000) fetchState(false);
-        if (now - lastOkAt.news >= 15000) fetchNews(false);
-        if (now - lastOkAt.health >= 10000) fetchHealth();
+        const sess = STORE.live?.marketSession || "";
+        const closedResumeMin = isMarketClosedBackoffSession(sess, now) ? 60000 : 0;
+        if (isPollDue("live", Math.max(6000, closedResumeMin), now)) fetchLive(false);
+        if (isPollDue("state", Math.max(12000, closedResumeMin), now)) fetchState(false);
+        if (isPollDue("news", Math.max(15000, closedResumeMin), now)) fetchNews(false);
+        if (isPollDue("health", Math.max(10000, closedResumeMin), now)) fetchHealth();
       }
       document.addEventListener("visibilitychange", () => {
         if (document.hidden && cacheSaveTimer) scheduleSaveCache(true);

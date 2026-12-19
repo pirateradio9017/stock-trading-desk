@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -580,10 +581,12 @@ async def run_pipeline(
             effective_force_rebalance = True
 
     from src.research import load_scout_us_bridge
+    from src.research.evolution import extract_open_ledger_symbols
     from src.storage import async_cross_desk_heavy_scan_lock
 
     prior_for_pins = restored_state if restored_state is not None else load_previous_state(target_dir / "state.json")
     scout_bridge_syms = [str(it.get("symbol") or "").upper() for it in load_scout_us_bridge(now_utc=ts_now)]
+    open_ledger_syms = extract_open_ledger_symbols(target_dir / "state.json", limit=12)
 
     async with async_cross_desk_heavy_scan_lock(timeout_sec=15.0 if fast_event_mode else 45.0):
         bundle = await run_ingestion(
@@ -591,12 +594,13 @@ async def run_pipeline(
             include_screener=include_screener,
             fast_event_mode=fast_event_mode,
         )
-        if prior_for_pins is not None or scout_bridge_syms:
+        if prior_for_pins is not None or scout_bridge_syms or open_ledger_syms:
             pinned_missing: list[str] = [
                 s
-                for s in scout_bridge_syms
+                for s in (*scout_bridge_syms, *open_ledger_syms)
                 if re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", s) and s not in bundle.market.series_map
             ]
+            pinned_missing = list(dict.fromkeys(pinned_missing))
             for raw_tok in extract_active_state_symbols(prior_for_pins):
                 sym_u = (raw_tok or "").strip().upper()
                 if (
@@ -664,6 +668,7 @@ async def run_pipeline(
                 logger.warning("Research cycle failed; published fresh live/news to KV while preserving prior state")
             except Exception as kv_exc:
                 logger.warning("Fallback live/news KV publish also failed: %s", kv_exc)
+        gc.collect()
         raise
 
     state_path = research.saved_path or (target_dir / "state.json")
@@ -707,7 +712,7 @@ async def run_pipeline(
 
     audit_passed = sum(1 for c in research.audit.checks if c.passed)
     audit_total = len(research.audit.checks)
-    return {
+    summary_out = {
         "engine_mode": research.engine_mode,
         "model_used": research.model_used,
         "fallback_reason": research.fallback_reason,
@@ -724,6 +729,9 @@ async def run_pipeline(
         "kv_published": kv_status,
         "kv_publish_report": kv_report,
     }
+    del bundle, research
+    gc.collect()
+    return summary_out
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

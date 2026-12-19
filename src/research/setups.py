@@ -1038,7 +1038,16 @@ def _compute_scenario_levels(
             "现金流动性压舱",
             "超短债现金替代工具（1–3M T-Bills），不套用股票波段止盈/止损与盈亏比模型，仅承担零回撤流动性储备。",
         )
-    if not price or price <= 0 or len(recent_closes) < 15:
+    if price is None or not math.isfinite(price) or price <= 0:
+        return (
+            None,
+            None,
+            None,
+            "",
+            "需有足够历史收盘价，才计算结构化收益风险比。",
+        )
+    recent_closes = [float(c) for c in recent_closes if c is not None and math.isfinite(c) and c > 0]
+    if len(recent_closes) < 15:
         return (
             None,
             None,
@@ -1096,8 +1105,10 @@ def _compute_scenario_levels(
                 chosen_stop = round(price * 0.955, precision)
 
             risk_span = max(price - chosen_stop, price * 0.015)
-            hi_60 = max(series.closes[-60:]) if len(series.closes) >= 30 else upper_bound
-            hi_90 = max(series.closes[-90:]) if len(series.closes) >= 60 else hi_60
+            fin_60 = [float(c) for c in series.closes[-60:] if c is not None and math.isfinite(c) and c > 0]
+            fin_90 = [float(c) for c in series.closes[-90:] if c is not None and math.isfinite(c) and c > 0]
+            hi_60 = max(fin_60) if len(fin_60) >= 30 else upper_bound
+            hi_90 = max(fin_90) if len(fin_90) >= 60 else hi_60
             fib50 = (
                 price + 0.50 * (series.high_52w - price)
                 if (series.high_52w and series.high_52w > price * 1.15 and prelim_category in ("leader", "dip"))
@@ -1506,8 +1517,12 @@ def _build_setup_action_plan(
     ref_price: float | None = None,
 ) -> tuple[str, str]:
     """Generate concrete per-card entry zone and 3-step operating rule."""
-    if price is None or price <= 0:
+    if price is None or not math.isfinite(price) or price <= 0:
         return "等待有效报价", "暂无近期有效报价，等待行情恢复后再评估。"
+    if stop is not None and (not math.isfinite(stop) or stop <= 0):
+        stop = None
+    if target is not None and (not math.isfinite(target) or target <= 0):
+        target = None
 
     if is_cash_like_etf(sym, spec_category):
         return (
@@ -1601,6 +1616,9 @@ def _build_setup_action_plan(
         anchor_lo = max(stop * 1.005, support_anchors[0] if support_anchors else price * 0.965)
         anchor_hi = max(stop * 1.012, price * 0.985)
         z_lo, z_hi = min(anchor_lo, anchor_hi), max(anchor_lo, anchor_hi)
+        if price * 0.998 > stop * 1.002:
+            z_hi = min(z_hi, price * 0.998)
+            z_lo = min(z_lo, z_hi)
         entry_zone = f"忌追高 · 等回踩 {fmt_p(z_lo)}–{fmt_p(z_hi)}"
     elif (category == "leader" or _is_pivot_reversal_setup(category, drawdown_52w_pct, quant_profile)) and is_clean_pivot_base(quant_profile, drawdown_52w_pct):
         entry_zone = f"右侧支点 {fmt_p(max(stop * 1.005, price * 0.99))}–{fmt_p(price * 1.015)}（勿追高超2%）"
@@ -2479,8 +2497,10 @@ def _setup(
     # without VCP/PocketPivot/Spring requires volume expansion (vol_ratio >= 1.15), else wait in Tier C.
     spy_below_ma20 = False
     if bench_series is not None and len(bench_series.closes) >= 20:
-        spy_ma20 = sum(float(x) for x in bench_series.closes[-20:]) / 20.0
-        spy_below_ma20 = float(bench_series.closes[-1]) < spy_ma20
+        spy_tail = [float(x) for x in bench_series.closes[-20:] if x is not None and math.isfinite(x)]
+        if len(spy_tail) == 20:
+            spy_ma20 = sum(spy_tail) / 20.0
+            spy_below_ma20 = spy_tail[-1] < spy_ma20
     if (
         has_price
         and macro_budget_pct <= 60
@@ -2763,20 +2783,38 @@ def _setup(
             if (
                 execution_status not in {"VETO_AVOID", "CASH_PARK_ACTIVE", "STOP_BREACHED", "STOP_BREACHED_INVALIDATED"}
                 and ah_price is not None
+                and math.isfinite(ah_price)
                 and ah_price > 0
                 and low is not None
                 and upper is not None
                 and ah_price > price * 1.005
             ):
                 execution_status = "ABOVE_ENTRY_ZONE_WAIT"
-                chase_stop_pct = round(((ah_price - low) / ah_price) * 100.0, 2)
+                prec_s = 4 if price < 10 else 2
+                target_exhausted = ah_price >= upper
+                chase_stop_pct = round(((ah_price - low) / ah_price) * 100.0, 2) if ah_price > low else 0.0
                 chase_rr = round((upper - ah_price) / (ah_price - low), 2) if (upper > ah_price and ah_price > low) else 0.0
                 eff_r = float(risk_guide.effective_risk_pct) if (risk_guide and risk_guide.effective_risk_pct) else None
-                max_safe_pos = round(eff_r / (chase_stop_pct / 100.0), 2) if (eff_r and chase_stop_pct > 0) else None
+                max_safe_pos = (
+                    0.0
+                    if target_exhausted
+                    else (round(eff_r / (chase_stop_pct / 100.0), 2) if (eff_r and chase_stop_pct > 0) else None)
+                )
+                up_note = (
+                    f"扩展盘现价 ${ah_price:.{prec_s}f} 已触及/越过波段目标位 ${upper:.{prec_s}f}"
+                    f"（追价盈亏比归零，止损距扩大至 {chase_stop_pct:.2f}%），严禁追高，待开盘换手重构支撑后再评。"
+                    if target_exhausted
+                    else (
+                        f"扩展盘现价 ${ah_price:.{prec_s}f} 高于常规参考价 ${price:.{prec_s}f}，"
+                        f"追价止损距扩大至 {chase_stop_pct:.2f}%，切勿直接沿用常规价仓位。"
+                    )
+                )
                 ext_risk_preview = {
                     "price": round(ah_price, 4),
                     "session": ah_session,
                     "status": execution_status,
+                    "target_price": upper,
+                    "target_exhausted": target_exhausted,
                     "quote_as_of": ah_ts_utc or (q.tsUtc if q else None),
                     "reg_quote_as_of": q.tsUtc if q else None,
                     "bar_date": latest or None,
@@ -2785,7 +2823,7 @@ def _setup(
                     "chase_stop_distance_pct": chase_stop_pct,
                     "chase_gross_rr": chase_rr,
                     "max_safe_position_pct_at_ext_price": max_safe_pos,
-                    "note": f"扩展盘现价 ${ah_price:.2f} 高于常规参考价 ${price:.2f}，追价止损距扩大至 {chase_stop_pct:.2f}%，切勿直接沿用常规价仓位。",
+                    "note": up_note,
                 }
             elif (
                 execution_status not in {"VETO_AVOID", "CASH_PARK_ACTIVE", "STOP_BREACHED", "STOP_BREACHED_INVALIDATED"}

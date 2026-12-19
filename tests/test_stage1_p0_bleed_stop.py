@@ -125,7 +125,7 @@ def test_p0_1_parse_yahoo_chart_synthesizes_null_close_tail_bar_and_keeps_adj() 
     assert ser_mismatch.dates == ["2026-12-08"]
 
     # Guard: daily URL must still preserve includePrePost=true
-    md_src = Path("src/ingestion/market_data.py").read_text(encoding="utf-8")
+    md_src = (Path(__file__).resolve().parents[1] / "src" / "ingestion" / "market_data.py").read_text(encoding="utf-8")
     assert "includePrePost=true" in md_src
 
 

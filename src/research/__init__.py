@@ -1567,12 +1567,23 @@ async def run_research_cycle(
         red_team_status["basis_batch_id"] = publish_batch_id
     from src.config import resolve_build_sha
 
-    build_meta = {
+    build_meta: dict[str, Any] = {
         "data_batch_id": publish_batch_id,
         "generated_at_utc": now_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "build_sha": resolve_build_sha(),
         "rules_version": EVOLUTION_RULES_VERSION,
     }
+    if synthesis.llm_usage is not None:
+        build_meta["llm_usage"] = synthesis.llm_usage
+    else:
+        build_meta["llm_usage"] = {
+            "engine": synthesis.engine_mode,
+            "model": synthesis.model_used,
+            "fp_cache_reused": False,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
     final_evolution, ledger_payload = prepare_cycle_predictions(
         pre_evo_state,
         bundle.market,

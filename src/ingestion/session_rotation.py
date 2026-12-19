@@ -393,7 +393,8 @@ async def fetch_session_snapshot(now, session):
     sem = asyncio.Semaphore(6)
 
     async def fetch(sym):
-        asset = "etf" if "etf" in SYMBOL_SPEC_MAP[sym].category else "stocks"
+        spec_s = SYMBOL_SPEC_MAP.get(sym)
+        asset = "etf" if (spec_s is not None and "etf" in spec_s.category) else "stocks"
         for attempt in range(2):
             try:
                 async with sem:

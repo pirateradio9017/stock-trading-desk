@@ -575,7 +575,8 @@ def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> Sy
     chg = ((price / closes[-2]) - 1.0) * 100.0 if len(closes) >= 2 and closes[-2] > 0 else 0.0
     r5 = _compute_return(closes, 5, price)
     r20 = _compute_return(closes, 20, price)
-    metadata = ticker.history_metadata
+    metadata = dict(ticker.history_metadata or {})
+    del hist, ticker
     regular_market_time = _finite_or_none(metadata.get("regularMarketTime"))
     last_trade = (
         datetime.fromtimestamp(regular_market_time, tz=timezone.utc)
@@ -669,34 +670,37 @@ def _parse_equity_valuation(html: str, source_url: str, market_date: date) -> Eq
     """Read the issuer's Current/historical Forward P/E columns and embedded Yahoo earnings date."""
     earnings_day, earnings_session, is_earnings_estimate = _extract_yahoo_earnings_from_html(html)
     soup = BeautifulSoup(html, "html.parser", parse_only=SoupStrainer("table"))
-    for table in soup.find_all("table"):
-        headers = [cell.get_text(strip=True) for cell in table.select("thead th")]
-        if len(headers) < 2 or headers[1] != "Current":
-            continue
-        for row in table.select("tbody tr"):
-            cells = [cell.get_text(strip=True) for cell in row.find_all("td", recursive=False)]
-            if len(cells) != len(headers) or cells[0] != "Forward P/E":
+    try:
+        for table in soup.find_all("table"):
+            headers = [cell.get_text(strip=True) for cell in table.select("thead th")]
+            if len(headers) < 2 or headers[1] != "Current":
                 continue
-
-            current = _finite_or_none(cells[1].replace(",", ""))
-            samples: dict[date, float] = {}
-            for heading, raw_value in zip(headers[2:], cells[2:]):
-                try:
-                    sample_date = datetime.strptime(heading, "%m/%d/%Y").date()
-                except ValueError:
+            for row in table.select("tbody tr"):
+                cells = [cell.get_text(strip=True) for cell in row.find_all("td", recursive=False)]
+                if len(cells) != len(headers) or cells[0] != "Forward P/E":
                     continue
-                value = _finite_or_none(raw_value.replace(",", ""))
-                if date.resolution <= market_date - sample_date <= timedelta(days=550) and value is not None and value > 0:
-                    samples[sample_date] = value
-            valid_samples = tuple(samples[day] for day in sorted(samples, reverse=True)[:5])
-            return EquityValuation(
-                current if current is not None and current > 0 else None,
-                valid_samples,
-                source_url,
-                earnings_day=earnings_day,
-                earnings_session=earnings_session,
-                is_earnings_estimate=is_earnings_estimate,
-            )
+
+                current = _finite_or_none(cells[1].replace(",", ""))
+                samples: dict[date, float] = {}
+                for heading, raw_value in zip(headers[2:], cells[2:]):
+                    try:
+                        sample_date = datetime.strptime(heading, "%m/%d/%Y").date()
+                    except ValueError:
+                        continue
+                    value = _finite_or_none(raw_value.replace(",", ""))
+                    if date.resolution <= market_date - sample_date <= timedelta(days=550) and value is not None and value > 0:
+                        samples[sample_date] = value
+                valid_samples = tuple(samples[day] for day in sorted(samples, reverse=True)[:5])
+                return EquityValuation(
+                    current if current is not None and current > 0 else None,
+                    valid_samples,
+                    source_url,
+                    earnings_day=earnings_day,
+                    earnings_session=earnings_session,
+                    is_earnings_estimate=is_earnings_estimate,
+                )
+    finally:
+        soup.decompose()
     if earnings_day:
         return EquityValuation(
             None,
@@ -730,10 +734,16 @@ async def _fetch_equity_valuations(
                     ),
                     timeout=7.0,
                 )
-            result.raise_for_status()
-            if result.url.host != "finance.yahoo.com" or result.url.path.rstrip("/") != httpx.URL(url).path.rstrip("/"):
+            try:
+                result.raise_for_status()
+                final_host = result.url.host
+                final_path = result.url.path.rstrip("/")
+                html_text = result.text
+            finally:
+                await result.aclose()
+            if final_host != "finance.yahoo.com" or final_path != httpx.URL(url).path.rstrip("/"):
                 return spec.sym, None
-            return spec.sym, _parse_equity_valuation(result.text, url, market_date)
+            return spec.sym, _parse_equity_valuation(html_text, url, market_date)
         except Exception as exc:
             logger.debug("Forward P/E unavailable for %s: %s", spec.sym, exc)
             return spec.sym, None
@@ -956,11 +966,14 @@ def compute_aligned_pairwise_corr(
     if n_obs < min_samples:
         return None, n_obs
 
-    sa = pd.Series(ret_a, dtype="float64")
-    sb = pd.Series(ret_b, dtype="float64")
-    if sa.std() == 0 or sb.std() == 0:
+    mean_a = math.fsum(ret_a) / n_obs
+    mean_b = math.fsum(ret_b) / n_obs
+    var_a = math.fsum((x - mean_a) ** 2 for x in ret_a)
+    var_b = math.fsum((y - mean_b) ** 2 for y in ret_b)
+    if var_a <= 0.0 or var_b <= 0.0:
         return None, n_obs
-    val = _finite_or_none(sa.corr(sb))
+    cov = math.fsum((x - mean_a) * (y - mean_b) for x, y in zip(ret_a, ret_b))
+    val = _finite_or_none(cov / math.sqrt(var_a * var_b))
     if val is None:
         return None, n_obs
     return round(max(-1.0, min(1.0, val)), 2), n_obs

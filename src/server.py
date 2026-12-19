@@ -65,6 +65,7 @@ class ServerHealthResponse(HealthResponse):
     lastPipelineReason: str | None = None
     lastPipelineError: str | None = None
     quietSkipsCount: int = 0
+    llmUsage: dict[str, Any] | None = None
     build_sha: str = "dev"
     spa_sha256: str = ""
 
@@ -860,6 +861,21 @@ async def api_health(
         "lastPipelineError": None,
     }
 
+    llm_usage_meta: dict[str, Any] | None = None
+    if state_obj is not None and isinstance(state_obj.build_meta, dict):
+        raw_usage = state_obj.build_meta.get("llm_usage")
+        if isinstance(raw_usage, dict) and raw_usage:
+            llm_usage_meta = raw_usage
+    if llm_usage_meta is None:
+        gate_file = data_dir / "llm_synthesis_gate.json"
+        if gate_file.is_file():
+            try:
+                gate_obj = json.loads(gate_file.read_text(encoding="utf-8"))
+                if isinstance(gate_obj, dict) and isinstance(gate_obj.get("last_llm_usage"), dict):
+                    llm_usage_meta = gate_obj["last_llm_usage"]
+            except Exception:
+                pass
+
     health = ServerHealthResponse(
         ok=True,
         version=APP_VERSION,
@@ -883,6 +899,7 @@ async def api_health(
         lastPipelineReason=tele["lastPipelineReason"],  # type: ignore[arg-type]
         lastPipelineError=tele["lastPipelineError"],  # type: ignore[arg-type]
         quietSkipsCount=int(tele.get("quietSkipsCount", 0) or 0),
+        llmUsage=llm_usage_meta,
         build_sha=_resolve_build_sha(),
         spa_sha256=_resolve_spa_sha256(),
     )

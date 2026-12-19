@@ -38,6 +38,7 @@ from src.config import (
     is_cme_futures_open,
     is_daily_clearing_pause,
     is_same_local_exchange_day,
+    is_us_equity_and_futures_closed,
     is_us_trading_day,
     is_us_weekend_closed,
     load_settings,
@@ -74,6 +75,7 @@ from src.research.quant_signals import (
     compute_symbol_quant_profile,
     evaluate_macro_environment,
     filter_quality_movers,
+    format_intraday_quant_overlay_lines,
     format_quant_briefing_lines,
     resolve_tactical_ruler,
     sync_directional_ruler_text,
@@ -217,6 +219,7 @@ class SynthesisOutput:
     fallback_reason: str = ""
     portfolio_pct: int | None = None
     setup_hints: dict[str, dict[str, Any]] | None = None
+    llm_usage: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -773,6 +776,9 @@ _STATIC_QUANT_CORE_SYMS: tuple[str, ...] = (
 )
 
 _DRAFT_FALLBACK_CTX: ContextVar[dict[str, Any] | None] = ContextVar("_DRAFT_FALLBACK_CTX", default=None)
+_LLM_USAGE_SINK_CTX: ContextVar[dict[str, Any] | None] = ContextVar("_LLM_USAGE_SINK_CTX", default=None)
+_FP_GATE_HIT_COUNT: int = 0
+_SEC7_LIVE_SPOT_TAIL_RE = re.compile(r"，(?:BTC\s*\$[0-9,]+(?:\.[0-9]+)?|DXY\s*[0-9]+(?:\.[0-9]+)?)$")
 
 
 def _order_briefing_for_prefix_cache(
@@ -976,7 +982,11 @@ def build_research_context(
         shown_ranks = ranks[:12] + ([r for r in ranks[-2:] if r not in ranks[:12]] if len(ranks) > 12 else [])
         for row in shown_ranks:
             rrg_q = row.get("rrg_quadrant")
-            rrg_note = f" RRG={rrg_q}({row.get('rrg_rs_ratio')}/{row.get('rrg_rs_momentum')})" if rrg_q else ""
+            rs_r = row.get("rrg_rs_ratio")
+            rs_m = row.get("rrg_rs_momentum")
+            rs_r_s = f"{float(rs_r):.1f}" if isinstance(rs_r, (int, float)) and math.isfinite(rs_r) else str(rs_r)
+            rs_m_s = f"{float(rs_m):.1f}" if isinstance(rs_m, (int, float)) and math.isfinite(rs_m) else str(rs_m)
+            rrg_note = f" RRG={rrg_q}({rs_r_s}/{rs_m_s})" if rrg_q else ""
             lines.append(f"  {row['as_of']} {row['name']}({','.join(row['members'][:4])}): {row['plain']} 20D{row['r20']:+.1f}%{rrg_note}")
     pe_anomalies = collect_pe_jump_anomalies(market)
     if prev_state is not None:
@@ -1022,15 +1032,25 @@ def build_research_context(
     ]
     ov_paths = getattr(market, "overnight_paths", None) or {}
     ext_notes = getattr(market, "extended_notes", None) or {}
-    for sym in macro_syms:
-        q = market.get_quote(sym)
-        if q:
-            fresh_tag = _quote_freshness_tag(sym, q.tsUtc, now_utc, decision)
-            ah_note = f" | {ext_notes[sym]}" if sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision, q.ahSession)
-            path_note = f" | 15m路径: {ov_paths[sym]}" if sym in ov_paths else ""
-            lines.append(
-                f"  {sym:8s} ({q.name}): 现价={_fmt_num(q.price)} | 日={_fmt_pct(q.chg)} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}{ah_note}{path_note} | {fresh_tag}"
-            )
+    sec3_rows = [(sym, market.get_quote(sym)) for sym in macro_syms]
+    sec3_valid = [(sym, q) for sym, q in sec3_rows if q is not None]
+    sec3_fresh_tags = [_quote_freshness_tag(sym, q.tsUtc, now_utc, decision) for sym, q in sec3_valid]
+    dominant_fresh_sec3 = ""
+    if sec3_fresh_tags:
+        counts_f3: dict[str, int] = {}
+        for ft in sec3_fresh_tags:
+            counts_f3[ft] = counts_f3.get(ft, 0) + 1
+        top_ft3, top_cnt3 = max(counts_f3.items(), key=lambda kv: kv[1])
+        if top_cnt3 >= 3:
+            dominant_fresh_sec3 = top_ft3
+            lines.append(f"  (默认报价新鲜度: {dominant_fresh_sec3}；若与默认不同则在行尾单列)")
+    for (sym, q), fresh_tag in zip(sec3_valid, sec3_fresh_tags):
+        ah_note = f" | {ext_notes[sym]}" if sym in ext_notes else _format_ah_note(q.ahPrice, q.ahChg, decision, q.ahSession)
+        path_note = f" | 15m路径: {ov_paths[sym]}" if sym in ov_paths else ""
+        f_bit = "" if (dominant_fresh_sec3 and fresh_tag == dominant_fresh_sec3) else f" | {fresh_tag}"
+        lines.append(
+            f"  {sym:8s} ({q.name}): 现价={_fmt_num(q.price)} | 日={_fmt_pct(q.chg)} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}{ah_note}{path_note}{f_bit}"
+        )
 
     # 3b) High-signal live overnight/premarket/intraday movers, reversals vs post-market, and prior setup breach alerts
     cat_quotes = getattr(market, "catalyst_quotes", None) or []
@@ -1077,7 +1097,8 @@ def build_research_context(
                 max(ah_abs * 1.6, reg_abs) + (5.0 if is_cat else 0.0),
                 f"  {tag_prefix}{sym:6s} ({q.name}): 上日常规收盘={_fmt_num(q.price)}({_fmt_pct(q.chg)}){ext_part} | 5D={_fmt_pct(q.r5)} | 20D={_fmt_pct(q.r20)}",
             ))
-    if setup_live_alerts or ah_movers or ov_paths:
+    quality_movers = filter_quality_movers(market.movers)
+    if setup_live_alerts or ah_movers or quality_movers:
         sec_3b_title = {
             "NIGHT_SESSION": "=== 3b. 当下23H夜盘实时异动、夜盘vs昨盘后反转背离与催化极化焦点（实时研判核心输入！） ===",
             "PRE_MARKET": "=== 3b. 当下美股盘前实时异动与跨市场极化焦点（实时研判核心输入！） ===",
@@ -1089,12 +1110,15 @@ def build_research_context(
         lines.append("\n" + sec_3b_title)
         for alert_line in setup_live_alerts[:8]:
             lines.append(alert_line)
-        for fut_sym in ("NQ=F", "ES=F", "CL=F", "GC=F"):
-            if fut_sym in ov_paths:
-                lines.append(f"  [期指/跨资产15m实时路径] {fut_sym}: {ov_paths[fut_sym]}")
         ah_movers.sort(key=lambda x: x[0], reverse=True)
         for _, line_txt in ah_movers[:16]:
             lines.append(line_txt)
+        if quality_movers:
+            mover_txts = [
+                f"{m.sym}({_fmt_num(m.price)}, {_fmt_pct(m.chg)})"
+                for m in quality_movers[:6]
+            ]
+            lines.append("  过滤仙股后的高流动性异动参考（>=$5且成交额达标）: " + "、".join(mover_txts))
 
     lines.append("\n=== 4. 全生态行业板块与核心个股实测池（含高信噪比轮动主题成分与动态催化股；所有 SYM 均可直接引用） ===")
     base_sector_syms = [
@@ -1170,44 +1194,59 @@ def build_research_context(
         }
     )
     quant_priority_syms = tuple((*_STATIC_QUANT_CORE_SYMS, *dynamic_quant_extras))[:36]
-    dyn_extra_set = set(quant_priority_syms[len(_STATIC_QUANT_CORE_SYMS) :])
+    dyn_extra_tuple = tuple(quant_priority_syms[len(_STATIC_QUANT_CORE_SYMS) :])
+    is_intraday_brief = market.live.marketSession == "INTRADAY"
     raw_quant_lines = format_quant_briefing_lines(
         market,
         fred_metrics=bundle.primary.fred_metrics,
-        symbols=quant_priority_syms,
+        symbols=_STATIC_QUANT_CORE_SYMS,
         fred_history=bundle.primary.fred_history,
         sec_fundamentals=bundle.primary.sec_fundamentals,
+        settled_daily_only=is_intraday_brief,
     )
+    lines.extend(raw_quant_lines)
     dyn_4d_lines: list[str] = []
-    in_4c = False
-    for q_line in raw_quant_lines:
-        if not in_4c and q_line.startswith("\n=== 4c."):
-            in_4c = True
-        if not in_4c and dyn_extra_set and q_line.startswith("  ") and ": " in q_line:
-            cand_sym = q_line[2 : q_line.index(": ")]
-            if cand_sym in dyn_extra_set:
+    if is_intraday_brief:
+        dyn_4d_lines.extend(format_intraday_quant_overlay_lines(market, _STATIC_QUANT_CORE_SYMS))
+    if dyn_extra_tuple:
+        extra_raw = format_quant_briefing_lines(
+            market,
+            fred_metrics=bundle.primary.fred_metrics,
+            symbols=dyn_extra_tuple,
+            fred_history=bundle.primary.fred_history,
+            sec_fundamentals=bundle.primary.sec_fundamentals,
+            settled_daily_only=False,
+        )
+        for q_line in extra_raw:
+            if q_line.startswith("\n=== 4c."):
+                break
+            if q_line.startswith("  ") and ": " in q_line:
                 dyn_4d_lines.append(q_line)
-                continue
-        lines.append(q_line)
-    quality_movers = filter_quality_movers(market.movers)
-    if quality_movers:
-        mover_txts = [
-            f"{m.sym}({_fmt_num(m.price)}, {_fmt_pct(m.chg)})"
-            for m in quality_movers[:6]
-        ]
-        lines.append("  过滤仙股后的高流动性异动参考（>=$5且成交额达标）: " + "、".join(mover_txts))
     if dyn_4d_lines:
         lines.append("\n=== 4d. 动态焦点补充量化门控（同4b量价否决纪律 · 实测计算） ===")
         lines.extend(dyn_4d_lines)
 
     if bundle.primary.apac_eu_summary:
         lines.append("\n=== 5. 亚太与欧洲盘面联动（含亚欧芯片龙头现货；注意 TWD/KRW/EUR 币种） ===")
-        for sym, info in bundle.primary.apac_eu_summary.items():
+        sec5_items = list(bundle.primary.apac_eu_summary.items())
+        sec5_fresh_tags: list[str] = []
+        for sym, info in sec5_items:
             q_live = market.get_quote(sym)
             ts_str = info.get("tsUtc") or (q_live.tsUtc if q_live else None)
-            fresh_tag = _quote_freshness_tag(sym, ts_str, now_utc, decision)
+            sec5_fresh_tags.append(_quote_freshness_tag(sym, ts_str, now_utc, decision))
+        dominant_fresh_sec5 = ""
+        if sec5_fresh_tags:
+            counts_f5: dict[str, int] = {}
+            for ft in sec5_fresh_tags:
+                counts_f5[ft] = counts_f5.get(ft, 0) + 1
+            top_ft5, top_cnt5 = max(counts_f5.items(), key=lambda kv: kv[1])
+            if top_cnt5 >= 3:
+                dominant_fresh_sec5 = top_ft5
+                lines.append(f"  (默认报价新鲜度: {dominant_fresh_sec5}；若与默认不同则在行尾单列)")
+        for (sym, info), fresh_tag in zip(sec5_items, sec5_fresh_tags):
+            f_bit = "" if (dominant_fresh_sec5 and fresh_tag == dominant_fresh_sec5) else f" | {fresh_tag}"
             lines.append(
-                f"  {sym:10s} ({info.get('name', sym)}): 现价={_fmt_num(info.get('price'))} | 日={_fmt_pct(info.get('chg'))} | 5D={_fmt_pct(info.get('r5'))} | 20D={_fmt_pct(info.get('r20'))} | {fresh_tag}"
+                f"  {sym:10s} ({info.get('name', sym)}): 现价={_fmt_num(info.get('price'))} | 日={_fmt_pct(info.get('chg'))} | 5D={_fmt_pct(info.get('r5'))} | 20D={_fmt_pct(info.get('r20'))}{f_bit}"
             )
 
     lines.append("\n=== 6. 6x6 跨资产相关性矩阵与30D剪刀差 ===")
@@ -1242,7 +1281,9 @@ def build_research_context(
 
     lines.append("\n=== 7. 五维宏观代理基准与 FRED L1 官方数据（实测定量） ===")
     for p in bundle.primary.macro_proxies:
-        lines.append(f"  [{p.chain_id}] {p.title}: score={p.score}, state={p.state}, wind={p.wind} | {p.feature}")
+        # Strip duplicate 24/7 BTC & 21h DXY live spot suffix here (already printed in Sec 3) to preserve prefix cache.
+        static_feature = _SEC7_LIVE_SPOT_TAIL_RE.sub("", p.feature or "")
+        lines.append(f"  [{p.chain_id}] {p.title}: score={p.score}, state={p.state}, wind={p.wind} | {static_feature}")
     if bundle.primary.fred_metrics:
         fred_labels = {
             "BAMLH0A0HYM2": "FRED 高收益债 OAS(%)",
@@ -2170,18 +2211,24 @@ def _call_deepseek_sync(
     """Bounded paid request; validate JSON locally before accepting research."""
     schema = _compact_json_schema(ResearchDraft)
     is_pro_thinking = "pro" in model_name.lower() or "reasoner" in model_name.lower()
-    pro_max_tokens = _env_int_clamped("DEEPSEEK_PRO_MAX_TOKENS", 24000, minimum=8000, maximum=64000)
-    flash_max_tokens = _env_int_clamped("DEEPSEEK_FLASH_MAX_TOKENS", 16000, minimum=6000, maximum=32000)
+    pro_max_tokens = _env_int_clamped("DEEPSEEK_PRO_MAX_TOKENS", 16000, minimum=8000, maximum=64000)
+    flash_max_tokens = _env_int_clamped("DEEPSEEK_FLASH_MAX_TOKENS", 12000, minimum=6000, maximum=32000)
     event_max_tokens = _env_int_clamped("DEEPSEEK_EVENT_MAX_TOKENS", 10000, minimum=6000, maximum=24000)
     thinking_enabled = is_pro_thinking or (
         (os.getenv("DEEPSEEK_EVENT_THINKING", "disabled").strip().lower() in {"1", "true", "on", "enabled"})
         if fast_event_mode
         else (os.getenv("DEEPSEEK_FLASH_THINKING", "disabled").strip().lower() in {"1", "true", "on", "enabled"})
     )
-    cot_hint = (
-        "\n【思考预算】内部思考不超过 600 字，仅排布 M1-M5 主锚、C1-C6 席位与 setup_picks 仓位配平，立即输出精炼完整 JSON。\n"
+    static_order_rule = (
+        "\n严格按 JSON Schema 字段顺序输出（先写 macro_notes/linkage 与各主线 chain/reasoning 证伪边界，"
+        "再定 score/action、setup_picks 与最终 meta 总仓位；M=5、C=6、linkage=4、macro_notes=5、setup_picks=8..10），"
+        "严禁输出多余解释文字。\n"
+    )
+    user_content = (
+        prompt
+        + "\n\n【思考预算】内部思考不超过 600 字，仅排布 M1-M5 主锚、C1-C6 席位与 setup_picks 仓位配平，立即输出精炼完整 JSON。"
         if thinking_enabled
-        else "\n严格按 JSON Schema 字段顺序输出（先写 macro_notes/linkage 与各主线 chain/reasoning 证伪边界，再定 score/action、setup_picks 与最终 meta 总仓位；M=5、C=6、linkage=4、macro_notes=5、setup_picks=8..10），严禁输出多余解释文字。\n"
+        else prompt
     )
     req_body: dict[str, Any] = {
         "model": model_name,
@@ -2190,12 +2237,12 @@ def _call_deepseek_sync(
                 "role": "system",
                 "content": (
                     _SYSTEM_PROMPT
-                    + cot_hint
+                    + static_order_rule
                     + "JSON Schema:\n"
                     + schema
                 ),
             },
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": user_content},
         ],
         "response_format": {"type": "json_object"},
         "max_tokens": pro_max_tokens if is_pro_thinking else (min(flash_max_tokens, event_max_tokens) if fast_event_mode else flash_max_tokens),
@@ -2206,6 +2253,8 @@ def _call_deepseek_sync(
         req_body["reasoning_effort"] = os.getenv("DEEPSEEK_REASONING_EFFORT", "low").strip() or "low"
     else:
         req_body["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
+        if not thinking_enabled:
+            req_body["temperature"] = 0.2
 
     deadline = time.monotonic() + timeout_sec
     content_parts: list[str] = []
@@ -2244,15 +2293,41 @@ def _call_deepseek_sync(
                     content_parts.append(piece)
 
     if usage_info:
+        prompt_toks = int(usage_info.get("prompt_tokens") or 0)
+        details = usage_info.get("prompt_tokens_details")
+        cached_detail = details.get("cached_tokens") if isinstance(details, dict) else None
+        raw_hit = usage_info.get("prompt_cache_hit_tokens")
+        cache_hit_toks = int(raw_hit if raw_hit is not None else (cached_detail or 0))
+        raw_miss = usage_info.get("prompt_cache_miss_tokens")
+        cache_miss_toks = int(raw_miss if raw_miss is not None else max(0, prompt_toks - cache_hit_toks))
+        comp_toks = int(usage_info.get("completion_tokens") or 0)
+        total_toks = int(usage_info.get("total_tokens") or (prompt_toks + comp_toks))
+        hit_ratio = round(cache_hit_toks / prompt_toks, 4) if prompt_toks > 0 else 0.0
         logger.info(
-            "LLM usage engine=deepseek model=%s finish=%s prompt=%s cache_hit=%s completion=%s total=%s",
+            "LLM usage engine=deepseek model=%s finish=%s prompt=%s cache_hit=%s hit_ratio=%.1f%% completion=%s total=%s",
             model_name,
             finish_reason,
-            usage_info.get("prompt_tokens"),
-            usage_info.get("prompt_cache_hit_tokens"),
-            usage_info.get("completion_tokens"),
-            usage_info.get("total_tokens"),
+            prompt_toks,
+            cache_hit_toks,
+            hit_ratio * 100.0,
+            comp_toks,
+            total_toks,
         )
+        sink = _LLM_USAGE_SINK_CTX.get()
+        if isinstance(sink, dict):
+            sink.update(
+                {
+                    "engine": "deepseek",
+                    "model": model_name,
+                    "fp_cache_reused": False,
+                    "prompt_tokens": prompt_toks,
+                    "prompt_cache_hit_tokens": cache_hit_toks,
+                    "prompt_cache_miss_tokens": cache_miss_toks,
+                    "cache_hit_ratio": hit_ratio,
+                    "completion_tokens": comp_toks,
+                    "total_tokens": total_toks,
+                }
+            )
     if finish_reason != "stop":
         raise ValueError("DeepSeek response incomplete: " + str(finish_reason))
     raw_joined = "".join(content_parts)
@@ -2324,14 +2399,34 @@ def _call_gemini_sync(
     )
     um = getattr(response, "usage_metadata", None)
     if um is not None:
+        gm_prompt = int(getattr(um, "prompt_token_count", 0) or 0)
+        gm_cached = int(getattr(um, "cached_content_token_count", 0) or 0)
+        gm_comp = int(getattr(um, "candidates_token_count", 0) or 0)
+        gm_total = int(getattr(um, "total_token_count", 0) or (gm_prompt + gm_comp))
+        gm_ratio = round(gm_cached / gm_prompt, 4) if gm_prompt > 0 else 0.0
         logger.info(
             "LLM usage engine=gemini model=%s prompt=%s cached=%s completion=%s total=%s",
             model_name,
-            getattr(um, "prompt_token_count", None),
-            getattr(um, "cached_content_token_count", None),
-            getattr(um, "candidates_token_count", None),
-            getattr(um, "total_token_count", None),
+            gm_prompt,
+            gm_cached,
+            gm_comp,
+            gm_total,
         )
+        sink = _LLM_USAGE_SINK_CTX.get()
+        if isinstance(sink, dict):
+            sink.update(
+                {
+                    "engine": "gemini",
+                    "model": model_name,
+                    "fp_cache_reused": False,
+                    "prompt_tokens": gm_prompt,
+                    "prompt_cache_hit_tokens": gm_cached,
+                    "prompt_cache_miss_tokens": max(0, gm_prompt - gm_cached),
+                    "cache_hit_ratio": gm_ratio,
+                    "completion_tokens": gm_comp,
+                    "total_tokens": gm_total,
+                }
+            )
 
     parsed = getattr(response, "parsed", None)
     draft: ResearchDraft | None = None
@@ -3104,8 +3199,10 @@ def _match_theme_comparison_for_candidate(
 def reconcile_candidate_with_theme_comparison(
     cand: CandidateItem,
     theme_rows: list[Any],
+    *,
+    was_prev_upgrade: bool | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Sync CandidateItem r5/r20/excess5 from theme_comparison and guard slow-RRG LEADING lag on plunging themes."""
+    """Sync CandidateItem r5/r20/excess5 from theme_comparison and enforce upgrade hysteresis & RRG parity."""
     updates: dict[str, Any] = {}
     notes: list[str] = []
 
@@ -3195,6 +3292,29 @@ def reconcile_candidate_with_theme_comparison(
             notes.append(
                 f"RRG 落后(LAGGING)象限禁止 upgrade/主攻，降级为 {eff_tier}('{updates.get('tier_label', eff_label)}')"
             )
+    else:
+        # Enforce state_machine '晋升预备' (upgrade) vs retained hysteresis parity after syncing theme r5/r20:
+        # - Never allow tier='upgrade' when synced r20 < 0.0 or r5 < 0.5 (violates even widest locked-window retention floor).
+        # - When prev_state is known and candidate was NOT previously 'upgrade' (was_prev_upgrade is False),
+        #   require the Plan-A new-promotion bar (r5 >= 2.5%, r20 >= 6.0%, excess5 > 0).
+        eff_tier = str(updates.get("tier", cand.tier))
+        if eff_tier == "upgrade":
+            fails_retained_floor = (eff_r20 < 0.0) or (eff_r5 < 0.5)
+            fails_new_bar = (
+                was_prev_upgrade is False
+                and (eff_r5 < 2.5 or eff_r20 < 6.0 or (eff_excess5 is not None and eff_excess5 <= 0.0))
+            )
+            if fails_retained_floor or fails_new_bar:
+                updates["tier"] = "watch"
+                updates["tone"] = "ochre"
+                fallback_lbl = "高位回撤观察" if eff_r5 < 0.0 else "强化跟踪"
+                updates["tier_label"] = fallback_lbl
+                reason_tag = (
+                    f"同步主题指标未守住保留下限(r5={eff_r5:+.2f}%/r20={eff_r20:+.2f}%)"
+                    if fails_retained_floor
+                    else f"新晋候补未达晋升预备门槛(r5={eff_r5:+.2f}%/r20={eff_r20:+.2f}%)"
+                )
+                notes.append(f"{reason_tag}，降级为 watch('{fallback_lbl}')")
 
     return updates, notes
 
@@ -3498,6 +3618,13 @@ _FP_US_SUBJECT_RE = re.compile(
     r"黄金|原油|比特币|BTC)",
     re.IGNORECASE,
 )
+_FP_NON_CRYPTO_US_SUBJECT_RE = re.compile(
+    r"(美股|纳指|纳斯达克|标普|道指|美债|美联储|联储|鲍威尔|白宫|财政部|英伟达|NVDA|台积电|TSM|博通|AVGO|"
+    r"美光|MU|AMD|ASML|苹果|AAPL|微软|MSFT|谷歌|GOOGL|亚马逊|AMZN|META|特斯拉|TSLA|OpenAI|甲骨文|ORCL|"
+    r"黄金|原油)",
+    re.IGNORECASE,
+)
+_FP_CRYPTO_ONLY_SYMS: frozenset[str] = frozenset({"BTC-USD", "COIN", "MSTR", "IBIT"})
 _FP_CN_TS_RE = re.compile(r"^(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?")
 
 
@@ -3692,6 +3819,7 @@ def _save_llm_gate_record(
     setup_hints: dict[str, dict[str, Any]] | None,
     mainlines: list[MainlineItem] | tuple[MainlineItem, ...] | None = None,
     setups: list[Any] | tuple[Any, ...] | None = None,
+    llm_usage: dict[str, Any] | None = None,
     gate_path: Path | None = None,
 ) -> Path | None:
     path = _resolve_llm_gate_path(gate_path)
@@ -3709,6 +3837,7 @@ def _save_llm_gate_record(
         "model_used": base_model,
         "portfolio_pct": portfolio_pct,
         "setup_hints": setup_hints or {},
+        **({"last_llm_usage": llm_usage} if isinstance(llm_usage, dict) and llm_usage else {}),
         **snap,
     }
     try:
@@ -3847,7 +3976,10 @@ def should_reuse_prev_llm_synthesis(
             if prev_m_px is None or prev_m_px < float(accel_px):
                 return False, f"anchor_accel_crossed:{sym_m}({live_m_px:.2f}>={float(accel_px):.2f})"
 
+    us_all_closed = is_us_equity_and_futures_closed(bundle.fetched_at_utc)
+
     # (g0d) Mainline anchor effective price displacement >= 2.5% since last real LLM synthesis
+    # (4.5% for 24/7 BTC-USD while US equities and CME futures are both closed on weekends/holidays)
     if isinstance(prev_anchor_prices, dict):
         for m_prev in prev_mls:
             sym_m = str(getattr(m_prev, "anchor_sym", "") or "").strip().upper()
@@ -3863,7 +3995,8 @@ def should_reuse_prev_llm_synthesis(
             if cur_apx is None:
                 continue
             move_pct = ((cur_apx - prev_apx) / prev_apx) * 100.0
-            if abs(move_pct) >= 2.5 - 1e-9:
+            anc_thresh = 4.5 if (us_all_closed and sym_m == "BTC-USD") else 2.5
+            if abs(move_pct) >= anc_thresh - 1e-9:
                 return False, f"anchor_move:{sym_m}"
 
     # (g0e) Basket tear wakeup: non-anchor equal-weight move >= 3.0% OR anchor-vs-peers divergence >= 4.0pp
@@ -3942,7 +4075,8 @@ def should_reuse_prev_llm_synthesis(
     elif cur_pe_anomalies:
         return False, f"pe_jump_anomaly_emerged:{','.join(cur_pe_anomalies)}"
 
-    # (g1) Benchmark displacement check (mild 1.5x quiet-session debounce in NIGHT_SESSION/OFF_HOURS)
+    # (g1) Benchmark displacement check (mild 1.5x quiet-session debounce in NIGHT_SESSION/OFF_HOURS;
+    # full weekend/holiday closure raises 24/7 BTC-USD threshold to 4.5% so Saturday noise skips LLM spend)
     quiet_debounce_mult = 1.5 if cur_session in {"NIGHT_SESSION", "OFF_HOURS"} else 1.0
     prev_benchmarks = gate_record.get("benchmarks")
     cur_benchmarks = snap["benchmarks"]
@@ -3959,7 +4093,11 @@ def should_reuse_prev_llm_synthesis(
             if prev_px <= 0 or not math.isfinite(prev_px):
                 continue
             diff = cur_px - prev_px
-            eff_thresh = thresh * quiet_debounce_mult
+            eff_thresh = (
+                max(thresh * quiet_debounce_mult, 4.5)
+                if (us_all_closed and sym == "BTC-USD")
+                else thresh * quiet_debounce_mult
+            )
             if mode == "abs":
                 if abs(diff) >= eff_thresh:
                     return False, f"benchmark_move:{sym}({diff:+.3f})"
@@ -4027,6 +4165,16 @@ def should_reuse_prev_llm_synthesis(
             continue
         tag = str(getattr(item, "tag", "") or "").strip()
         combined = f"{title} {summary}"
+        if us_all_closed:
+            non_crypto_pool = active_pool_syms - _FP_CRYPTO_ONLY_SYMS
+            has_non_crypto_us = (
+                bool(_FP_NON_CRYPTO_US_SUBJECT_RE.search(combined))
+                or bool(_FP_US_MACRO_RE.search(combined))
+                or text_matches_company(combined, non_crypto_pool)
+                or (tag in US_MATERIAL_WAKE_TAGS and tag != "加密联动")
+            )
+            if not has_non_crypto_us:
+                continue
         is_us_relevant = (
             imp >= 3
             or tag in US_MATERIAL_WAKE_TAGS
@@ -4304,6 +4452,7 @@ def _build_reused_synthesis_output(
                         bundle,
                         m.stocks,
                         mainline_context=f"{m.title} {upd.get('chain', m.chain)} {m.plain} {m.summary}",
+                        action_tone=m.action_tone,
                     )
                 }
             )
@@ -4388,6 +4537,26 @@ def _build_reused_synthesis_output(
     else:
         hist_note = ("", "", "")
 
+    reused_usage: dict[str, Any] = {
+        "engine": eff_engine,
+        "model": eff_model,
+        "fp_cache_reused": True,
+        "gate_hit_count": _FP_GATE_HIT_COUNT,
+        "prompt_tokens": 0,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 0,
+        "cache_hit_ratio": 1.0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+    prev_usage = (gate_record or {}).get("last_llm_usage")
+    if isinstance(prev_usage, dict) and prev_usage:
+        reused_usage["last_real_call"] = {
+            k: prev_usage[k]
+            for k in ("model", "prompt_tokens", "prompt_cache_hit_tokens", "cache_hit_ratio", "completion_tokens")
+            if k in prev_usage
+        }
+
     return SynthesisOutput(
         draft_state=draft_state,
         history_note=hist_note,
@@ -4395,6 +4564,7 @@ def _build_reused_synthesis_output(
         model_used=eff_model,
         portfolio_pct=eff_port,
         setup_hints=eff_hints,
+        llm_usage=reused_usage,
     )
 
 
@@ -4459,6 +4629,8 @@ async def synthesize_research_state(
             gate_path=gate_path,
         )
         if reuse_ok and prev_state is not None:
+            global _FP_GATE_HIT_COUNT
+            _FP_GATE_HIT_COUNT += 1
             logger.info("Semantic synthesis fingerprint gate hit (%s); skipping external LLM call (0 tokens)", reuse_reason)
             gate_record = _load_llm_gate_record(gate_path)
             fallback_eng = "gemini" if attempts[0][0] == "gemini" else "deepseek"
@@ -4507,9 +4679,12 @@ async def synthesize_research_state(
             }
         )
         try:
-            for engine, model_name, key, call, call_timeout in attempts:
-                if engine in disabled_engines:
+            failed_bad_models: set[tuple[str, str]] = set()
+            for attempt_idx, (engine, model_name, key, call, call_timeout) in enumerate(attempts):
+                if engine in disabled_engines or (engine, model_name) in failed_bad_models:
                     continue
+                usage_sink: dict[str, Any] = {}
+                usage_token = _LLM_USAGE_SINK_CTX.set(usage_sink)
                 try:
                     if engine == "deepseek" and fast_event_mode:
                         call_coro = asyncio.to_thread(call, key, model_name, prompt, call_timeout, fast_event_mode=True)
@@ -4538,6 +4713,17 @@ async def synthesize_research_state(
                         for p in (draft.setup_picks or [])
                         if p.symbol and p.symbol.strip()
                     }
+                    final_usage: dict[str, Any] = (
+                        dict(usage_sink)
+                        if usage_sink
+                        else {
+                            "engine": engine,
+                            "model": model_name,
+                            "fp_cache_reused": False,
+                        }
+                    )
+                    final_usage["gate_hit_count"] = _FP_GATE_HIT_COUNT
+                    final_usage["recorded_at_utc"] = bundle.fetched_at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                     if persist_gate:
                         gate_mainlines = (
                             prev_state.mainlines
@@ -4552,6 +4738,7 @@ async def synthesize_research_state(
                             setup_hints=setup_hints or None,
                             mainlines=gate_mainlines,
                             setups=prev_state.setups if prev_state is not None else None,
+                            llm_usage=final_usage,
                             gate_path=gate_path,
                         )
                     return SynthesisOutput(
@@ -4565,6 +4752,7 @@ async def synthesize_research_state(
                         model_used=model_name,
                         portfolio_pct=draft.meta.portfolio_pct,
                         setup_hints=setup_hints or None,
+                        llm_usage=final_usage,
                     )
                 except Exception as exc:
                     status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -4579,6 +4767,7 @@ async def synthesize_research_state(
                         prompt = base_prompt
                         continue
                     if status and str(status) in ("400", "404"):
+                        failed_bad_models.add((engine, model_name))
                         prompt = base_prompt
                         continue
                     is_transport_err = (
@@ -4596,7 +4785,19 @@ async def synthesize_research_state(
                             + "。请重新生成完整且精简的 JSON，严格满足所有字段和卡片数量，"
                             "source_url 必须原样复制 VERIFIED_URLS，不得添加其他网址。"
                         )
-                    await asyncio.sleep(2)
+                    has_remaining_attempt = any(
+                        eng not in disabled_engines and (eng, mdl) not in failed_bad_models
+                        for eng, mdl, _, _, _ in attempts[attempt_idx + 1 :]
+                    )
+                    if has_remaining_attempt:
+                        backoff_sec = (
+                            min(8.0, 2.5 * (attempt_idx + 1))
+                            if str(status) in ("429", "502", "503", "504")
+                            else 1.5
+                        )
+                        await asyncio.sleep(backoff_sec)
+                finally:
+                    _LLM_USAGE_SINK_CTX.reset(usage_token)
         finally:
             _DRAFT_FALLBACK_CTX.reset(fallback_token)
 

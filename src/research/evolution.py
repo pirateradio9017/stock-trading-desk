@@ -58,6 +58,8 @@ MAX_HOLD_SESSIONS = EVAL_HORIZON_SESSIONS  # Fixed horizon ensures schedule-inva
 MIN_CALIBRATION_SAMPLES = 5
 MIN_LIVE_CALIBRATION_SAMPLES = 8
 FULL_CALIBRATION_SAMPLES = 15
+MAX_INTRADAY_REVISIONS_PER_SIGNAL = 4
+MAX_OPEN_STALE_BENCHMARK_SESSIONS = 15
 
 _DEFENSIVE_SYMS = frozenset({"XLE", "LMT", "XLP", "XLU", "TLT", "GLD"})
 _HIGH_RISK_CATS = frozenset({"equity_cloud_power", "equity_crypto"})
@@ -96,6 +98,47 @@ class EvolutionLedgerCorruptedError(ValueError):
 
 def ledger_path_for(state_path: Path) -> Path:
     return state_path.parent / "evolution_ledger.json"
+
+
+def extract_open_ledger_symbols(state_path: Path, *, limit: int = 12) -> list[str]:
+    """Return unique US equity/ETF symbols with open calls in evolution_ledger.json so T+3 grading fetches them."""
+    if limit <= 0:
+        return []
+    try:
+        entries = _load_raw_ledger(ledger_path_for(state_path))
+    except Exception:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for e in reversed(entries):
+        if e.get("status") != "open":
+            continue
+        sym = str(e.get("symbol") or "").strip().upper()
+        if sym and sym not in seen and re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym):
+            seen.add(sym)
+            out.append(sym)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _is_pre_open_for_recorded_date(
+    pub_et_dt: datetime,
+    recorded_date: str,
+    live_session: str,
+) -> bool:
+    """Return True when a signal is published strictly before `recorded_date` 09:30 ET regular open.
+
+    Covers both:
+    - Same-day 00:00-09:29 ET (`NIGHT_SESSION` post-midnight or `PRE_MARKET`), AND
+    - Prior-evening 21:00-23:59 ET `NIGHT_SESSION` where `get_us_trade_date` assigned the upcoming `recorded_date`.
+    """
+    pub_day_iso = pub_et_dt.date().isoformat()
+    if pub_day_iso == recorded_date and (pub_et_dt.hour * 60 + pub_et_dt.minute) < (9 * 60 + 30):
+        return True
+    if live_session == "NIGHT_SESSION" and pub_day_iso < recorded_date and pub_et_dt.hour >= 21:
+        return True
+    return False
 
 
 def _is_excluded_setup_entry(entry: dict[str, Any]) -> bool:
@@ -686,11 +729,17 @@ def _extract_entries_from_state(
         signal_key = f"{recorded_date}:mainline:{sym}"
         ml_pub_utc = market.fetched_at_utc.astimezone(timezone.utc)
         ml_pub_et = ml_pub_utc.astimezone(TZ_ET)
-        ml_is_premarket = (
+        ml_live_sess = str(getattr(market.live, "marketSession", "") or "")
+        ml_is_same_day_pre = (
             ml_pub_et.date().isoformat() == recorded_date
             and (ml_pub_et.hour * 60 + ml_pub_et.minute) < (9 * 60 + 30)
         )
-        ml_live_sess = str(getattr(market.live, "marketSession", "") or "")
+        ml_is_premarket = _is_pre_open_for_recorded_date(ml_pub_et, recorded_date, ml_live_sess)
+        ml_sig_sess = (
+            "NIGHT_SESSION"
+            if ml_live_sess == "NIGHT_SESSION"
+            else ("PRE_MARKET" if ml_is_same_day_pre else (ml_live_sess or "REGULAR"))
+        )
         ml_entry_bench_px = bench_px
         ml_stop_px = (
             round(float(m.flip), 4)
@@ -739,7 +788,7 @@ def _extract_entries_from_state(
                 "rules_version": EVOLUTION_RULES_VERSION,
                 "recorded_date": recorded_date,
                 "published_at_utc": ml_pub_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "signal_session": "PRE_MARKET" if ml_is_premarket else str(getattr(market.live, "marketSession", "") or "REGULAR"),
+                "signal_session": ml_sig_sess,
                 "first_tradable_date": recorded_date if ml_is_premarket else None,
                 "kind": "setup_veto" if is_veto else "mainline",
                 "playbook_key": pb_key,
@@ -780,14 +829,20 @@ def _extract_entries_from_state(
             signal_key = f"{recorded_date}:setup:{sym}"
             pub_utc_dt = market.fetched_at_utc.astimezone(timezone.utc)
             pub_et_dt = pub_utc_dt.astimezone(TZ_ET)
-            is_premarket_pub = (
+            live_sess_now = str(getattr(market.live, "marketSession", "") or "")
+            is_same_day_pre = (
                 pub_et_dt.date().isoformat() == recorded_date
                 and (pub_et_dt.hour * 60 + pub_et_dt.minute) < (9 * 60 + 30)
+            )
+            is_premarket_pub = _is_pre_open_for_recorded_date(pub_et_dt, recorded_date, live_sess_now)
+            setup_sig_sess = (
+                "NIGHT_SESSION"
+                if live_sess_now == "NIGHT_SESSION"
+                else ("PRE_MARKET" if is_same_day_pre else (live_sess_now or "REGULAR"))
             )
             # v4.0: In pre-market / night-session before 09:30 ET, anchor to real extended-hours quote if present
             # instead of yesterday's unreachable regular close, skip already-triggered post-gap phantom calls,
             # and keep benchmark entry aligned with extended quote when available.
-            live_sess_now = str(getattr(market.live, "marketSession", "") or "")
             entry_bench_px = bench_px
             if is_premarket_pub or live_sess_now in {"PRE_MARKET", "NIGHT_SESSION"}:
                 q_ext = market.get_quote(sym)
@@ -844,7 +899,7 @@ def _extract_entries_from_state(
                     "rules_version": EVOLUTION_RULES_VERSION,
                     "recorded_date": recorded_date,
                     "published_at_utc": pub_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "signal_session": "PRE_MARKET" if is_premarket_pub else str(getattr(market.live, "marketSession", "") or "REGULAR"),
+                    "signal_session": setup_sig_sess,
                     "first_tradable_date": recorded_date if is_premarket_pub else None,
                     "kind": "setup_long",
                     "playbook_key": pb_key,
@@ -918,16 +973,21 @@ def _signal_key_for_entry(entry: dict[str, Any]) -> str:
 
 
 def _entry_materially_changed(old: dict[str, Any], new: dict[str, Any]) -> bool:
-    """Detect substantive call changes (stance/kind/tone/levels/allocation) for revision chaining (M9)."""
+    """Detect substantive call changes (stance/kind/tone/levels/allocation) while debouncing sub-0.5% price ticks."""
     for field in ("kind", "tone", "stance", "playbook_key", "conviction_tier"):
         if old.get(field) != new.get(field):
             return True
-    for num_field in ("entry_price", "stop_price", "target_price", "position_pct"):
+    for num_field, rel_tol, abs_tol in (
+        ("position_pct", 0.0, 1e-4),
+        ("stop_price", 0.002, 1e-4),
+        ("target_price", 0.002, 1e-4),
+        ("entry_price", 0.005, 1e-4),
+    ):
         a = old.get(num_field)
         b = new.get(num_field)
         if (a is None) != (b is None):
             return True
-        if a is not None and b is not None and not math.isclose(float(a), float(b), abs_tol=1e-4):
+        if a is not None and b is not None and not math.isclose(float(a), float(b), rel_tol=rel_tol, abs_tol=abs_tol):
             return True
     return False
 
@@ -936,7 +996,7 @@ def _merge_cycle_calls(
     entries: list[dict[str, Any]],
     new_calls: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Merge new cycle calls into ledger: same batch is idempotent; same-day revisions form an immutable chain (M9)."""
+    """Merge new cycle calls into ledger: same batch is idempotent; same-day revisions form a bounded chain (M9)."""
     out = [dict(e) for e in entries]
     for item in new_calls:
         skey = _signal_key_for_entry(item)
@@ -962,6 +1022,28 @@ def _merge_cycle_calls(
             if batch_id:
                 latest["last_seen_batch_id"] = batch_id
             continue
+
+        # Bound intermediate intraday_revision hops per signal_key while preserving primary_first_call untouched
+        rev_indices = [
+            idx for idx in chain_indices if str(out[idx].get("scoring_role") or "") == "intraday_revision"
+        ]
+        if len(rev_indices) >= MAX_INTRADAY_REVISIONS_PER_SIGNAL:
+            drop_idx = rev_indices[0]
+            dropped = out.pop(drop_idx)
+            parent_cid = dropped.get("supersedes_call_id")
+            child_cid = dropped.get("superseded_by")
+            if parent_cid and child_cid:
+                for node in out:
+                    if node.get("call_id") == parent_cid:
+                        node["superseded_by"] = child_cid
+                    elif node.get("call_id") == child_cid:
+                        node["supersedes_call_id"] = parent_cid
+            elif parent_cid:
+                for node in out:
+                    if node.get("call_id") == parent_cid:
+                        node.pop("superseded_by", None)
+            chain_indices = [idx for idx, e in enumerate(out) if _signal_key_for_entry(e) == skey]
+            latest = out[chain_indices[-1]]
 
         # Substantive same-day revision: preserve original untouched and append linked revision entry
         next_version = max(int(out[idx].get("signal_version") or 1) for idx in chain_indices) + 1
@@ -1282,6 +1364,27 @@ def _mark_unrecalculable_preserve_graded(entry: dict[str, Any], note: str) -> di
     return upd
 
 
+def _expire_if_delisted_or_stale_open(entry: dict[str, Any], market: MarketSnapshot) -> dict[str, Any]:
+    """Expire zombie 'open' calls whose symbol lacks 3 completed bars after SPY completed >=15 US sessions."""
+    if entry.get("status") != "open":
+        return entry
+    smap = getattr(market, "series_map", None) or {}
+    bench_ser = smap.get("SPY") or smap.get("^GSPC")
+    if bench_ser is None or not bench_ser.dates:
+        return entry
+    bench_completed = _completed_future_indices(entry, bench_ser, market.fetched_at_utc)
+    if len(bench_completed) < MAX_OPEN_STALE_BENCHMARK_SESSIONS:
+        return entry
+    expired = dict(entry)
+    expired["status"] = "expired_ungradable"
+    expired["recalc_status"] = "unrecalculable"
+    expired["note"] = (
+        f"标的停牌/退市或超{MAX_OPEN_STALE_BENCHMARK_SESSIONS}个美股交易日缺失完整K线，"
+        "移出在途统计且不计入胜率分母"
+    )
+    return expired
+
+
 def _grade_single_entry(
     entry: dict[str, Any],
     market: MarketSnapshot,
@@ -1289,6 +1392,8 @@ def _grade_single_entry(
     force_regrade: bool = False,
 ) -> dict[str, Any]:
     """Deterministically grade an open ledger entry over a fixed 3-completed-session window (v2.3)."""
+    if entry.get("status") == "expired_ungradable" and not force_regrade:
+        return entry
     if entry.get("status") == "graded" and not force_regrade:
         if _is_legacy_v23_horizon_candidate(entry):
             if _needs_v23_horizon_backfill(entry, market):
@@ -1315,7 +1420,7 @@ def _grade_single_entry(
     smap = getattr(market, "series_map", None) or {}
     ser = smap.get(sym)
     if ser is None or not ser.dates:
-        return entry
+        return _expire_if_delisted_or_stale_open(entry, market)
 
     has_hl = len(ser.highs) == len(ser.closes) and len(ser.lows) == len(ser.closes)
     has_op = len(ser.opens) == len(ser.closes)
@@ -1323,7 +1428,7 @@ def _grade_single_entry(
     # so intraday stop/target hits on signal day are never skipped; otherwise strictly after recorded_date (H4).
     completed_future_indices = _completed_future_indices(entry, ser, market.fetched_at_utc)
     if not completed_future_indices:
-        return entry
+        return _expire_if_delisted_or_stale_open(entry, market)
 
     kind = str(entry.get("kind") or "setup_long")
     stop_px = entry.get("stop_price")
@@ -1423,7 +1528,7 @@ def _grade_single_entry(
                     reopened.pop(k, None)
                 reopened["rules_version"] = EVOLUTION_RULES_VERSION
                 return reopened
-            return entry
+            return _expire_if_delisted_or_stale_open(entry, market)
         eval_idx = window_idx[EVAL_HORIZON_SESSIONS - 1]
         exit_px = float(ser.closes[eval_idx])
         eval_date = ser.dates[eval_idx]
@@ -1812,7 +1917,8 @@ def _run_causal_walkforward_replay(
     )
     records: list[dict[str, Any]] = []
 
-    for sym, series in smap.items():
+    for sym in sorted(smap):
+        series = smap[sym]
         if sym in _REPLAY_EXCLUDES:
             continue
         if series.spec.region != "US" and sym != "ASML":
@@ -2409,7 +2515,16 @@ def _compute_calibrations_and_summary(
     veto_avoided = veto_cal.avg_excess_pct if veto_cal else None
 
     long_cals = [c for c in calibrations if c.key != "ice_veto_guard" and c.samples >= 2 and c.win_rate_pct is not None]
-    long_cals_sorted = sorted(long_cals, key=lambda c: (c.score_adj, c.avg_excess_pct or 0.0), reverse=True)
+    long_cals_sorted = sorted(
+        long_cals,
+        key=lambda c: (
+            c.score_adj,
+            c.avg_excess_pct if c.avg_excess_pct is not None else -999.0,
+            c.win_rate_pct or 0.0,
+            c.samples,
+        ),
+        reverse=True,
+    )
 
     adaptive_rules: list[str] = []
     if long_cals_sorted and long_cals_sorted[0].score_adj >= 1:

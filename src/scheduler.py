@@ -16,6 +16,7 @@ from src.config import (
     format_utc_iso,
     get_market_close,
     get_market_session,
+    is_us_equity_and_futures_closed,
     is_us_trading_day,
 )
 from src.models.schemas import CalendarEvent, LiveResponse, NewsResponse, StateResponse
@@ -54,6 +55,12 @@ _US_SHOCK_SUBJECT_RE = re.compile(
     r"(美股|纳指|纳斯达克|标普|道指|美债|美联储|联储|鲍威尔|白宫|财政部|英伟达|NVDA|台积电|TSM|博通|AVGO|"
     r"美光|MU|AMD|ASML|苹果|AAPL|微软|MSFT|谷歌|GOOGL|亚马逊|AMZN|META|特斯拉|TSLA|OpenAI|甲骨文|ORCL|"
     r"黄金|原油|比特币|BTC)",
+    re.IGNORECASE,
+)
+_NON_CRYPTO_US_SHOCK_SUBJECT_RE = re.compile(
+    r"(美股|纳指|纳斯达克|标普|道指|美债|美联储|联储|鲍威尔|白宫|财政部|英伟达|NVDA|台积电|TSM|博通|AVGO|"
+    r"美光|MU|AMD|ASML|苹果|AAPL|微软|MSFT|谷歌|GOOGL|亚马逊|AMZN|META|特斯拉|TSLA|OpenAI|甲骨文|ORCL|"
+    r"黄金|原油)",
     re.IGNORECASE,
 )
 _BENCHMARK_DELTA_RULES: tuple[tuple[str, str, float, float], ...] = (
@@ -247,9 +254,9 @@ def _is_cross_market_window_due(
     state_synced_utc: datetime | None,
     now_utc: datetime,
 ) -> tuple[bool, str]:
-    """Check weekday CST windows for APAC close (14:35) and EU open (16:05)."""
+    """Check weekday CST windows for APAC close (14:35) and EU open (16:05), skipping full global holidays."""
     cn = now_utc.astimezone(TZ_CN)
-    if cn.weekday() >= 5:
+    if cn.weekday() >= 5 or is_us_equity_and_futures_closed(now_utc):
         return False, ""
     cn_min = cn.hour * 60 + cn.minute
     if 14 * 60 + 35 <= cn_min < 15 * 60 + 15:
@@ -401,7 +408,7 @@ def _has_post_release_news(news: NewsResponse | None, release_utc: datetime) -> 
     return False
 
 
-def _is_breaking_wire_item(item: Any) -> bool:
+def _is_breaking_wire_item(item: Any, *, us_markets_closed: bool = False) -> bool:
     title = str(getattr(item, "title", "") or "").strip()
     summary = str(getattr(item, "summary", "") or "").strip()
     tag = str(getattr(item, "tag", "") or "").strip()
@@ -409,14 +416,29 @@ def _is_breaking_wire_item(item: Any) -> bool:
     if not title or _BREAKING_EXCLUDE_RE.search(title):
         return False
     combined = f"{title} {summary}"
-    if imp >= 3:
-        return tag in {"宏观利率", "AI与算力", "电力基建", "能源大宗", "并购监管", "加密联动", "全市场宏观"} or bool(
-            _US_SHOCK_SUBJECT_RE.search(combined)
+    if us_markets_closed:
+        # While BOTH US equities and CME futures are shut (weekends / global holidays),
+        # pure-crypto wiggles must not trigger fast_event_mode full-prompt DeepSeek runs.
+        has_non_crypto = (
+            bool(_NON_CRYPTO_US_SHOCK_SUBJECT_RE.search(combined))
+            or bool(_US_MACRO_ACTUAL_RE.search(combined))
+            or tag in {"宏观利率", "AI与算力", "电力基建", "能源大宗", "并购监管", "全市场宏观"}
         )
+        if not has_non_crypto:
+            return False
+    if imp >= 3:
+        allowed_tags = (
+            {"宏观利率", "AI与算力", "电力基建", "能源大宗", "并购监管", "全市场宏观"}
+            if us_markets_closed
+            else {"宏观利率", "AI与算力", "电力基建", "能源大宗", "并购监管", "加密联动", "全市场宏观"}
+        )
+        subj_re = _NON_CRYPTO_US_SHOCK_SUBJECT_RE if us_markets_closed else _US_SHOCK_SUBJECT_RE
+        return tag in allowed_tags or bool(subj_re.search(combined))
     if imp >= 2:
         if _US_MACRO_ACTUAL_RE.search(title):
             return True
-        if _US_SHOCK_VERB_RE.search(combined) and _US_SHOCK_SUBJECT_RE.search(combined):
+        subj_re = _NON_CRYPTO_US_SHOCK_SUBJECT_RE if us_markets_closed else _US_SHOCK_SUBJECT_RE
+        if _US_SHOCK_VERB_RE.search(combined) and subj_re.search(combined):
             return True
     return False
 
@@ -430,12 +452,13 @@ def _detect_breaking_wire_trigger(
     """Detect unhandled high-impact breaking US/macro news published in the last 12 minutes."""
     if news is None or not news.items:
         return False, ""
+    us_closed = is_us_equity_and_futures_closed(now_utc)
     handled = set(status.handled_breaking_ids)
     hits: list[str] = []
     for item in news.items[:15]:
         if item.event_id in handled:
             continue
-        if not _is_breaking_wire_item(item):
+        if not _is_breaking_wire_item(item, us_markets_closed=us_closed):
             continue
         pub_utc = parse_cn_timestamp_utc(item.pubDate)
         if pub_utc is None:
@@ -524,6 +547,8 @@ def _has_material_quiet_delta(
     news: NewsResponse | None,
     prev_benchmarks: dict[str, float] | None,
     synced_utc: datetime | None,
+    *,
+    now_utc: datetime | None = None,
 ) -> tuple[bool, bool]:
     """Check whether market benchmarks or US-relevant important news changed materially since last synthesis.
 
@@ -533,6 +558,7 @@ def _has_material_quiet_delta(
     if live is None or not live.quotes or not prev_benchmarks:
         return False, True
 
+    us_closed = is_us_equity_and_futures_closed(now_utc) if now_utc is not None else False
     qmap = {q.sym: q for q in live.quotes if q.price is not None and q.price > 0}
     compared = 0
     # Tighter quiet-skip thresholds than shock triggers: skip LLM ONLY when truly flat
@@ -577,6 +603,14 @@ def _has_material_quiet_delta(
             if _BREAKING_EXCLUDE_RE.search(title):
                 continue
             tag = str(getattr(item, "tag", "") or "")
+            if us_closed:
+                has_non_crypto_us = (
+                    (tag in _QUIET_WAKE_TAGS and tag != "加密联动")
+                    or bool(_NON_CRYPTO_US_SHOCK_SUBJECT_RE.search(combined))
+                    or bool(_US_MACRO_ACTUAL_RE.search(combined))
+                )
+                if not has_non_crypto_us:
+                    continue
             is_us_relevant = (
                 imp >= 3
                 or tag in _QUIET_WAKE_TAGS
@@ -717,6 +751,17 @@ def evaluate_research_due(
 
     cross_due, cross_reason = _is_cross_market_window_due(synced_utc, now_utc)
     if cross_due:
+        if (
+            session == "HOLIDAY"
+            and (prev_benchmarks is not None or not status.benchmarks_seeded_only)
+            and age_sec is not None
+            and 0 <= age_sec < cfg.research_quiet_max_age_min * 60
+        ):
+            can_eval_hol, has_delta_hol = _has_material_quiet_delta(
+                live, news, eff_benchmarks, synced_utc, now_utc=now_utc
+            )
+            if can_eval_hol and not has_delta_hol:
+                return ResearchScheduleDecision(False, "idle_no_material_delta", state_age_min=state_age_min)
         return ResearchScheduleDecision(True, cross_reason, state_age_min=state_age_min)
 
     trans_due, trans_reason = _is_session_transition_window_due(synced_utc, now_utc, session)
@@ -762,7 +807,9 @@ def evaluate_research_due(
         )
         quiet_eligible = not active
         if quiet_eligible and quiet_benchmarks_valid and age_sec is not None and 0 <= age_sec < cfg.research_quiet_max_age_min * 60:
-            can_eval, has_delta = _has_material_quiet_delta(live, news, eff_benchmarks, synced_utc)
+            can_eval, has_delta = _has_material_quiet_delta(
+                live, news, eff_benchmarks, synced_utc, now_utc=now_utc
+            )
             if can_eval and not has_delta:
                 return ResearchScheduleDecision(False, "idle_no_material_delta", state_age_min=state_age_min)
 

@@ -2471,6 +2471,14 @@
     "data_batch_id": "sync-20261127T211500",
     "generated_at_utc": "2026-11-27T13:15:00Z",
     "build_sha": "contract-fixture",
-    "rules_version": "2.3"
+    "rules_version": "2.3",
+    "llm_usage": {
+      "engine": "deterministic_fallback",
+      "model": "deterministic_quant_v2",
+      "fp_cache_reused": false,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0
+    }
   }
 }

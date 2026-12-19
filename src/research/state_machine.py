@@ -507,18 +507,20 @@ def _compute_basket_returns(
                 r5_vals.append(float(q.r5))
             if q.r20 is not None and math.isfinite(q.r20):
                 r20_vals.append(float(q.r20))
+    fb_r5 = float(fallback_r5) if (fallback_r5 is not None and math.isfinite(float(fallback_r5))) else 0.0
+    fb_r20 = float(fallback_r20) if (fallback_r20 is not None and math.isfinite(float(fallback_r20))) else 0.0
     if r5_vals:
         r5 = round(sum(r5_vals) / len(r5_vals), 2)
-    elif is_buyout and abs(float(fallback_r5)) > 25.0:
+    elif is_buyout and abs(fb_r5) > 25.0:
         r5 = 0.0
     else:
-        r5 = round(float(fallback_r5), 2)
+        r5 = round(fb_r5, 2)
     if r20_vals:
         r20 = round(sum(r20_vals) / len(r20_vals), 2)
-    elif is_buyout and abs(float(fallback_r20)) > 50.0:
+    elif is_buyout and abs(fb_r20) > 50.0:
         r20 = 0.0
     else:
-        r20 = round(float(fallback_r20), 2)
+        r20 = round(fb_r20, 2)
     return r5, r20
 
 

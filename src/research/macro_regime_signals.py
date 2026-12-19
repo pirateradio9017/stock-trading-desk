@@ -17,7 +17,6 @@ import math
 from typing import Any
 
 import numpy as np
-import pandas as pd
 
 from src.config import SYMBOL_NAME_MAP, format_utc_iso
 from src.ingestion.market_data import MarketSnapshot, SymbolSeries
@@ -380,18 +379,23 @@ def evaluate_yield_curve_regime(
             if len(tnx_clean) >= 21 and delta_y10_20d is None:
                 delta_y10_20d = round(tnx_clean[-1] - tnx_clean[-21], 2)
             if s_irx and len(s_tnx.dates) == len(s_tnx.closes) and len(s_irx.dates) == len(s_irx.closes):
-                df_y = pd.DataFrame(
-                    {
-                        "y10": pd.Series(pd.to_numeric(s_tnx.closes, errors="coerce"), index=s_tnx.dates, dtype=float),
-                        "y3m": pd.Series(pd.to_numeric(s_irx.closes, errors="coerce"), index=s_irx.dates, dtype=float),
-                    }
-                ).replace([np.inf, -np.inf], np.nan).dropna()
-                if len(df_y) >= 21:
-                    sp_s = df_y["y10"] - df_y["y3m"]
+                tnx_by_d = {
+                    d: float(v)
+                    for d, v in zip(s_tnx.dates, s_tnx.closes)
+                    if _finite(v) is not None
+                }
+                irx_by_d = {
+                    d: float(v)
+                    for d, v in zip(s_irx.dates, s_irx.closes)
+                    if _finite(v) is not None
+                }
+                common_d = sorted(tnx_by_d.keys() & irx_by_d.keys())
+                if len(common_d) >= 21:
+                    sp_vals_y = [tnx_by_d[d] - irx_by_d[d] for d in common_d]
                     if delta_spread_20d is None:
-                        delta_spread_20d = round(float(sp_s.iloc[-1] - sp_s.iloc[-21]), 2)
+                        delta_spread_20d = round(sp_vals_y[-1] - sp_vals_y[-21], 2)
                     if min_spread_120d is None:
-                        min_spread_120d = round(float(sp_s.iloc[-min(120, len(sp_s)) :].min()), 2)
+                        min_spread_120d = round(min(sp_vals_y[-min(120, len(sp_vals_y)) :]), 2)
 
     active_spread = spread_10_2 if spread_10_2 is not None else spread_10_3m
     if consistency_status == "DEGRADED_UNCLOSED":
@@ -490,26 +494,41 @@ def _trailing_return_pct(series: SymbolSeries | None, lookback: int) -> tuple[fl
 
 
 def _compute_stock_bond_corr_60d(market: MarketSnapshot) -> tuple[float | None, bool]:
-    """#50 60D SPY-TLT correlation & inflation/rate-shock regime detector."""
+    """#50 60D SPY-TLT correlation & inflation/rate-shock regime detector (zero-DataFrame footprint)."""
     s_spy = market.series_map.get("SPY") or market.series_map.get("^GSPC")
     s_tlt = market.series_map.get("TLT")
     if not s_spy or not s_tlt or len(s_spy.dates) < 35 or len(s_tlt.dates) < 35:
         return None, False
-    df = pd.DataFrame(
-        {
-            "spy": pd.Series(s_spy.closes, index=s_spy.dates, dtype=float),
-            "tlt": pd.Series(s_tlt.closes, index=s_tlt.dates, dtype=float),
-        }
-    ).dropna()
-    if len(df) < 35:
+    spy_by_d = {
+        d: float(c)
+        for d, c in zip(s_spy.dates, s_spy.closes)
+        if _finite(c) is not None and float(c) > 0
+    }
+    tlt_by_d = {
+        d: float(c)
+        for d, c in zip(s_tlt.dates, s_tlt.closes)
+        if _finite(c) is not None and float(c) > 0
+    }
+    common_d = sorted(spy_by_d.keys() & tlt_by_d.keys())
+    if len(common_d) < 35:
         return None, False
-    rets = df.pct_change().dropna().tail(60)
-    if len(rets) < 25:
+    tail_d = common_d[-61:]
+    spy_r = [(spy_by_d[d1] / spy_by_d[d0]) - 1.0 for d0, d1 in zip(tail_d, tail_d[1:])]
+    tlt_r = [(tlt_by_d[d1] / tlt_by_d[d0]) - 1.0 for d0, d1 in zip(tail_d, tail_d[1:])]
+    n_obs = len(spy_r)
+    if n_obs < 25:
         return None, False
-    corr = _finite(rets["spy"].corr(rets["tlt"]))
+    mean_s = math.fsum(spy_r) / n_obs
+    mean_t = math.fsum(tlt_r) / n_obs
+    cov = math.fsum((x - mean_s) * (y - mean_t) for x, y in zip(spy_r, tlt_r))
+    var_s = math.fsum((x - mean_s) ** 2 for x in spy_r)
+    var_t = math.fsum((y - mean_t) ** 2 for y in tlt_r)
+    if var_s <= 0.0 or var_t <= 0.0:
+        return None, False
+    corr = _finite(cov / math.sqrt(var_s * var_t))
     if corr is None:
         return None, False
-    corr_r = round(corr, 3)
+    corr_r = round(max(-1.0, min(1.0, corr)), 3)
 
     tnx_above_ma20 = False
     s_tnx = market.series_map.get("^TNX")

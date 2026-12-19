@@ -1933,15 +1933,93 @@ _RRG_ZH_MAP = {
 }
 
 
+def _settled_daily_series(s: Any, today_et_iso: str) -> Any:
+    """Return a settled prior-close view of `SymbolSeries` excluding today's in-progress intraday bar."""
+    dates = list(getattr(s, "dates", None) or ())
+    closes = list(getattr(s, "closes", None) or ())
+    n = len(closes)
+    if n >= 26 and len(dates) == n and str(dates[-1])[:10] == today_et_iso:
+        from dataclasses import replace as _dc_replace
+
+        def _trim(seq: list[float]) -> list[float]:
+            return seq[:-1] if len(seq) == n else seq
+
+        q_settled = (
+            s.quote.model_copy(update={"price": float(closes[-2]), "chg": None})
+            if getattr(s, "quote", None) is not None
+            else None
+        )
+        return _dc_replace(
+            s,
+            dates=dates[:-1],
+            closes=closes[:-1],
+            opens=_trim(list(getattr(s, "opens", None) or ())),
+            highs=_trim(list(getattr(s, "highs", None) or ())),
+            lows=_trim(list(getattr(s, "lows", None) or ())),
+            volumes=_trim(list(getattr(s, "volumes", None) or ())),
+            adj_closes=_trim(list(getattr(s, "adj_closes", None) or ())),
+            quote=q_settled,
+        )
+    return s
+
+
+def format_intraday_quant_overlay_lines(
+    market: MarketSnapshot,
+    symbols: tuple[str, ...],
+) -> list[str]:
+    """Emit compact live intraday gate deltas for Section 4d so Section 4b stays 100% prefix-cached all session."""
+    today_et_iso = market.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
+    bench_live = market.series_map.get("SPY")
+    bench_settled = _settled_daily_series(bench_live, today_et_iso) if bench_live is not None else None
+    out: list[str] = []
+    for sym in symbols:
+        s = market.series_map.get(sym)
+        if not s or not s.quote or s.quote.price is None:
+            continue
+        p_live = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc, bench_series=bench_live)
+        s_settled = _settled_daily_series(s, today_et_iso)
+        p_settled = compute_symbol_quant_profile(s_settled, now_utc=None, bench_series=bench_settled)
+        bits: list[str] = []
+        if s.quote.chg is not None and math.isfinite(s.quote.chg):
+            chg_v = float(s.quote.chg)
+            if chg_v <= -3.5:
+                bits.append(f"1D={chg_v:+.2f}%[单日急跌·禁写逆市/抗跌]")
+            elif chg_v <= -2.0:
+                bits.append(f"1D={chg_v:+.2f}%[当日走弱·禁写逆市]")
+            elif chg_v >= 6.5:
+                bits.append(f"1D={chg_v:+.2f}%[单日急涨·防追高]")
+        if (
+            p_live.above_bbi is not None
+            and p_settled.above_bbi is not None
+            and p_live.above_bbi != p_settled.above_bbi
+            and p_live.bbi is not None
+        ):
+            bits.append(f"盘中BBI翻转={'站上' if p_live.above_bbi else '跌破'}{p_live.bbi}")
+        if p_live.vol_ratio is not None and (p_live.vol_ratio >= 1.25 or p_live.vol_ratio <= 0.65):
+            v_suf = "(推算)" if p_live.vol_projected else ""
+            bits.append(f"盘中量比{p_live.vol_ratio:.2f}x{v_suf}")
+        if p_live.ice_veto:
+            bits.append(f"【盘中量价否决: {'；'.join(p_live.ice_veto_reasons)}】")
+        if (p_live.fly_overheat or p_live.fly_cmf_div) and not (p_settled.fly_overheat or p_settled.fly_cmf_div):
+            bits.append(f"盘中放飞过热(Z{p_live.zscore35 or 0:+.1f}/CMF{p_live.cmf20 or 0:+.2f})")
+        if bits:
+            out.append(f"  {sym}(盘中实时门控): {' '.join(bits)}")
+    return out
+
+
 def format_quant_briefing_lines(
     market: MarketSnapshot,
     fred_metrics: dict[str, tuple[str, float]] | None = None,
     symbols: tuple[str, ...] | None = None,
     sec_fundamentals: dict[str, dict[str, Any]] | None = None,
     fred_history: dict[str, list[tuple[str, float]]] | None = None,
+    *,
+    settled_daily_only: bool = False,
 ) -> list[str]:
     """Format compact, deterministic quant signals split into static daily profiles (4b) and live macro/RRG (4c)."""
-    bench_series = market.series_map.get("SPY")
+    today_et_iso = market.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
+    raw_bench = market.series_map.get("SPY")
+    bench_series = _settled_daily_series(raw_bench, today_et_iso) if (settled_daily_only and raw_bench is not None) else raw_bench
     sec_f = sec_fundamentals or {}
     target_syms = symbols or (
         "SPY", "QQQ", "TLT", "ITB", "XLP", "XLE", "XLU",
@@ -1956,9 +2034,14 @@ def format_quant_briefing_lines(
         s = market.series_map.get(sym)
         if not s or not s.quote or s.quote.price is None:
             continue
-        p = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc, bench_series=bench_series)
+        s_use = _settled_daily_series(s, today_et_iso) if settled_daily_only else s
+        p = compute_symbol_quant_profile(
+            s_use,
+            now_utc=None if settled_daily_only else market.fetched_at_utc,
+            bench_series=bench_series,
+        )
         parts: list[str] = []
-        if s.quote.chg is not None and math.isfinite(s.quote.chg):
+        if not settled_daily_only and s.quote.chg is not None and math.isfinite(s.quote.chg):
             chg_v = float(s.quote.chg)
             chg_tag = ""
             if chg_v <= -3.5:
@@ -1967,7 +2050,8 @@ def format_quant_briefing_lines(
                 chg_tag = "[当日走弱·禁写逆市]"
             elif chg_v >= 6.5:
                 chg_tag = "[单日急涨·防追高]"
-            parts.append(f"1D={chg_v:+.2f}%{chg_tag}")
+            if chg_tag:
+                parts.append(f"1D={chg_v:+.2f}%{chg_tag}")
         if p.bbi is not None and p.above_bbi is not None:
             parts.append(f"BBI={p.bbi}({'上方' if p.above_bbi else '下方'})")
         if p.macd_state is not None:
@@ -1998,7 +2082,11 @@ def format_quant_briefing_lines(
                 cost_bits.append(f"AVWAP{p.avwap_low60}")
             if p.poc_90d is not None:
                 ov = f"/套{p.overhead_supply_pct:.0f}%" if p.overhead_supply_pct is not None else ""
-                price_now = float(s.quote.price)
+                price_now = (
+                    float(s_use.closes[-1])
+                    if (settled_daily_only and s_use.closes)
+                    else float(s.quote.price)
+                )
                 atr_pct_dec = (
                     float(p.atr14) / price_now
                     if (price_now > 0 and p.atr14 is not None and math.isfinite(p.atr14) and 0 < float(p.atr14) < price_now * 0.25)

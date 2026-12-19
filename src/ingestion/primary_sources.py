@@ -197,6 +197,87 @@ _VERIFIED_OFFICIAL_EVENTS: tuple[tuple[date, str, str, str, str, str, str], ...]
         "美联储 12 月 8–9 日召开年度收官 FOMC 议息会议，14:00 ET 公布利率决议及季度 SEP 点阵图，14:30 ET 举行新闻发布会，直接重定价 10Y 美债与成长股估值分母。",
         "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
     ),
+    (
+        date(2027, 1, 27),
+        "14:00 ET (北京时间 01-28 03:00)",
+        "美联储 2027 年 1 月 FOMC 利率决议与新闻发布会",
+        "L1 央行议息",
+        "terra",
+        "美联储 1 月 26–27 日召开 2027 年度首次 FOMC 议息会议，14:00 ET 公布利率决议，14:30 ET 举行新闻发布会，校准开年美债期限利差与科技估值分母。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
+    (
+        date(2027, 3, 17),
+        "14:00 ET (北京时间 03-18 02:00)",
+        "美联储 3 月 FOMC 利率决议与经济预测点阵图 (SEP)",
+        "L1 央行议息",
+        "terra",
+        "美联储 3 月 16–17 日召开 FOMC 议息会议，14:00 ET（夏令时）公布利率决议及季度 SEP 点阵图，14:30 ET 举行新闻发布会。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
+    (
+        date(2027, 4, 28),
+        "14:00 ET (北京时间 04-29 02:00)",
+        "美联储 4 月 FOMC 利率决议与新闻发布会",
+        "L1 央行议息",
+        "terra",
+        "美联储 4 月 27–28 日召开 FOMC 议息会议，14:00 ET（夏令时）公布政策声明，14:30 ET 举行新闻发布会。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
+    (
+        date(2027, 6, 9),
+        "14:00 ET (北京时间 06-10 02:00)",
+        "美联储 6 月 FOMC 利率决议与经济预测点阵图 (SEP)",
+        "L1 央行议息",
+        "terra",
+        "美联储 6 月 8–9 日召开年中 FOMC 议息会议，14:00 ET（夏令时）公布利率决议及季度 SEP 点阵图，14:30 ET 举行新闻发布会。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
+    (
+        date(2027, 7, 28),
+        "14:00 ET (北京时间 07-29 02:00)",
+        "美联储 7 月 FOMC 利率决议与新闻发布会",
+        "L1 央行议息",
+        "terra",
+        "美联储 7 月 27–28 日召开 FOMC 议息会议，14:00 ET（夏令时）公布政策声明，14:30 ET 举行新闻发布会。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
+    (
+        date(2027, 9, 15),
+        "14:00 ET (北京时间 09-16 02:00)",
+        "美联储 9 月 FOMC 利率决议与经济预测点阵图 (SEP)",
+        "L1 央行议息",
+        "terra",
+        "美联储 9 月 14–15 日召开 FOMC 议息会议，14:00 ET（夏令时）公布利率决议及季度 SEP 点阵图，14:30 ET 举行新闻发布会。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
+    (
+        date(2027, 10, 27),
+        "14:00 ET (北京时间 10-28 02:00)",
+        "美联储 10 月 FOMC 货币政策框架专题会议",
+        "L1 央行框架",
+        "ochre",
+        "美联储 10 月 26–27 日召开官方日程所列货币政策战略专题会议（无例行利率调整决议），关注长期通胀目标与资产负债表框架纪要信号。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
+    (
+        date(2027, 11, 17),
+        "14:00 ET (北京时间 11-18 03:00)",
+        "美联储 11 月 FOMC 年度收官利率决议与经济预测点阵图 (SEP)",
+        "L1 央行议息",
+        "terra",
+        "美联储 11 月 16–17 日召开 2027 年度最后一次 FOMC 议息会议，14:00 ET（冬令时）公布利率决议及季度 SEP 点阵图，14:30 ET 举行新闻发布会。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
+    (
+        date(2028, 1, 26),
+        "14:00 ET (北京时间 01-27 03:00)",
+        "美联储 2028 年 1 月 FOMC 利率决议与新闻发布会",
+        "L1 央行议息",
+        "terra",
+        "美联储 1 月 25–26 日召开 2028 年度首次 FOMC 议息会议，14:00 ET 公布利率决议，14:30 ET 举行新闻发布会。",
+        "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    ),
 )
 
 
@@ -1081,6 +1162,8 @@ def build_macro_proxies(
     )
 
     # 2) Credit Spread & Dollar Liquidity (uses official FRED OAS when fetched, else HYG/LQD proxy)
+    q_hyg_raw = market.get_quote("HYG")
+    hyg_reg_chg = q_hyg_raw.chg if (q_hyg_raw is not None and q_hyg_raw.chg is not None) else hyg_chg
     hyg_lqd_spread_5d = (hyg_r5 - lqd_r5) if (hyg_r5 is not None and lqd_r5 is not None) else None
     if hyg_p is None and fred_hy_oas is None:
         credit_score, credit_state, credit_wind = 50, "DATA_PENDING", "中性"
@@ -1088,7 +1171,7 @@ def build_macro_proxies(
         base_pen = (hyg_lqd_spread_5d or 0.0) * 8
         oas_pen = max(0.0, (fred_hy_oas[1] - 4.0) * 10) if fred_hy_oas else 0.0
         credit_score, credit_state, credit_wind = _clamp_score(38 + base_pen - oas_pen), "高收益债相对走弱", "逆风"
-    elif (hyg_lqd_spread_5d or 0.0) >= 0.3 and (hyg_chg or 0.0) >= -0.3 and (fred_hy_oas is None or fred_hy_oas[1] < 4.0):
+    elif (hyg_lqd_spread_5d or 0.0) >= 0.3 and (hyg_reg_chg or 0.0) >= -0.3 and (fred_hy_oas is None or fred_hy_oas[1] < 4.0):
         credit_score, credit_state, credit_wind = _clamp_score(68 + (hyg_lqd_spread_5d or 0.0) * 8), "信用利差收敛", "顺风"
     else:
         credit_score, credit_state, credit_wind = 56, "信用环境温和", "中性"

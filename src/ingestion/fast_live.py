@@ -223,7 +223,7 @@ async def _fetch_nasdaq_batch(client: httpx.AsyncClient, now: datetime, session:
     if session != "INTRADAY":
         return []
     params = [
-        ("symbol", f"{sym}|{'etf' if 'etf' in SYMBOL_SPEC_MAP[sym].category else 'stocks'}")
+        ("symbol", f"{sym}|{'etf' if ( (spec_s := SYMBOL_SPEC_MAP.get(sym)) is not None and 'etf' in spec_s.category ) else 'stocks'}")
         for sym in CNBC_EQUITY_SYMBOLS
     ]
     async def fetch_group(group: list[tuple[str, str]]) -> list[SessionPrint]:
