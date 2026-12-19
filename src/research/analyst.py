@@ -4068,6 +4068,11 @@ def _classify_status_session_token(tok: str) -> str:
     return "HISTORICAL"
 
 
+_STATUS_AH_LIST_BRIDGE_RE = re.compile(
+    r"^(?:[A-Z]{1,5}|[\u4e00-\u9fff]{2,6})?(?:\s*\$?\d+(?:\.\d+)?)?\s*(?:\([+-]?\d+(?:\.\d+)?%\)|[+-]\d+(?:\.\d+)?%)?(?:\s*[、/]\s*(?:[A-Z]{1,5}|[\u4e00-\u9fff]{2,6})(?:\s*\$?\d+(?:\.\d+)?)?\s*(?:\([+-]?\d+(?:\.\d+)?%\)|[+-]\d+(?:\.\d+)?%))*\s*[、/]\s*$"
+)
+
+
 def _status_match_allows_session_refresh(
     full_text: str,
     match_start: int,
@@ -4098,12 +4103,31 @@ def _status_match_allows_session_refresh(
     if _STATUS_CLAUSE_HIST_RE.search(clause_prefix):
         return False
 
+    if cur_sess == "AFTER_HOURS":
+        # AFTER_HOURS prose routinely mixes one stock's post-close print with peers' regular-session %
+        # (e.g. "AVGO盘后391.68(+0.16%)量比2.83x放飞过热、ASML+2.74%"). Only refresh when "盘后"
+        # directly introduces this clause (e.g. "盘后ARQQ -1.32%") or leads an uninterrupted
+        # stock-pct enumeration ("盘后ARQQ -1.32%、RGTI +2.19%") without an attached prior ticker.
+        if "盘后" in clause_prefix:
+            return True
+        comma_start = max(sent_prefix.rfind("，"), sent_prefix.rfind(","))
+        sub_prefix = sent_prefix[comma_start + 1 :] if comma_start >= 0 else sent_prefix
+        ah_pos = sub_prefix.rfind("盘后")
+        if ah_pos < 0:
+            return False
+        before_ah = sub_prefix[:ah_pos].rstrip()
+        if before_ah and re.search(r"[A-Za-z0-9\u4e00-\u9fff]$", before_ah):
+            # "盘后" is attached as a suffix to an earlier symbol/phrase (e.g. "AVGO盘后..."), not a list header.
+            return False
+        bridge = sub_prefix[ah_pos + 2 :].strip()
+        return not bridge or bool(_STATUS_AH_LIST_BRIDGE_RE.match(bridge))
+
     ctx_sess: str | None = None
     for cm in _STATUS_SESSION_CTX_RE.finditer(sent_prefix):
         tok = cm.group(1) or cm.group(2) or ""
         ctx_sess = _classify_status_session_token(tok)
 
-    if cur_sess in {"PRE_MARKET", "NIGHT_SESSION", "AFTER_HOURS"}:
+    if cur_sess in {"PRE_MARKET", "NIGHT_SESSION"}:
         # Extended sessions require an explicit matching extended-session cue in the current sentence.
         return ctx_sess == cur_sess
     if cur_sess == "INTRADAY":

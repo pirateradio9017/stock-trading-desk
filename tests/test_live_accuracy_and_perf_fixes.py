@@ -389,6 +389,9 @@ def test_reused_synthesis_after_hours_preserves_regular_pct_and_updates_only_ah_
         "ZS": (284.45, 5.78, 286.93, 0.87),
         "ARQQ": (21.18, 25.55, 20.90, -1.32),
         "RGTI": (14.50, 17.42, 14.82, 2.19),
+        "AVGO": (391.05, 3.20, 391.68, 0.16),
+        "ASML": (1020.0, 2.74, 1022.55, 0.25),
+        "MU": (110.0, -6.21, 110.40, 0.36),
     }
     seen_syms: set[str] = set()
     for q in bundle.market.live.quotes:
@@ -448,6 +451,14 @@ def test_reused_synthesis_after_hours_preserves_regular_pct_and_updates_only_ah_
             "status": "[First_seen: 2026-12-18 | Score: 74] 常规盘量子5成员全跑赢标普，ARQQ+25.55%单日超额+13.98pp，盘后ARQQ -0.50%、RGTI盘后+0.80%延续。",
         }
     )
+    # Case B2 (M2): peer ticker has suffix "AVGO盘后..." followed by regular-session "ASML+2.74%" -> must NOT leak to ASML/MU
+    mls[2] = mls[2].model_copy(
+        update={
+            "anchor_sym": "AVGO",
+            "stocks": "AVGO:博通, ASML:阿斯麦, MU:美光",
+            "status": "[First_seen: 2026-12-09 | Score: 72] AVGO盘后391.68(+0.16%)量比2.83x放飞过热、ASML+2.74%欧股+1.82%，MU-6.21%存储兑现。",
+        }
+    )
     prev_state = prev_state.model_copy(update={"mainlines": mls})
 
     out = _build_reused_synthesis_output(
@@ -470,6 +481,11 @@ def test_reused_synthesis_after_hours_preserves_regular_pct_and_updates_only_ah_
     assert "盘后ARQQ -1.32%" in m1_status
     assert "RGTI盘后+2.19%" in m1_status
     assert "-0.50%" not in m1_status and "+0.80%" not in m1_status
+
+    m2_status = out.draft_state.mainlines[2].status
+    assert "ASML+2.74%" in m2_status
+    assert "MU-6.21%" in m2_status
+    assert "ASML+0.25%" not in m2_status and "MU+0.36%" not in m2_status
 
     # Case C: PRE_MARKET mixed yesterday-close + pre-market clause -> only refresh pre-market part
     pre_quotes = [
