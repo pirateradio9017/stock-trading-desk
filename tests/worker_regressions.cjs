@@ -2126,6 +2126,35 @@ process.on('beforeExit', () => {
       assert.ok(tdHtml.includes('id="setupGroup_${esc(grpKey)}"'), 'Expected group anchor IDs setupGroup_<key>');
       assert.ok(tdHtml.includes('scroll-margin-top: 72px;'), 'Expected scroll-margin-top: 72px on .setup-group-head');
       assert.ok(tdHtml.includes('data-toggle-setup-plot'), 'Expected scatter plot collapse/expand toggle');
+
+      // 9. Sticky single-row quick nav, collapsible filter drawer, and mobile default collapsed scatter plot
+      const mViewHelpers = tdHtml.match(/function isSetupZeroWatch\(row\) \{[\s\S]*?function resolveInitialSetupPlotCollapsed\(savedPref, isMobileViewport\) \{[\s\S]*?\n      \}/);
+      assert.ok(mViewHelpers, 'Expected isSetupZeroWatch and resolveInitialSetupPlotCollapsed in frontend/index.html');
+      vm.runInContext(mViewHelpers[0], ordCtx);
+
+      assert.equal(ordCtx.resolveInitialSetupPlotCollapsed(null, true), true, 'Mobile viewport without saved pref must default-collapse #setupPlot');
+      assert.equal(ordCtx.resolveInitialSetupPlotCollapsed(null, false), false, 'Desktop viewport without saved pref must default-expand #setupPlot');
+      assert.equal(ordCtx.resolveInitialSetupPlotCollapsed('0', true), false, 'Saved expand preference must override mobile default');
+      assert.equal(ordCtx.resolveInitialSetupPlotCollapsed('1', false), true, 'Saved collapse preference must override desktop default');
+
+      assert.equal(ordCtx.isSetupZeroWatch({ mainline: 'M1', mainline_binding_status: 'BOUND', category: 'watch', position_pct: 0 }), true);
+      assert.equal(ordCtx.isSetupZeroWatch({ mainline: 'INDEPENDENT', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'dip', position_pct: 0 }), true);
+      assert.equal(ordCtx.isSetupZeroWatch({ mainline: 'M1', mainline_binding_status: 'BOUND', category: 'leader', position_pct: 8 }), false);
+      assert.equal(ordCtx.isSetupZeroWatch({ mainline: 'M4', mainline_binding_status: 'BOUND', category: 'avoid', position_pct: 0 }), false);
+
+      assert.ok(
+        tdHtml.includes('position: sticky; top: calc(max(12px, env(safe-area-inset-top)) + 48px); z-index: 9;'),
+        'Expected sticky positioning on #setupQuickNav below main sticky nav'
+      );
+      assert.ok(tdHtml.includes('id="setupFilterDrawer" hidden'), 'Expected default-hidden #setupFilterDrawer');
+      assert.ok(tdHtml.includes('data-toggle-setup-filters'), 'Expected filter drawer toggle button');
+      assert.ok(tdHtml.includes('data-reset-setup-filters'), 'Expected reset filters button inside drawer');
+      assert.ok(
+        tdHtml.includes('data-setup-view=') && tdHtml.includes('"alloc_mainline"') && tdHtml.includes('"watch_zero"'),
+        'Expected 4 primary view tabs including alloc_mainline and watch_zero'
+      );
+      assert.ok(tdHtml.includes('window.matchMedia("(max-width: 639.98px)")'), 'Expected mobile viewport matchMedia check on boot');
+      assert.equal(tdHtml.includes('data-setup-group-jump'), false, 'Old group-jump block must be removed');
     }
 
     const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');

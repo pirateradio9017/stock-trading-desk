@@ -652,10 +652,9 @@
       background: rgba(184, 74, 57, 0.10); border-color: rgba(184, 74, 57, 0.30);
       color: #8A2F22;
     }
-    .setup-toolbar-controls {
-      display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
-      width: 100%; min-width: 0; max-width: 100%;
-    }
+    #setupRadar { overflow: visible; }
+    #setupRadar .setup-sec-head { margin-bottom: 10px; }
+    #setupCards { scroll-margin-top: 136px; }
     .setup-sort-group {
       display: inline-flex; align-items: center; gap: 3px;
       padding: 2px; border-radius: 999px;
@@ -962,57 +961,89 @@
 
     #setupCategories {
       flex-wrap: wrap; width: 100%; min-width: 0; max-width: 100%;
-      gap: 6px; padding-bottom: 2px;
+      gap: 5px;
     }
-    #setupCategories .f-btn { flex: 0 0 auto; white-space: nowrap; padding: 5px 10px; font-size: 11.5px; }
+    #setupCategories .f-btn { flex: 0 0 auto; white-space: nowrap; padding: 4px 10px; font-size: 11.5px; }
     .setup-quick-nav {
-      display: flex; flex-direction: column; gap: 7px;
-      margin-bottom: 11px; padding: 9px 11px; border-radius: 12px;
-      background: var(--sub); border: 1px solid var(--border);
+      position: sticky; top: calc(max(12px, env(safe-area-inset-top)) + 48px); z-index: 9;
+      display: flex; flex-direction: column; gap: 0;
+      margin: 0 0 12px; padding: 7px 10px; border-radius: 14px;
+      background: rgba(250, 249, 245, 0.94);
+      -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+      border: 1px solid rgba(30, 35, 32, 0.10);
+      box-shadow: 0 4px 14px rgba(30, 35, 32, 0.07);
       min-width: 0; max-width: 100%;
     }
     .setup-quick-nav[hidden] { display: none; }
-    .sqn-row {
+    .sqn-bar {
       display: flex; align-items: center; justify-content: space-between;
-      gap: 6px 8px; flex-wrap: wrap; min-width: 0; max-width: 100%;
+      gap: 8px; flex-wrap: nowrap; min-width: 0; max-width: 100%;
     }
-    .sqn-row-ml { padding-top: 6px; border-top: 1px dashed rgba(30,35,32,.08); }
-    .sqn-cluster {
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-      min-width: 0; max-width: 100%; flex: 1 1 auto;
+    .sqn-views {
+      display: flex; align-items: center; gap: 5px;
+      flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
     }
-    .sqn-lbl {
-      font-size: 11px; font-weight: 700; color: var(--muted); white-space: nowrap; flex-shrink: 0;
-    }
-    .sqn-pills {
-      display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
-      min-width: 0; max-width: 100%;
+    .sqn-views::-webkit-scrollbar { display: none; }
+    .sqn-actions {
+      display: flex; align-items: center; gap: 5px; flex-shrink: 0; margin-left: auto;
     }
     .sqn-btn {
       appearance: none; display: inline-flex; align-items: center; gap: 4px;
-      padding: 3.5px 9px; border-radius: 999px;
+      padding: 4.5px 10px; border-radius: 999px;
       border: 1px solid var(--border); background: var(--card); color: var(--ink);
-      font: 600 11.5px/1.35 var(--sans); cursor: pointer; white-space: nowrap;
+      font: 600 11.5px/1.3 var(--sans); cursor: pointer; white-space: nowrap; flex-shrink: 0;
       transition: border-color .15s, background .15s, color .15s;
     }
     .sqn-btn:hover, .sqn-btn:focus-visible { border-color: var(--sage); color: var(--sage); outline: none; }
-    .sqn-btn.sqn-group.group-mainline { border-color: rgba(46,111,94,.28); }
-    .sqn-btn.sqn-group.group-standalone { border-color: rgba(71,98,122,.26); }
-    .sqn-btn.sqn-group.group-watch { background: #FAF9F5; color: var(--muted); }
-    .sqn-btn.sqn-group.group-avoid { border-color: rgba(184,74,57,.28); color: var(--terra); background: #FCF8F7; }
-    .sqn-btn.sqn-ml { font-family: var(--mono); }
-    .sqn-btn.sqn-ml.active { background: var(--sage); border-color: var(--sage); color: #FFF; }
-    .sqn-btn.sqn-ml.active .sqn-cnt { background: rgba(255,255,255,.22); color: #FFF; }
+    .sqn-btn.sqn-view.active {
+      background: var(--ink); border-color: var(--ink); color: #FFF;
+    }
+    .sqn-btn.sqn-view.active .sqn-cnt { background: rgba(255,255,255,.20); color: #FFF; }
+    .sqn-btn.sqn-filter-toggle.is-active,
+    .sqn-btn.sqn-filter-toggle[aria-expanded="true"] {
+      background: var(--sage); border-color: var(--sage); color: #FFF;
+    }
     .sqn-btn.sqn-plot-toggle {
-      margin-left: auto; flex-shrink: 0;
       background: #F4F8F6; border-color: rgba(46,111,94,.28); color: var(--sage);
+    }
+    .sqn-btn.sqn-plot-toggle[aria-expanded="true"] {
+      background: rgba(46,111,94,.12);
     }
     .sqn-cnt {
       font-family: var(--mono); font-size: 10.5px; font-weight: 700;
       padding: 0 5px; border-radius: 999px;
       background: rgba(30,35,32,.07); color: var(--muted);
     }
-    .sqn-empty { font-size: 11px; color: var(--muted); }
+    .sqn-drawer {
+      margin-top: 8px; padding-top: 9px; border-top: 1px dashed rgba(30,35,32,.12);
+      display: flex; flex-direction: column; gap: 8px;
+      max-height: calc(100vh - 150px); overflow-y: auto;
+      min-width: 0; max-width: 100%;
+    }
+    .sqn-drawer[hidden] { display: none; }
+    .sqn-drawer-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .sqn-drawer-title { font-size: 11.5px; font-weight: 700; color: var(--ink); }
+    .sqn-reset-btn {
+      appearance: none; border: 1px solid var(--border); background: var(--card); color: var(--muted);
+      border-radius: 999px; padding: 2.5px 9px; font: 600 11px/1.3 var(--sans); cursor: pointer;
+      transition: border-color .15s, color .15s, background .15s;
+    }
+    .sqn-reset-btn:hover { border-color: var(--terra); color: var(--terra); }
+    .sqn-reset-btn.is-needed { border-color: rgba(184,74,57,.35); background: #FCF8F7; color: var(--terra); }
+    .sqn-drawer-row {
+      display: flex; align-items: flex-start; gap: 8px; min-width: 0; max-width: 100%;
+    }
+    .sqn-lbl {
+      font-size: 11px; font-weight: 700; color: var(--muted); white-space: nowrap; flex-shrink: 0;
+      padding-top: 5px; min-width: 28px;
+    }
+    .sqn-ml-row { flex: 1 1 auto; min-width: 0; gap: 5px; }
+    .sqn-btn.sqn-ml { font-family: var(--mono); padding: 4px 9px; }
+    .sqn-btn.sqn-ml.active { background: var(--sage); border-color: var(--sage); color: #FFF; }
+    .sqn-btn.sqn-ml.active .sqn-cnt { background: rgba(255,255,255,.22); color: #FFF; }
     .plot-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
     .plot-key { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 9px; }
     .plot-key button {
@@ -1200,8 +1231,13 @@
       .setup-title-wrap { gap: 6px; flex-wrap: wrap; }
       .setup-ml-tag { font-size: 10.5px; padding: 2px 6px; }
       .setup-pos-pill { font-size: 11px; padding: 2.5px 8.5px; }
-      .setup-quick-nav { padding: 8px 9px; gap: 6px; }
-      .sqn-btn { padding: 3px 7.5px; font-size: 11px; }
+      .setup-quick-nav { padding: 7px 8px; border-radius: 12px; }
+      .sqn-bar { flex-wrap: wrap; gap: 6px; }
+      .sqn-views { flex: 1 1 100%; gap: 4px; }
+      .sqn-actions { width: 100%; justify-content: flex-end; gap: 5px; }
+      .sqn-btn { padding: 4px 8px; font-size: 11px; }
+      .sqn-drawer-row { flex-direction: column; gap: 4px; }
+      .sqn-lbl { padding-top: 0; }
       .setup-card { padding: 15px 14px; }
       .ticker-strip.is-expanded { gap: 6px; }
       .ticker-strip.is-expanded .ticker-item { padding: 6px 9px; gap: 5px; font-size: 11.5px; }
@@ -1278,29 +1314,45 @@
         </div>
 
         <section class="card" id="setupRadar" aria-labelledby="setupHeading">
-          <div class="sec-head">
+          <div class="sec-head setup-sec-head">
             <div>
               <h2 class="sec-title" id="setupHeading" tabindex="-1">个股优选与组合仓位配置</h2>
               <p class="sec-sub" id="setupCoverage" role="status">正在读取组合仓位配比与个股攻守推演</p>
             </div>
-            <div class="setup-toolbar-controls">
-              <div class="setup-sort-group" id="setupSortToggle" role="group" aria-label="个股剧本排序方式">
-                <button type="button" class="f-btn active" data-setup-sort="mainline" aria-pressed="true">按主线优先</button>
-                <button type="button" class="f-btn" data-setup-sort="score" aria-pressed="false">按总分排序</button>
+          </div>
+          <div id="setupQuickNav" class="setup-quick-nav" aria-label="推票视图切换与筛选控制栏">
+            <div class="sqn-bar" id="setupQuickBar"></div>
+            <div class="sqn-drawer" id="setupFilterDrawer" hidden>
+              <div class="sqn-drawer-head">
+                <span class="sqn-drawer-title">精准筛选与排序</span>
+                <button type="button" class="sqn-reset-btn" data-reset-setup-filters>重置筛选</button>
               </div>
-              <div class="f-row" id="setupCategories" aria-label="按战术类型筛选">
-                <button type="button" class="f-btn active" data-setup-category="all">全部</button>
-                <button type="button" class="f-btn" data-setup-category="actionable">★ 买区内可击球</button>
-                <button type="button" class="f-btn" data-setup-category="leader">右侧主升</button>
-                <button type="button" class="f-btn" data-setup-category="dip">错杀回撤</button>
-                <button type="button" class="f-btn" data-setup-category="hedge">防御对冲</button>
-                <button type="button" class="f-btn" data-setup-category="spec">高波观察</button>
-                <button type="button" class="f-btn" data-setup-category="watch">观察等待</button>
-                <button type="button" class="f-btn" data-setup-category="avoid">风险警示</button>
+              <div class="sqn-drawer-row">
+                <span class="sqn-lbl">排序</span>
+                <div class="setup-sort-group" id="setupSortToggle" role="group" aria-label="个股剧本排序方式">
+                  <button type="button" class="f-btn active" data-setup-sort="mainline" aria-pressed="true">按主线优先</button>
+                  <button type="button" class="f-btn" data-setup-sort="score" aria-pressed="false">按总分排序</button>
+                </div>
+              </div>
+              <div class="sqn-drawer-row">
+                <span class="sqn-lbl">主线</span>
+                <div class="f-row sqn-ml-row" id="setupMainlinePills" aria-label="按主线筛选"></div>
+              </div>
+              <div class="sqn-drawer-row">
+                <span class="sqn-lbl">战术</span>
+                <div class="f-row" id="setupCategories" aria-label="按战术类型筛选">
+                  <button type="button" class="f-btn active" data-setup-category="all">全部</button>
+                  <button type="button" class="f-btn" data-setup-category="actionable">★ 买区内可击球</button>
+                  <button type="button" class="f-btn" data-setup-category="leader">右侧主升</button>
+                  <button type="button" class="f-btn" data-setup-category="dip">错杀回撤</button>
+                  <button type="button" class="f-btn" data-setup-category="hedge">防御对冲</button>
+                  <button type="button" class="f-btn" data-setup-category="spec">高波观察</button>
+                  <button type="button" class="f-btn" data-setup-category="watch">观察等待</button>
+                  <button type="button" class="f-btn" data-setup-category="avoid">风险警示</button>
+                </div>
               </div>
             </div>
           </div>
-          <div id="setupQuickNav" class="setup-quick-nav" aria-label="分组直达与主线快捷筛选"></div>
           <div id="setupPlot" class="chart-box" style="margin-bottom:12px;"></div>
           <div id="setupCards" class="grid-cards"></div>
         </section>
@@ -1490,6 +1542,8 @@
         themeSort: { key: "default", asc: false },
         mainlineFilter: "",
         setupCategory: "all",
+        setupView: "all", // "all" | "actionable" | "alloc_mainline" | "watch_zero"
+        setupFilterDrawerOpen: false,
         setupSortMode: "mainline", // "mainline" | "score"
         setupPlotMode: "conviction", // "conviction" | "pe"
         setupPlotCollapsed: false,
@@ -2928,6 +2982,7 @@
 
       /* Ticker Strip */
       const RIBBON_EXPAND_KEY = "desk-ribbon-expanded-v1";
+      const PLOT_COLLAPSE_KEY = "desk_setup_plot_collapsed_v1";
       function syncQuoteRibbonToggle(count) {
         const el = document.getElementById("quoteRibbon");
         const btn = document.getElementById("toggleQuoteRibbon");
@@ -3746,6 +3801,28 @@
         return "独立";
       }
 
+      function isSetupZeroWatch(row) {
+        if (!row) return false;
+        const g = classifySetupRenderGroup(row);
+        return g === "watch_mainline" || g === "watch_standalone";
+      }
+
+      function resolveInitialSetupPlotCollapsed(savedPref, isMobileViewport) {
+        if (savedPref === "1") return true;
+        if (savedPref === "0") return false;
+        return Boolean(isMobileViewport);
+      }
+
+      function scrollSetupCardsIntoViewIfPast() {
+        const cardsEl = document.getElementById("setupCards");
+        if (!cardsEl) return;
+        const navBar = document.getElementById("setupQuickNav");
+        const threshold = navBar ? (navBar.getBoundingClientRect().bottom + 8) : 120;
+        if (cardsEl.getBoundingClientRect().top < threshold) {
+          cardsEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+
       function renderSetupRadar() {
         const allRows = Array.isArray(STORE.state?.setups) ? STORE.state.setups : [];
         const ml = (STORE.state?.mainlines || []).find(r => r.id === STORE.mainlineFilter);
@@ -3759,9 +3836,23 @@
           avoid: 0,
         };
         for (const r of byMl) { if (r.category !== "watch" && r.category in catCounts) catCounts[r.category]++; }
-        if (STORE.setupCategory !== "all" && !catCounts[STORE.setupCategory]) STORE.setupCategory = "all";
+        const viewCounts = {
+          all: byMl.length,
+          actionable: catCounts.actionable,
+          alloc_mainline: byMl.filter(r => classifySetupRenderGroup(r) === "alloc_mainline").length,
+          watch_zero: byMl.filter(isSetupZeroWatch).length,
+        };
+        if (STORE.setupCategory !== "all" && STORE.setupCategory !== "actionable" && !catCounts[STORE.setupCategory]) {
+          STORE.setupCategory = "all";
+        }
+        if (STORE.setupView !== "all" && STORE.setupView !== "actionable" && !viewCounts[STORE.setupView]) {
+          STORE.setupView = "all";
+        }
 
         const filteredVisible = byMl.filter(r => {
+          if (STORE.setupView === "actionable") return isSetupActionable(r);
+          if (STORE.setupView === "alloc_mainline") return classifySetupRenderGroup(r) === "alloc_mainline";
+          if (STORE.setupView === "watch_zero") return isSetupZeroWatch(r);
           if (STORE.setupCategory === "all") return true;
           if (STORE.setupCategory === "actionable") return isSetupActionable(r);
           if (STORE.setupCategory === "watch") return isSetupWatchCard(r);
@@ -3779,9 +3870,9 @@
         document.querySelectorAll("[data-setup-category]").forEach(b => {
           const cat = b.dataset.setupCategory;
           const cnt = catCounts[cat] || 0;
-          b.hidden = cat !== "all" && cat !== "actionable" && cnt === 0 && STORE.setupCategory !== cat;
+          b.hidden = cat !== "all" && cnt === 0 && STORE.setupCategory !== cat;
           b.textContent = `${SETUP_CAT_LABELS[cat] || cat} ${cnt}`;
-          b.classList.toggle("active", cat === STORE.setupCategory);
+          b.classList.toggle("active", cat === STORE.setupCategory && (STORE.setupView === "all" || (STORE.setupView === "actionable" && cat === "actionable")));
         });
 
         const totalPortfolioPct = Math.round(allRows.reduce((acc, r) => acc + (numOrNull(r.position_pct) || 0), 0));
@@ -3790,7 +3881,6 @@
           ? `${ml ? ml.id + " " + ml.title : `组合研究总仓位 ${totalPortfolioPct}%（现金机动 ${Math.max(0, 100 - totalPortfolioPct)}%）`} · 配置 ${activeAllocCnt} 只 · 右侧主升 ${catCounts.leader} · 错杀安全垫 ${catCounts.dip} · 对冲 ${catCounts.hedge} · 0%规避 ${catCounts.avoid}`
           : "等待组合仓位与战术数据同步";
 
-        const SETUP_GROUP_ORDER = ["alloc_mainline", "alloc_standalone", "watch_mainline", "watch_standalone", "avoid"];
         const SETUP_GROUP_META = {
           alloc_mainline: { title: "主线核心配仓", short: "主线核心配仓", sub: "已配仓（>0%）· 绑定 M1–M5 主线 · 按信任度降序", cls: "group-mainline" },
           alloc_standalone: { title: "独立配置与防御配仓", short: "独立/防御配仓", sub: "已配仓（>0%）· 跨资产压舱与独立逻辑", cls: "group-standalone" },
@@ -3802,49 +3892,78 @@
         for (const r of visible) groupCounts[classifySetupRenderGroup(r)]++;
 
         const quickNavEl = document.getElementById("setupQuickNav");
+        const quickBarEl = document.getElementById("setupQuickBar");
+        const drawerEl = document.getElementById("setupFilterDrawer");
+        const mlPillsEl = document.getElementById("setupMainlinePills");
+        const resetBtnEl = quickNavEl?.querySelector("[data-reset-setup-filters]");
         if (quickNavEl) {
           quickNavEl.hidden = !allRows.length;
           if (allRows.length) {
-            const nonEmptyGroupBtns = SETUP_GROUP_ORDER
-              .filter(k => groupCounts[k] > 0)
-              .map(k => {
-                const gm = SETUP_GROUP_META[k];
-                return `<button type="button" class="sqn-btn sqn-group ${gm.cls}" data-setup-group-jump="${esc(k)}">${esc(gm.short)}<span class="sqn-cnt">${groupCounts[k]}</span></button>`;
-              }).join("");
-            const mlCountMap = {};
-            for (const r of allRows) {
-              const id = String(r?.mainline || "").trim().toUpperCase();
-              if (/^M[1-5]$/.test(id)) mlCountMap[id] = (mlCountMap[id] || 0) + 1;
+            const viewTabs = [
+              ["all", "全部", viewCounts.all],
+              ["actionable", "★ 可击球", viewCounts.actionable],
+              ["alloc_mainline", "主线配仓", viewCounts.alloc_mainline],
+              ["watch_zero", "0%观察", viewCounts.watch_zero],
+            ];
+            const viewBtnsHtml = viewTabs.map(([vKey, vLabel, vCnt]) => {
+              const isActive = vKey === "all"
+                ? (STORE.setupView === "all" && STORE.setupCategory === "all")
+                : (STORE.setupView === vKey);
+              return `<button type="button" class="sqn-btn sqn-view${isActive ? " active" : ""}" data-setup-view="${esc(vKey)}" role="tab" aria-selected="${isActive ? "true" : "false"}">${esc(vLabel)}<span class="sqn-cnt">${vCnt}</span></button>`;
+            }).join("");
+
+            const activeFilterParts = [];
+            if (STORE.mainlineFilter) activeFilterParts.push(STORE.mainlineFilter);
+            if (STORE.setupSortMode === "score") activeFilterParts.push("总分");
+            if (STORE.setupCategory !== "all" && STORE.setupCategory !== "actionable") {
+              activeFilterParts.push(SETUP_CAT_LABELS[STORE.setupCategory] || STORE.setupCategory);
             }
-            const mlList = (STORE.state?.mainlines || []).filter(m => /^M[1-5]$/i.test(String(m?.id || "")));
-            const mlKeys = mlList.length
-              ? mlList.map(m => ({ id: String(m.id).toUpperCase(), title: String(m.title || "") }))
-              : ["M1", "M2", "M3", "M4", "M5"].map(id => ({ id, title: "" }));
-            const mlBtns = `<button type="button" class="sqn-btn sqn-ml${!STORE.mainlineFilter ? " active" : ""}" data-mainline-filter="" aria-pressed="${!STORE.mainlineFilter}">全部主线<span class="sqn-cnt">${allRows.length}</span></button>`
-              + mlKeys.map(m => {
-                const cnt = mlCountMap[m.id] || 0;
-                const active = STORE.mainlineFilter === m.id;
-                const tip = m.title ? `${m.id} ${m.title}` : m.id;
-                return `<button type="button" class="sqn-btn sqn-ml${active ? " active" : ""}" data-mainline-filter="${esc(m.id)}" aria-pressed="${active}" title="${esc(tip)}">${esc(m.id)}<span class="sqn-cnt">${cnt}</span></button>`;
-              }).join("");
+            const hasDrawerFilters = activeFilterParts.length > 0;
+            const drawerOpen = Boolean(STORE.setupFilterDrawerOpen);
+            const filterSummary = activeFilterParts.length > 2
+              ? `${activeFilterParts.slice(0, 2).join("·")}+${activeFilterParts.length - 2}`
+              : activeFilterParts.join("·");
+            const filterBtnLabel = `${filterSummary ? `${filterSummary} · ` : ""}筛选 ${drawerOpen ? "▴" : "▾"}`;
             const collapsed = Boolean(STORE.setupPlotCollapsed);
-            quickNavEl.innerHTML = `
-              <div class="sqn-row">
-                <div class="sqn-cluster">
-                  <span class="sqn-lbl">直达分组</span>
-                  <div class="sqn-pills">${nonEmptyGroupBtns || '<span class="sqn-empty">暂无匹配分组</span>'}</div>
+            const plotBtnLabel = collapsed ? "全景图 ▾" : "全景图 ▴";
+
+            if (quickBarEl) {
+              quickBarEl.innerHTML = `
+                <div class="sqn-views" role="tablist" aria-label="推票快捷视图">${viewBtnsHtml}</div>
+                <div class="sqn-actions">
+                  <button type="button" class="sqn-btn sqn-filter-toggle${hasDrawerFilters ? " is-active" : ""}" data-toggle-setup-filters aria-expanded="${drawerOpen ? "true" : "false"}" aria-controls="setupFilterDrawer">${esc(filterBtnLabel)}</button>
+                  <button type="button" class="sqn-btn sqn-plot-toggle" data-toggle-setup-plot aria-expanded="${collapsed ? "false" : "true"}" aria-controls="setupPlot">${plotBtnLabel}</button>
                 </div>
-                <button type="button" class="sqn-btn sqn-plot-toggle" data-toggle-setup-plot aria-expanded="${collapsed ? "false" : "true"}" aria-controls="setupPlot">${collapsed ? "展开全景图 ▾" : "收起全景图 ▴"}</button>
-              </div>
-              <div class="sqn-row sqn-row-ml">
-                <div class="sqn-cluster">
-                  <span class="sqn-lbl">主线筛选</span>
-                  <div class="sqn-pills">${mlBtns}</div>
-                </div>
-              </div>
-            `;
+              `;
+            }
+
+            if (mlPillsEl) {
+              const mlCountMap = {};
+              for (const r of allRows) {
+                const id = String(r?.mainline || "").trim().toUpperCase();
+                if (/^M[1-5]$/.test(id)) mlCountMap[id] = (mlCountMap[id] || 0) + 1;
+              }
+              const mlList = (STORE.state?.mainlines || []).filter(m => /^M[1-5]$/i.test(String(m?.id || "")));
+              const mlKeys = mlList.length
+                ? mlList.map(m => ({ id: String(m.id).toUpperCase(), title: String(m.title || "") }))
+                : ["M1", "M2", "M3", "M4", "M5"].map(id => ({ id, title: "" }));
+              mlPillsEl.innerHTML = `<button type="button" class="sqn-btn sqn-ml${!STORE.mainlineFilter ? " active" : ""}" data-mainline-filter="" aria-pressed="${!STORE.mainlineFilter}">全部<span class="sqn-cnt">${allRows.length}</span></button>`
+                + mlKeys.map(m => {
+                  const cnt = mlCountMap[m.id] || 0;
+                  const active = STORE.mainlineFilter === m.id;
+                  const tip = m.title ? `${m.id} ${m.title}` : m.id;
+                  return `<button type="button" class="sqn-btn sqn-ml${active ? " active" : ""}" data-mainline-filter="${esc(m.id)}" aria-pressed="${active}" title="${esc(tip)}">${esc(m.id)}<span class="sqn-cnt">${cnt}</span></button>`;
+                }).join("");
+            }
+
+            if (drawerEl) drawerEl.hidden = !drawerOpen;
+            if (resetBtnEl) {
+              resetBtnEl.classList.toggle("is-needed", hasDrawerFilters || STORE.setupView !== "all" || STORE.setupCategory !== "all");
+            }
           } else {
-            quickNavEl.innerHTML = "";
+            if (quickBarEl) quickBarEl.innerHTML = "";
+            if (mlPillsEl) mlPillsEl.innerHTML = "";
+            if (drawerEl) drawerEl.hidden = true;
           }
         }
 
@@ -4369,9 +4488,10 @@
         requestAnimationFrame(() => refreshClamps(cardsEl));
         if (INITIAL_FOCUS_SYM && !STORE._initialSymFocused) {
           let targetCard = cardsEl.querySelector(`.setup-card[data-setup-sym="${CSS.escape(INITIAL_FOCUS_SYM)}"]`);
-          if (!targetCard && (STORE.mainlineFilter || STORE.setupCategory !== "all")) {
+          if (!targetCard && (STORE.mainlineFilter || STORE.setupCategory !== "all" || STORE.setupView !== "all")) {
             STORE.mainlineFilter = "";
             STORE.setupCategory = "all";
+            STORE.setupView = "all";
             renderMomentum(); renderMainlines(); renderSetupRadar();
             return;
           }
@@ -5769,6 +5889,10 @@
       }
 
       document.addEventListener("click", ev => {
+        if (STORE.setupFilterDrawerOpen && !ev.target.closest("#setupQuickNav")) {
+          STORE.setupFilterDrawerOpen = false;
+          renderSetupRadar();
+        }
         const expBtn = ev.target.closest("[data-expand]");
         if (expBtn) {
           const box = expBtn.parentElement && expBtn.parentElement.querySelector("[data-clamp]");
@@ -5789,6 +5913,7 @@
           if (mlId) {
             STORE.mainlineFilter = STORE.mainlineFilter === mlId ? "" : mlId;
             STORE.setupCategory = "all";
+            STORE.setupView = "all";
             renderMomentum(); renderMainlines(); renderSetupRadar();
             const mCard = document.querySelector(`.m-card[data-mainline-id="${CSS.escape(mlId)}"]`);
             if (mCard) mCard.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -5845,44 +5970,72 @@
           return;
         }
 
+        const viewBtn = ev.target.closest("[data-setup-view]");
+        if (viewBtn) {
+          const v = viewBtn.dataset.setupView || "all";
+          STORE.setupView = v;
+          STORE.setupCategory = v === "actionable" ? "actionable" : "all";
+          STORE.setupFilterDrawerOpen = false;
+          renderSetupRadar();
+          scrollSetupCardsIntoViewIfPast();
+          return;
+        }
+        const filterToggleBtn = ev.target.closest("[data-toggle-setup-filters]");
+        if (filterToggleBtn) {
+          STORE.setupFilterDrawerOpen = !STORE.setupFilterDrawerOpen;
+          renderSetupRadar();
+          return;
+        }
+        const resetFilterBtn = ev.target.closest("[data-reset-setup-filters]");
+        if (resetFilterBtn) {
+          STORE.mainlineFilter = "";
+          STORE.setupSortMode = "mainline";
+          STORE.setupCategory = "all";
+          STORE.setupView = "all";
+          STORE.setupFilterDrawerOpen = false;
+          renderMomentum(); renderMainlines(); renderSetupRadar();
+          scrollSetupCardsIntoViewIfPast();
+          return;
+        }
         const mlBtn = ev.target.closest("[data-mainline-filter]");
         if (mlBtn) {
           const id = mlBtn.dataset.mainlineFilter || "";
           STORE.mainlineFilter = (!id || STORE.mainlineFilter === id) ? "" : id;
           STORE.setupCategory = "all";
+          STORE.setupView = "all";
+          STORE.setupFilterDrawerOpen = false;
           renderMomentum(); renderMainlines(); renderSetupRadar();
-          if (!mlBtn.closest("#setupQuickNav")) {
+          if (mlBtn.closest("#setupQuickNav")) {
+            scrollSetupCardsIntoViewIfPast();
+          } else {
             document.getElementById("setupHeading")?.scrollIntoView({ behavior: "smooth", block: "start" });
-          }
-          return;
-        }
-        const grpJumpBtn = ev.target.closest("[data-setup-group-jump]");
-        if (grpJumpBtn) {
-          const grpKey = grpJumpBtn.dataset.setupGroupJump || "";
-          if (STORE.setupSortMode !== "mainline") {
-            STORE.setupSortMode = "mainline";
-            renderSetupRadar();
-          }
-          if (grpKey) {
-            document.getElementById(`setupGroup_${grpKey}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
           }
           return;
         }
         const plotToggleBtn = ev.target.closest("[data-toggle-setup-plot]");
         if (plotToggleBtn) {
           STORE.setupPlotCollapsed = !STORE.setupPlotCollapsed;
-          try { localStorage.setItem("desk_setup_plot_collapsed_v1", STORE.setupPlotCollapsed ? "1" : "0"); } catch (_) {}
+          try { localStorage.setItem(PLOT_COLLAPSE_KEY, STORE.setupPlotCollapsed ? "1" : "0"); } catch (_) {}
           renderSetupRadar();
           return;
         }
         const sortBtn = ev.target.closest("[data-setup-sort]");
         if (sortBtn) {
           STORE.setupSortMode = sortBtn.dataset.setupSort === "score" ? "score" : "mainline";
+          STORE.setupFilterDrawerOpen = false;
           renderSetupRadar();
           return;
         }
         const catBtn = ev.target.closest("[data-setup-category]");
-        if (catBtn) { STORE.setupCategory = catBtn.dataset.setupCategory; renderSetupRadar(); return; }
+        if (catBtn) {
+          const cat = catBtn.dataset.setupCategory || "all";
+          STORE.setupCategory = cat;
+          STORE.setupView = cat === "actionable" ? "actionable" : "all";
+          STORE.setupFilterDrawerOpen = false;
+          renderSetupRadar();
+          scrollSetupCardsIntoViewIfPast();
+          return;
+        }
 
         const setupDot = ev.target.closest("[data-setup-focus]");
         if (setupDot) {
@@ -5917,9 +6070,10 @@
         if (jumpSym) {
           const sym = jumpSym.dataset.jumpSetup;
           let card = document.querySelector(`.setup-card[data-setup-sym="${CSS.escape(sym)}"]`);
-          if (!card && (STORE.mainlineFilter || STORE.setupCategory !== "all")) {
+          if (!card && (STORE.mainlineFilter || STORE.setupCategory !== "all" || STORE.setupView !== "all")) {
             STORE.mainlineFilter = "";
             STORE.setupCategory = "all";
+            STORE.setupView = "all";
             renderMomentum(); renderMainlines(); renderSetupRadar();
             card = document.querySelector(`.setup-card[data-setup-sym="${CSS.escape(sym)}"]`);
           }
@@ -5936,6 +6090,10 @@
 
       document.addEventListener("keydown", ev => {
         if (ev.key === "Escape") {
+          if (STORE.setupFilterDrawerOpen) {
+            STORE.setupFilterDrawerOpen = false;
+            renderSetupRadar();
+          }
           const symNotice = document.getElementById("symFocusNotice");
           if (symNotice) symNotice.remove();
           document.querySelectorAll(".active-card, .is-focus").forEach(n => {
@@ -5989,7 +6147,13 @@
       }).observe(document.getElementById("setupPlot"));
 
       try { STORE.quoteRibbonExpanded = localStorage.getItem(RIBBON_EXPAND_KEY) === "1"; } catch (_) {}
-      try { STORE.setupPlotCollapsed = localStorage.getItem("desk_setup_plot_collapsed_v1") === "1"; } catch (_) {}
+      try {
+        const savedPlotPref = localStorage.getItem(PLOT_COLLAPSE_KEY);
+        const isMobileVp = typeof window !== "undefined"
+          && typeof window.matchMedia === "function"
+          && window.matchMedia("(max-width: 639.98px)").matches;
+        STORE.setupPlotCollapsed = resolveInitialSetupPlotCollapsed(savedPlotPref, isMobileVp);
+      } catch (_) {}
       loadCache();
       if (STORE.state) applyState(); else if (STORE.live) renderQuoteRibbon();
       if (STORE.news) renderNews();
