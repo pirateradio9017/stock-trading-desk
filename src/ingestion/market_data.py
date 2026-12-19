@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import re
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -506,6 +507,33 @@ def _parse_yahoo_chart(
 
 
 _YFINANCE_CACHE_CONFIGURED = False
+_YFINANCE_FILTER_INSTALLED = False
+_YF_QUIET_TLS = threading.local()
+_YF_NOT_FOUND_MARKERS = ("404", "possibly delisted", "no price data", "quote not found", "no data found")
+
+
+class _YFinanceNotFoundDowngradeFilter(logging.Filter):
+    """Downgrade noisy yfinance 404/delisted ERROR logs to DEBUG for speculative news-discovered symbols."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not getattr(_YF_QUIET_TLS, "quiet", False):
+            return True
+        msg = record.getMessage()
+        low = msg.lower()
+        if record.levelno >= logging.ERROR or any(m in low for m in _YF_NOT_FOUND_MARKERS):
+            logger.debug("[yfinance-downgraded] %s", msg)
+            return False
+        return True
+
+
+def _install_yfinance_log_filter() -> None:
+    global _YFINANCE_FILTER_INSTALLED
+    if _YFINANCE_FILTER_INSTALLED:
+        return
+    yf_logger = logging.getLogger("yfinance")
+    if not any(isinstance(f, _YFinanceNotFoundDowngradeFilter) for f in yf_logger.filters):
+        yf_logger.addFilter(_YFinanceNotFoundDowngradeFilter())
+    _YFINANCE_FILTER_INSTALLED = True
 
 
 def _ensure_yfinance_cache_dir() -> str | None:
@@ -515,6 +543,7 @@ def _ensure_yfinance_cache_dir() -> str | None:
     import tempfile
     import yfinance as yf
 
+    _install_yfinance_log_filter()
     cache_dir = os.path.join(tempfile.gettempdir(), "py-yfinance")
     if _YFINANCE_CACHE_CONFIGURED:
         return cache_dir
@@ -528,13 +557,25 @@ def _ensure_yfinance_cache_dir() -> str | None:
         return None
 
 
-def _yfinance_fallback_sync(spec: SymbolSpec, *, timeout_sec: float = 6.0) -> SymbolSeries:
+def _yfinance_fallback_sync(
+    spec: SymbolSpec,
+    *,
+    timeout_sec: float = 6.0,
+    quiet_not_found: bool = False,
+) -> SymbolSeries:
     """Synchronous yfinance fallback when Yahoo v8 HTTP endpoint fails."""
     import yfinance as yf
 
     _ensure_yfinance_cache_dir()
-    ticker = yf.Ticker(spec.sym)
-    hist = ticker.history(period="1y", interval="1d", auto_adjust=False, timeout=timeout_sec)
+    prev_quiet = getattr(_YF_QUIET_TLS, "quiet", False)
+    if quiet_not_found:
+        _YF_QUIET_TLS.quiet = True
+    try:
+        ticker = yf.Ticker(spec.sym)
+        hist = ticker.history(period="1y", interval="1d", auto_adjust=False, timeout=timeout_sec)
+    finally:
+        if quiet_not_found:
+            _YF_QUIET_TLS.quiet = prev_quiet
     if hist is None or hist.empty or "Close" not in hist:
         raise ValueError(f"Empty yfinance history for {spec.sym}")
 
@@ -769,6 +810,7 @@ async def _fetch_single_symbol(
     yf_sem: asyncio.Semaphore | None = None,
     req_timeout_sec: float = 8.5,
     yf_timeout_sec: float = 8.0,
+    downgrade_not_found_log: bool = False,
 ) -> SymbolSeries:
     """Fetch a single symbol via Yahoo v8 with bounded retry and bounded yfinance fallback."""
     url_tpl = FEED_SOURCES["yahoo_v8"].url
@@ -776,6 +818,7 @@ async def _fetch_single_symbol(
     params = {"range": "1y", "interval": "1d", "includePrePost": "true"}
 
     last_exc: Exception | None = None
+    last_status: int | None = None
     async with sem:
         for attempt in range(2):
             try:
@@ -794,6 +837,7 @@ async def _fetch_single_symbol(
                         market_session=market_session,
                         now_utc=now_utc,
                     )
+                last_status = resp.status_code
                 last_exc = RuntimeError(f"HTTP {resp.status_code} for {spec.sym}")
                 if resp.status_code not in _RETRYABLE_HTTP_STATUSES:
                     break
@@ -802,21 +846,53 @@ async def _fetch_single_symbol(
             if attempt == 0:
                 await asyncio.sleep(0.35)
 
+    # For speculative news-mentioned symbols, avoid noisy redundant yfinance 404 probes on HTTP 404
+    if downgrade_not_found_log and last_status == 404:
+        logger.debug("Skipping yfinance fallback for speculative symbol %s (%s)", spec.sym, last_exc)
+        return SymbolSeries(
+            spec=spec,
+            dates=[],
+            closes=[],
+            quote=QuoteItem(
+                sym=spec.sym,
+                name=spec.name,
+                price=None,
+                chg=None,
+                source="unavailable",
+                tsUtc=format_utc_iso(now_utc),
+            ),
+        )
+
     try:
         yf_socket_timeout = min(6.0, yf_timeout_sec)
         if yf_sem is not None:
             async with yf_sem:
                 return await asyncio.wait_for(
-                    asyncio.to_thread(_yfinance_fallback_sync, spec, timeout_sec=yf_socket_timeout),
+                    asyncio.to_thread(
+                        _yfinance_fallback_sync,
+                        spec,
+                        timeout_sec=yf_socket_timeout,
+                        quiet_not_found=downgrade_not_found_log,
+                    ),
                     timeout=yf_timeout_sec,
                 )
         return await asyncio.wait_for(
-            asyncio.to_thread(_yfinance_fallback_sync, spec, timeout_sec=yf_socket_timeout),
+            asyncio.to_thread(
+                _yfinance_fallback_sync,
+                spec,
+                timeout_sec=yf_socket_timeout,
+                quiet_not_found=downgrade_not_found_log,
+            ),
             timeout=yf_timeout_sec,
         )
     except Exception as yf_exc:
         yf_detail = str(yf_exc) or type(yf_exc).__name__
-        logger.warning("Failed fetching %s (%s; yf=%s)", spec.sym, last_exc, yf_detail)
+        low_detail = f"{last_exc} {yf_detail}".lower()
+        is_not_found = (last_status == 404) or any(m in low_detail for m in _YF_NOT_FOUND_MARKERS) or "empty yfinance" in low_detail
+        if downgrade_not_found_log and is_not_found:
+            logger.debug("Speculative news symbol %s unavailable (%s; yf=%s)", spec.sym, last_exc, yf_detail)
+        else:
+            logger.warning("Failed fetching %s (%s; yf=%s)", spec.sym, last_exc, yf_detail)
         return SymbolSeries(
             spec=spec,
             dates=[],
@@ -1362,7 +1438,7 @@ _CATALYST_TICKER_CATALOG: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "CCJ": ("Cameco铀业", "equity_power", ("cameco", "ccj")),
 }
 _EXPLICIT_TICKER_RE = re.compile(
-    r"(?:(?:NASDAQ|NYSE)\s*[:：]\s*([A-Z]{2,5})\b|[（(]([A-Z]{2,5})(?:\.US|\.O|\.N)?[)）])"
+    r"(?:(?:NASDAQ|NYSE)\s*[:：]\s*([A-Z]{2,5})\b|[（(]([A-Z]{2,5})(?:\.US|\.O|\.N)?[)）]|(?<![A-Za-z0-9_])\$([A-Z]{2,5})\b)"
 )
 _NON_EQUITY_STOPWORDS = frozenset({
     "AI", "CEO", "CFO", "COO", "CTO", "SEC", "FED", "FOMC", "ECB", "BOJ", "OPEC",
@@ -1372,6 +1448,17 @@ _NON_EQUITY_STOPWORDS = frozenset({
     "YOY", "QOQ", "MOM", "EPS", "ROE", "FCF", "PE", "PEG", "IPO", "ATH", "API",
     "NDAA", "NATO", "DOJ", "FTC", "FDA", "EIA", "IEA", "IMF", "WTO", "VIX", "DXY",
     "NIST", "CISA", "FCC", "FAA", "EPA", "HHS", "DOD", "DOE", "DOC", "BIS", "PQC",
+    # Market-structure, macro, regulatory & geopolitical acronyms (never real equity tickers)
+    "NBBO", "SDR", "DRC",
+    "FINRA", "CFTC", "FDIC", "CFPB", "OFAC", "FSOC", "DTCC", "NSCC", "FICC",
+    "PCAOB", "FASB", "GAAP", "IFRS", "ESMA", "CSRC", "PBOC",
+    "SOFR", "LIBOR", "EFFR", "IORB", "ONRRP", "ZIRP", "NIRP", "SAAR",
+    "EBITDA", "EBIT", "ROIC", "WACC", "SPAC", "CAGR", "NFIB", "NAHB", "UMICH",
+    "ASEAN", "BRICS", "OECD", "APEC", "DPRK", "UNSC", "USMCA", "ITAR",
+    "FERC", "NERC", "ERCOT", "CAISO", "VWAP", "TWAP", "KYC", "AML", "SRO", "LBO",
+    "UST", "RRP", "TGA", "YCC", "UAE", "KSA", "GCC", "PRC", "ROK", "USA", "UK", "EU", "UN", "WHO",
+    "CHF", "AUD", "CAD", "NZD", "SGD", "INR", "BRL", "MXN", "ZAR", "TRY", "PLN", "SEK", "NOK", "DKK",
+    "USDT", "USDC", "HUD", "OSHA", "USDA", "USPS", "TSA", "NSA", "CIA", "FBI", "DHS", "DOT", "OMB", "CBO", "GAO",
 })
 
 
@@ -1655,10 +1742,10 @@ def discover_catalyst_symbols(
             if len(found) >= max_count:
                 return found
 
-    # 2) Explicit parenthesized or exchange-prefixed tickers in news wires: (TICKER) / NASDAQ:TICKER
+    # 2) Explicit parenthesized, exchange-prefixed, or cashtag tickers in news wires: (TICKER) / NASDAQ:TICKER / $TICKER
     for text in wire_texts:
         for m in _EXPLICIT_TICKER_RE.finditer(text or ""):
-            cand = (m.group(1) or m.group(2) or "").strip().upper()
+            cand = (m.group(1) or m.group(2) or m.group(3) or "").strip().upper()
             if not cand or cand in seen or cand in _NON_EQUITY_STOPWORDS:
                 continue
             seen.add(cand)
@@ -1721,6 +1808,7 @@ async def enrich_snapshot_with_catalysts(
     specs = [*pinned_specs, *discovered]
     if not specs:
         return market
+    pinned_sym_set = {sp.sym for sp in pinned_specs}
 
     market_session = market.live.marketSession
     sem = asyncio.Semaphore(8)
@@ -1741,6 +1829,7 @@ async def enrich_snapshot_with_catalysts(
                     yf_sem=yf_sem,
                     req_timeout_sec=min(5.0, timeout_sec),
                     yf_timeout_sec=4.0,
+                    downgrade_not_found_log=(sp.sym not in pinned_sym_set),
                 )
                 for sp in specs
             )

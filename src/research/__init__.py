@@ -696,7 +696,7 @@ def _build_ledger_aligned_stance(
     if nonzero_items:
         holding_bits = [f"{sym} {pct}%" for pct, sym, _ in nonzero_items]
         ranked_mls = [ml for ml, pct in sorted(ml_alloc.items(), key=lambda kv: (-kv[1], kv[0])) if pct > 0]
-        ml_bits = [f"{ml}({ml_alloc[ml]}%)" for ml in ranked_mls[:3]]
+        ml_bits = [f"{ml}({ml_alloc[ml]}%)" for ml in ranked_mls]
         if indep_alloc > 0:
             ml_bits.append(f"独立({indep_alloc}%)")
         alloc_detail = " + ".join(holding_bits) + (" · " + "/".join(ml_bits) if ml_bits else "")
@@ -955,18 +955,41 @@ def _reconcile_stance_clause_with_allocations(
             has_symbol_alloc_conflict = True
             break
 
-    # (5b) Mainline & independent bucket percentage reconciliation (e.g. M4(4%)/独立(4%) vs 独立(8%))
+    # (5b) Mainline & independent bucket completeness + arithmetic conservation check
     has_bucket_alloc_conflict = False
+    reported_mls: dict[str, int] = {}
     for m_bkt in _STANCE_ML_BUCKET_PCT_RE.finditer(clean_stance):
         mid = m_bkt.group(1).upper()
-        if int(round(float(m_bkt.group(2)))) != ml_alloc.get(mid, 0):
+        val = int(round(float(m_bkt.group(2))))
+        if mid in reported_mls and reported_mls[mid] != val:
             has_bucket_alloc_conflict = True
             break
+        reported_mls[mid] = val
+        if val != ml_alloc.get(mid, 0):
+            has_bucket_alloc_conflict = True
+            break
+    reported_indep: int | None = None
     if not has_bucket_alloc_conflict:
         for m_ind in _STANCE_INDEP_BUCKET_PCT_RE.finditer(clean_stance):
-            if int(round(float(m_ind.group(1)))) != indep_alloc:
+            val = int(round(float(m_ind.group(1))))
+            if reported_indep is not None and reported_indep != val:
                 has_bucket_alloc_conflict = True
                 break
+            reported_indep = val
+            if val != indep_alloc:
+                has_bucket_alloc_conflict = True
+                break
+    if not has_bucket_alloc_conflict:
+        if total_alloc == 0:
+            if any(v > 0 for v in reported_mls.values()) or (reported_indep or 0) > 0:
+                has_bucket_alloc_conflict = True
+        else:
+            missing_nonzero_mls = [mid for mid, pct in ml_alloc.items() if pct > 0 and reported_mls.get(mid) != pct]
+            missing_indep = indep_alloc > 0 and reported_indep != indep_alloc
+            extra_indep = indep_alloc == 0 and (reported_indep or 0) > 0
+            reported_sum = sum(reported_mls.values()) + (reported_indep or 0)
+            if missing_nonzero_mls or missing_indep or extra_indep or reported_sum != total_alloc:
+                has_bucket_alloc_conflict = True
 
     defensive_anchors: set[str] = {
         str(getattr(s, "symbol", "") or "").strip().upper()

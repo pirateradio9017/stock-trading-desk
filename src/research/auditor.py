@@ -1455,6 +1455,75 @@ def _match_official_calendar_url(ev: CalendarEvent) -> tuple[str | None, str]:
     return None, ""
 
 
+_AUDIT_ML_BUCKET_PCT_RE = re.compile(r"(?<![A-Z0-9])(M[1-5])\s*[（(]\s*(\d+(?:\.\d+)?)\s*%\s*[）)]")
+_AUDIT_INDEP_BUCKET_PCT_RE = re.compile(r"独立\s*[（(]\s*(\d+(?:\.\d+)?)\s*%\s*[）)]")
+
+
+def audit_stance_allocation_conservation(stance: str, setups: list[Any]) -> tuple[bool, list[str]]:
+    """Verify meta.stance mainline + independent bucket percentages conserve total setup allocation."""
+    ml_alloc: dict[str, int] = {f"M{i}": 0 for i in range(1, 6)}
+    indep_alloc = 0
+    for s in setups:
+        pct = int(round(float(getattr(s, "position_pct", 0.0) or 0.0)))
+        if pct <= 0:
+            continue
+        ml_id = str(getattr(s, "mainline", "") or "").strip().upper()
+        if ml_id in ml_alloc:
+            ml_alloc[ml_id] += pct
+        else:
+            indep_alloc += pct
+    total_alloc = sum(ml_alloc.values()) + indep_alloc
+
+    text = str(stance or "")
+    reported_mls: dict[str, int] = {}
+    errors: list[str] = []
+    for m_bkt in _AUDIT_ML_BUCKET_PCT_RE.finditer(text):
+        mid = m_bkt.group(1).upper()
+        val = int(round(float(m_bkt.group(2))))
+        if mid in reported_mls and reported_mls[mid] != val:
+            errors.append(f"meta.stance 主线 {mid} 重复出现且数值冲突({reported_mls[mid]}% vs {val}%)")
+        reported_mls[mid] = val
+    reported_indep: int | None = None
+    for m_ind in _AUDIT_INDEP_BUCKET_PCT_RE.finditer(text):
+        val = int(round(float(m_ind.group(1))))
+        if reported_indep is not None and reported_indep != val:
+            errors.append(f"meta.stance 独立仓位重复出现且数值冲突({reported_indep}% vs {val}%)")
+        reported_indep = val
+
+    if total_alloc == 0:
+        bad_mls = [f"{mid}({v}%)" for mid, v in sorted(reported_mls.items()) if v > 0]
+        if bad_mls:
+            errors.append(f"总配置仓位为0%但meta.stance含非零主线: {'/'.join(bad_mls)}")
+        if (reported_indep or 0) > 0:
+            errors.append(f"总配置仓位为0%但meta.stance含非零独立仓位({reported_indep}%)")
+        return len(errors) == 0, errors
+
+    for mid in ("M1", "M2", "M3", "M4", "M5"):
+        actual = ml_alloc[mid]
+        rep = reported_mls.get(mid)
+        if actual > 0:
+            if rep is None:
+                errors.append(f"meta.stance 缺席持仓主线 {mid}({actual}%)")
+            elif rep != actual:
+                errors.append(f"meta.stance 主线 {mid} 数值不符(文案{rep}% != 实配{actual}%)")
+        elif (rep or 0) > 0:
+            errors.append(f"meta.stance 误报零仓主线 {mid}({rep}%)")
+
+    if indep_alloc > 0:
+        if reported_indep is None:
+            errors.append(f"meta.stance 缺席独立仓位({indep_alloc}%)")
+        elif reported_indep != indep_alloc:
+            errors.append(f"meta.stance 独立仓位不符(文案{reported_indep}% != 实配{indep_alloc}%)")
+    elif (reported_indep or 0) > 0:
+        errors.append(f"meta.stance 误报零仓独立仓位({reported_indep}%)")
+
+    reported_sum = sum(reported_mls.values()) + (reported_indep or 0)
+    if reported_sum != total_alloc:
+        errors.append(f"meta.stance 分主线+独立仓位之和({reported_sum}%) != 总配置仓位({total_alloc}%)")
+
+    return len(errors) == 0, errors
+
+
 def _soften_unsupported_causal_headline(text: str) -> tuple[str, bool]:
     """Replace strong unverified causal verbs (e.g. '拉翻') with associative wording when lacking direct proof."""
     if not text or not _UNVERIFIED_CAUSAL_CLAIM_RE.search(text):
@@ -2856,7 +2925,13 @@ def audit_and_repair_state(
         )
     )
 
-    # --- Dimension 6: Quantitative Consistency ---
+    # --- Dimension 6: Quantitative Consistency & Stance Allocation Conservation ---
+    stance_alloc_ok, stance_alloc_errs = audit_stance_allocation_conservation(
+        repaired_state.meta.stance,
+        repaired_state.setups,
+    )
+    if not stance_alloc_ok:
+        warnings.extend(stance_alloc_errs[:3])
     scissor_series_count = len(repaired_state.analytics.linkageTrend.series)
     if scissor_series_count < 4:
         warnings.append(f"30D 剪刀差有效序列仅 {scissor_series_count} 条（部分标的缺共同起始价已诚实跳过）")
@@ -2867,12 +2942,22 @@ def audit_and_repair_state(
         and len(repaired_state.analytics.rotationAssets) >= 5
         and len(repaired_state.analytics.linkageTrend.labels) >= 5
         and scissor_series_count >= 2
+        and stance_alloc_ok
+    )
+    dim6_detail = (
+        "6x6 相关性、30D 剪刀差、轮动指标与主线仓位守恒均对齐"
+        if dim6_ok
+        else (
+            "; ".join(stance_alloc_errs[:2])
+            if not stance_alloc_ok
+            else "量化分析块不完整"
+        )
     )
     checks.append(
         AuditCheck(
             dim="定量一致性与防幻觉",
             passed=dim6_ok,
-            detail="6x6 相关性、30D 剪刀差、轮动指标与实测行情对齐" if dim6_ok else "量化分析块不完整",
+            detail=dim6_detail,
             repaired=quant_repaired,
         )
     )

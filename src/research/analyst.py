@@ -749,8 +749,8 @@ def _reconcile_draft_source_urls(draft: ResearchDraft, bundle: IngestionBundle) 
 _BRIEFING_SECTION_HEADER_RE = re.compile(r"^===\s*(\d+[a-z]?)\.", re.MULTILINE)
 _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "10": 10,
-    "8": 20,
-    "4b": 25,
+    "4b": 20,
+    "8": 25,
     "7": 60,
     "6": 62,
     "4c": 65,
