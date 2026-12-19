@@ -2125,17 +2125,11 @@ process.on('beforeExit', () => {
       assert.ok(tdHtml.includes('id="setupQuickNav"'), 'Expected #setupQuickNav container above #setupPlot');
       assert.ok(tdHtml.includes('id="setupGroup_${esc(grpKey)}"'), 'Expected group anchor IDs setupGroup_<key>');
       assert.ok(tdHtml.includes('scroll-margin-top: 72px;'), 'Expected scroll-margin-top: 72px on .setup-group-head');
-      assert.ok(tdHtml.includes('data-toggle-setup-plot'), 'Expected scatter plot collapse/expand toggle');
 
-      // 9. Sticky single-row quick nav, collapsible filter drawer, and mobile default collapsed scatter plot
-      const mViewHelpers = tdHtml.match(/function isSetupZeroWatch\(row\) \{[\s\S]*?function resolveInitialSetupPlotCollapsed\(savedPref, isMobileViewport\) \{[\s\S]*?\n      \}/);
-      assert.ok(mViewHelpers, 'Expected isSetupZeroWatch and resolveInitialSetupPlotCollapsed in frontend/index.html');
-      vm.runInContext(mViewHelpers[0], ordCtx);
-
-      assert.equal(ordCtx.resolveInitialSetupPlotCollapsed(null, true), true, 'Mobile viewport without saved pref must default-collapse #setupPlot');
-      assert.equal(ordCtx.resolveInitialSetupPlotCollapsed(null, false), false, 'Desktop viewport without saved pref must default-expand #setupPlot');
-      assert.equal(ordCtx.resolveInitialSetupPlotCollapsed('0', true), false, 'Saved expand preference must override mobile default');
-      assert.equal(ordCtx.resolveInitialSetupPlotCollapsed('1', false), true, 'Saved collapse preference must override desktop default');
+      // 9. Sticky single-row quick nav, collapsible filter drawer, and always-visible #setupPlot
+      const mZeroWatch = tdHtml.match(/function isSetupZeroWatch\(row\) \{[\s\S]*?\n      \}/);
+      assert.ok(mZeroWatch, 'Expected isSetupZeroWatch in frontend/index.html');
+      vm.runInContext(mZeroWatch[0], ordCtx);
 
       assert.equal(ordCtx.isSetupZeroWatch({ mainline: 'M1', mainline_binding_status: 'BOUND', category: 'watch', position_pct: 0 }), true);
       assert.equal(ordCtx.isSetupZeroWatch({ mainline: 'INDEPENDENT', mainline_binding_status: 'UNBOUND_STANDALONE', category: 'dip', position_pct: 0 }), true);
@@ -2146,6 +2140,15 @@ process.on('beforeExit', () => {
         tdHtml.includes('position: sticky; top: calc(max(12px, env(safe-area-inset-top)) + 48px); z-index: 9;'),
         'Expected sticky positioning on #setupQuickNav below main sticky nav'
       );
+      assert.ok(
+        tdHtml.includes('display: flex; flex-wrap: nowrap; align-items: center; gap: 5px;'),
+        'Expected #setupQuickNav main bar to stay strictly single-row (flex-wrap: nowrap)'
+      );
+      assert.ok(
+        tdHtml.includes('.sqn-btn.sqn-filter-toggle { margin-left: auto; flex-shrink: 0; }'),
+        'Expected filter toggle button pinned right in the single-row quick bar'
+      );
+      assert.equal(tdHtml.includes('.sqn-bar { flex-wrap: wrap'), false, 'Quick bar must not wrap into two rows on mobile');
       assert.ok(tdHtml.includes('id="setupFilterDrawer" hidden'), 'Expected default-hidden #setupFilterDrawer');
       assert.ok(tdHtml.includes('data-toggle-setup-filters'), 'Expected filter drawer toggle button');
       assert.ok(tdHtml.includes('data-reset-setup-filters'), 'Expected reset filters button inside drawer');
@@ -2153,7 +2156,10 @@ process.on('beforeExit', () => {
         tdHtml.includes('data-setup-view=') && tdHtml.includes('"alloc_mainline"') && tdHtml.includes('"watch_zero"'),
         'Expected 4 primary view tabs including alloc_mainline and watch_zero'
       );
-      assert.ok(tdHtml.includes('window.matchMedia("(max-width: 639.98px)")'), 'Expected mobile viewport matchMedia check on boot');
+      assert.equal(tdHtml.includes('data-toggle-setup-plot'), false, '#setupPlot collapse toggle button must be removed');
+      assert.equal(tdHtml.includes('setupPlotCollapsed'), false, 'setupPlotCollapsed state must be removed so #setupPlot is always shown');
+      assert.equal(tdHtml.includes('PLOT_COLLAPSE_KEY'), false, 'PLOT_COLLAPSE_KEY persistence must be removed');
+      assert.equal(tdHtml.includes('plotEl.hidden'), false, '#setupPlot must never be hidden programmatically');
       assert.equal(tdHtml.includes('data-setup-group-jump'), false, 'Old group-jump block must be removed');
     }
 

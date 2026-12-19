@@ -976,18 +976,12 @@
     }
     .setup-quick-nav[hidden] { display: none; }
     .sqn-bar {
-      display: flex; align-items: center; justify-content: space-between;
-      gap: 8px; flex-wrap: nowrap; min-width: 0; max-width: 100%;
+      display: flex; flex-wrap: nowrap; align-items: center; gap: 5px;
+      overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+      min-width: 0; max-width: 100%;
     }
-    .sqn-views {
-      display: flex; align-items: center; gap: 5px;
-      flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none;
-      -webkit-overflow-scrolling: touch;
-    }
-    .sqn-views::-webkit-scrollbar { display: none; }
-    .sqn-actions {
-      display: flex; align-items: center; gap: 5px; flex-shrink: 0; margin-left: auto;
-    }
+    .sqn-bar::-webkit-scrollbar { display: none; }
+    .sqn-lbl-short { display: none; }
     .sqn-btn {
       appearance: none; display: inline-flex; align-items: center; gap: 4px;
       padding: 4.5px 10px; border-radius: 999px;
@@ -1000,15 +994,10 @@
       background: var(--ink); border-color: var(--ink); color: #FFF;
     }
     .sqn-btn.sqn-view.active .sqn-cnt { background: rgba(255,255,255,.20); color: #FFF; }
+    .sqn-btn.sqn-filter-toggle { margin-left: auto; flex-shrink: 0; }
     .sqn-btn.sqn-filter-toggle.is-active,
     .sqn-btn.sqn-filter-toggle[aria-expanded="true"] {
       background: var(--sage); border-color: var(--sage); color: #FFF;
-    }
-    .sqn-btn.sqn-plot-toggle {
-      background: #F4F8F6; border-color: rgba(46,111,94,.28); color: var(--sage);
-    }
-    .sqn-btn.sqn-plot-toggle[aria-expanded="true"] {
-      background: rgba(46,111,94,.12);
     }
     .sqn-cnt {
       font-family: var(--mono); font-size: 10.5px; font-weight: 700;
@@ -1062,7 +1051,6 @@
     .plot-key-cn { font-size: 11px; font-weight: 500; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .plot-key-meta { font-family: var(--mono); font-size: 10.5px; font-weight: 500; color: var(--muted); white-space: nowrap; }
     #setupPlot { min-width: 0; padding: 12px 12px 10px; }
-    #setupPlot[hidden] { display: none; }
 
     .session-card { margin: .5rem 0 .9rem; padding: .8rem 1rem; background: var(--sub); border-left: 3px solid var(--sage); border-radius: 8px; }
     .session-card h3, .rotation-subhead { margin: .35rem 0; font-size: .95rem; }
@@ -1231,11 +1219,12 @@
       .setup-title-wrap { gap: 6px; flex-wrap: wrap; }
       .setup-ml-tag { font-size: 10.5px; padding: 2px 6px; }
       .setup-pos-pill { font-size: 11px; padding: 2.5px 8.5px; }
-      .setup-quick-nav { padding: 7px 8px; border-radius: 12px; }
-      .sqn-bar { flex-wrap: wrap; gap: 6px; }
-      .sqn-views { flex: 1 1 100%; gap: 4px; }
-      .sqn-actions { width: 100%; justify-content: flex-end; gap: 5px; }
-      .sqn-btn { padding: 4px 8px; font-size: 11px; }
+      .setup-quick-nav { padding: 6px 6px; border-radius: 12px; }
+      .sqn-bar { gap: 4px; }
+      .sqn-btn { padding: 4px 6.5px; font-size: 11px; gap: 3px; }
+      .sqn-cnt { font-size: 10px; padding: 0 3.5px; }
+      .sqn-lbl-full { display: none; }
+      .sqn-lbl-short { display: inline; }
       .sqn-drawer-row { flex-direction: column; gap: 4px; }
       .sqn-lbl { padding-top: 0; }
       .setup-card { padding: 15px 14px; }
@@ -1546,7 +1535,6 @@
         setupFilterDrawerOpen: false,
         setupSortMode: "mainline", // "mainline" | "score"
         setupPlotMode: "conviction", // "conviction" | "pe"
-        setupPlotCollapsed: false,
         quoteRibbonExpanded: false,
         historyExpanded: false,
         redUp: true,
@@ -2982,7 +2970,6 @@
 
       /* Ticker Strip */
       const RIBBON_EXPAND_KEY = "desk-ribbon-expanded-v1";
-      const PLOT_COLLAPSE_KEY = "desk_setup_plot_collapsed_v1";
       function syncQuoteRibbonToggle(count) {
         const el = document.getElementById("quoteRibbon");
         const btn = document.getElementById("toggleQuoteRibbon");
@@ -3807,12 +3794,6 @@
         return g === "watch_mainline" || g === "watch_standalone";
       }
 
-      function resolveInitialSetupPlotCollapsed(savedPref, isMobileViewport) {
-        if (savedPref === "1") return true;
-        if (savedPref === "0") return false;
-        return Boolean(isMobileViewport);
-      }
-
       function scrollSetupCardsIntoViewIfPast() {
         const cardsEl = document.getElementById("setupCards");
         if (!cardsEl) return;
@@ -3900,16 +3881,16 @@
           quickNavEl.hidden = !allRows.length;
           if (allRows.length) {
             const viewTabs = [
-              ["all", "全部", viewCounts.all],
-              ["actionable", "★ 可击球", viewCounts.actionable],
-              ["alloc_mainline", "主线配仓", viewCounts.alloc_mainline],
-              ["watch_zero", "0%观察", viewCounts.watch_zero],
+              ["all", "全部", "全部", viewCounts.all],
+              ["actionable", "★ 可击球", "★可击球", viewCounts.actionable],
+              ["alloc_mainline", "主线配仓", "主线", viewCounts.alloc_mainline],
+              ["watch_zero", "0%观察", "观察", viewCounts.watch_zero],
             ];
-            const viewBtnsHtml = viewTabs.map(([vKey, vLabel, vCnt]) => {
+            const viewBtnsHtml = viewTabs.map(([vKey, vFull, vShort, vCnt]) => {
               const isActive = vKey === "all"
                 ? (STORE.setupView === "all" && STORE.setupCategory === "all")
                 : (STORE.setupView === vKey);
-              return `<button type="button" class="sqn-btn sqn-view${isActive ? " active" : ""}" data-setup-view="${esc(vKey)}" role="tab" aria-selected="${isActive ? "true" : "false"}">${esc(vLabel)}<span class="sqn-cnt">${vCnt}</span></button>`;
+              return `<button type="button" class="sqn-btn sqn-view${isActive ? " active" : ""}" data-setup-view="${esc(vKey)}" aria-pressed="${isActive ? "true" : "false"}"><span class="sqn-lbl-full">${esc(vFull)}</span><span class="sqn-lbl-short">${esc(vShort)}</span><span class="sqn-cnt">${vCnt}</span></button>`;
             }).join("");
 
             const activeFilterParts = [];
@@ -3924,17 +3905,9 @@
               ? `${activeFilterParts.slice(0, 2).join("·")}+${activeFilterParts.length - 2}`
               : activeFilterParts.join("·");
             const filterBtnLabel = `${filterSummary ? `${filterSummary} · ` : ""}筛选 ${drawerOpen ? "▴" : "▾"}`;
-            const collapsed = Boolean(STORE.setupPlotCollapsed);
-            const plotBtnLabel = collapsed ? "全景图 ▾" : "全景图 ▴";
 
             if (quickBarEl) {
-              quickBarEl.innerHTML = `
-                <div class="sqn-views" role="tablist" aria-label="推票快捷视图">${viewBtnsHtml}</div>
-                <div class="sqn-actions">
-                  <button type="button" class="sqn-btn sqn-filter-toggle${hasDrawerFilters ? " is-active" : ""}" data-toggle-setup-filters aria-expanded="${drawerOpen ? "true" : "false"}" aria-controls="setupFilterDrawer">${esc(filterBtnLabel)}</button>
-                  <button type="button" class="sqn-btn sqn-plot-toggle" data-toggle-setup-plot aria-expanded="${collapsed ? "false" : "true"}" aria-controls="setupPlot">${plotBtnLabel}</button>
-                </div>
-              `;
+              quickBarEl.innerHTML = `${viewBtnsHtml}<button type="button" class="sqn-btn sqn-filter-toggle${hasDrawerFilters ? " is-active" : ""}" data-toggle-setup-filters aria-expanded="${drawerOpen ? "true" : "false"}" aria-controls="setupFilterDrawer">${esc(filterBtnLabel)}</button>`;
             }
 
             if (mlPillsEl) {
@@ -3968,8 +3941,6 @@
         }
 
         const plotEl = document.getElementById("setupPlot");
-        plotEl.hidden = Boolean(STORE.setupPlotCollapsed);
-        if (!STORE.setupPlotCollapsed) {
         const mode = STORE.setupPlotMode;
         const pts = visible.flatMap((row, idx) => {
           const dd = numOrNull(row.drawdown_52w_pct) ?? 0;
@@ -4112,7 +4083,6 @@
           </svg>`;
         } else {
           plotEl.innerHTML = toolbarHtml + '<div class="empty-box">当前筛选条件下暂无匹配散点标的。</div>';
-        }
         }
 
         const qm = quoteMap();
@@ -6012,13 +5982,6 @@
           }
           return;
         }
-        const plotToggleBtn = ev.target.closest("[data-toggle-setup-plot]");
-        if (plotToggleBtn) {
-          STORE.setupPlotCollapsed = !STORE.setupPlotCollapsed;
-          try { localStorage.setItem(PLOT_COLLAPSE_KEY, STORE.setupPlotCollapsed ? "1" : "0"); } catch (_) {}
-          renderSetupRadar();
-          return;
-        }
         const sortBtn = ev.target.closest("[data-setup-sort]");
         if (sortBtn) {
           STORE.setupSortMode = sortBtn.dataset.setupSort === "score" ? "score" : "mainline";
@@ -6138,7 +6101,6 @@
       })();
       let plotWidth = 0;
       new ResizeObserver(([entry]) => {
-        if (STORE.setupPlotCollapsed) return;
         const width = Math.round(entry.contentRect.width);
         if (width && width !== plotWidth && STORE.state) {
           plotWidth = width;
@@ -6147,13 +6109,6 @@
       }).observe(document.getElementById("setupPlot"));
 
       try { STORE.quoteRibbonExpanded = localStorage.getItem(RIBBON_EXPAND_KEY) === "1"; } catch (_) {}
-      try {
-        const savedPlotPref = localStorage.getItem(PLOT_COLLAPSE_KEY);
-        const isMobileVp = typeof window !== "undefined"
-          && typeof window.matchMedia === "function"
-          && window.matchMedia("(max-width: 639.98px)").matches;
-        STORE.setupPlotCollapsed = resolveInitialSetupPlotCollapsed(savedPlotPref, isMobileVp);
-      } catch (_) {}
       loadCache();
       if (STORE.state) applyState(); else if (STORE.live) renderQuoteRibbon();
       if (STORE.news) renderNews();
