@@ -531,7 +531,7 @@ def test_screener_url_preserves_scrids_and_yfinance_fallback_is_bounded(monkeypa
 
     received_timeouts: list[float] = []
 
-    def slow_yf(spec, *, timeout_sec=6.0):
+    def slow_yf(spec, *, timeout_sec=6.0, quiet_not_found=False):
         received_timeouts.append(timeout_sec)
         time_mod.sleep(0.55)
         raise AssertionError('should have timed out before completing')

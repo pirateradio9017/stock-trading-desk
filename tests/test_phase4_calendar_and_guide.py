@@ -837,7 +837,7 @@ def test_v403_sync_stance_deduplicates_leading_alloc_prefix_and_normalizes_zero_
         plain_guide="当前仅配置 8% 仓位（LMT 4% + TLT 3% + META 1%），耐心盯盘。",
         next_gate="12-14 09:30 ET 开盘",
         regime="防御偏谨慎",
-        stance="实际持仓8%：TLT 3% + LMT 4% + META 1%，防御对冲为骨架；M1–M3硬核半导体/光模块0%仓仅作进攻盯盘焦点",
+        stance="实际持仓8%：TLT 3% + LMT 4% + META 1% · M4(4%)/独立(4%)，防御对冲为骨架；M1–M3硬核半导体/光模块0%仓仅作进攻盯盘焦点",
         vix_note="ok",
         tnx_note="ok",
         btc_note="ok",
@@ -1183,7 +1183,7 @@ def test_v406_stance_blocks_dropped_ghost_holdings_total_drift_and_guarantees_wa
         "",
     ):
         verbless_meta = base_meta.model_copy(
-            update={"stance": f"{prefix}TLT 3% + LMT 4% + META 1%"}
+            update={"stance": f"{prefix}TLT 3% + LMT 4% + META 1% · M4(4%)/独立(4%)"}
         )
         synced_verbless = _sync_stance_with_setups(
             verbless_meta,
@@ -1192,7 +1192,7 @@ def test_v406_stance_blocks_dropped_ghost_holdings_total_drift_and_guarantees_wa
             engine_mode="deepseek",
             portfolio_pct=8,
         )
-        assert synced_verbless.stance == "8% 仓位 · TLT 3% + LMT 4% + META 1%", f"Failed for prefix {prefix!r}: {synced_verbless.stance!r}"
+        assert synced_verbless.stance == "8% 仓位 · TLT 3% + LMT 4% + META 1% · M4(4%)/独立(4%)", f"Failed for prefix {prefix!r}: {synced_verbless.stance!r}"
 
     # 6) Real holding misstated as 0% and system prompt echo ("禁误写为") both trigger SSOT overwrite; SSOT re-sync is idempotent
     zeroed_holding_meta = base_meta.model_copy(

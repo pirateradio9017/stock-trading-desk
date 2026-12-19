@@ -100,7 +100,7 @@ jobs:
 
           SSH_USER="${VPS_USER:-root}"
           SSH_PORT="${VPS_PORT:-22}"
-          SKIP_VAL="${SKIP_REFRESH_INPUT:-0}"
+          SKIP_VAL="${SKIP_REFRESH_INPUT:-1}"
 
           install -m 700 -d ~/.ssh
           printf '%s\n' "${VPS_SSH_KEY}" > ~/.ssh/vps_deploy_ed25519

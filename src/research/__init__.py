@@ -1099,7 +1099,7 @@ def _sync_stance_with_setups(
     engine_mode: str,
     portfolio_pct: int | None,
 ) -> Any:
-    if engine_mode not in ("deepseek", "gemini"):
+    if engine_mode not in ("deepseek", "gemini", "deterministic_fallback"):
         return meta
     total_alloc = int(round(sum(s.position_pct for s in setups if s.position_pct > 0)))
     updates: dict[str, Any] = {}
