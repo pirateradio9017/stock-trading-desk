@@ -2099,6 +2099,33 @@ process.on('beforeExit', () => {
       assert.equal(mediaMatches.length, 3, `Expected exactly 3 standard responsive @media breakpoints, got ${mediaMatches.length}: ${JSON.stringify(mediaMatches)}`);
       assert.ok(tdHtml.includes('data-setup-sort="mainline"') && tdHtml.includes('data-setup-sort="score"'));
       assert.ok(tdHtml.includes('0% 财报盲盒禁开新仓') && tdHtml.includes('setup-cap-strip'));
+
+      // 8. Non-repeating alloc/watch render groups, quick nav anchors, and compact M1-M5 / 独立 tags
+      const mRenderHelpers = tdHtml.match(/function classifySetupRenderGroup\(row\) \{[\s\S]*?function formatSetupMainlineShortTag\(row, fullTitle = ""\) \{[\s\S]*?\n      \}/);
+      assert.ok(mRenderHelpers, 'Expected classifySetupRenderGroup and formatSetupMainlineShortTag in frontend/index.html');
+      vm.runInContext(mRenderHelpers[0], ordCtx);
+
+      const allocWatchAvoidMix = [
+        ...allocMixSetups,
+        { symbol: 'BAD_WATCH', mainline_binding_status: 'BOUND', mainline: 'M4', category: 'avoid', conviction_score: 20, position_pct: 0, rank: 5 },
+      ];
+      const orderedFull = ordCtx.orderSetupsForDisplay(allocWatchAvoidMix, 'mainline');
+      const renderGroups = orderedFull.map((r) => ordCtx.classifySetupRenderGroup(r));
+      assert.deepEqual(
+        Array.from(renderGroups),
+        ['alloc_mainline', 'alloc_standalone', 'watch_mainline', 'watch_standalone', 'avoid'],
+        'Render groups must be strictly monotonic and non-repeating after alloc-first ordering'
+      );
+      assert.equal(ordCtx.formatSetupMainlineShortTag({ mainline: 'M1', mainline_binding_status: 'BOUND' }, 'M1 AI算力链'), 'M1');
+      assert.equal(ordCtx.formatSetupMainlineShortTag({ mainline: 'M5' }, 'M5 数字资产'), 'M5');
+      assert.equal(ordCtx.formatSetupMainlineShortTag({ mainline: 'M3', mainline_binding_status: 'UNBOUND_STANDALONE' }, 'M3 抗通胀'), '独立');
+      assert.equal(ordCtx.formatSetupMainlineShortTag({ mainline: 'INDEPENDENT', mainline_binding_status: 'UNBOUND_STANDALONE' }, '独立相对强弱'), '独立');
+      assert.equal(ordCtx.formatSetupMainlineShortTag({ mainline: 'OTHER' }, '其他题材'), '独立');
+      assert.equal(ordCtx.formatSetupMainlineShortTag({ mainline: '', mainline_title: '' }, ''), '');
+      assert.ok(tdHtml.includes('id="setupQuickNav"'), 'Expected #setupQuickNav container above #setupPlot');
+      assert.ok(tdHtml.includes('id="setupGroup_${esc(grpKey)}"'), 'Expected group anchor IDs setupGroup_<key>');
+      assert.ok(tdHtml.includes('scroll-margin-top: 72px;'), 'Expected scroll-margin-top: 72px on .setup-group-head');
+      assert.ok(tdHtml.includes('data-toggle-setup-plot'), 'Expected scatter plot collapse/expand toggle');
     }
 
     const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');
