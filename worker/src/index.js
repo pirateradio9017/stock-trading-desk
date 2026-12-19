@@ -2241,7 +2241,7 @@ function classifyNewsTagForWire(title, summary = "") {
   return classifyNewsTag(`${title} ${summary}`);
 }
 
-const HARD_NOISE_TITLE_RE = /(个股掘金|概念热股|证券之星|\(NVDA\.US\)|-\s*Moomoo$|-\s*富途牛牛$|涨停[：:].*概念)/i;
+const HARD_NOISE_TITLE_RE = /(个股掘金|概念热股|证券之星|\(NVDA\.US\)|-\s*Moomoo$|-\s*富途牛牛$|涨停[：:].*概念|\$[^$\n]{1,48}\([A-Za-z0-9.\-]{1,12}\.(?:US|HK|SH|SZ|N|O)\)\$|距离回本|冲啊|晒单|持仓盈亏|stock\s+price,\s*news,\s*quote\s+and\s+history|stock\s+price\s+and\s+data|实时价格[、,，]?图表和市场数据|\(derivatives\)\s*价格)/i;
 
 function isBoilerplateNoise(title) {
   if (HARD_NOISE_TITLE_RE.test(title)) return true;

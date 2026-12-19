@@ -606,7 +606,18 @@ _US_RELEVANCE_RE = _compile_kw_regex(
 
 
 _HARD_NOISE_TITLE_RE = re.compile(
-    r"(个股掘金|概念热股|证券之星|\(NVDA\.US\)|-\s*Moomoo$|-\s*富途牛牛$|涨停[：:].*概念)",
+    r"(个股掘金|概念热股|证券之星|\(NVDA\.US\)|-\s*Moomoo$|-\s*富途牛牛$|涨停[：:].*概念|"
+    r"\$[^$\n]{1,48}\([A-Za-z0-9.\-]{1,12}\.(?:US|HK|SH|SZ|N|O)\)\$|"
+    r"距离回本|冲啊|晒单|持仓盈亏|"
+    r"stock\s+price,\s*news,\s*quote\s+and\s+history|"
+    r"stock\s+price\s+and\s+data|"
+    r"实时价格[、,，]?图表和市场数据|"
+    r"\(derivatives\)\s*价格)",
+    re.IGNORECASE,
+)
+
+_UGC_LINK_RE = re.compile(
+    r"(/community/(?:feed|post)|guba\.eastmoney\.com|xueqiu\.com/u/|reddit\.com)",
     re.IGNORECASE,
 )
 
@@ -621,6 +632,8 @@ _BOILERPLATE_KEEP_RE = _compile_kw_regex(
 
 def _is_boilerplate_noise(raw: RawWireItem) -> bool:
     if _HARD_NOISE_TITLE_RE.search(raw.title):
+        return True
+    if raw.link and _UGC_LINK_RE.search(raw.link):
         return True
     if not _BOILERPLATE_TITLE_RE.search(raw.title):
         return False

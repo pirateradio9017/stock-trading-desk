@@ -625,6 +625,9 @@ def test_cross_timezone_quote_freshness_and_noise_filter():
         RawWireItem('n3', '新型机器人夹爪实现象鼻般的灵敏触觉', '科研团队发表论文', _classify_tag('新型机器人夹爪实现象鼻般的灵敏触觉'), '华尔街见闻', 'L1_WIRE_ZH', 'zh', now_utc, '2026-11-27 16:16 UTC+8', 'https://wallstreetcn.com/n3', 100),
         RawWireItem('n4', '11月27日航锦科技涨停：半导体，国产芯片，英伟达概念热股_个股掘金 - 证券之星', 'A股涨停播报', _classify_tag('11月27日航锦科技涨停：英伟达概念热股_个股掘金'), 'Google News 中文美股', 'L2_WIRE_ZH', 'zh', now_utc, '2026-11-27 16:40 UTC+8', 'https://example.com/n4', 80),
         RawWireItem('n5', '$英伟达 (NVDA.US)$ - Moomoo', '行情页', _classify_tag('$英伟达 (NVDA.US)$ - Moomoo'), 'Google News 中文美股', 'L2_WIRE_ZH', 'zh', now_utc, '2026-11-27 16:40 UTC+8', 'https://example.com/n5', 80),
+        RawWireItem('n6', '$Everpure (P.US)$ 冲啊', '散户晒单贴', _classify_tag('$Everpure (P.US)$ 冲啊'), 'Google News 中文美股', 'L2_WIRE_ZH', 'zh', now_utc, '2026-11-27 16:40 UTC+8', 'https://example.com/n6', 80),
+        RawWireItem('n7', '英伟达重磅解析', '社区帖', 'AI与算力', 'Moomoo', 'L2_WIRE_ZH', 'zh', now_utc, '2026-11-27 16:40 UTC+8', 'https://www.moomoo.com/hans/community/feed/nvda-12345', 80),
+        RawWireItem('n8', 'Everpure, Inc. (P) stock price, news, quote and history', '静态行情页', '美股快讯', 'Yahoo Finance UK', 'L2_WIRE_EN', 'en', now_utc, '2026-11-27 16:40 UTC+8', 'https://example.com/n8', 80),
         RawWireItem('g1', 'SK海力士大涨超6%带动韩国KOSPI收涨4.3%，台积电台股收于2180新台币', '亚太半导体板块全面走强', _classify_tag('SK海力士大涨超6%带动韩国KOSPI收涨4.3%，台积电台股收于2180新台币'), '华尔街见闻', 'L1_WIRE_ZH', 'zh', now_utc, '2026-11-27 14:35 UTC+8', 'https://wallstreetcn.com/g1', 100),
         RawWireItem('g2', '中国商务部顺延对美镓、锗、锑出口禁令暂停期至2027年1月10日', '商务部公告顺延出口管制暂停期', _classify_tag('中国商务部顺延对美镓、锗、锑出口禁令暂停期至2027年1月10日'), '华尔街见闻', 'L1_WIRE_ZH', 'zh', now_utc, '2026-11-27 14:20 UTC+8', 'https://wallstreetcn.com/g2', 100),
     ]
