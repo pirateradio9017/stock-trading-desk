@@ -4043,6 +4043,75 @@ def should_reuse_prev_llm_synthesis(
     return True, f"fp_cache_reuse:age={elapsed_min:.1f}m/{heartbeat_min}m;fp={snap['fingerprint']}"
 
 
+_STATUS_SESSION_CTX_RE = re.compile(
+    r"(23H夜盘|夜盘|23H|盘前|盘后|盘中|常规盘|常规时段|正盘|现报|日内|当日|单日"
+    r"|昨收|昨日|昨盘|昨夜|昨晚|前日|收盘|终盘)"
+    r"|(?<![前今明])(昨)(?=[A-Z]{1,5}\s*[+-]\d)",
+    flags=re.IGNORECASE,
+)
+_STATUS_CLAUSE_HIST_RE = re.compile(
+    r"(?:近\s*\d+\s*日|\b(?:5D|20D|60D)\b|周涨|周跌|单周|本周|上周|月涨|月跌)",
+    flags=re.IGNORECASE,
+)
+
+
+def _classify_status_session_token(tok: str) -> str:
+    t = (tok or "").strip().upper()
+    if t in {"23H夜盘", "夜盘", "23H"}:
+        return "NIGHT_SESSION"
+    if t == "盘前":
+        return "PRE_MARKET"
+    if t == "盘后":
+        return "AFTER_HOURS"
+    if t in {"盘中", "常规盘", "常规时段", "正盘", "现报", "日内", "当日", "单日"}:
+        return "INTRADAY"
+    return "HISTORICAL"
+
+
+def _status_match_allows_session_refresh(
+    full_text: str,
+    match_start: int,
+    explicit_tag: str | None,
+    cur_sess: str,
+) -> bool:
+    """Allow live % micro-refresh only when the match's session context matches cur_sess.
+
+    Prevents extended-hours sessions (AFTER_HOURS / PRE_MARKET / NIGHT_SESSION) from
+    overwriting regular-session or historical % figures that lack an extended-hours cue.
+    """
+    if explicit_tag:
+        return _classify_status_session_token(explicit_tag) == cur_sess
+
+    prefix = full_text[:match_start]
+    # Narrow to current sentence so an earlier sentence's session tag does not leak across '。' or ';'.
+    sent_start = max(prefix.rfind("。"), prefix.rfind("；"), prefix.rfind(";"), prefix.rfind("\n"))
+    sent_prefix = prefix[sent_start + 1 :] if sent_start >= 0 else prefix
+
+    # Reject multi-day / historical period modifiers immediately preceding this token within the same clause.
+    clause_start = max(
+        sent_prefix.rfind("，"),
+        sent_prefix.rfind(","),
+        sent_prefix.rfind("、"),
+        sent_prefix.rfind("·"),
+    )
+    clause_prefix = sent_prefix[clause_start + 1 :] if clause_start >= 0 else sent_prefix
+    if _STATUS_CLAUSE_HIST_RE.search(clause_prefix):
+        return False
+
+    ctx_sess: str | None = None
+    for cm in _STATUS_SESSION_CTX_RE.finditer(sent_prefix):
+        tok = cm.group(1) or cm.group(2) or ""
+        ctx_sess = _classify_status_session_token(tok)
+
+    if cur_sess in {"PRE_MARKET", "NIGHT_SESSION", "AFTER_HOURS"}:
+        # Extended sessions require an explicit matching extended-session cue in the current sentence.
+        return ctx_sess == cur_sess
+    if cur_sess == "INTRADAY":
+        # Regular intraday session refreshes unmarked or regular-session figures, but never extended/historical ones.
+        return ctx_sess in (None, "INTRADAY")
+    return False
+
+
 def _build_reused_synthesis_output(
     bundle: IngestionBundle,
     prev_state: StateResponse,
@@ -4178,11 +4247,21 @@ def _build_reused_synthesis_output(
                     if len(al) >= 2 and re.search(r"[\u4e00-\u9fff]", al):
                         labels.add(al)
                 label_pat = "|".join(re.escape(x) for x in sorted(labels, key=len, reverse=True))
-                refreshed_status = re.sub(
-                    rf"(?<![A-Za-z0-9_])((?:{label_pat})(?:\([^)）]{{1,12}}\))?(?:\s*(?:23H夜盘|夜盘|盘前|盘后|盘中))?\s*)([+-]\d+\.\d+%)",
-                    lambda mt, chg_val=live_sym_chg: f"{mt.group(1)}{chg_val:+.2f}%",
-                    refreshed_status,
+                sym_pct_re = re.compile(
+                    rf"(?<![A-Za-z0-9_])((?:{label_pat})(?:\([^)）]{{1,12}}\))?(?:\s*(23H夜盘|夜盘|盘前|盘后|盘中))?\s*)([+-]\d+\.\d+%)"
                 )
+
+                def _replace_session_pct(mt: re.Match[str], chg_val: float = live_sym_chg) -> str:
+                    if not _status_match_allows_session_refresh(
+                        mt.string,
+                        mt.start(),
+                        mt.group(2),
+                        cur_sess,
+                    ):
+                        return mt.group(0)
+                    return f"{mt.group(1)}{chg_val:+.2f}%"
+
+                refreshed_status = sym_pct_re.sub(_replace_session_pct, refreshed_status)
             if refreshed_status != m.status:
                 upd["status"] = refreshed_status
 

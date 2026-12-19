@@ -376,6 +376,164 @@ def test_reused_synthesis_micro_refreshes_anchor_status_live_change() -> None:
     assert "+0.40%" not in refreshed_status
 
 
+def test_reused_synthesis_after_hours_preserves_regular_pct_and_updates_only_ah_clause() -> None:
+    """Regression: AFTER_HOURS 0-token reuse must NOT overwrite regular-session % in m.status with ahChg."""
+    now_utc = datetime(2026, 12, 19, 0, 30, tzinfo=timezone.utc)  # 2026-12-18 19:30 ET (AFTER_HOURS)
+    bundle = _make_test_bundle(now_utc)
+    # Attach live quotes with distinct regular chg vs after-hours ahChg
+    updated_quotes = []
+    ah_overrides = {
+        "PANW": (487.45, 4.61, 491.55, 0.84),
+        "CRWD": (255.14, 5.82, 257.49, 0.92),
+        "FTNT": (189.82, 5.76, 191.60, 0.94),
+        "ZS": (284.45, 5.78, 286.93, 0.87),
+        "ARQQ": (21.18, 25.55, 20.90, -1.32),
+        "RGTI": (14.50, 17.42, 14.82, 2.19),
+    }
+    seen_syms: set[str] = set()
+    for q in bundle.market.live.quotes:
+        if q.sym in ah_overrides:
+            px, reg_c, ah_p, ah_c = ah_overrides[q.sym]
+            updated_quotes.append(
+                q.model_copy(
+                    update={
+                        "price": px,
+                        "chg": reg_c,
+                        "ahPrice": ah_p,
+                        "ahChg": ah_c,
+                        "ahSession": "AFTER_HOURS",
+                    }
+                )
+            )
+            seen_syms.add(q.sym)
+        else:
+            updated_quotes.append(q)
+    for sym, (px, reg_c, ah_p, ah_c) in ah_overrides.items():
+        if sym not in seen_syms:
+            base_q = bundle.market.live.quotes[0]
+            updated_quotes.append(
+                base_q.model_copy(
+                    update={
+                        "sym": sym,
+                        "name": sym,
+                        "price": px,
+                        "chg": reg_c,
+                        "ahPrice": ah_p,
+                        "ahChg": ah_c,
+                        "ahSession": "AFTER_HOURS",
+                    }
+                )
+            )
+    bundle.market.live = bundle.market.live.model_copy(
+        update={"marketSession": "AFTER_HOURS", "quotes": updated_quotes, "count": len(updated_quotes)}
+    )
+    bundle.market._quote_index = {q.sym: q for q in updated_quotes}
+
+    gov = evaluate_governance_window(now_utc, has_prev_state=True)
+    prev_state = draft_to_state_response(build_deterministic_draft(bundle, None, gov), bundle, gov)
+    mls = list(prev_state.mainlines)
+    # Case A (M4): pure regular-session summary in AFTER_HOURS -> must stay untouched
+    mls[0] = mls[0].model_copy(
+        update={
+            "anchor_sym": "PANW",
+            "stocks": "PANW:平台整合主攻锚, FTNT:防火墙放量腿, ZS:零信任弹性腿, CRWD:端点安全强腿",
+            "status": "[First_seen: 2026-12-16 | Score: 64] 安全板块FTNT+5.76%量比3.02x、ZS+5.78%、S+6.08%、CRWD+5.82%、PANW+4.61%齐飞，6成员全跑赢。",
+        }
+    )
+    # Case B (M1): mixed regular + after-hours clause -> keep regular +25.55%, refresh only 盘后 clause
+    mls[1] = mls[1].model_copy(
+        update={
+            "anchor_sym": "ARQQ",
+            "stocks": "ARQQ:量子安全主攻锚, RGTI:超导量子弹性腿",
+            "status": "[First_seen: 2026-12-18 | Score: 74] 常规盘量子5成员全跑赢标普，ARQQ+25.55%单日超额+13.98pp，盘后ARQQ -0.50%、RGTI盘后+0.80%延续。",
+        }
+    )
+    prev_state = prev_state.model_copy(update={"mainlines": mls})
+
+    out = _build_reused_synthesis_output(
+        bundle,
+        prev_state,
+        gov,
+        gate_record={"portfolio_pct": 40, "setup_hints": {}},
+        fallback_engine="deepseek",
+        fallback_model="deepseek-flash",
+    )
+    m4_status = out.draft_state.mainlines[0].status
+    assert "FTNT+5.76%" in m4_status
+    assert "ZS+5.78%" in m4_status
+    assert "CRWD+5.82%" in m4_status
+    assert "PANW+4.61%" in m4_status
+    assert "+0.92%" not in m4_status and "+0.84%" not in m4_status
+
+    m1_status = out.draft_state.mainlines[1].status
+    assert "ARQQ+25.55%" in m1_status
+    assert "盘后ARQQ -1.32%" in m1_status
+    assert "RGTI盘后+2.19%" in m1_status
+    assert "-0.50%" not in m1_status and "+0.80%" not in m1_status
+
+    # Case C: PRE_MARKET mixed yesterday-close + pre-market clause -> only refresh pre-market part
+    pre_quotes = [
+        q.model_copy(update={"ahChg": -0.45, "ahSession": "PRE_MARKET"}) if q.sym == "PANW" else q
+        for q in bundle.market.live.quotes
+    ]
+    bundle.market.live = bundle.market.live.model_copy(
+        update={"marketSession": "PRE_MARKET", "quotes": pre_quotes, "session_rotation": None}
+    )
+    bundle.market._quote_index = {q.sym: q for q in pre_quotes}
+    pre_mls = list(prev_state.mainlines)
+    pre_mls[0] = pre_mls[0].model_copy(
+        update={
+            "anchor_sym": "PANW",
+            "stocks": "PANW:平台整合主攻锚, CRWD:端点安全强腿",
+            "status": "昨收PANW+4.61%、CRWD+5.82%，盘前PANW +0.10%小幅回吐",
+        }
+    )
+    pre_prev = prev_state.model_copy(update={"mainlines": pre_mls})
+    pre_out = _build_reused_synthesis_output(
+        bundle,
+        pre_prev,
+        gov,
+        gate_record={"portfolio_pct": 40, "setup_hints": {}},
+        fallback_engine="deepseek",
+        fallback_model="deepseek-flash",
+    )
+    pre_status = pre_out.draft_state.mainlines[0].status
+    assert "昨收PANW+4.61%" in pre_status
+    assert "盘前PANW -0.45%" in pre_status
+    assert "+0.10%" not in pre_status
+
+    # Case D: INTRADAY preserves explicit 盘前 clause while refreshing regular-session move after comma
+    intra_quotes = [
+        q.model_copy(update={"chg": 3.12}) if q.sym == "PANW" else q
+        for q in bundle.market.live.quotes
+    ]
+    bundle.market.live = bundle.market.live.model_copy(
+        update={"marketSession": "INTRADAY", "quotes": intra_quotes, "session_rotation": None}
+    )
+    bundle.market._quote_index = {q.sym: q for q in intra_quotes}
+    intra_mls = list(prev_state.mainlines)
+    intra_mls[0] = intra_mls[0].model_copy(
+        update={
+            "anchor_sym": "PANW",
+            "stocks": "PANW:平台整合主攻锚, CRWD:端点安全强腿",
+            "status": "周涨15.5%领跑，PANW盘前+0.50%，盘中PANW+1.00%走强",
+        }
+    )
+    intra_prev = prev_state.model_copy(update={"mainlines": intra_mls})
+    intra_out = _build_reused_synthesis_output(
+        bundle,
+        intra_prev,
+        gov,
+        gate_record={"portfolio_pct": 40, "setup_hints": {}},
+        fallback_engine="deepseek",
+        fallback_model="deepseek-flash",
+    )
+    intra_status = intra_out.draft_state.mainlines[0].status
+    assert "PANW盘前+0.50%" in intra_status
+    assert "盘中PANW+3.12%" in intra_status
+    assert "+1.00%" not in intra_status
+
+
 def test_api_state_etag_returns_304_not_modified(tmp_path: Path, monkeypatch: object) -> None:
     import src.server as server_mod
 
