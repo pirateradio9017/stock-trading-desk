@@ -2161,6 +2161,139 @@ process.on('beforeExit', () => {
       assert.equal(tdHtml.includes('PLOT_COLLAPSE_KEY'), false, 'PLOT_COLLAPSE_KEY persistence must be removed');
       assert.equal(tdHtml.includes('plotEl.hidden'), false, '#setupPlot must never be hidden programmatically');
       assert.equal(tdHtml.includes('data-setup-group-jump'), false, 'Old group-jump block must be removed');
+
+      // 10. Mobile tab swipe navigation guards, thresholds, and switchTab wiring
+      const mSwipe = tdHtml.match(/const SWIPE_EDGE_GUARD_PX = 28;[\s\S]*?function initTabSwipeNavigation\(containerEl, deps = null\) \{[\s\S]*?\n      \}/);
+      assert.ok(mSwipe, 'Expected swipe tab navigation helpers in frontend/index.html');
+      const swipeCtx = vm.createContext({ Set, Number, Array, Math, String, Date, Boolean });
+      vm.runInContext(mSwipe[0], swipeCtx);
+
+      // Multi-touch & edge guards (viewportWidth = 390, guard = 28)
+      assert.equal(swipeCtx.shouldIgnoreSwipeStart(180, 390, 2), true, 'Multi-touch must be ignored');
+      assert.equal(swipeCtx.shouldIgnoreSwipeStart(0, 390, 1), true, 'Left edge 0 must be ignored');
+      assert.equal(swipeCtx.shouldIgnoreSwipeStart(27, 390, 1), true, 'Left edge < 28 must be ignored');
+      assert.equal(swipeCtx.shouldIgnoreSwipeStart(28, 390, 1), false, 'Exact left boundary 28 must be allowed');
+      assert.equal(swipeCtx.shouldIgnoreSwipeStart(363, 390, 1), true, 'Right edge > width-28 must be ignored');
+      assert.equal(swipeCtx.shouldIgnoreSwipeStart(389, 390, 1), true, 'Right edge 389 must be ignored');
+      assert.equal(swipeCtx.shouldIgnoreSwipeStart(362, 390, 1), false, 'Exact right boundary width-28 must be allowed');
+
+      // Horizontal scroll container & interactive element guards
+      const mainBoundary = { tagName: 'MAIN', scrollWidth: 390, clientWidth: 390, parentElement: null };
+      for (const tag of ['INPUT', 'TEXTAREA', 'SELECT', 'A', 'BUTTON']) {
+        const node = { tagName: tag, scrollWidth: 100, clientWidth: 100, parentElement: mainBoundary };
+        assert.equal(swipeCtx.isSwipeBlockedTarget(node, mainBoundary, () => ({ overflowX: 'visible' })), true, `Interactive tag ${tag} must block swipe`);
+      }
+      const btnParent = { tagName: 'BUTTON', scrollWidth: 100, clientWidth: 100, parentElement: mainBoundary };
+      const spanInBtn = { tagName: 'SPAN', scrollWidth: 40, clientWidth: 40, parentElement: btnParent };
+      assert.equal(swipeCtx.isSwipeBlockedTarget(spanInBtn, mainBoundary, () => ({ overflowX: 'visible' })), true, 'Descendant of BUTTON must block swipe');
+
+      const makeScrollAncestor = (scrollWidth, clientWidth, overflowX) => {
+        const anc = { tagName: 'DIV', scrollWidth, clientWidth, parentElement: mainBoundary, _ovx: overflowX };
+        const child = { tagName: 'DIV', scrollWidth: 80, clientWidth: 80, parentElement: anc, _ovx: 'visible' };
+        return { child, styleFn: (el) => ({ overflowX: el._ovx || 'visible' }) };
+      };
+      const hAuto = makeScrollAncestor(640, 320, 'auto');
+      assert.equal(swipeCtx.isSwipeBlockedTarget(hAuto.child, mainBoundary, hAuto.styleFn), true, 'overflow-x:auto scrollable ancestor must block swipe');
+      const hScroll = makeScrollAncestor(640, 320, 'scroll');
+      assert.equal(swipeCtx.isSwipeBlockedTarget(hScroll.child, mainBoundary, hScroll.styleFn), true, 'overflow-x:scroll scrollable ancestor must block swipe');
+      const hTight = makeScrollAncestor(324, 320, 'auto');
+      assert.equal(swipeCtx.isSwipeBlockedTarget(hTight.child, mainBoundary, hTight.styleFn), false, 'scrollWidth <= clientWidth+4 must not block swipe');
+      const hVisible = makeScrollAncestor(640, 320, 'visible');
+      assert.equal(swipeCtx.isSwipeBlockedTarget(hVisible.child, mainBoundary, hVisible.styleFn), false, 'overflow-x:visible (e.g. expanded ticker-strip) must not block swipe');
+      const plainCard = { tagName: 'DIV', scrollWidth: 360, clientWidth: 360, parentElement: mainBoundary };
+      assert.equal(swipeCtx.isSwipeBlockedTarget(plainCard, mainBoundary, () => ({ overflowX: 'visible' })), false, 'Plain card inside <main> must allow swipe');
+
+      // Direction ratio, distance, duration & non-wrapping tab order
+      const tabsOrder = ['chains', 'candidates', 'linkage', 'macro', 'news'];
+      assert.deepEqual({ ...swipeCtx.resolveSwipeNextTab(tabsOrder, 'chains', -60, 0, 200) }, { nextTab: 'candidates', direction: 'next' });
+      assert.deepEqual({ ...swipeCtx.resolveSwipeNextTab(tabsOrder, 'linkage', 80, 20, 250) }, { nextTab: 'candidates', direction: 'prev' });
+      assert.equal(swipeCtx.resolveSwipeNextTab(tabsOrder, 'chains', 100, 0, 200), null, 'First tab right-swipe must not wrap');
+      assert.equal(swipeCtx.resolveSwipeNextTab(tabsOrder, 'news', -100, 0, 200), null, 'Last tab left-swipe must not wrap');
+      assert.equal(swipeCtx.resolveSwipeNextTab(tabsOrder, 'chains', -59, 0, 120), null, '|dx| < 60 must not switch');
+      assert.equal(swipeCtx.resolveSwipeNextTab(tabsOrder, 'chains', -75, 50, 120), null, '|dx| <= |dy|*1.5 must not switch');
+      assert.deepEqual({ ...swipeCtx.resolveSwipeNextTab(tabsOrder, 'chains', -76, 50, 120) }, { nextTab: 'candidates', direction: 'next' });
+      assert.equal(swipeCtx.resolveSwipeNextTab(tabsOrder, 'chains', -100, 0, 601), null, 'duration > 600ms must not switch');
+      assert.deepEqual({ ...swipeCtx.resolveSwipeNextTab(tabsOrder, 'chains', -100, 0, 600) }, { nextTab: 'candidates', direction: 'next' });
+
+      // initTabSwipeNavigation listener options (passive: true) & switchTab integration
+      const listeners = new Map();
+      const recordedOpts = {};
+      const mockMain = {
+        tagName: 'MAIN',
+        addEventListener(type, fn, opts) {
+          listeners.set(type, fn);
+          recordedOpts[type] = opts;
+        },
+        removeEventListener(type) {
+          listeners.delete(type);
+        },
+      };
+      let mockNow = 1000;
+      let activeTab = 'chains';
+      const switchCalls = [];
+      const detachSwipe = swipeCtx.initTabSwipeNavigation(mockMain, {
+        getTabs: () => tabsOrder,
+        getActiveTab: () => activeTab,
+        getViewportWidth: () => 390,
+        getStyleFn: (el) => ({ overflowX: el._ovx || 'visible' }),
+        nowFn: () => mockNow,
+        switchTab: (nextTab, opts) => {
+          switchCalls.push({ nextTab, direction: opts && opts.swipeDir });
+          activeTab = nextTab;
+        },
+      });
+      for (const evType of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+        assert.ok(listeners.has(evType), `Expected ${evType} listener`);
+        assert.equal(recordedOpts[evType] && recordedOpts[evType].passive, true, `${evType} must be passive: true`);
+      }
+      const emitTouch = (type, target, touches, changedTouches) => listeners.get(type)({ target, touches, changedTouches });
+      const okTarget = { tagName: 'DIV', scrollWidth: 320, clientWidth: 320, parentElement: mockMain };
+
+      // Valid left swipe chains -> candidates
+      mockNow = 1000;
+      emitTouch('touchstart', okTarget, [{ clientX: 280, clientY: 200 }]);
+      mockNow = 1150;
+      emitTouch('touchmove', okTarget, [{ clientX: 200, clientY: 210 }]);
+      mockNow = 1220;
+      emitTouch('touchend', okTarget, [], [{ clientX: 190, clientY: 210 }]);
+      assert.deepEqual(switchCalls[0], { nextTab: 'candidates', direction: 'next' });
+
+      // Valid right swipe candidates -> chains
+      mockNow = 2000;
+      emitTouch('touchstart', okTarget, [{ clientX: 100, clientY: 200 }]);
+      mockNow = 2180;
+      emitTouch('touchend', okTarget, [], [{ clientX: 200, clientY: 205 }]);
+      assert.deepEqual(switchCalls[1], { nextTab: 'chains', direction: 'prev' });
+
+      // Edge-start swipe ignored
+      mockNow = 3000;
+      emitTouch('touchstart', okTarget, [{ clientX: 15, clientY: 200 }]);
+      mockNow = 3150;
+      emitTouch('touchend', okTarget, [], [{ clientX: 150, clientY: 200 }]);
+      assert.equal(switchCalls.length, 2, 'Edge-start swipe must not trigger switchTab');
+
+      // Mid-gesture 2-finger touchmove cancels swipe
+      mockNow = 4000;
+      emitTouch('touchstart', okTarget, [{ clientX: 280, clientY: 200 }]);
+      mockNow = 4080;
+      emitTouch('touchmove', okTarget, [{ clientX: 220, clientY: 200 }, { clientX: 160, clientY: 210 }]);
+      mockNow = 4150;
+      emitTouch('touchend', okTarget, [], [{ clientX: 150, clientY: 200 }]);
+      assert.equal(switchCalls.length, 2, 'Multi-touch mid-gesture must cancel swipe');
+
+      // Swipe starting inside horizontally scrollable ancestor ignored
+      const scrollerAnc = { tagName: 'DIV', scrollWidth: 700, clientWidth: 320, _ovx: 'auto', parentElement: mockMain };
+      const scrollerChild = { tagName: 'DIV', scrollWidth: 120, clientWidth: 120, _ovx: 'visible', parentElement: scrollerAnc };
+      mockNow = 5000;
+      emitTouch('touchstart', scrollerChild, [{ clientX: 280, clientY: 200 }]);
+      mockNow = 5150;
+      emitTouch('touchend', scrollerChild, [], [{ clientX: 150, clientY: 200 }]);
+      assert.equal(switchCalls.length, 2, 'Swipe inside horizontal scroll container must not trigger switchTab');
+      detachSwipe();
+
+      assert.ok(tdHtml.includes('initTabSwipeNavigation(document.querySelector("main"));'), 'Expected main swipe wiring');
+      assert.ok(tdHtml.includes('prefers-reduced-motion: reduce'), 'Expected prefers-reduced-motion guard');
+      assert.ok(tdHtml.includes('@keyframes tabSwipeInNext') && tdHtml.includes('@keyframes tabSwipeInPrev'), 'Expected swipe keyframe animations');
     }
 
     const tdSpaJsRaw = fs.readFileSync(path.join(__dirname, '..', 'worker', 'src', 'spa_html.js'), 'utf8');

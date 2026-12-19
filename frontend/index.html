@@ -53,6 +53,7 @@
       letter-spacing: 0.012em;
       font-variant-numeric: tabular-nums;
       -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
     }
 
     .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
@@ -113,6 +114,10 @@
     main { min-height: 100vh; min-height: 100dvh; }
     .tab-panel { display: none; }
     .tab-panel.active { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .tab-panel.swipe-in-next { animation: tabSwipeInNext 160ms cubic-bezier(.22, 1, .36, 1); }
+    .tab-panel.swipe-in-prev { animation: tabSwipeInPrev 160ms cubic-bezier(.22, 1, .36, 1); }
+    @keyframes tabSwipeInNext { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
+    @keyframes tabSwipeInPrev { from { opacity: 0; transform: translateX(-12px); } to { opacity: 1; transform: translateX(0); } }
     .news-heading { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 2px 10px; margin-bottom: 14px; }
     .news-heading .sec-sub { grid-column: 1/-1; }
     .news-heading .btn { justify-self: end; }
@@ -5839,23 +5844,178 @@
       }
 
       /* Interactions */
-      function switchTab(tab) {
+      function prefersReducedMotion() {
+        try {
+          return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function switchTab(tab, opts = null) {
         STORE.activeTab = tab;
         document.querySelectorAll(".tab-btn").forEach(b => {
           const on = b.dataset.tab === tab;
           b.classList.toggle("active", on);
           b.setAttribute("aria-pressed", String(on));
         });
-        document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + tab));
+        document.querySelectorAll(".tab-panel").forEach(p => {
+          if (p._swipeAnimTimer) { clearTimeout(p._swipeAnimTimer); p._swipeAnimTimer = null; }
+          p.classList.remove("swipe-in-next", "swipe-in-prev");
+          p.classList.toggle("active", p.id === "panel-" + tab);
+        });
         const panel = document.getElementById("panel-" + tab);
+        const swipeDir = opts && (opts.swipeDir === "next" || opts.swipeDir === "prev") ? opts.swipeDir : "";
+        const reducedMotion = prefersReducedMotion();
+        if (panel && swipeDir && !reducedMotion) {
+          const animCls = swipeDir === "next" ? "swipe-in-next" : "swipe-in-prev";
+          void panel.offsetWidth;
+          panel.classList.add(animCls);
+          const clearAnim = () => {
+            if (panel._swipeAnimTimer) { clearTimeout(panel._swipeAnimTimer); panel._swipeAnimTimer = null; }
+            panel.classList.remove("swipe-in-next", "swipe-in-prev");
+          };
+          panel.addEventListener("animationend", clearAnim, { once: true });
+          panel._swipeAnimTimer = setTimeout(clearAnim, 220);
+        }
         const nav = document.getElementById("mainNav");
-        const style = getComputedStyle(nav);
-        const offset = parseFloat(style.top) + nav.offsetHeight + parseFloat(style.marginBottom);
-        if (window.scrollY > 0 && panel.getBoundingClientRect().top < offset) {
-          window.scrollTo({ top: Math.max(0, window.scrollY + panel.getBoundingClientRect().top - offset), behavior: "instant" });
+        if (panel && nav) {
+          const style = getComputedStyle(nav);
+          const offset = (parseFloat(style.top) || 0) + nav.offsetHeight + (parseFloat(style.marginBottom) || 0);
+          if (window.scrollY > 0 && panel.getBoundingClientRect().top < offset) {
+            window.scrollTo({
+              top: Math.max(0, window.scrollY + panel.getBoundingClientRect().top - offset),
+              behavior: (swipeDir && !reducedMotion) ? "smooth" : "instant",
+            });
+          }
         }
         if (tab === "news" && !STORE.news && !STORE.newsBusy) fetchNews(false);
-        requestAnimationFrame(() => refreshClamps(panel));
+        if (panel) requestAnimationFrame(() => refreshClamps(panel));
+      }
+
+      const SWIPE_EDGE_GUARD_PX = 28;
+      const SWIPE_MIN_DX_PX = 60;
+      const SWIPE_DIR_RATIO = 1.5;
+      const SWIPE_MAX_DURATION_MS = 600;
+      const SWIPE_BLOCKED_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "A", "BUTTON"]);
+
+      function shouldIgnoreSwipeStart(startX, viewportWidth, touchesLength) {
+        if (touchesLength !== 1) return true;
+        if (!Number.isFinite(startX) || !Number.isFinite(viewportWidth) || viewportWidth <= 0) return true;
+        return startX < SWIPE_EDGE_GUARD_PX || startX > viewportWidth - SWIPE_EDGE_GUARD_PX;
+      }
+
+      function isSwipeBlockedTarget(target, boundaryEl, getStyleFn = (typeof getComputedStyle === "function" ? getComputedStyle : null)) {
+        let el = target && target.nodeType === 3 ? target.parentElement : target;
+        const docBody = typeof document !== "undefined" ? document.body : null;
+        const docEl = typeof document !== "undefined" ? document.documentElement : null;
+        while (el && el !== boundaryEl && el !== docBody && el !== docEl) {
+          const tag = String(el.tagName || "").toUpperCase();
+          if (SWIPE_BLOCKED_TAGS.has(tag)) return true;
+          const scrollW = Number(el.scrollWidth || 0);
+          const clientW = Number(el.clientWidth || 0);
+          if (scrollW > clientW + 4) {
+            const st = getStyleFn ? getStyleFn(el) : (el.style || null);
+            const ovx = String((st && st.overflowX) || "").toLowerCase();
+            if (ovx === "auto" || ovx === "scroll") return true;
+          }
+          el = el.parentElement;
+        }
+        return false;
+      }
+
+      function resolveSwipeNextTab(tabs, currentTab, dx, dy, durationMs) {
+        if (!Array.isArray(tabs) || tabs.length < 2) return null;
+        if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(durationMs)) return null;
+        if (durationMs < 0 || durationMs > SWIPE_MAX_DURATION_MS) return null;
+        const absX = Math.abs(dx);
+        const absY = Math.abs(dy);
+        if (absX < SWIPE_MIN_DX_PX || absX <= absY * SWIPE_DIR_RATIO) return null;
+        const idx = tabs.indexOf(currentTab);
+        if (idx < 0) return null;
+        const step = dx < 0 ? 1 : -1;
+        const nextIdx = idx + step;
+        if (nextIdx < 0 || nextIdx >= tabs.length) return null;
+        return { nextTab: tabs[nextIdx], direction: step > 0 ? "next" : "prev" };
+      }
+
+      function initTabSwipeNavigation(containerEl, deps = null) {
+        if (!containerEl || typeof containerEl.addEventListener !== "function") return null;
+        const getTabs = (deps && deps.getTabs) || (() =>
+          Array.from(document.querySelectorAll(".nav .tab-btn[data-tab]"), b => b.dataset.tab).filter(Boolean)
+        );
+        const getActiveTab = (deps && deps.getActiveTab) || (() => {
+          if (STORE.activeTab) return STORE.activeTab;
+          const activeBtn = document.querySelector(".nav .tab-btn[data-tab].active");
+          return activeBtn ? activeBtn.dataset.tab : "";
+        });
+        const getViewportWidth = (deps && deps.getViewportWidth) || (() => window.innerWidth);
+        const getStyleFn = (deps && deps.getStyleFn) || (typeof getComputedStyle === "function" ? getComputedStyle : null);
+        const nowFn = (deps && deps.nowFn) || (() => Date.now());
+        const onSwitch = (deps && deps.switchTab) || switchTab;
+
+        let swipe = null;
+        const opts = { passive: true };
+
+        const onTouchStart = (ev) => {
+          const touches = ev && ev.touches ? ev.touches : [];
+          const t = touches[0];
+          if (!t || shouldIgnoreSwipeStart(t.clientX, getViewportWidth(), touches.length)) {
+            swipe = null;
+            return;
+          }
+          if (isSwipeBlockedTarget(ev.target, containerEl, getStyleFn)) {
+            swipe = null;
+            return;
+          }
+          swipe = {
+            startX: t.clientX,
+            startY: t.clientY,
+            lastX: t.clientX,
+            lastY: t.clientY,
+            startTime: nowFn(),
+          };
+        };
+
+        const onTouchMove = (ev) => {
+          if (!swipe) return;
+          const touches = ev && ev.touches ? ev.touches : [];
+          if (touches.length !== 1) {
+            swipe = null;
+            return;
+          }
+          swipe.lastX = touches[0].clientX;
+          swipe.lastY = touches[0].clientY;
+        };
+
+        const onTouchEnd = (ev) => {
+          if (!swipe) return;
+          const s = swipe;
+          swipe = null;
+          if (ev && ev.touches && ev.touches.length > 0) return;
+          const changed = ev && ev.changedTouches && ev.changedTouches[0];
+          const endX = changed ? changed.clientX : s.lastX;
+          const endY = changed ? changed.clientY : s.lastY;
+          const dx = endX - s.startX;
+          const dy = endY - s.startY;
+          const duration = nowFn() - s.startTime;
+          const res = resolveSwipeNextTab(getTabs(), getActiveTab(), dx, dy, duration);
+          if (!res) return;
+          onSwitch(res.nextTab, { swipeDir: res.direction });
+        };
+
+        const onTouchCancel = () => { swipe = null; };
+
+        containerEl.addEventListener("touchstart", onTouchStart, opts);
+        containerEl.addEventListener("touchmove", onTouchMove, opts);
+        containerEl.addEventListener("touchend", onTouchEnd, opts);
+        containerEl.addEventListener("touchcancel", onTouchCancel, opts);
+        return () => {
+          containerEl.removeEventListener("touchstart", onTouchStart, opts);
+          containerEl.removeEventListener("touchmove", onTouchMove, opts);
+          containerEl.removeEventListener("touchend", onTouchEnd, opts);
+          containerEl.removeEventListener("touchcancel", onTouchCancel, opts);
+        };
       }
 
       document.addEventListener("click", ev => {
@@ -6064,6 +6224,8 @@
           });
         }
       });
+
+      initTabSwipeNavigation(document.querySelector("main"));
 
       document.getElementById("clearMainlinePill").onclick = () => {
         if (!STORE.mainlineFilter) return;
