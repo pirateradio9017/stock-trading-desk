@@ -143,7 +143,14 @@ def test_stance_conserves_all_mainlines_including_m3_and_auditor_blocks_missing(
 
 
 def test_prefix_cache_orders_sec_4b_before_sec_8_losslessly() -> None:
-    assert _PREFIX_CACHE_SECTION_RANK["10"] < _PREFIX_CACHE_SECTION_RANK["4b"] < _PREFIX_CACHE_SECTION_RANK["8"] < _PREFIX_CACHE_SECTION_RANK["7"]
+    assert (
+        _PREFIX_CACHE_SECTION_RANK["4b"]
+        < _PREFIX_CACHE_SECTION_RANK["7"]
+        < _PREFIX_CACHE_SECTION_RANK["6"]
+        < _PREFIX_CACHE_SECTION_RANK["8"]
+        < _PREFIX_CACHE_SECTION_RANK["10"]
+        < _PREFIX_CACHE_SECTION_RANK["4c"]
+    )
     raw_briefing = "\n\n".join(
         [
             "=== 1. 实时总览 ===\nSEC1_BODY",
@@ -154,12 +161,12 @@ def test_prefix_cache_orders_sec_4b_before_sec_8_losslessly() -> None:
         ]
     )
     ordered = _order_briefing_for_prefix_cache(raw_briefing, allow_structural_rebalance=True)
-    i10 = ordered.index("=== 10. 静态行业映射 ===")
     i4b = ordered.index("=== 4b. 全天静态量化画像 ===")
-    i8 = ordered.index("=== 8. SEC 最新公告 ===")
     i7 = ordered.index("=== 7. 宏观基线 ===")
+    i8 = ordered.index("=== 8. SEC 最新公告 ===")
+    i10 = ordered.index("=== 10. 静态行业映射 ===")
     i1 = ordered.index("=== 1. 实时总览 ===")
-    assert 0 < i10 < i4b < i8 < i7 < i1
+    assert 0 < i4b < i7 < i8 < i10 < i1
     for body in ("SEC10_BODY", "SEC4B_BODY_STATIC", "SEC8_BODY_DYNAMIC", "SEC7_BODY", "SEC1_BODY"):
         assert body in ordered
 

@@ -332,7 +332,7 @@ def test_scheduler_23h_transitions_and_shock_acceleration() -> None:
     status = ResearchRuntimeStatus()
     cfg = SchedulerConfig()
     assert cfg.live_night_sec == 12.0
-    assert cfg.research_night_min == 30
+    assert cfg.research_night_min == 60
     assert cfg.research_shock_min == 20
 
     # 1) night_session_open window (Sun Dec 6 21:10 ET) triggers if state is from before 21:05 ET
@@ -347,15 +347,16 @@ def test_scheduler_23h_transitions_and_shock_acceleration() -> None:
     dec_pre = evaluate_research_due(old_night_state, status, now_pre, cfg)
     assert dec_pre.should_run is True and dec_pre.reason == "premarket_open"
 
-    # 3) Regular 30-min cadence during NIGHT_SESSION
+    # 3) Regular 60-min cadence during NIGHT_SESSION
     now_mid = _et(2026, 12, 7, 1, 30)
-    fresh_25m = SimpleNamespace(serverSyncedAt=format_cn_timestamp(_et(2026, 12, 7, 1, 5)), history=[])
-    stale_35m = SimpleNamespace(serverSyncedAt=format_cn_timestamp(_et(2026, 12, 7, 0, 55)), history=[])
-    assert evaluate_research_due(fresh_25m, status, now_mid, cfg).should_run is False
-    dec_35 = evaluate_research_due(stale_35m, status, now_mid, cfg)
-    assert dec_35.should_run is True and dec_35.reason == "night_30m_due"
+    fresh_45m = SimpleNamespace(serverSyncedAt=format_cn_timestamp(_et(2026, 12, 7, 0, 45)), history=[])
+    stale_65m = SimpleNamespace(serverSyncedAt=format_cn_timestamp(_et(2026, 12, 7, 0, 25)), history=[])
+    assert evaluate_research_due(fresh_45m, status, now_mid, cfg).should_run is False
+    dec_65 = evaluate_research_due(stale_65m, status, now_mid, cfg)
+    assert dec_65.should_run is True and dec_65.reason == "night_60m_due"
 
     # 4) Material live shock accelerates refresh at 25m (>= 20m shock threshold)
+    fresh_25m = SimpleNamespace(serverSyncedAt=format_cn_timestamp(_et(2026, 12, 7, 1, 5)), history=[])
     shock_live = LiveResponse(
         updatedAt=format_cn_timestamp(now_mid),
         updatedAtEt="12-07 01:30 ET",

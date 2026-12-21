@@ -748,12 +748,12 @@ def _reconcile_draft_source_urls(draft: ResearchDraft, bundle: IngestionBundle) 
 
 _BRIEFING_SECTION_HEADER_RE = re.compile(r"^===\s*(\d+[a-z]?)\.", re.MULTILINE)
 _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
-    "10": 10,
-    "4b": 20,
-    "8": 25,
-    "7": 60,
-    "6": 62,
-    "4c": 65,
+    "4b": 10,
+    "7": 20,
+    "6": 30,
+    "8": 40,
+    "10": 45,
+    "4c": 60,
     "4": 75,
     "5": 85,
     "3": 95,
@@ -2460,6 +2460,113 @@ def _resolve_gemini_models() -> tuple[str, ...]:
     return DEFAULT_GEMINI_MODELS
 
 
+def _collect_sharp_market_regime_shift_signals(
+    bundle: IngestionBundle,
+    prev_state: StateResponse | None,
+    decision: GovernanceDecision,
+    *,
+    fast_event_mode: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Collect live shock reasons plus number-free entity:direction keys for edge-triggered gating."""
+    # Fast breaking-wire pulses need low-latency flash responses, not 2-3m heavy reasoning runs.
+    if fast_event_mode:
+        return [], []
+    session = getattr(decision, "market_session", "")
+    if session in ("OFF_HOURS", "HOLIDAY"):
+        return [], []
+    market = getattr(bundle, "market", None)
+    get_quote = getattr(market, "get_quote", None)
+    if market is None or not callable(get_quote):
+        return [], []
+    reasons: list[str] = []
+    trigger_keys: list[str] = []
+    now_utc = getattr(bundle, "fetched_at_utc", None)
+    is_cash_intraday = session == "INTRADAY"
+
+    if is_cash_intraday:
+        idx_reason_added = False
+        for sym, thresh in (("SPY", 1.2), ("QQQ", 1.5), ("NQ=F", 1.5), ("ES=F", 1.2)):
+            q = get_quote(sym)
+            if q and getattr(q, "chg", None) is not None and math.isfinite(q.chg) and abs(float(q.chg)) >= thresh:
+                chg_f = float(q.chg)
+                direction = "up" if chg_f > 0 else "down"
+                trigger_keys.append(f"index:{sym}:{direction}")
+                if not idx_reason_added:
+                    reasons.append(f"{sym} {chg_f:+.1f}%")
+                    idx_reason_added = True
+    else:
+        # Outside regular US cash hours, SPY/QQQ q.chg is the frozen prior-close change; only inspect live futures or active extended-hours quotes.
+        fut_reason_added = False
+        if now_utc is None or is_cme_futures_open(now_utc):
+            for sym, thresh in (("NQ=F", 1.5), ("ES=F", 1.2)):
+                q = get_quote(sym)
+                if q and getattr(q, "chg", None) is not None and math.isfinite(q.chg) and abs(float(q.chg)) >= thresh:
+                    chg_f = float(q.chg)
+                    direction = "up" if chg_f > 0 else "down"
+                    trigger_keys.append(f"index:{sym}:{direction}")
+                    if not fut_reason_added:
+                        reasons.append(f"{sym} {chg_f:+.1f}%")
+                        fut_reason_added = True
+        ext_reason_added = fut_reason_added
+        for sym, thresh in (("SPY", 1.2), ("QQQ", 1.5)):
+            q = get_quote(sym)
+            if (
+                q
+                and getattr(q, "ahSession", None) == session
+                and getattr(q, "ahChg", None) is not None
+                and math.isfinite(q.ahChg)
+                and abs(float(q.ahChg)) >= thresh
+            ):
+                ah_chg_f = float(q.ahChg)
+                direction = "up" if ah_chg_f > 0 else "down"
+                trigger_keys.append(f"index_ext:{sym}:{direction}")
+                if not ext_reason_added:
+                    reasons.append(f"{sym}盘外 {ah_chg_f:+.1f}%")
+                    ext_reason_added = True
+
+    live_obj = getattr(market, "live", None)
+    sig = getattr(live_obj, "session_rotation", None) if live_obj is not None else None
+    sig_session = getattr(sig, "session", None) if sig is not None else None
+    sig_themes = getattr(sig, "themes", None) if sig is not None else None
+    if sig_themes and (not sig_session or sig_session == session):
+        theme_reason_added = False
+        for theme in sig_themes:
+            members = getattr(theme, "members", None) or ()
+            member_cnt = getattr(theme, "member_count", len(members))
+            t_chg = float(getattr(theme, "change", 0.0) or 0.0)
+            t_exc = float(getattr(theme, "excess", 0.0) or 0.0)
+            if member_cnt >= 2 and (abs(t_chg) >= 3.5 or abs(t_exc) >= 2.5):
+                t_name = str(getattr(theme, "name", "") or "").strip()
+                signed_val = t_chg if abs(t_chg) >= 1e-9 else t_exc
+                direction = "up" if signed_val > 0 else "down"
+                trigger_keys.append(f"theme:{t_name}:{direction}")
+                if not theme_reason_added:
+                    reasons.append(f"主题{t_name}({t_chg:+.1f}%/超额{t_exc:+.1f}pp)")
+                    theme_reason_added = True
+
+    if prev_state is not None and is_cash_intraday:
+        anchor_reason_added = False
+        for m in prev_state.mainlines[:5]:
+            sym = str(getattr(m, "anchor_sym", "") or "").strip().upper()
+            q = get_quote(sym)
+            if q is None or getattr(q, "price", None) is None:
+                continue
+            if getattr(q, "chg", None) is not None and math.isfinite(q.chg) and abs(float(q.chg)) >= 3.5:
+                chg_f = float(q.chg)
+                direction = "up" if chg_f > 0 else "down"
+                trigger_keys.append(f"anchor:{sym}:{direction}")
+                if not anchor_reason_added:
+                    reasons.append(f"{m.id}:{sym} 日内{chg_f:+.1f}%")
+                    anchor_reason_added = True
+            if m.flip is not None and q.price < m.flip:
+                trigger_keys.append(f"anchor_flip:{sym}:down")
+                if not anchor_reason_added:
+                    reasons.append(f"{m.id}:{sym} 破证伪位{m.flip}")
+                    anchor_reason_added = True
+
+    return reasons, sorted(set(trigger_keys))
+
+
 def _detect_sharp_market_regime_shift(
     bundle: IngestionBundle,
     prev_state: StateResponse | None,
@@ -2468,73 +2575,12 @@ def _detect_sharp_market_regime_shift(
     fast_event_mode: bool = False,
 ) -> tuple[bool, str]:
     """Detect live intraday/session shocks without re-triggering on frozen prior-close changes."""
-    # Fast breaking-wire pulses need low-latency flash responses, not 2-3m heavy reasoning runs.
-    if fast_event_mode:
-        return False, ""
-    session = getattr(decision, "market_session", "")
-    if session in ("OFF_HOURS", "HOLIDAY"):
-        return False, ""
-    market = getattr(bundle, "market", None)
-    get_quote = getattr(market, "get_quote", None)
-    if market is None or not callable(get_quote):
-        return False, ""
-    reasons: list[str] = []
-    now_utc = getattr(bundle, "fetched_at_utc", None)
-    is_cash_intraday = session == "INTRADAY"
-
-    if is_cash_intraday:
-        for sym, thresh in (("SPY", 1.2), ("QQQ", 1.5), ("NQ=F", 1.5), ("ES=F", 1.2)):
-            q = get_quote(sym)
-            if q and getattr(q, "chg", None) is not None and math.isfinite(q.chg) and abs(float(q.chg)) >= thresh:
-                reasons.append(f"{sym} {float(q.chg):+.1f}%")
-                break
-    else:
-        # Outside regular US cash hours, SPY/QQQ q.chg is the frozen prior-close change; only inspect live futures or active extended-hours quotes.
-        if now_utc is None or is_cme_futures_open(now_utc):
-            for sym, thresh in (("NQ=F", 1.5), ("ES=F", 1.2)):
-                q = get_quote(sym)
-                if q and getattr(q, "chg", None) is not None and math.isfinite(q.chg) and abs(float(q.chg)) >= thresh:
-                    reasons.append(f"{sym} {float(q.chg):+.1f}%")
-                    break
-        if not reasons:
-            for sym, thresh in (("SPY", 1.2), ("QQQ", 1.5)):
-                q = get_quote(sym)
-                if (
-                    q
-                    and getattr(q, "ahSession", None) == session
-                    and getattr(q, "ahChg", None) is not None
-                    and math.isfinite(q.ahChg)
-                    and abs(float(q.ahChg)) >= thresh
-                ):
-                    reasons.append(f"{sym}盘外 {float(q.ahChg):+.1f}%")
-                    break
-
-    live_obj = getattr(market, "live", None)
-    sig = getattr(live_obj, "session_rotation", None) if live_obj is not None else None
-    sig_session = getattr(sig, "session", None) if sig is not None else None
-    sig_themes = getattr(sig, "themes", None) if sig is not None else None
-    if sig_themes and (not sig_session or sig_session == session):
-        for theme in sig_themes:
-            members = getattr(theme, "members", None) or ()
-            member_cnt = getattr(theme, "member_count", len(members))
-            t_chg = float(getattr(theme, "change", 0.0) or 0.0)
-            t_exc = float(getattr(theme, "excess", 0.0) or 0.0)
-            if member_cnt >= 2 and (abs(t_chg) >= 3.5 or abs(t_exc) >= 2.5):
-                reasons.append(f"主题{getattr(theme, 'name', '')}({t_chg:+.1f}%/超额{t_exc:+.1f}pp)")
-                break
-
-    if prev_state is not None and is_cash_intraday:
-        for m in prev_state.mainlines[:5]:
-            q = get_quote(m.anchor_sym)
-            if q is None or getattr(q, "price", None) is None:
-                continue
-            if getattr(q, "chg", None) is not None and math.isfinite(q.chg) and abs(float(q.chg)) >= 3.5:
-                reasons.append(f"{m.id}:{m.anchor_sym} 日内{float(q.chg):+.1f}%")
-                break
-            if m.flip is not None and q.price < m.flip:
-                reasons.append(f"{m.id}:{m.anchor_sym} 破证伪位{m.flip}")
-                break
-
+    reasons, _ = _collect_sharp_market_regime_shift_signals(
+        bundle,
+        prev_state,
+        decision,
+        fast_event_mode=fast_event_mode,
+    )
     if reasons:
         return True, " / ".join(reasons[:2])
     return False, ""
@@ -3810,6 +3856,34 @@ def _extract_llm_gate_snapshot(
     }
 
 
+def _split_sharp_shift_key(key: str) -> tuple[str, str]:
+    raw = str(key or "").strip()
+    if ":" not in raw:
+        return raw, ""
+    entity_id, direction = raw.rsplit(":", 1)
+    return entity_id, direction
+
+
+def _merge_same_day_sharp_shift_keys(
+    prev_gate: dict[str, Any] | None,
+    cur_trade_date: str,
+    cur_keys: list[str] | tuple[str, ...],
+) -> list[str]:
+    merged: dict[str, str] = {}
+    if isinstance(prev_gate, dict) and str(prev_gate.get("sharp_shift_trade_date") or "").strip() == cur_trade_date:
+        for raw_k in prev_gate.get("sharp_shift_keys") or ():
+            k = str(raw_k or "").strip()
+            if ":" in k:
+                eid, direction = _split_sharp_shift_key(k)
+                merged[eid] = direction
+    for raw_k in cur_keys:
+        k = str(raw_k or "").strip()
+        if ":" in k:
+            eid, direction = _split_sharp_shift_key(k)
+            merged[eid] = direction
+    return sorted(f"{eid}:{direction}" for eid, direction in merged.items())
+
+
 def _save_llm_gate_record(
     bundle: IngestionBundle,
     *,
@@ -3820,6 +3894,7 @@ def _save_llm_gate_record(
     mainlines: list[MainlineItem] | tuple[MainlineItem, ...] | None = None,
     setups: list[Any] | tuple[Any, ...] | None = None,
     llm_usage: dict[str, Any] | None = None,
+    sharp_shift_keys: list[str] | tuple[str, ...] | None = None,
     gate_path: Path | None = None,
 ) -> Path | None:
     path = _resolve_llm_gate_path(gate_path)
@@ -3830,6 +3905,8 @@ def _save_llm_gate_record(
         setup_hints=setup_hints,
     )
     base_model = model_used.split("+fp-cache", 1)[0].strip() or model_used
+    trade_date_iso = get_us_trade_date(bundle.fetched_at_utc).isoformat()
+    norm_sharp_keys = sorted({str(k).strip() for k in (sharp_shift_keys or ()) if str(k).strip()})
     record: dict[str, Any] = {
         "last_llm_utc": bundle.fetched_at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "build_sha": resolve_build_sha(),
@@ -3837,6 +3914,8 @@ def _save_llm_gate_record(
         "model_used": base_model,
         "portfolio_pct": portfolio_pct,
         "setup_hints": setup_hints or {},
+        "sharp_shift_trade_date": trade_date_iso,
+        "sharp_shift_keys": norm_sharp_keys,
         **({"last_llm_usage": llm_usage} if isinstance(llm_usage, dict) and llm_usage else {}),
         **snap,
     }
@@ -3849,9 +3928,9 @@ def _save_llm_gate_record(
 
 def _llm_heartbeat_minutes(session: str) -> int:
     if session in {"PRE_MARKET", "INTRADAY"}:
-        return _env_gate_int("DESK_LLM_HEARTBEAT_ACTIVE_MIN", 45, minimum=5)
+        return _env_gate_int("DESK_LLM_HEARTBEAT_ACTIVE_MIN", 75, minimum=5)
     if session in {"NIGHT_SESSION", "AFTER_HOURS"}:
-        return _env_gate_int("DESK_LLM_HEARTBEAT_NIGHT_MIN", 90, minimum=10)
+        return _env_gate_int("DESK_LLM_HEARTBEAT_NIGHT_MIN", 180, minimum=10)
     return _env_gate_int("DESK_LLM_HEARTBEAT_IDLE_MIN", 180, minimum=15)
 
 
@@ -3861,6 +3940,7 @@ def should_reuse_prev_llm_synthesis(
     decision: GovernanceDecision,
     *,
     sharp_shift: bool = False,
+    sharp_shift_keys: list[str] | tuple[str, ...] | None = None,
     fast_event_mode: bool = False,
     event_context: str = "",
     gate_path: Path | None = None,
@@ -3879,9 +3959,6 @@ def should_reuse_prev_llm_synthesis(
 
     if fast_event_mode or bool((event_context or "").strip()):
         return False, "fast_event_mode"
-
-    if sharp_shift:
-        return False, "sharp_shift"
 
     if (
         decision.window in {"REBALANCE_WINDOW", "POST_CLOSE_SETTLE"}
@@ -3922,6 +3999,44 @@ def should_reuse_prev_llm_synthesis(
     heartbeat_min = _llm_heartbeat_minutes(cur_session)
     if elapsed_min < -5.0 or elapsed_min >= heartbeat_min:
         return False, f"heartbeat_expired:{elapsed_min:.1f}m>={heartbeat_min}m"
+
+    # Edge-triggered sharp_shift gate: wake only on newly appearing entity keys or direction reversals
+    # within the same US trade date; absorbed day-cumulative shifts fall through to (g0a)-(g3).
+    if sharp_shift:
+        if sharp_shift_keys is not None:
+            cur_keys = sorted({str(k).strip() for k in sharp_shift_keys if str(k).strip()})
+        else:
+            _, detected_keys = _collect_sharp_market_regime_shift_signals(
+                bundle,
+                prev_state,
+                decision,
+                fast_event_mode=fast_event_mode,
+            )
+            cur_keys = sorted({str(k).strip() for k in detected_keys if str(k).strip()})
+        if not cur_keys:
+            return False, "sharp_shift"
+        cur_trade_date = get_us_trade_date(bundle.fetched_at_utc).isoformat()
+        prev_trade_date = str(gate_record.get("sharp_shift_trade_date") or "").strip()
+        prev_keys = (
+            {str(k).strip() for k in (gate_record.get("sharp_shift_keys") or []) if str(k).strip()}
+            if prev_trade_date == cur_trade_date
+            else set()
+        )
+        prev_dir_by_entity = dict(_split_sharp_shift_key(k) for k in prev_keys if ":" in k)
+        reversed_keys: list[str] = []
+        new_keys: list[str] = []
+        for k in cur_keys:
+            if k in prev_keys:
+                continue
+            eid, direction = _split_sharp_shift_key(k)
+            if eid in prev_dir_by_entity and prev_dir_by_entity[eid] != direction:
+                reversed_keys.append(k)
+            else:
+                new_keys.append(k)
+        if reversed_keys:
+            return False, f"sharp_shift_edge:reversed:{','.join(reversed_keys[:3])}"
+        if new_keys:
+            return False, f"sharp_shift_edge:new:{','.join(new_keys[:3])}"
 
     snap = _extract_llm_gate_snapshot(bundle, mainlines=prev_mls, setups=getattr(prev_state, "setups", None))
 
@@ -4591,12 +4706,14 @@ async def synthesize_research_state(
     ds_attempts: list[tuple[str, str, str, Any, float]] = []
     gm_attempts: list[tuple[str, str, str, Any, float]] = []
 
-    sharp_shift, shift_reason = _detect_sharp_market_regime_shift(
+    shift_reasons, sharp_shift_keys = _collect_sharp_market_regime_shift_signals(
         bundle,
         prev_state,
         decision,
         fast_event_mode=fast_event_mode,
     )
+    sharp_shift = bool(shift_reasons)
+    shift_reason = " / ".join(shift_reasons[:2])
     if sharp_shift:
         logger.info("Sharp market shift detected (%s); upgrading synthesis model tier", shift_reason)
 
@@ -4624,6 +4741,7 @@ async def synthesize_research_state(
             prev_state,
             decision,
             sharp_shift=sharp_shift,
+            sharp_shift_keys=sharp_shift_keys,
             fast_event_mode=fast_event_mode,
             event_context=event_context,
             gate_path=gate_path,
@@ -4730,6 +4848,12 @@ async def synthesize_research_state(
                             if (prev_state is not None and not decision.allow_structural_rebalance)
                             else draft_state.mainlines
                         )
+                        cur_trade_date = get_us_trade_date(bundle.fetched_at_utc).isoformat()
+                        persisted_sharp_keys = _merge_same_day_sharp_shift_keys(
+                            _load_llm_gate_record(gate_path),
+                            cur_trade_date,
+                            sharp_shift_keys,
+                        )
                         _save_llm_gate_record(
                             bundle,
                             engine_mode=engine,
@@ -4739,6 +4863,7 @@ async def synthesize_research_state(
                             mainlines=gate_mainlines,
                             setups=prev_state.setups if prev_state is not None else None,
                             llm_usage=final_usage,
+                            sharp_shift_keys=persisted_sharp_keys,
                             gate_path=gate_path,
                         )
                     return SynthesisOutput(

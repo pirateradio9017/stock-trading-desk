@@ -317,7 +317,7 @@ def test_p0_3_quiet_wake_tags_ssot_and_m1_compute_wakes_after_hours() -> None:
     status = ResearchRuntimeStatus(last_benchmarks={"NQ=F": 21000.0, "ES=F": 6000.0})
     dec = evaluate_research_due(st, status, now_utc, cfg, live=flat_live, news=m1_news)
     assert dec.should_run is True
-    assert dec.reason == "after_hours_30m_due"
+    assert dec.reason == "after_hours_60m_due"
 
     # P2-4: Evening before Christmas holiday (Thu 2026-12-24 20:55 ET -> Fri 2026-12-25 is holiday) must NOT defer for night_session_open
     pre_holiday_utc = datetime(2026, 12, 25, 1, 55, tzinfo=timezone.utc)  # 2026-12-24 20:55 ET

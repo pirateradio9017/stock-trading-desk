@@ -139,8 +139,8 @@ class SchedulerConfig:
     news_idle_sec: float = 180.0
     news_event_sec: float = 12.0
     research_active_min: int = 15
-    research_after_hours_min: int = 30
-    research_night_min: int = 30
+    research_after_hours_min: int = 60
+    research_night_min: int = 60
     research_weekday_idle_min: int = 120
     research_idle_min: int = 360
     research_quiet_max_age_min: int = 720
@@ -169,8 +169,8 @@ class SchedulerConfig:
             news_idle_sec=_env_float("DESK_NEWS_IDLE_SEC", 180.0, minimum=30.0),
             news_event_sec=_env_float("DESK_NEWS_EVENT_SEC", 12.0, minimum=8.0),
             research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 15, minimum=5),
-            research_after_hours_min=_env_int("DESK_RESEARCH_AFTER_HOURS_MIN", 30, minimum=15),
-            research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 30, minimum=10),
+            research_after_hours_min=_env_int("DESK_RESEARCH_AFTER_HOURS_MIN", 60, minimum=15),
+            research_night_min=_env_int("DESK_RESEARCH_NIGHT_MIN", 60, minimum=10),
             research_weekday_idle_min=_env_int("DESK_RESEARCH_WEEKDAY_IDLE_MIN", 120, minimum=15),
             research_idle_min=_env_int("DESK_RESEARCH_IDLE_MIN", 360, minimum=30),
             research_quiet_max_age_min=_env_int("DESK_RESEARCH_QUIET_MAX_AGE_MIN", 720, minimum=120),

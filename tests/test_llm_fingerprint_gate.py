@@ -212,7 +212,7 @@ def test_fingerprint_gate_triggers_real_llm_on_benchmark_news_session_and_heartb
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Scenario 2: Benchmark threshold, US breaking news, session switch, leader flip, and 45m heartbeat all invoke real LLM."""
+    """Scenario 2: Benchmark threshold, US breaking news, session switch, leader flip, and 75m heartbeat all invoke real LLM."""
     t0 = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)  # Wed 10:00 ET (INTRADAY)
     _, res0, calls = _seed_initial_cycle(
         tmp_path,
@@ -333,26 +333,168 @@ def test_fingerprint_gate_triggers_real_llm_on_benchmark_news_session_and_heartb
     )
     assert ok_sess is False and "session_switched" in r_sess
 
-    # (f) 45m active heartbeat expiry -> MUST invoke real LLM inside full run_research_cycle
+    # (f) 75m active heartbeat: +46m still reuses fp-cache, +76m expires and invokes real LLM inside run_research_cycle
     t46 = t0 + timedelta(minutes=46)
     b46 = _calm_bundle(t46)
     dec46 = evaluate_governance_window(t46, has_prev_state=True)
-    ok_hb, r_hb = should_reuse_prev_llm_synthesis(
+    ok_46, r_46 = should_reuse_prev_llm_synthesis(
         b46, prev_state, dec46, sharp_shift=False, fast_event_mode=False, event_context="", gate_path=gate_path
+    )
+    assert ok_46 is True and r_46.startswith("fp_cache_reuse:")
+
+    t76 = t0 + timedelta(minutes=76)
+    b76 = _calm_bundle(t76)
+    dec76 = evaluate_governance_window(t76, has_prev_state=True)
+    ok_hb, r_hb = should_reuse_prev_llm_synthesis(
+        b76, prev_state, dec76, sharp_shift=False, fast_event_mode=False, event_context="", gate_path=gate_path
     )
     assert ok_hb is False and "heartbeat_expired" in r_hb
 
     res_hb = asyncio.run(
         run_research_cycle(
-            b46,
+            b76,
             state_path=state_path,
             persist=True,
             use_llm=True,
             enable_verifier=False,
         )
     )
-    assert calls["deepseek"] == 2, "45m heartbeat expiry must execute a real LLM call"
+    assert calls["deepseek"] == 2, "75m heartbeat expiry must execute a real LLM call"
     assert not res_hb.model_used.endswith("+fp-cache")
-    # Gate timestamp updated to t46 so next calm 15m tick (t46+15m) reuses again!
+    # Gate timestamp updated to t76 so next calm 15m tick (t76+15m) reuses again!
     gate_after = json.loads(gate_path.read_text(encoding="utf-8"))
-    assert gate_after["last_llm_utc"] == t46.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert gate_after["last_llm_utc"] == t76.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_sharp_shift_edge_trigger_reuses_same_day_and_wakes_on_new_or_reversal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Edge-triggered sharp_shift persists number-free entity:direction keys + trade_date."""
+    monkeypatch.setenv("DESK_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake-deepseek-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("DESK_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("DESK_ENABLE_RED_TEAM_VERIFIER", "0")
+
+    def _make_shift_bundle(
+        dt: datetime,
+        *,
+        nq_chg: float,
+        themes: list[tuple[str, float]],
+    ) -> Any:
+        # Keep underlying benchmark prices steady (only mutate day-cumulative chg / theme chg)
+        # so downstream (g1) benchmark_move does not confound edge-trigger sharp_shift checks.
+        b = _make_calm_intraday_bundle(dt, session_themes=themes)
+        q_nq = b.market.get_quote("NQ=F")
+        assert q_nq is not None and q_nq.price is not None
+        _set_quote_price(b, "NQ=F", q_nq.price, chg=nq_chg)
+        return b
+
+    t0 = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)  # Wed 10:00 ET (INTRADAY)
+    b0 = _make_shift_bundle(t0, nq_chg=1.8, themes=[("存储与数据中心硬件", 5.0)])
+    dec0 = evaluate_governance_window(t0, has_prev_state=False)
+    draft0 = analyst.build_deterministic_draft(b0, None, dec0)
+
+    calls = {"deepseek": 0}
+
+    def _fake_deepseek(api_key: str, model_name: str, prompt: str, timeout_sec: float = 35.0, **kwargs: Any):
+        calls["deepseek"] += 1
+        return draft0
+
+    monkeypatch.setattr(analyst, "_call_deepseek_sync", _fake_deepseek)
+    state_path = tmp_path / "state.json"
+    gate_path = tmp_path / "llm_synthesis_gate.json"
+
+    res0 = asyncio.run(
+        run_research_cycle(b0, state_path=state_path, persist=True, use_llm=True, enable_verifier=False)
+    )
+    assert calls["deepseek"] == 1
+    assert not res0.model_used.endswith("+fp-cache")
+
+    gate0 = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert gate0["sharp_shift_trade_date"] == "2026-12-09"
+    assert gate0["sharp_shift_keys"] == ["index:NQ=F:up", "theme:存储与数据中心硬件:up"]
+    for key in gate0["sharp_shift_keys"]:
+        assert "%" not in key
+        assert not any(ch.isdigit() for ch in key), f"sharp_shift key must not contain numeric %: {key}"
+
+    # +15m same trade day: numeric drift only (same entities & directions) -> MUST reuse 0-token fp-cache
+    t15 = t0 + timedelta(minutes=15)
+    b15 = _make_shift_bundle(t15, nq_chg=1.85, themes=[("存储与数据中心硬件", 5.2)])
+    res15 = asyncio.run(
+        run_research_cycle(b15, state_path=state_path, persist=True, use_llm=True, enable_verifier=False)
+    )
+    assert calls["deepseek"] == 1, "Same-day absorbed sharp_shift must reuse fp-cache"
+    assert res15.model_used.endswith("+fp-cache")
+
+    # +30m same trade day: NEW qualifying theme entity -> MUST penetrate immediately
+    t30 = t0 + timedelta(minutes=30)
+    b30 = _make_shift_bundle(
+        t30,
+        nq_chg=1.85,
+        themes=[("存储与数据中心硬件", 5.2), ("光模块与高速互联", 4.2)],
+    )
+    dec30 = evaluate_governance_window(t30, has_prev_state=True)
+    ok30, r30 = should_reuse_prev_llm_synthesis(
+        b30, res15.state, dec30, sharp_shift=True, gate_path=gate_path
+    )
+    assert ok30 is False and r30 == "sharp_shift_edge:new:theme:光模块与高速互联:up"
+    res30 = asyncio.run(
+        run_research_cycle(b30, state_path=state_path, persist=True, use_llm=True, enable_verifier=False)
+    )
+    assert calls["deepseek"] == 2
+    assert not res30.model_used.endswith("+fp-cache")
+    gate30 = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert gate30["sharp_shift_keys"] == [
+        "index:NQ=F:up",
+        "theme:光模块与高速互联:up",
+        "theme:存储与数据中心硬件:up",
+    ]
+
+    # +45m same trade day: existing theme REVERSES direction -> MUST penetrate immediately
+    t45 = t0 + timedelta(minutes=45)
+    b45 = _make_shift_bundle(
+        t45,
+        nq_chg=1.85,
+        themes=[("存储与数据中心硬件", -4.1), ("光模块与高速互联", 4.2)],
+    )
+    dec45 = evaluate_governance_window(t45, has_prev_state=True)
+    ok45, r45 = should_reuse_prev_llm_synthesis(
+        b45, res30.state, dec45, sharp_shift=True, gate_path=gate_path
+    )
+    assert ok45 is False and r45 == "sharp_shift_edge:reversed:theme:存储与数据中心硬件:down"
+    res45 = asyncio.run(
+        run_research_cycle(b45, state_path=state_path, persist=True, use_llm=True, enable_verifier=False)
+    )
+    assert calls["deepseek"] == 3
+    assert not res45.model_used.endswith("+fp-cache")
+    gate45 = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert "theme:存储与数据中心硬件:down" in gate45["sharp_shift_keys"]
+    assert "theme:存储与数据中心硬件:up" not in gate45["sharp_shift_keys"]
+
+    # +60m same trade day: stays at reversed direction (-4.2%) -> MUST reuse 0-token fp-cache
+    t60 = t0 + timedelta(minutes=60)
+    b60 = _make_shift_bundle(
+        t60,
+        nq_chg=1.85,
+        themes=[("存储与数据中心硬件", -4.2), ("光模块与高速互联", 4.2)],
+    )
+    res60 = asyncio.run(
+        run_research_cycle(b60, state_path=state_path, persist=True, use_llm=True, enable_verifier=False)
+    )
+    assert calls["deepseek"] == 3, "Reversed sharp_shift once absorbed must reuse fp-cache"
+    assert res60.model_used.endswith("+fp-cache")
+
+    # Next trading day rollover (even with same theme & direction): trade_date changed -> MUST penetrate
+    t_next = datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc)  # Thu 10:00 ET
+    b_next = _make_shift_bundle(t_next, nq_chg=0.2, themes=[("存储与数据中心硬件", -4.2)])
+    # Keep last_llm_utc fresh solely to isolate trade_date rollover from heartbeat expiry
+    gate_next_seed = dict(gate45)
+    gate_next_seed["last_llm_utc"] = (t_next - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    gate_path.write_text(json.dumps(gate_next_seed, ensure_ascii=False), encoding="utf-8")
+    dec_next = evaluate_governance_window(t_next, has_prev_state=True)
+    ok_next, r_next = should_reuse_prev_llm_synthesis(
+        b_next, res60.state, dec_next, sharp_shift=True, gate_path=gate_path
+    )
+    assert ok_next is False and r_next == "sharp_shift_edge:new:theme:存储与数据中心硬件:down"

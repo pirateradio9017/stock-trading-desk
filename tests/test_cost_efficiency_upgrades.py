@@ -116,23 +116,23 @@ def test_deepseek_requests_stream_usage_and_logs_accounting(caplog) -> None:
     assert any("LLM usage engine=deepseek" in rec.message and "cache_hit=2800" in rec.message for rec in caplog.records)
 
 
-def test_after_hours_30m_cadence_quiet_skip_and_non_us_noise_filter() -> None:
+def test_after_hours_60m_cadence_quiet_skip_and_non_us_noise_filter() -> None:
     # Wed 2026-12-09 18:00 ET = 23:00 UTC (AFTER_HOURS, after post-close rebalance done)
     now_utc = datetime(2026, 12, 9, 23, 0, tzinfo=timezone.utc)
     cfg = SchedulerConfig(enabled=True)
-    assert cfg.research_after_hours_min == 30
+    assert cfg.research_after_hours_min == 60
 
     rebal_done_cn = datetime(2026, 12, 9, 21, 35, tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M UTC+8")
     from src.models.schemas import HistoryEntry
 
     done_hist = [HistoryEntry(time=rebal_done_cn, type="主线复盘", tone="sage", title="盘后复盘", detail="完成")]
-    # 20m old in AFTER_HOURS (< 30m) -> fresh
-    st_20m = _minimal_state(now_utc - timedelta(minutes=20)).model_copy(update={"history": done_hist})
-    dec_20 = evaluate_research_due(st_20m, ResearchRuntimeStatus(), now_utc, cfg)
-    assert dec_20.should_run is False and dec_20.reason == "fresh"
+    # 45m old in AFTER_HOURS (< 60m) -> fresh
+    st_45m = _minimal_state(now_utc - timedelta(minutes=45)).model_copy(update={"history": done_hist})
+    dec_45 = evaluate_research_due(st_45m, ResearchRuntimeStatus(), now_utc, cfg)
+    assert dec_45.should_run is False and dec_45.reason == "fresh"
 
-    # 35m old in AFTER_HOURS with flat benchmarks + A-share routine importance=2 wire -> quiet skip!
-    st_35m = _minimal_state(now_utc - timedelta(minutes=35)).model_copy(update={"history": done_hist})
+    # 65m old in AFTER_HOURS with flat benchmarks + A-share routine importance=2 wire -> quiet skip!
+    st_65m = _minimal_state(now_utc - timedelta(minutes=65)).model_copy(update={"history": done_hist})
     status = ResearchRuntimeStatus(last_benchmarks={"NQ=F": 21000.0, "ES=F": 6000.0, "^TNX": 4.20, "^VIX": 16.0})
     ts_iso = now_utc.isoformat()
     flat_live = LiveResponse(
@@ -162,12 +162,12 @@ def test_after_hours_30m_cadence_quiet_skip_and_non_us_noise_filter() -> None:
             )
         ],
     )
-    dec_skip = evaluate_research_due(st_35m, status, now_utc, cfg, live=flat_live, news=a_share_noise)
+    dec_skip = evaluate_research_due(st_65m, status, now_utc, cfg, live=flat_live, news=a_share_noise)
     assert dec_skip.should_run is False and dec_skip.reason == "idle_no_material_delta"
 
-    # Without live benchmarks (cannot evaluate quiet skip), 35m in AFTER_HOURS runs with after_hours_30m_due
-    dec_run = evaluate_research_due(st_35m, ResearchRuntimeStatus(), now_utc, cfg)
-    assert dec_run.should_run is True and dec_run.reason == "after_hours_30m_due"
+    # Without live benchmarks (cannot evaluate quiet skip), 65m in AFTER_HOURS runs with after_hours_60m_due
+    dec_run = evaluate_research_due(st_65m, ResearchRuntimeStatus(), now_utc, cfg)
+    assert dec_run.should_run is True and dec_run.reason == "after_hours_60m_due"
 
 
 def test_routine_run_defers_for_imminent_night_session_open() -> None:

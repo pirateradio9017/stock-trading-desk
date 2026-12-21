@@ -165,13 +165,19 @@ def _replace_bundle_quote(bundle: IngestionBundle, sym: str, new_q: QuoteItem) -
 
 
 def test_prefix_cache_rank_places_static_sections_before_live_ticks() -> None:
-    static_secs = ("10", "4b", "8", "7")
-    dynamic_secs = ("6", "4c", "4", "5", "3", "3b", "4d", "9", "11", "2", "2b", "1", "0", "12")
+    static_secs = ("4b", "7", "6", "8", "10")
+    dynamic_secs = ("4c", "4", "5", "3", "3b", "4d", "9", "11", "2", "2b", "1", "0", "12")
     max_static = max(_PREFIX_CACHE_SECTION_RANK[s] for s in static_secs)
     min_dynamic = min(_PREFIX_CACHE_SECTION_RANK[s] for s in dynamic_secs)
     assert max_static < min_dynamic
-    assert _PREFIX_CACHE_SECTION_RANK["10"] < _PREFIX_CACHE_SECTION_RANK["4b"] < _PREFIX_CACHE_SECTION_RANK["8"] < _PREFIX_CACHE_SECTION_RANK["7"]
-    assert _PREFIX_CACHE_SECTION_RANK["7"] < _PREFIX_CACHE_SECTION_RANK["6"] < _PREFIX_CACHE_SECTION_RANK["4c"]
+    assert (
+        _PREFIX_CACHE_SECTION_RANK["4b"]
+        < _PREFIX_CACHE_SECTION_RANK["7"]
+        < _PREFIX_CACHE_SECTION_RANK["6"]
+        < _PREFIX_CACHE_SECTION_RANK["8"]
+        < _PREFIX_CACHE_SECTION_RANK["10"]
+        < _PREFIX_CACHE_SECTION_RANK["4c"]
+    )
     assert _PREFIX_CACHE_SECTION_RANK["3b"] < _PREFIX_CACHE_SECTION_RANK["4d"] < _PREFIX_CACHE_SECTION_RANK["9"]
     assert (
         _PREFIX_CACHE_SECTION_RANK["11"]
@@ -189,8 +195,8 @@ def test_extended_hours_edge_triggered_fp_cache_prevents_infinite_loop(tmp_path:
 
     monkeypatch.delenv("DESK_LLM_HEARTBEAT_ACTIVE_MIN", raising=False)
     monkeypatch.delenv("DESK_LLM_HEARTBEAT_NIGHT_MIN", raising=False)
-    assert _llm_heartbeat_minutes("INTRADAY") == 45
-    assert _llm_heartbeat_minutes("NIGHT_SESSION") == 90
+    assert _llm_heartbeat_minutes("INTRADAY") == 75
+    assert _llm_heartbeat_minutes("NIGHT_SESSION") == 180
 
     # Night session t0 = 2026-12-09 22:00 ET = 2026-12-10 03:00 UTC
     t0 = datetime(2026, 12, 10, 3, 0, tzinfo=timezone.utc)

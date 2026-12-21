@@ -438,10 +438,10 @@ def test_fp_cache_broken_by_score_inversion_build_sha_and_anchor_move(
 
     monkeypatch.delenv("DESK_LLM_HEARTBEAT_ACTIVE_MIN", raising=False)
     monkeypatch.delenv("DESK_LLM_HEARTBEAT_NIGHT_MIN", raising=False)
-    assert _llm_heartbeat_minutes("INTRADAY") == 45
-    assert _llm_heartbeat_minutes("PRE_MARKET") == 45
-    assert _llm_heartbeat_minutes("NIGHT_SESSION") == 90
-    assert _llm_heartbeat_minutes("AFTER_HOURS") == 90
+    assert _llm_heartbeat_minutes("INTRADAY") == 75
+    assert _llm_heartbeat_minutes("PRE_MARKET") == 75
+    assert _llm_heartbeat_minutes("NIGHT_SESSION") == 180
+    assert _llm_heartbeat_minutes("AFTER_HOURS") == 180
 
     t0 = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
     _, res0, _ = _seed_initial_cycle(tmp_path, monkeypatch, t0)
