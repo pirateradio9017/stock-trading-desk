@@ -255,8 +255,12 @@ def test_deepseek_tiered_routing_uses_flash_for_routine_and_single_pro_for_rebal
     )
 
     routine_plan = [m for m, _ in analyst._resolve_deepseek_attempt_plan(routine_dec)]
-    rebal_plan = [m for m, _ in analyst._resolve_deepseek_attempt_plan(rebal_dec)]
+    rebal_default_plan = [m for m, _ in analyst._resolve_deepseek_attempt_plan(rebal_dec)]
     assert routine_plan == ["deepseek-flash", "deepseek-flash"]
+    assert rebal_default_plan == ["deepseek-flash", "deepseek-flash"]
+
+    monkeypatch.setenv("DEEPSEEK_USE_PRO_FOR_REBALANCE", "1")
+    rebal_plan = [m for m, _ in analyst._resolve_deepseek_attempt_plan(rebal_dec)]
     assert rebal_plan == ["deepseek-v4-pro", "deepseek-flash", "deepseek-flash"]
 
 

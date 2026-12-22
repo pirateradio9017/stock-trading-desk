@@ -25,6 +25,7 @@ from src.research.analyst import (
     SynthesisOutput,
     build_deterministic_draft,
     build_research_context,
+    persist_llm_synthesis_gate,
     run_red_team_verifier,
     should_reuse_prev_llm_synthesis,
     synthesize_research_state,
@@ -1250,6 +1251,7 @@ async def run_research_cycle(
         if prev_state is not None
         else None
     )
+    gate_path = target_path.parent / "llm_synthesis_gate.json"
     synthesis = await synthesize_research_state(
         bundle,
         prompt_prev_state,
@@ -1260,8 +1262,8 @@ async def run_research_cycle(
         evolution_summary=pre_evolution,
         fast_event_mode=fast_event_mode,
         event_context=event_context,
-        gate_path=target_path.parent / "llm_synthesis_gate.json",
-        persist_gate=persist,
+        gate_path=gate_path,
+        persist_gate=False,
     )
 
     if use_llm and prev_state is not None and synthesis.engine_mode == "deterministic_fallback":
@@ -1460,12 +1462,17 @@ async def run_research_cycle(
             raise ValueError("Research audit rejected post-rebuild publication: " + audit_report.summary)
 
     # P3: Optional read-only cross-provider Verifier Lite during post-close rebalance (never blocks publish).
-    # Unify DESK_ENABLE_RED_TEAM_VERIFIER (primary) with legacy alias DESK_ENABLE_VERIFIER so disabling via
-    # env cleanly carries forward prior red_team_review instead of invoking verifier and clearing it to None.
+    # Fail-safe default ("0"): disabled unless explicitly opted in via 1/true/yes/on or enable_verifier=True.
     env_verifier_raw = os.getenv("DESK_ENABLE_RED_TEAM_VERIFIER")
     if env_verifier_raw is None or not env_verifier_raw.strip():
-        env_verifier_raw = os.getenv("DESK_ENABLE_VERIFIER", "auto")
+        env_verifier_raw = os.getenv("DESK_ENABLE_VERIFIER", "0")
     env_verifier = env_verifier_raw.strip().lower()
+    env_verifier_enabled = env_verifier in {"1", "true", "yes", "on"}
+    is_real_llm_call = (
+        synthesis.engine_mode in ("deepseek", "gemini")
+        and not synthesis.model_used.endswith("+fp-cache")
+        and not bool((synthesis.llm_usage or {}).get("fp_cache_reused"))
+    )
     should_verify = (
         use_llm
         and synthesis.engine_mode in ("deepseek", "gemini")
@@ -1473,7 +1480,8 @@ async def run_research_cycle(
             enable_verifier is True
             or (
                 enable_verifier is None
-                and env_verifier not in {"0", "false", "no", "off"}
+                and env_verifier_enabled
+                and is_real_llm_call
                 and prev_state is not None
                 and (governance.window == "REBALANCE_WINDOW" or force_rebalance)
             )
@@ -1516,7 +1524,7 @@ async def run_research_cycle(
     else:
         red_team_review = _carry_forward_red_team_review(prev_state, now_utc)
         carried_review = red_team_review is not None
-        if env_verifier in {"0", "false", "no", "off"}:
+        if not env_verifier_enabled:
             if carried_review:
                 red_team_status = {
                     "status": "CARRIED_FORWARD",
@@ -1642,6 +1650,15 @@ async def run_research_cycle(
         else:
             saved = save_state(audited_state, target_path)
 
+        if is_real_llm_call:
+            persist_llm_synthesis_gate(
+                bundle,
+                synthesis,
+                mainlines=audited_state.mainlines,
+                setups=audited_state.setups,
+                gate_path=gate_path,
+            )
+
     return ResearchResult(
         state=audited_state,
         audit=audit_report,
@@ -1670,6 +1687,7 @@ __all__ = [
     "evaluate_mainline_breadth",
     "evolve_state",
     "load_previous_state",
+    "persist_llm_synthesis_gate",
     "resolve_tactical_ruler",
     "run_research_cycle",
     "save_state",

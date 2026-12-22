@@ -310,3 +310,96 @@ def test_early_premarket_15m_cadence_and_prefix_cache_ordering() -> None:
             break
         common_len += 1
     assert common_len >= 1200, f"Expected >=1200 static prefix chars, got {common_len}"
+
+
+def test_high_cost_toggles_default_fail_safe_off_until_explicit_opt_in(monkeypatch, tmp_path) -> None:
+    """Unset Pro/Strong/Verifier env toggles default to fail-safe OFF; explicit opt-in re-enables them."""
+    from src.research import run_research_cycle
+    from src.research.state_machine import GovernanceDecision, evaluate_governance_window
+    from test_research import _make_test_bundle
+
+    for var in (
+        "DEEPSEEK_MODEL",
+        "DEEPSEEK_PRO_MODEL",
+        "DEEPSEEK_USE_PRO_FOR_REBALANCE",
+        "DESK_STRONG_MODEL_ON_SHARP_SHIFT",
+        "DESK_ENABLE_RED_TEAM_VERIFIER",
+        "DESK_ENABLE_VERIFIER",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    rebal_dec = GovernanceDecision(
+        window="REBALANCE_WINDOW",
+        market_session="AFTER_HOURS",
+        allow_structural_rebalance=True,
+        is_holiday=False,
+        holiday_name=None,
+        reason="rebalance",
+        badge_suffix="盘后调仓",
+    )
+    intraday_dec = GovernanceDecision(
+        window="INTRADAY_LOCK",
+        market_session="INTRADAY",
+        allow_structural_rebalance=False,
+        is_holiday=False,
+        holiday_name=None,
+        reason="intraday",
+        badge_suffix="盘中",
+    )
+
+    # 1) DeepSeek Pro on rebalance & sharp shift both default OFF
+    assert [m for m, _ in analyst._resolve_deepseek_attempt_plan(rebal_dec, sharp_shift=True)] == [
+        "deepseek-flash",
+        "deepseek-flash",
+    ]
+    # 2) Gemini Strong on sharp shift defaults OFF (intraday non-rebalance stays on routine flash-lite)
+    assert analyst._resolve_gemini_attempt_plan(intraday_dec, sharp_shift=True)[0][0] == "gemini-3.5-flash-lite"
+
+    # 3) Direct run_red_team_verifier defaults OFF when env vars unset even if both provider keys exist
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-ds")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gm")
+    now_utc = datetime(2026, 11, 27, 18, 40, tzinfo=timezone.utc)  # early-close REBALANCE_WINDOW
+    bundle = _make_test_bundle(now_utc)
+    dec0 = evaluate_governance_window(now_utc, has_prev_state=False)
+    draft0 = analyst.build_deterministic_draft(bundle, None, dec0)
+    prev_state = analyst.draft_to_state_response(draft0, bundle, dec0)
+    state_path = tmp_path / "state.json"
+    state_path.write_text(prev_state.model_dump_json(), encoding="utf-8")
+
+    verifier_calls = {"n": 0}
+
+    def _fake_verifier(*args, **kwargs):
+        verifier_calls["n"] += 1
+        return analyst._DraftRedTeamReview(
+            verdict="PASS",
+            summary="这是一条用于测试显式开启红队复核的冷审结论。",
+            challenges=[],
+        )
+
+    monkeypatch.setattr(analyst, "_call_deepseek_sync", lambda *a, **kw: draft0)
+    monkeypatch.setattr(analyst, "_call_gemini_verifier_sync", _fake_verifier)
+
+    direct_default = asyncio.run(
+        analyst.run_red_team_verifier(prev_state, bundle, rebal_dec, primary_engine="deepseek")
+    )
+    assert direct_default is None and verifier_calls["n"] == 0
+
+    # 4) run_research_cycle in REBALANCE_WINDOW skips verifier by default when env unset
+    res_default = asyncio.run(run_research_cycle(bundle, state_path=state_path, use_llm=True))
+    assert verifier_calls["n"] == 0
+    assert res_default.state.red_team_review is None
+    assert res_default.state.red_team_status is not None
+    assert res_default.state.red_team_status["status"] == "DISABLED_BY_CONFIG"
+
+    # 5) Explicit opt-in via DESK_ENABLE_VERIFIER="on" or enable_verifier=True invokes verifier
+    monkeypatch.setenv("DESK_ENABLE_VERIFIER", "on")
+    res_env_on = asyncio.run(run_research_cycle(bundle, state_path=state_path, use_llm=True))
+    assert verifier_calls["n"] == 1
+    assert res_env_on.state.red_team_review is not None
+
+    monkeypatch.delenv("DESK_ENABLE_VERIFIER", raising=False)
+    res_explicit = asyncio.run(
+        run_research_cycle(bundle, state_path=state_path, use_llm=True, enable_verifier=True)
+    )
+    assert verifier_calls["n"] == 2
+    assert res_explicit.state.red_team_review is not None

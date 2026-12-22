@@ -260,11 +260,20 @@ def test_fingerprint_gate_triggers_real_llm_on_benchmark_news_session_and_heartb
         _calm_bundle(t15), prev_state, rebal_dec, sharp_shift=False, fast_event_mode=False, event_context="", gate_path=gate_path
     )[0] is False
 
-    # (b) Benchmark move crossing threshold: NQ=F +0.40% (>= 0.35%) -> MUST call real LLM
+    # (b) Benchmark move debounce & threshold: NQ=F +0.40% (< 0.65%) reuses; +0.70% (>= 0.65%) -> MUST call real LLM
+    b_nq_small = _calm_bundle(t15)
+    q_nq_small = b_nq_small.market.get_quote("NQ=F")
+    assert q_nq_small is not None and q_nq_small.price is not None
+    _set_quote_price(b_nq_small, "NQ=F", round(q_nq_small.price * 1.004, 2))
+    ok_nq_small, r_nq_small = should_reuse_prev_llm_synthesis(
+        b_nq_small, prev_state, dec15, sharp_shift=False, fast_event_mode=False, event_context="", gate_path=gate_path
+    )
+    assert ok_nq_small is True and r_nq_small.startswith("fp_cache_reuse:")
+
     b_nq = _calm_bundle(t15)
     q_nq = b_nq.market.get_quote("NQ=F")
     assert q_nq is not None and q_nq.price is not None
-    _set_quote_price(b_nq, "NQ=F", round(q_nq.price * 1.004, 2))
+    _set_quote_price(b_nq, "NQ=F", round(q_nq.price * 1.007, 2))
     ok_nq, r_nq = should_reuse_prev_llm_synthesis(
         b_nq, prev_state, dec15, sharp_shift=False, fast_event_mode=False, event_context="", gate_path=gate_path
     )
@@ -498,3 +507,218 @@ def test_sharp_shift_edge_trigger_reuses_same_day_and_wakes_on_new_or_reversal(
         b_next, res60.state, dec_next, sharp_shift=True, gate_path=gate_path
     )
     assert ok_next is False and r_next == "sharp_shift_edge:new:theme:存储与数据中心硬件:down"
+
+
+def test_daily_llm_hard_cap_forces_zero_token_reuse_and_resets_next_trade_day(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Daily cap enforces 0-token reuse (even with fast_event_mode=True), falls back without prev_state, and resets next US trade date."""
+    import logging
+
+    t0 = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)  # Wed 10:00 ET (2026-12-09)
+    monkeypatch.setenv("DESK_LLM_DAILY_MAX_CALLS", "2")
+    _, res0, calls = _seed_initial_cycle(tmp_path, monkeypatch, t0)
+    gate_path = tmp_path / "llm_synthesis_gate.json"
+    state_path = tmp_path / "state.json"
+
+    gate0 = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert gate0["daily_llm_trade_date"] == "2026-12-09"
+    assert gate0["daily_llm_calls"] == 1
+
+    # Call #2 on same US trade day (heartbeat expired -> real LLM call) brings count to 2/2
+    t2 = t0 + timedelta(minutes=80)
+    b2 = _make_calm_intraday_bundle(t2)
+    res2 = asyncio.run(
+        run_research_cycle(b2, state_path=state_path, persist=True, use_llm=True, enable_verifier=False)
+    )
+    assert calls["deepseek"] == 2
+    assert not res2.model_used.endswith("+fp-cache")
+    gate2 = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert gate2["daily_llm_trade_date"] == "2026-12-09"
+    assert gate2["daily_llm_calls"] == 2
+
+    # Call #3 on same trade day with fast_event_mode=True MUST NOT break hard cap -> 0-token reuse + warning log
+    t3 = t2 + timedelta(minutes=15)
+    b3 = _make_calm_intraday_bundle(t3)
+    dec3 = evaluate_governance_window(t3, has_prev_state=True)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=analyst.logger.name):
+        syn_capped = asyncio.run(
+            analyst.synthesize_research_state(
+                b3,
+                res2.state,
+                dec3,
+                use_llm=True,
+                fast_event_mode=True,
+                event_context="突发事件尝试穿透",
+                gate_path=gate_path,
+                persist_gate=True,
+            )
+        )
+    assert calls["deepseek"] == 2, "Daily hard cap must block external LLM calls even when fast_event_mode=True"
+    assert syn_capped.model_used.endswith("+fp-cache")
+    assert syn_capped.reuse_reason == "daily_llm_cap_reached"
+    assert syn_capped.llm_usage is not None
+    assert syn_capped.llm_usage.get("fp_cache_reused") is True
+    assert syn_capped.llm_usage.get("reuse_reason") == "daily_llm_cap_reached"
+    assert syn_capped.llm_usage.get("total_tokens") == 0
+    assert any("daily_llm_cap_reached" in rec.message for rec in caplog.records)
+
+    # Also verify end-to-end run_research_cycle with fast_event_mode=True stays at 2 calls & does not mutate gate count
+    res3 = asyncio.run(
+        run_research_cycle(
+            b3,
+            state_path=state_path,
+            persist=True,
+            use_llm=True,
+            enable_verifier=False,
+            fast_event_mode=True,
+            event_context="突发事件尝试穿透",
+        )
+    )
+    assert calls["deepseek"] == 2
+    assert res3.model_used.endswith("+fp-cache")
+    assert json.loads(gate_path.read_text(encoding="utf-8"))["daily_llm_calls"] == 2
+
+    # Without reusable prev_state at cap -> deterministic_fallback with 0 external LLM calls
+    syn_no_prev = asyncio.run(
+        analyst.synthesize_research_state(
+            b3,
+            None,
+            evaluate_governance_window(t3, has_prev_state=False),
+            use_llm=True,
+            fast_event_mode=True,
+            gate_path=gate_path,
+            persist_gate=True,
+        )
+    )
+    assert calls["deepseek"] == 2
+    assert syn_no_prev.engine_mode == "deterministic_fallback"
+    assert "daily_llm_cap_reached" in syn_no_prev.fallback_reason
+
+    # Next US trade day (2026-12-10): daily counter resets automatically and allows a real LLM call
+    t_next = datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc)  # Thu 10:00 ET (2026-12-10)
+    b_next = _make_calm_intraday_bundle(t_next)
+    res_next = asyncio.run(
+        run_research_cycle(b_next, state_path=state_path, persist=True, use_llm=True, enable_verifier=False)
+    )
+    assert calls["deepseek"] == 3, "Cross-trade-date rollover must reset daily LLM counter"
+    assert not res_next.model_used.endswith("+fp-cache")
+    gate_next = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert gate_next["daily_llm_trade_date"] == "2026-12-10"
+    assert gate_next["daily_llm_calls"] == 1
+
+    # DESK_LLM_DAILY_MAX_CALLS=0 disables the daily hard cap (unlimited)
+    monkeypatch.setenv("DESK_LLM_DAILY_MAX_CALLS", "0")
+    t_unlim = t_next + timedelta(minutes=80)
+    b_unlim = _make_calm_intraday_bundle(t_unlim)
+    res_unlim = asyncio.run(
+        run_research_cycle(b_unlim, state_path=state_path, persist=True, use_llm=True, enable_verifier=False)
+    )
+    assert calls["deepseek"] == 4
+    assert not res_unlim.model_used.endswith("+fp-cache")
+    assert json.loads(gate_path.read_text(encoding="utf-8"))["daily_llm_calls"] == 2
+
+
+def test_gate_persists_only_after_audit_and_commit_with_final_audited_setups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit failure leaves llm_synthesis_gate.json untouched; successful commit persists final audited_state.setups into holding_prices."""
+    import src.research as research_pkg
+
+    t0 = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
+    _, res0, calls = _seed_initial_cycle(tmp_path, monkeypatch, t0)
+    gate_path = tmp_path / "llm_synthesis_gate.json"
+    state_path = tmp_path / "state.json"
+
+    # (1) Successful initial commit already populated holding_prices with ALL final audited_state.setups symbols
+    gate0 = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert len(res0.state.setups) >= 1
+    holding_prices0 = gate0.get("holding_prices") or {}
+    for st in res0.state.setups:
+        sym_u = st.symbol.strip().upper()
+        assert sym_u in holding_prices0, f"Expected final audited setup {sym_u} in gate holding_prices"
+
+    gate_before_bytes = gate_path.read_bytes()
+    state_before_bytes = state_path.read_bytes()
+
+    # (2) Next cycle invokes real LLM (heartbeat expired), then audit_and_repair_state raises -> gate & state MUST stay byte-identical
+    t_fail = t0 + timedelta(minutes=80)
+    b_fail = _make_calm_intraday_bundle(t_fail)
+
+    def _boom_audit(*args: Any, **kwargs: Any):
+        raise RuntimeError("injected audit failure")
+
+    monkeypatch.setattr(research_pkg, "audit_and_repair_state", _boom_audit)
+    with pytest.raises(RuntimeError, match="injected audit failure"):
+        asyncio.run(
+            run_research_cycle(
+                b_fail,
+                state_path=state_path,
+                persist=True,
+                use_llm=True,
+                enable_verifier=False,
+            )
+        )
+    assert calls["deepseek"] == 2, "LLM was called before audit failure"
+    assert gate_path.read_bytes() == gate_before_bytes, "Failed audit must NOT overwrite llm_synthesis_gate.json"
+    assert state_path.read_bytes() == state_before_bytes, "Failed audit must NOT overwrite state.json"
+
+    # (3) Restore real auditor and inject a fresh setup ticker not in draft setup_picks -> must land in holding_prices
+    from src.research.auditor import audit_and_repair_state as real_audit
+    from src.research.setups import build_setups as real_build_setups
+
+    monkeypatch.setattr(research_pkg, "audit_and_repair_state", real_audit)
+    extra_sym = next(
+        (
+            q.sym
+            for q in b_fail.market.live.quotes
+            if q.sym.isalpha()
+            and q.price is not None
+            and q.price > 0
+            and q.sym not in holding_prices0
+        ),
+        None,
+    )
+    assert extra_sym is not None
+
+    def _build_setups_with_extra(*args: Any, **kwargs: Any):
+        res_setups = list(real_build_setups(*args, **kwargs))
+        if res_setups and all(s.symbol != extra_sym for s in res_setups):
+            q_ex = b_fail.market.get_quote(extra_sym)
+            px = float(q_ex.price)
+            inv = round(px * 0.94, 2)
+            tgt = round(px * 1.12, 2)
+            res_setups.append(
+                res_setups[0].model_copy(
+                    update={
+                        "symbol": extra_sym,
+                        "name": extra_sym,
+                        "position_pct": 0.0,
+                        "last_price": px,
+                        "invalidation_price": inv,
+                        "target_price": tgt,
+                        "reward_risk": round((tgt - px) / max(0.01, px - inv), 2),
+                        "source_url": f"https://finance.yahoo.com/quote/{extra_sym}",
+                    }
+                )
+            )
+        return res_setups
+
+    monkeypatch.setattr(research_pkg, "build_setups", _build_setups_with_extra)
+    res_ok = asyncio.run(
+        run_research_cycle(
+            b_fail,
+            state_path=state_path,
+            persist=True,
+            use_llm=True,
+            enable_verifier=False,
+        )
+    )
+    assert any(s.symbol == extra_sym for s in res_ok.state.setups)
+    gate_after = json.loads(gate_path.read_text(encoding="utf-8"))
+    assert extra_sym in (gate_after.get("holding_prices") or {})
+    assert gate_after["daily_llm_calls"] == 2

@@ -220,6 +220,8 @@ class SynthesisOutput:
     portfolio_pct: int | None = None
     setup_hints: dict[str, dict[str, Any]] | None = None
     llm_usage: dict[str, Any] | None = None
+    reuse_reason: str = ""
+    sharp_shift_keys: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -750,10 +752,10 @@ _BRIEFING_SECTION_HEADER_RE = re.compile(r"^===\s*(\d+[a-z]?)\.", re.MULTILINE)
 _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "4b": 10,
     "7": 20,
-    "6": 30,
     "8": 40,
     "10": 45,
     "4c": 60,
+    "6": 68,
     "4": 75,
     "5": 85,
     "3": 95,
@@ -2606,8 +2608,8 @@ def _resolve_gemini_attempt_plan(
         not in {"0", "false", "no", "off"}
     )
     use_strong_on_shift = (
-        os.getenv("DESK_STRONG_MODEL_ON_SHARP_SHIFT", "1").strip().lower()
-        not in {"0", "false", "no", "off"}
+        os.getenv("DESK_STRONG_MODEL_ON_SHARP_SHIFT", "0").strip().lower()
+        in {"1", "true", "yes", "on"}
     )
     upgrade_strong = (use_flash_rebal and decision.allow_structural_rebalance) or (use_strong_on_shift and sharp_shift)
     if upgrade_strong and rebalance != routine:
@@ -3611,12 +3613,12 @@ def _resolve_deepseek_attempt_plan(
     ds_pro = os.getenv("DEEPSEEK_PRO_MODEL", "").strip() or DEFAULT_DEEPSEEK_PRO_MODEL
     ds_fallback = os.getenv("DEEPSEEK_FALLBACK_MODEL", "").strip() or DEFAULT_DEEPSEEK_FALLBACK_MODEL
     use_pro_on_rebalance = (
-        os.getenv("DEEPSEEK_USE_PRO_FOR_REBALANCE", "1").strip().lower()
-        not in {"0", "false", "no", "off"}
+        os.getenv("DEEPSEEK_USE_PRO_FOR_REBALANCE", "0").strip().lower()
+        in {"1", "true", "yes", "on"}
     )
     use_strong_on_shift = (
-        os.getenv("DESK_STRONG_MODEL_ON_SHARP_SHIFT", "1").strip().lower()
-        not in {"0", "false", "no", "off"}
+        os.getenv("DESK_STRONG_MODEL_ON_SHARP_SHIFT", "0").strip().lower()
+        in {"1", "true", "yes", "on"}
     )
     upgrade_strong = (use_pro_on_rebalance and decision.allow_structural_rebalance) or (use_strong_on_shift and sharp_shift)
     ds_primary = ds_pro if upgrade_strong else ds_routine
@@ -3639,14 +3641,15 @@ def _resolve_deepseek_attempt_plan(
 # ---------------------------------------------------------------------------
 
 _LLM_GATE_FILENAME = "llm_synthesis_gate.json"
+_DEFAULT_LLM_DAILY_MAX_CALLS = 35
 _LLM_GATE_BENCHMARK_RULES: tuple[tuple[str, Literal["pct", "abs"], float], ...] = (
-    ("NQ=F", "pct", 0.35),
-    ("ES=F", "pct", 0.30),
-    ("^TNX", "abs", 0.03),
-    ("^VIX", "abs", 0.45),
-    ("GC=F", "pct", 0.60),
-    ("CL=F", "pct", 0.60),
-    ("BTC-USD", "pct", 1.20),
+    ("NQ=F", "pct", 0.65),
+    ("ES=F", "pct", 0.55),
+    ("^TNX", "abs", 0.05),
+    ("^VIX", "abs", 0.60),
+    ("GC=F", "pct", 1.00),
+    ("CL=F", "pct", 1.00),
+    ("BTC-USD", "pct", 1.50),
 )
 _FP_NEWS_EXCLUDE_RE = re.compile(
     r"(^提醒[：:]|将公布|你需要了解|早报|晚报|要闻汇总|市场速览|盘前必读|早间要闻|午间要闻|晚间要闻|"
@@ -3884,6 +3887,24 @@ def _merge_same_day_sharp_shift_keys(
     return sorted(f"{eid}:{direction}" for eid, direction in merged.items())
 
 
+def _llm_daily_max_calls() -> int:
+    """Return daily hard cap on real LLM synthesis calls per US trade date (0 = unlimited)."""
+    return _env_gate_int("DESK_LLM_DAILY_MAX_CALLS", _DEFAULT_LLM_DAILY_MAX_CALLS, minimum=0)
+
+
+def _read_daily_llm_calls(gate_record: dict[str, Any] | None, cur_trade_date: str) -> int:
+    """Read real LLM call count for the given US trade date (resets to 0 across trading days)."""
+    if not isinstance(gate_record, dict):
+        return 0
+    if str(gate_record.get("daily_llm_trade_date") or "").strip() != cur_trade_date:
+        return 0
+    try:
+        val = int(gate_record.get("daily_llm_calls") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, val)
+
+
 def _save_llm_gate_record(
     bundle: IngestionBundle,
     *,
@@ -3895,6 +3916,7 @@ def _save_llm_gate_record(
     setups: list[Any] | tuple[Any, ...] | None = None,
     llm_usage: dict[str, Any] | None = None,
     sharp_shift_keys: list[str] | tuple[str, ...] | None = None,
+    daily_llm_calls: int | None = None,
     gate_path: Path | None = None,
 ) -> Path | None:
     path = _resolve_llm_gate_path(gate_path)
@@ -3907,6 +3929,10 @@ def _save_llm_gate_record(
     base_model = model_used.split("+fp-cache", 1)[0].strip() or model_used
     trade_date_iso = get_us_trade_date(bundle.fetched_at_utc).isoformat()
     norm_sharp_keys = sorted({str(k).strip() for k in (sharp_shift_keys or ()) if str(k).strip()})
+    if daily_llm_calls is None:
+        eff_daily_calls = _read_daily_llm_calls(_load_llm_gate_record(gate_path), trade_date_iso) + 1
+    else:
+        eff_daily_calls = max(0, int(daily_llm_calls))
     record: dict[str, Any] = {
         "last_llm_utc": bundle.fetched_at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "build_sha": resolve_build_sha(),
@@ -3916,6 +3942,8 @@ def _save_llm_gate_record(
         "setup_hints": setup_hints or {},
         "sharp_shift_trade_date": trade_date_iso,
         "sharp_shift_keys": norm_sharp_keys,
+        "daily_llm_trade_date": trade_date_iso,
+        "daily_llm_calls": eff_daily_calls,
         **({"last_llm_usage": llm_usage} if isinstance(llm_usage, dict) and llm_usage else {}),
         **snap,
     }
@@ -3924,6 +3952,44 @@ def _save_llm_gate_record(
     except Exception as exc:
         logger.warning("Failed to persist LLM synthesis gate %s: %s", path, exc)
         return None
+
+
+def persist_llm_synthesis_gate(
+    bundle: IngestionBundle,
+    synthesis: SynthesisOutput,
+    *,
+    mainlines: list[MainlineItem] | tuple[MainlineItem, ...] | None = None,
+    setups: list[Any] | tuple[Any, ...] | None = None,
+    gate_path: Path | None = None,
+) -> Path | None:
+    """Persist llm_synthesis_gate.json after a real LLM synthesis succeeds and state is validated/committed."""
+    if (
+        synthesis.engine_mode not in ("deepseek", "gemini")
+        or synthesis.model_used.endswith("+fp-cache")
+        or bool((synthesis.llm_usage or {}).get("fp_cache_reused"))
+    ):
+        return None
+    cur_trade_date = get_us_trade_date(bundle.fetched_at_utc).isoformat()
+    prev_gate = _load_llm_gate_record(gate_path)
+    persisted_sharp_keys = _merge_same_day_sharp_shift_keys(
+        prev_gate,
+        cur_trade_date,
+        synthesis.sharp_shift_keys,
+    )
+    next_daily_calls = _read_daily_llm_calls(prev_gate, cur_trade_date) + 1
+    return _save_llm_gate_record(
+        bundle,
+        engine_mode=synthesis.engine_mode,
+        model_used=synthesis.model_used,
+        portfolio_pct=synthesis.portfolio_pct,
+        setup_hints=synthesis.setup_hints,
+        mainlines=mainlines if mainlines is not None else synthesis.draft_state.mainlines,
+        setups=setups,
+        llm_usage=synthesis.llm_usage,
+        sharp_shift_keys=persisted_sharp_keys,
+        daily_llm_calls=next_daily_calls,
+        gate_path=gate_path,
+    )
 
 
 def _llm_heartbeat_minutes(session: str) -> int:
@@ -4407,6 +4473,7 @@ def _build_reused_synthesis_output(
     gate_record: dict[str, Any] | None,
     fallback_engine: Literal["gemini", "deepseek"],
     fallback_model: str,
+    reuse_reason: str = "",
 ) -> SynthesisOutput:
     """Build a 0-token SynthesisOutput reusing prev_state's audited narrative skeleton with live quant anchors."""
     now_utc = bundle.fetched_at_utc
@@ -4656,6 +4723,7 @@ def _build_reused_synthesis_output(
         "engine": eff_engine,
         "model": eff_model,
         "fp_cache_reused": True,
+        **({"reuse_reason": reuse_reason} if reuse_reason else {}),
         "gate_hit_count": _FP_GATE_HIT_COUNT,
         "prompt_tokens": 0,
         "prompt_cache_hit_tokens": 0,
@@ -4680,6 +4748,7 @@ def _build_reused_synthesis_output(
         portfolio_pct=eff_port,
         setup_hints=eff_hints,
         llm_usage=reused_usage,
+        reuse_reason=reuse_reason,
     )
 
 
@@ -4736,6 +4805,7 @@ async def synthesize_research_state(
     else:
         attempts = ds_attempts + gm_attempts
     if use_llm and attempts:
+        global _FP_GATE_HIT_COUNT
         reuse_ok, reuse_reason = should_reuse_prev_llm_synthesis(
             bundle,
             prev_state,
@@ -4747,7 +4817,6 @@ async def synthesize_research_state(
             gate_path=gate_path,
         )
         if reuse_ok and prev_state is not None:
-            global _FP_GATE_HIT_COUNT
             _FP_GATE_HIT_COUNT += 1
             logger.info("Semantic synthesis fingerprint gate hit (%s); skipping external LLM call (0 tokens)", reuse_reason)
             gate_record = _load_llm_gate_record(gate_path)
@@ -4759,7 +4828,60 @@ async def synthesize_research_state(
                 gate_record=gate_record,
                 fallback_engine=fallback_eng,
                 fallback_model=attempts[0][1],
+                reuse_reason=reuse_reason,
             )
+
+        daily_max_calls = _llm_daily_max_calls()
+        if daily_max_calls > 0:
+            cur_trade_date = get_us_trade_date(bundle.fetched_at_utc).isoformat()
+            gate_record = _load_llm_gate_record(gate_path)
+            daily_calls = _read_daily_llm_calls(gate_record, cur_trade_date)
+            if daily_calls >= daily_max_calls:
+                if (
+                    prev_state is not None
+                    and len(prev_state.mainlines) >= 5
+                    and len(prev_state.candidates) >= 6
+                ):
+                    _FP_GATE_HIT_COUNT += 1
+                    logger.warning(
+                        "Daily LLM hard cap reached (%d/%d on %s, fast_event_mode=%s, miss=%s); "
+                        "forcing 0-token reuse (reuse_reason=daily_llm_cap_reached)",
+                        daily_calls,
+                        daily_max_calls,
+                        cur_trade_date,
+                        fast_event_mode,
+                        reuse_reason,
+                    )
+                    fallback_eng = "gemini" if attempts[0][0] == "gemini" else "deepseek"
+                    return _build_reused_synthesis_output(
+                        bundle,
+                        prev_state,
+                        decision,
+                        gate_record=gate_record,
+                        fallback_engine=fallback_eng,
+                        fallback_model=attempts[0][1],
+                        reuse_reason="daily_llm_cap_reached",
+                    )
+                logger.warning(
+                    "Daily LLM hard cap reached (%d/%d on %s) with no reusable prev_state; "
+                    "falling back to deterministic_fallback",
+                    daily_calls,
+                    daily_max_calls,
+                    cur_trade_date,
+                )
+                det_draft = build_deterministic_draft(bundle, prev_state, decision)
+                det_state = draft_to_state_response(det_draft, bundle, decision)
+                return SynthesisOutput(
+                    draft_state=det_state,
+                    history_note=(
+                        det_draft.history_note.title,
+                        det_draft.history_note.detail,
+                        det_draft.history_note.lesson,
+                    ),
+                    engine_mode="deterministic_fallback",
+                    model_used="deterministic_quant_v2",
+                    fallback_reason=f"daily_llm_cap_reached ({daily_calls}/{daily_max_calls} on {cur_trade_date})",
+                )
         logger.info("Semantic synthesis fingerprint gate miss (%s); calling external LLM", reuse_reason)
         briefing = build_research_context(
             bundle,
@@ -4842,31 +4964,7 @@ async def synthesize_research_state(
                     )
                     final_usage["gate_hit_count"] = _FP_GATE_HIT_COUNT
                     final_usage["recorded_at_utc"] = bundle.fetched_at_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    if persist_gate:
-                        gate_mainlines = (
-                            prev_state.mainlines
-                            if (prev_state is not None and not decision.allow_structural_rebalance)
-                            else draft_state.mainlines
-                        )
-                        cur_trade_date = get_us_trade_date(bundle.fetched_at_utc).isoformat()
-                        persisted_sharp_keys = _merge_same_day_sharp_shift_keys(
-                            _load_llm_gate_record(gate_path),
-                            cur_trade_date,
-                            sharp_shift_keys,
-                        )
-                        _save_llm_gate_record(
-                            bundle,
-                            engine_mode=engine,
-                            model_used=model_name,
-                            portfolio_pct=draft.meta.portfolio_pct,
-                            setup_hints=setup_hints or None,
-                            mainlines=gate_mainlines,
-                            setups=prev_state.setups if prev_state is not None else None,
-                            llm_usage=final_usage,
-                            sharp_shift_keys=persisted_sharp_keys,
-                            gate_path=gate_path,
-                        )
-                    return SynthesisOutput(
+                    out = SynthesisOutput(
                         draft_state=draft_state,
                         history_note=(
                             draft.history_note.title,
@@ -4878,7 +4976,22 @@ async def synthesize_research_state(
                         portfolio_pct=draft.meta.portfolio_pct,
                         setup_hints=setup_hints or None,
                         llm_usage=final_usage,
+                        sharp_shift_keys=tuple(sharp_shift_keys),
                     )
+                    if persist_gate:
+                        gate_mainlines = (
+                            prev_state.mainlines
+                            if (prev_state is not None and not decision.allow_structural_rebalance)
+                            else draft_state.mainlines
+                        )
+                        persist_llm_synthesis_gate(
+                            bundle,
+                            out,
+                            mainlines=gate_mainlines,
+                            setups=prev_state.setups if prev_state is not None else None,
+                            gate_path=gate_path,
+                        )
+                    return out
                 except Exception as exc:
                     status = getattr(getattr(exc, "response", None), "status_code", None)
                     if status is None:
@@ -5111,8 +5224,8 @@ async def run_red_team_verifier(
     if not force_enable:
         env_raw = os.getenv("DESK_ENABLE_RED_TEAM_VERIFIER")
         if env_raw is None or not env_raw.strip():
-            env_raw = os.getenv("DESK_ENABLE_VERIFIER", "1")
-        if env_raw.strip().lower() in {"0", "false", "no", "off"}:
+            env_raw = os.getenv("DESK_ENABLE_VERIFIER", "0")
+        if env_raw.strip().lower() not in {"1", "true", "yes", "on"}:
             return None
     settings = load_settings()
     gemini_key = settings.gemini_api_key

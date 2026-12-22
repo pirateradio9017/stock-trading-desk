@@ -315,7 +315,7 @@ def test_fp_cache_basket_tear_wakeup_non_anchor_move_and_divergence_e2e(
         n = len(dates)
         ts_loc = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         # Add 3 dedicated non-anchor semiconductor peers not used as M2-M5 anchors or top-4 theme pivots
-        for sym, cn, px in (("MRVL", "迈威尔科技", 110.0), ("KLAC", "科磊", 780.0), ("LRCX", "泛林集团", 88.0)):
+        for sym, cn, px in (("AMAT", "应用材料", 185.0), ("KLAC", "科磊", 780.0), ("LRCX", "泛林集团", 88.0)):
             _put_series(
                 b_loc,
                 _make_series(sym, cn, dates, _rising_closes(px * 0.94, px, n), r5=1.2, r20=4.0, ts_utc=ts_loc),
@@ -338,7 +338,7 @@ def test_fp_cache_basket_tear_wakeup_non_anchor_move_and_divergence_e2e(
         update={
             "id": "M1",
             "anchor_sym": "AVGO",
-            "stocks": "AVGO:博通, MRVL:迈威尔, KLAC:科磊, LRCX:泛林",
+            "stocks": "AVGO:博通, AMAT:应用材料, KLAC:科磊, LRCX:泛林",
             "accel": 340.0,
             "flip": 260.0,
         }
@@ -367,7 +367,7 @@ def test_fp_cache_basket_tear_wakeup_non_anchor_move_and_divergence_e2e(
     gate_data = json.loads(gate_path.read_text(encoding="utf-8"))
     member_prices = gate_data.get("member_prices")
     assert isinstance(member_prices, dict)
-    for sym in ("AVGO", "MRVL", "KLAC", "LRCX"):
+    for sym in ("AVGO", "AMAT", "KLAC", "LRCX"):
         assert sym in member_prices
 
     t15 = t0 + timedelta(minutes=15)
@@ -384,14 +384,14 @@ def test_fp_cache_basket_tear_wakeup_non_anchor_move_and_divergence_e2e(
 
     # (a) Mild non-anchor move (-2.2%) & anchor flat (0.0%) -> still reuses fp-cache (spread 2.2pp < 4.0pp)
     b_mild = _bundle_with_peers(t15)
-    for psym in ("MRVL", "KLAC", "LRCX"):
+    for psym in ("AMAT", "KLAC", "LRCX"):
         _set_quote_price(b_mild, psym, round(float(member_prices[psym]) * 0.978, 4))
     ok_mild, reason_mild = should_reuse_prev_llm_synthesis(b_mild, wide_state, dec15, gate_path=gate_path)
     assert ok_mild is True and reason_mild.startswith("fp_cache_reuse:"), f"unexpected wakeup: {reason_mild}"
 
     # (b) Non-anchor equal-weight dump -3.2% while anchor AVGO is flat (0.0%) -> wakes up LLM!
     b_peer_dump = _bundle_with_peers(t15)
-    for psym in ("MRVL", "KLAC", "LRCX"):
+    for psym in ("AMAT", "KLAC", "LRCX"):
         _set_quote_price(b_peer_dump, psym, round(float(member_prices[psym]) * 0.968, 4))
     ok_dump, reason_dump = should_reuse_prev_llm_synthesis(b_peer_dump, wide_state, dec15, gate_path=gate_path)
     assert ok_dump is False and reason_dump.startswith("basket_non_anchor_move:"), f"got: {reason_dump}"
@@ -400,7 +400,7 @@ def test_fp_cache_basket_tear_wakeup_non_anchor_move_and_divergence_e2e(
     #     divergence = 4.2pp >= 4.0pp -> wakes up LLM!
     b_div = _bundle_with_peers(t15)
     _set_quote_price(b_div, "AVGO", round(avgo_base * 1.021, 4))
-    for psym in ("MRVL", "KLAC", "LRCX"):
+    for psym in ("AMAT", "KLAC", "LRCX"):
         _set_quote_price(b_div, psym, round(float(member_prices[psym]) * 0.979, 4))
     ok_div, reason_div = should_reuse_prev_llm_synthesis(b_div, wide_state, dec15, gate_path=gate_path)
     assert ok_div is False and reason_div.startswith("basket_divergence:"), f"got: {reason_div}"

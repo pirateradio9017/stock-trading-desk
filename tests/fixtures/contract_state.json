@@ -2060,9 +2060,9 @@
   ],
   "red_team_review": null,
   "red_team_status": {
-    "status": "NOT_SCHEDULED",
-    "reason": "window=PRE_MARKET",
-    "basis_batch_id": "",
+    "status": "DISABLED_BY_CONFIG",
+    "reason": "disabled_by_env",
+    "basis_batch_id": null,
     "stale": false
   },
   "evolution": {

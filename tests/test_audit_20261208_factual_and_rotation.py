@@ -242,7 +242,9 @@ def test_quant_briefing_lines_include_1d_and_dynamic_cyber_symbols() -> None:
     assert "FTNT" in joined and "1D=-4.84%[单日急跌·禁写逆市/抗跌]" in joined
 
 
-def test_sharp_shift_upgrades_model_routing_even_during_intraday_lock() -> None:
+def test_sharp_shift_upgrades_model_routing_even_during_intraday_lock(monkeypatch) -> None:
+    monkeypatch.delenv("DESK_STRONG_MODEL_ON_SHARP_SHIFT", raising=False)
+    monkeypatch.delenv("DEEPSEEK_USE_PRO_FOR_REBALANCE", raising=False)
     spy = _make_series("SPY", "S&P 500", closes=[720.0] * 30, chg_1d=-1.45, r5=-1.0, r20=1.0, category="index_etf")
     bundle = _make_bundle([spy])
     decision = GovernanceDecision(
@@ -258,6 +260,12 @@ def test_sharp_shift_upgrades_model_routing_even_during_intraday_lock() -> None:
     assert shifted is True
     assert "SPY" in reason
 
+    # Fail-safe default: unset DESK_STRONG_MODEL_ON_SHARP_SHIFT stays on routine flash/flash-lite
+    assert _resolve_gemini_attempt_plan(decision, sharp_shift=True)[0][0] == "gemini-3.5-flash-lite"
+    assert _resolve_deepseek_attempt_plan(decision, sharp_shift=True)[0][0] == "deepseek-flash"
+
+    # Explicit opt-in upgrades both providers even during INTRADAY_LOCK
+    monkeypatch.setenv("DESK_STRONG_MODEL_ON_SHARP_SHIFT", "1")
     gm_plan = _resolve_gemini_attempt_plan(decision, sharp_shift=True)
     ds_plan = _resolve_deepseek_attempt_plan(decision, sharp_shift=True)
     assert gm_plan[0][0] == "gemini-3.8-flash"

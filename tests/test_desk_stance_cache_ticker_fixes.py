@@ -146,15 +146,18 @@ def test_prefix_cache_orders_sec_4b_before_sec_8_losslessly() -> None:
     assert (
         _PREFIX_CACHE_SECTION_RANK["4b"]
         < _PREFIX_CACHE_SECTION_RANK["7"]
-        < _PREFIX_CACHE_SECTION_RANK["6"]
         < _PREFIX_CACHE_SECTION_RANK["8"]
         < _PREFIX_CACHE_SECTION_RANK["10"]
         < _PREFIX_CACHE_SECTION_RANK["4c"]
+        < _PREFIX_CACHE_SECTION_RANK["6"]
+        < _PREFIX_CACHE_SECTION_RANK["4"]
     )
     raw_briefing = "\n\n".join(
         [
             "=== 1. 实时总览 ===\nSEC1_BODY",
+            "=== 6. 6x6 跨资产相关性矩阵与30D剪刀差 ===\nSEC6_BODY_INTRADAY_TAIL",
             "=== 8. SEC 最新公告 ===\nSEC8_BODY_DYNAMIC",
+            "=== 4c. 静态量化扩展 ===\nSEC4C_BODY_STATIC",
             "=== 7. 宏观基线 ===\nSEC7_BODY",
             "=== 4b. 全天静态量化画像 ===\nSEC4B_BODY_STATIC",
             "=== 10. 静态行业映射 ===\nSEC10_BODY",
@@ -165,9 +168,19 @@ def test_prefix_cache_orders_sec_4b_before_sec_8_losslessly() -> None:
     i7 = ordered.index("=== 7. 宏观基线 ===")
     i8 = ordered.index("=== 8. SEC 最新公告 ===")
     i10 = ordered.index("=== 10. 静态行业映射 ===")
+    i4c = ordered.index("=== 4c. 静态量化扩展 ===")
+    i6 = ordered.index("=== 6. 6x6 跨资产相关性矩阵与30D剪刀差 ===")
     i1 = ordered.index("=== 1. 实时总览 ===")
-    assert 0 < i4b < i7 < i8 < i10 < i1
-    for body in ("SEC10_BODY", "SEC4B_BODY_STATIC", "SEC8_BODY_DYNAMIC", "SEC7_BODY", "SEC1_BODY"):
+    assert 0 < i4b < i7 < i8 < i10 < i4c < i6 < i1
+    for body in (
+        "SEC10_BODY",
+        "SEC4B_BODY_STATIC",
+        "SEC4C_BODY_STATIC",
+        "SEC6_BODY_INTRADAY_TAIL",
+        "SEC8_BODY_DYNAMIC",
+        "SEC7_BODY",
+        "SEC1_BODY",
+    ):
         assert body in ordered
 
 

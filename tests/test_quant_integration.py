@@ -329,6 +329,8 @@ def test_p3_cross_provider_red_team_verifier_and_nonfatal_fallback(
 
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek")
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    monkeypatch.delenv("DESK_ENABLE_RED_TEAM_VERIFIER", raising=False)
+    monkeypatch.delenv("DESK_ENABLE_VERIFIER", raising=False)
 
     verifier_calls: list[str] = []
 
@@ -346,6 +348,13 @@ def test_p3_cross_provider_red_team_verifier_and_nonfatal_fallback(
     monkeypatch.setattr(analyst, "_call_deepseek_sync", fake_deepseek)
     monkeypatch.setattr(analyst, "_call_gemini_verifier_sync", fake_gemini_verifier)
 
+    # Default fail-safe: verifier stays OFF until explicitly enabled via env or enable_verifier=True
+    res_off = asyncio.run(run_research_cycle(bundle, state_path=state_path, use_llm=True))
+    assert res_off.engine_mode == "deepseek"
+    assert len(verifier_calls) == 0
+    assert res_off.state.red_team_review is None
+
+    monkeypatch.setenv("DESK_ENABLE_RED_TEAM_VERIFIER", "1")
     res = asyncio.run(run_research_cycle(bundle, state_path=state_path, use_llm=True))
     assert res.engine_mode == "deepseek"
     assert len(verifier_calls) == 1

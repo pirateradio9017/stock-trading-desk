@@ -165,18 +165,19 @@ def _replace_bundle_quote(bundle: IngestionBundle, sym: str, new_q: QuoteItem) -
 
 
 def test_prefix_cache_rank_places_static_sections_before_live_ticks() -> None:
-    static_secs = ("4b", "7", "6", "8", "10")
-    dynamic_secs = ("4c", "4", "5", "3", "3b", "4d", "9", "11", "2", "2b", "1", "0", "12")
+    static_secs = ("4b", "7", "8", "10", "4c")
+    dynamic_secs = ("6", "4", "5", "3", "3b", "4d", "9", "11", "2", "2b", "1", "0", "12")
     max_static = max(_PREFIX_CACHE_SECTION_RANK[s] for s in static_secs)
     min_dynamic = min(_PREFIX_CACHE_SECTION_RANK[s] for s in dynamic_secs)
     assert max_static < min_dynamic
     assert (
         _PREFIX_CACHE_SECTION_RANK["4b"]
         < _PREFIX_CACHE_SECTION_RANK["7"]
-        < _PREFIX_CACHE_SECTION_RANK["6"]
         < _PREFIX_CACHE_SECTION_RANK["8"]
         < _PREFIX_CACHE_SECTION_RANK["10"]
         < _PREFIX_CACHE_SECTION_RANK["4c"]
+        < _PREFIX_CACHE_SECTION_RANK["6"]
+        < _PREFIX_CACHE_SECTION_RANK["4"]
     )
     assert _PREFIX_CACHE_SECTION_RANK["3b"] < _PREFIX_CACHE_SECTION_RANK["4d"] < _PREFIX_CACHE_SECTION_RANK["9"]
     assert (
