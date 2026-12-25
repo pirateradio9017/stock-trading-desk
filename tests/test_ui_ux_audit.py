@@ -398,3 +398,14 @@ const zeroKvEnv = {{
     assert "TD_WORKER_STALE_OK" in proc.stdout
 
 
+def test_patch_setups_live_after_hours_breach_and_actionable_hide() -> None:
+    script = _extract_inline_script()
+    fn_src = _extract_js_fn(script, "patchSetupsLive")
+    assert "const isAhBreach = Boolean(" in fn_src
+    assert 'liveSess === "AFTER_HOURS"' in fn_src
+    assert "⚠ 盘后破位失效：" in fn_src
+    assert 'STORE.setupView === "actionable" || STORE.setupCategory === "actionable"' in fn_src
+    assert "card.hidden = !isSetupActionable(setupRow, qm);" in fn_src
+
+
+

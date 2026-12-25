@@ -779,13 +779,35 @@ _EQUITY_VALUATION_CACHE: dict[tuple[str, str], tuple[float, EquityValuation | No
 _EQUITY_VALUATION_ACTIVE_TTL_SEC = 4 * 3600.0
 _EQUITY_VALUATION_CLOSED_TTL_SEC = 12 * 3600.0
 _EQUITY_VALUATION_MISS_TTL_SEC = 900.0
+_EQUITY_VALUATION_MAX_BYTES = 768 * 1024
+_EQUITY_VALUATION_BREAKER_BASE_SEC = 900.0
+_EQUITY_VALUATION_BREAKER_MULTS = (1.0, 4.0, 16.0)
+_EQUITY_VALUATION_BREAKER_UNTIL_MONO = 0.0
+_EQUITY_VALUATION_BREAKER_TRIPS = 0
 _CLOSED_15M_EXT_CACHE: dict[tuple[str, str, float], tuple[float | None, float | None, str | None]] = {}
 
 
+def _trip_equity_valuation_breaker(now_mono: float) -> None:
+    global _EQUITY_VALUATION_BREAKER_UNTIL_MONO, _EQUITY_VALUATION_BREAKER_TRIPS
+    was_active = _EQUITY_VALUATION_BREAKER_UNTIL_MONO > now_mono
+    mult = _EQUITY_VALUATION_BREAKER_MULTS[
+        min(_EQUITY_VALUATION_BREAKER_TRIPS, len(_EQUITY_VALUATION_BREAKER_MULTS) - 1)
+    ]
+    _EQUITY_VALUATION_BREAKER_UNTIL_MONO = max(
+        _EQUITY_VALUATION_BREAKER_UNTIL_MONO,
+        now_mono + _EQUITY_VALUATION_BREAKER_BASE_SEC * mult,
+    )
+    if not was_active:
+        _EQUITY_VALUATION_BREAKER_TRIPS += 1
+
+
 def reset_market_data_caches() -> None:
-    """Clear in-memory valuation and closed-session 15m post-market caches (used by unit tests)."""
+    """Clear in-memory valuation, circuit breaker, and closed-session 15m post-market caches (used by unit tests)."""
+    global _EQUITY_VALUATION_BREAKER_UNTIL_MONO, _EQUITY_VALUATION_BREAKER_TRIPS
     _EQUITY_VALUATION_CACHE.clear()
     _CLOSED_15M_EXT_CACHE.clear()
+    _EQUITY_VALUATION_BREAKER_UNTIL_MONO = 0.0
+    _EQUITY_VALUATION_BREAKER_TRIPS = 0
 
 
 async def _fetch_equity_valuations(
@@ -794,6 +816,7 @@ async def _fetch_equity_valuations(
     *,
     target_specs: Sequence[SymbolSpec] | None = None,
 ) -> dict[str, EquityValuation]:
+    global _EQUITY_VALUATION_BREAKER_TRIPS
     sem = asyncio.Semaphore(6)
     val_timeout = httpx.Timeout(connect=3.0, read=5.0, write=4.0, pool=4.0)
     date_key = market_date.isoformat()
@@ -803,7 +826,14 @@ async def _fetch_equity_valuations(
         else _EQUITY_VALUATION_CLOSED_TTL_SEC
     )
 
+    def _put_val_cache(ck: tuple[str, str], val: EquityValuation | None) -> None:
+        _EQUITY_VALUATION_CACHE[ck] = (_time_mod.monotonic(), val)
+        if len(_EQUITY_VALUATION_CACHE) > 256:
+            oldest_key = next(iter(_EQUITY_VALUATION_CACHE))
+            _EQUITY_VALUATION_CACHE.pop(oldest_key, None)
+
     async def fetch(spec: SymbolSpec) -> tuple[str, EquityValuation | None]:
+        global _EQUITY_VALUATION_BREAKER_TRIPS
         cache_key = (date_key, spec.sym)
         now_mono = _time_mod.monotonic()
         cached = _EQUITY_VALUATION_CACHE.get(cache_key)
@@ -813,40 +843,79 @@ async def _fetch_equity_valuations(
             if 0.0 <= (now_mono - cached_at) <= ttl:
                 return spec.sym, cached_val
 
+        if _EQUITY_VALUATION_BREAKER_UNTIL_MONO > now_mono:
+            return spec.sym, None
+
         url = f"https://finance.yahoo.com/quote/{url_quote(spec.sym, safe='')}/key-statistics/"
         try:
             async with sem:
-                result = await asyncio.wait_for(
-                    client.get(
+                if _EQUITY_VALUATION_BREAKER_UNTIL_MONO > _time_mod.monotonic():
+                    return spec.sym, None
+
+                async def _read_bounded() -> tuple[int, str, str, str]:
+                    async with client.stream(
+                        "GET",
                         url,
                         headers={"User-Agent": HTTP_USER_AGENT, "Accept": "text/html"},
                         timeout=val_timeout,
-                    ),
+                    ) as resp:
+                        st_code = resp.status_code
+                        f_host = str(resp.url.host or "").lower()
+                        f_path = resp.url.path.rstrip("/")
+                        if st_code in {401, 403, 429, 999} or "consent.yahoo.com" in f_host:
+                            return st_code, f_host, f_path, ""
+                        if st_code >= 400:
+                            return st_code, f_host, f_path, ""
+                        chunks: list[bytes] = []
+                        total_b = 0
+                        async for chunk in resp.aiter_bytes(chunk_size=32768):
+                            if not chunk:
+                                continue
+                            rem = _EQUITY_VALUATION_MAX_BYTES - total_b
+                            if rem <= 0:
+                                break
+                            chunks.append(chunk[:rem])
+                            total_b += min(len(chunk), rem)
+                            if total_b >= _EQUITY_VALUATION_MAX_BYTES:
+                                break
+                        body_txt = b"".join(chunks).decode("utf-8", errors="ignore")
+                        del chunks
+                        return st_code, f_host, f_path, body_txt
+
+                status_code, final_host, final_path, html_text = await asyncio.wait_for(
+                    _read_bounded(),
                     timeout=7.0,
                 )
-            try:
-                status_code = result.status_code
-                result.raise_for_status()
-                final_host = result.url.host
-                final_path = result.url.path.rstrip("/")
-                html_text = result.text
-            finally:
-                await result.aclose()
+
+            if status_code in {401, 403, 429, 999} or "consent.yahoo.com" in final_host:
+                _trip_equity_valuation_breaker(_time_mod.monotonic())
+                return spec.sym, None
+            if status_code >= 400:
+                _put_val_cache(cache_key, None)
+                return spec.sym, None
+            head_lc = html_text[:4096].lower()
+            if "guce-consent" in head_lc or "consent.yahoo.com" in head_lc:
+                _trip_equity_valuation_breaker(_time_mod.monotonic())
+                return spec.sym, None
             if final_host != "finance.yahoo.com" or final_path != httpx.URL(url).path.rstrip("/"):
-                _EQUITY_VALUATION_CACHE[cache_key] = (_time_mod.monotonic(), None)
+                _put_val_cache(cache_key, None)
                 return spec.sym, None
             parsed = _parse_equity_valuation(html_text, url, market_date)
-            _EQUITY_VALUATION_CACHE[cache_key] = (_time_mod.monotonic(), parsed)
-            if len(_EQUITY_VALUATION_CACHE) > 256:
-                oldest_key = next(iter(_EQUITY_VALUATION_CACHE))
-                _EQUITY_VALUATION_CACHE.pop(oldest_key, None)
+            del html_text
+            if parsed is not None:
+                _EQUITY_VALUATION_BREAKER_TRIPS = 0
+            _put_val_cache(cache_key, parsed)
             return spec.sym, parsed
         except httpx.HTTPStatusError as exc:
-            if exc.response is not None and exc.response.status_code == 404:
-                _EQUITY_VALUATION_CACHE[cache_key] = (_time_mod.monotonic(), None)
+            sc = exc.response.status_code if exc.response is not None else 0
+            if sc in {401, 403, 429, 999}:
+                _trip_equity_valuation_breaker(_time_mod.monotonic())
+            else:
+                _put_val_cache(cache_key, None)
             logger.debug("Forward P/E unavailable for %s: %s", spec.sym, exc)
             return spec.sym, None
         except Exception as exc:
+            _put_val_cache(cache_key, None)
             logger.debug("Forward P/E unavailable for %s: %s", spec.sym, exc)
             return spec.sym, None
 

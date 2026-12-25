@@ -674,3 +674,147 @@ def test_http_cost_caches_valuations_closed_15m_and_primary_signals(
 
     reset_market_data_caches()
     reset_primary_signal_cache()
+
+
+def test_post_close_rebalance_keeps_today_settled_bar_and_24h_prefix_parity() -> None:
+    """P0 regression: Mon 16:30 ET AFTER_HOURS/REBALANCE_WINDOW must NEVER strip Monday's completed close bar,
+    and Mon 16:30 -> Mon 21:30 -> Tue 08:30 -> Tue 10:30 (with Tue intraday bar) must share identical static 4b..8 prefix."""
+    from dataclasses import replace
+
+    t_mon_ah = datetime(2026, 12, 28, 16, 30, tzinfo=TZ_ET).astimezone(timezone.utc)
+    t_mon_night = datetime(2026, 12, 28, 21, 30, tzinfo=TZ_ET).astimezone(timezone.utc)
+    t_tue_pre = datetime(2026, 12, 29, 8, 30, tzinfo=TZ_ET).astimezone(timezone.utc)
+    t_tue_intra = datetime(2026, 12, 29, 10, 30, tzinfo=TZ_ET).astimezone(timezone.utc)
+
+    def _build_mon_settled(ts_utc: datetime, session: str, *, add_tue_bar: bool = False):
+        b = _make_test_bundle(ts_utc)
+        b.market.live = b.market.live.model_copy(update={"marketSession": session})
+        # Append Monday 2026-12-28 completed heavy-volume breakdown bar on NVDA (pos60>0.85, -3.0%, 3.2x vol -> ice_veto)
+        for sym, ser in list(b.market.series_map.items()):
+            if sym == "NVDA":
+                n_base = len(ser.closes)
+                ramp_closes = [round(100.0 + i * (50.0 / max(1, n_base - 1)), 3) for i in range(n_base)]
+                last_c = ramp_closes[-1]
+                mon_c = round(last_c * 0.97, 3)
+                mon_o = round(last_c * 1.005, 3)
+                mon_v = 3_200_000.0
+                base_closes = ramp_closes
+                base_opens = ramp_closes
+                base_highs = [round(c * 1.005, 3) for c in ramp_closes]
+                base_lows = [round(c * 0.995, 3) for c in ramp_closes]
+                base_vols = [1_000_000.0] * n_base
+            else:
+                last_c = float(ser.closes[-1])
+                mon_c = round(last_c * 1.002, 3)
+                mon_o = last_c
+                mon_v = 1_000_000.0
+                base_closes = list(ser.closes)
+                base_opens = list(ser.opens) if len(ser.opens) == len(ser.closes) else base_closes
+                base_highs = list(ser.highs) if len(ser.highs) == len(ser.closes) else base_closes
+                base_lows = list(ser.lows) if len(ser.lows) == len(ser.closes) else base_closes
+                base_vols = list(ser.volumes) if len(ser.volumes) == len(ser.closes) else [1_000_000.0] * len(ser.closes)
+            s_mon = replace(
+                ser,
+                dates=[*ser.dates, "2026-12-28"],
+                closes=[*base_closes, mon_c],
+                opens=[*base_opens, mon_o],
+                highs=[*base_highs, max(mon_o, mon_c)],
+                lows=[*base_lows, min(mon_o, mon_c)],
+                volumes=[*base_vols, mon_v],
+                adj_closes=[*base_closes, mon_c],
+            )
+            if add_tue_bar:
+                s_mon = SymbolSeries_append_intraday_bar(s_mon, "2026-12-29", round(mon_c * 1.01, 3))
+            b.market.series_map[sym] = s_mon
+            _set_quote_price(b, sym, float(s_mon.closes[-1]), chg=(-3.0 if sym == "NVDA" else 0.2))
+        return b
+
+    b_ah = _build_mon_settled(t_mon_ah, "AFTER_HOURS")
+    b_night = _build_mon_settled(t_mon_night, "NIGHT_SESSION")
+    b_pre = _build_mon_settled(t_tue_pre, "PRE_MARKET")
+    b_intra = _build_mon_settled(t_tue_intra, "INTRADAY", add_tue_bar=True)
+
+    d_ah = evaluate_governance_window(t_mon_ah, has_prev_state=True)
+    d_night = evaluate_governance_window(t_mon_night, has_prev_state=True)
+    d_pre = evaluate_governance_window(t_tue_pre, has_prev_state=True)
+    d_intra = evaluate_governance_window(t_tue_intra, has_prev_state=True)
+    prev_st = analyst.draft_to_state_response(analyst.build_deterministic_draft(b_ah, None, d_ah), b_ah, d_ah)
+
+    ctx_ah = analyst.build_research_context(b_ah, prev_st, d_ah)
+    ctx_night = analyst.build_research_context(b_night, prev_st, d_night)
+    ctx_pre = analyst.build_research_context(b_pre, prev_st, d_pre)
+    ctx_intra = analyst.build_research_context(b_intra, prev_st, d_intra)
+
+    sec4b_ah = ctx_ah[ctx_ah.index("=== 4b.") : ctx_ah.index("=== 8.")]
+    nvda_line = next(ln for ln in sec4b_ah.splitlines() if ln.strip().startswith("NVDA:"))
+    assert "量价否决" in nvda_line, f"Mon 16:30 ET post-close MUST preserve Mon breakdown ice_veto, got: {nvda_line}"
+
+    # 24h prefix parity across Mon 16:30 AFTER_HOURS -> Mon 21:30 NIGHT -> Tue 08:30 PRE -> Tue 10:30 INTRADAY
+    assert sec4b_ah == ctx_night[ctx_night.index("=== 4b.") : ctx_night.index("=== 8.")]
+    assert sec4b_ah == ctx_pre[ctx_pre.index("=== 4b.") : ctx_pre.index("=== 8.")]
+    assert sec4b_ah == ctx_intra[ctx_intra.index("=== 4b.") : ctx_intra.index("=== 8.")]
+
+
+def test_equity_valuation_breaker_and_768kb_stream_cap() -> None:
+    """P1 regression: Yahoo 429 / consent trips exponential breaker and stream cap bounds response to <=768KB."""
+    reset_market_data_caches()
+    specs = [
+        SymbolSpec(f"SYM{i}", f"标的{i}", "equity_ai", region="US")
+        for i in range(10)
+    ]
+
+    # 1) 429 trips breaker -> subsequent batch short-circuits with 0 HTTP calls
+    calls_429 = 0
+
+    def _h_429(request: httpx.Request) -> httpx.Response:
+        nonlocal calls_429
+        calls_429 += 1
+        return httpx.Response(429, text="Too Many Requests", request=request)
+
+    async def _run_429() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_h_429)) as client:
+            r1 = await _fetch_equity_valuations(client, date(2026, 12, 28), target_specs=specs)
+            assert r1 == {}
+            after_first = calls_429
+            assert after_first < len(specs), f"Expected breaker to short-circuit queued specs: {after_first}/{len(specs)}"
+            r2 = await _fetch_equity_valuations(client, date(2026, 12, 28), target_specs=specs)
+            assert r2 == {}
+            assert calls_429 == after_first, "Breaker cooldown must block all subsequent requests"
+
+    asyncio.run(_run_429())
+
+    # 2) Consent wall HTML trips breaker -> second batch makes 0 HTTP calls
+    reset_market_data_caches()
+    calls_consent = 0
+
+    def _h_consent(request: httpx.Request) -> httpx.Response:
+        nonlocal calls_consent
+        calls_consent += 1
+        return httpx.Response(200, text="<html><body class='guce-consent'>consent.yahoo.com</body></html>", request=request)
+
+    async def _run_consent() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_h_consent)) as client:
+            assert await _fetch_equity_valuations(client, date(2026, 12, 28), target_specs=specs[:2]) == {}
+            c_after = calls_consent
+            assert await _fetch_equity_valuations(client, date(2026, 12, 28), target_specs=specs[2:5]) == {}
+            assert calls_consent == c_after
+
+    asyncio.run(_run_consent())
+
+    # 3) Oversized 1.5MB response is truncated cleanly to <=768KB while still parsing early Forward P/E
+    reset_market_data_caches()
+    big_html = "<html><body><td>Forward P/E</td><td>27.40</td>" + ("x" * (1_500_000)) + "</body></html>"
+
+    async def _run_stream_cap() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, text=big_html, request=req))
+        ) as client:
+            res = await _fetch_equity_valuations(
+                client,
+                date(2026, 12, 28),
+                target_specs=[SymbolSpec("NVDA", "英伟达", "equity_ai", region="US")],
+            )
+            assert "NVDA" in res and res["NVDA"].forward_pe == 27.4
+
+    asyncio.run(_run_stream_cap())
+    reset_market_data_caches()

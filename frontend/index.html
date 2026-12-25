@@ -4749,7 +4749,6 @@
           }
           if (ahEl && q) {
             const liveBreach = Number.isFinite(inv) && eff.price < inv;
-            const breachHtml = liveBreach ? `<span class="setup-ah-breach">⚠ 跌破防守位（现价 &lt; ${esc(fmtPrice(sym, inv))}）</span>` : "";
             const ahP = numOrNull(q.ahPrice);
             const ahC = numOrNull(q.ahChg);
             const ahSess = q.ahSession || null;
@@ -4758,6 +4757,17 @@
               (ahSess === "PRE_MARKET" && liveSess !== "PRE_MARKET") ||
               (ahSess === "NIGHT_SESSION" && liveSess !== "NIGHT_SESSION") ||
               (ahSess === "AFTER_HOURS" && (liveSess === "PRE_MARKET" || liveSess === "NIGHT_SESSION"));
+            const isAhBreach = Boolean(
+              !mismatch &&
+              liveSess === "AFTER_HOURS" &&
+              ahSess === "AFTER_HOURS" &&
+              ahP !== null &&
+              Number.isFinite(inv) &&
+              ahP < inv
+            );
+            const breachHtml = liveBreach
+              ? `<span class="setup-ah-breach">⚠ 跌破防守位（现价 &lt; ${esc(fmtPrice(sym, inv))}）</span>`
+              : (isAhBreach ? `<span class="setup-ah-breach">⚠ 盘后破位失效（盘后价 &lt; ${esc(fmtPrice(sym, inv))}）</span>` : "");
             let html = "";
             if (!mismatch && (eff.isNight || eff.isPre) && ahC !== null) {
               const lbl = eff.isNight ? "23H夜盘实时" : "盘前实时";
@@ -4766,7 +4776,7 @@
             } else if (!mismatch && ahP !== null && Math.abs(ahP - eff.price) >= 0.01) {
               const lbl = liveSess === "AFTER_HOURS" ? "盘后进行中" : "盘后终盘实测";
               html = `<span>${esc(fmtPrice(sym, ahP))}${ahC !== null ? ` <span style="color:${ahC >= 0 ? "var(--up)" : "var(--down)"};">(${ahC > 0 ? "+" : ""}${ahC.toFixed(2)}%)</span>` : ""} · ${lbl}</span>${breachHtml}`;
-            } else if (liveBreach) {
+            } else if (liveBreach || isAhBreach) {
               html = breachHtml;
             }
             ahEl.hidden = !html;
@@ -4779,6 +4789,10 @@
                 extRiskEl.className = "setup-ext-risk-banner is-breach";
                 extRiskEl.hidden = false;
                 extRiskEl.innerHTML = `<strong>⚠ ${esc(extSessCn)}破位失效：</strong>现价 ${esc(fmtPrice(sym, eff.price))} 已跌破防守位 ${esc(fmtPrice(sym, inv))}，暂停原多头计划。`;
+              } else if (isAhBreach) {
+                extRiskEl.className = "setup-ext-risk-banner is-breach";
+                extRiskEl.hidden = false;
+                extRiskEl.innerHTML = `<strong>⚠ 盘后破位失效：</strong>盘后价 ${esc(fmtPrice(sym, ahP))} 已跌破防守位 ${esc(fmtPrice(sym, inv))}，暂停原多头计划。`;
               } else if (!mismatch && (eff.isNight || eff.isPre) && Number.isFinite(inv) && Number.isFinite(tgt) && Number.isFinite(regPx) && regPx > 0 && eff.price > regPx * 1.005 && (!Number.isFinite(bzHi) || eff.price > bzHi)) {
                 const gapPct = ((eff.price / regPx) - 1) * 100;
                 const stopDistPct = ((eff.price - inv) / eff.price) * 100;
@@ -4790,6 +4804,11 @@
                 extRiskEl.hidden = true;
               }
             }
+          }
+          if (setupRow && (STORE.setupView === "actionable" || STORE.setupCategory === "actionable")) {
+            card.hidden = !isSetupActionable(setupRow, qm);
+          } else if (card.hidden) {
+            card.hidden = false;
           }
         });
         updateHeroQuickJump();

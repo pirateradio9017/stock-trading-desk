@@ -2060,15 +2060,28 @@ def _settled_daily_series(s: Any, today_et_iso: str) -> Any:
     return s
 
 
+def _unsettled_intraday_trim_date(market: MarketSnapshot) -> str:
+    """Return today's ET ISO date ONLY while today's regular cash bar is still in progress;
+    once the regular US close has passed (e.g. 16:00-21:00 ET AFTER_HOURS / REBALANCE_WINDOW
+    or non-trading days), return '__NO_TRIM__' so completed daily close bars are NEVER trimmed."""
+    from src.config import get_market_close, is_us_trading_day
+
+    sess_now = str(getattr(getattr(market, "live", None), "marketSession", "") or "").strip().upper()
+    et_now = market.fetched_at_utc.astimezone(TZ_ET)
+    today_et = et_now.date()
+    if sess_now == "INTRADAY":
+        return today_et.isoformat()
+    if is_us_trading_day(today_et) and et_now.time() < get_market_close(today_et):
+        return today_et.isoformat()
+    return "__NO_TRIM__"
+
+
 def build_settled_daily_market_snapshot(market: MarketSnapshot) -> MarketSnapshot:
     """Build a settled prior-close MarketSnapshot view so daily prompt sections stay 100% prefix-cached all day."""
     from dataclasses import replace as _dc_replace
-    from src.config import get_us_trade_date
     from src.ingestion.market_data import _build_corr_matrix_with_samples, _build_linkage_trend
 
-    trade_day_iso = get_us_trade_date(market.fetched_at_utc).isoformat()
-    today_et_iso = market.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
-    trim_iso = today_et_iso if str(getattr(market.live, "marketSession", "") or "") == "INTRADAY" else trade_day_iso
+    trim_iso = _unsettled_intraday_trim_date(market)
 
     settled_smap: dict[str, Any] = {}
     any_trimmed = False
@@ -2131,8 +2144,7 @@ def format_intraday_quant_overlay_lines(
     """Emit compact live intraday/extended gate deltas for Section 4d so Section 4b stays 100% prefix-cached all day."""
     sess_now = str(getattr(market.live, "marketSession", "") or "").upper()
     is_intraday = sess_now == "INTRADAY"
-    today_et_iso = market.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
-    trim_iso = today_et_iso if is_intraday else "__NO_TRIM__"
+    trim_iso = _unsettled_intraday_trim_date(market) if is_intraday else "__NO_TRIM__"
     bench_live = market.series_map.get("SPY")
     bench_settled = _settled_daily_series(bench_live, trim_iso) if bench_live is not None else None
     gate_lbl = "盘中实时门控" if is_intraday else "实时量价门控"
@@ -2196,9 +2208,9 @@ def format_quant_briefing_lines(
     settled_daily_only: bool = False,
 ) -> list[str]:
     """Format compact, deterministic quant signals split into static daily profiles (4b) and live macro/RRG (4c)."""
-    today_et_iso = market.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
+    trim_iso = _unsettled_intraday_trim_date(market)
     raw_bench = market.series_map.get("SPY")
-    bench_series = _settled_daily_series(raw_bench, today_et_iso) if (settled_daily_only and raw_bench is not None) else raw_bench
+    bench_series = _settled_daily_series(raw_bench, trim_iso) if (settled_daily_only and raw_bench is not None) else raw_bench
     sec_f = sec_fundamentals or {}
     target_syms = symbols or (
         "SPY", "QQQ", "TLT", "ITB", "XLP", "XLE", "XLU",
@@ -2213,7 +2225,7 @@ def format_quant_briefing_lines(
         s = market.series_map.get(sym)
         if not s or not s.quote or s.quote.price is None:
             continue
-        s_use = _settled_daily_series(s, today_et_iso) if settled_daily_only else s
+        s_use = _settled_daily_series(s, trim_iso) if settled_daily_only else s
         p = compute_symbol_quant_profile(
             s_use,
             now_utc=None if settled_daily_only else market.fetched_at_utc,
