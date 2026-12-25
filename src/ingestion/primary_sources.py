@@ -2032,6 +2032,12 @@ async def fetch_primary_signals(
         if isinstance(cache_ts, datetime)
         else float("inf")
     )
+    sec_cache_ts = _PRIMARY_SIGNAL_CACHE.get("sec_fetched_at_utc") or cache_ts
+    sec_cache_age_sec = (
+        (ts_now - sec_cache_ts).total_seconds()
+        if isinstance(sec_cache_ts, datetime)
+        else float("inf")
+    )
     cache_same_day = _PRIMARY_SIGNAL_CACHE.get("today_et") == today_et and cache_age_sec >= 0
     cache_warm = cache_same_day and cache_age_sec <= _PRIMARY_CACHE_MAX_AGE_SEC
     cached_tracked_syms = _PRIMARY_SIGNAL_CACHE.get("tracked_equity_syms")
@@ -2043,12 +2049,12 @@ async def fetch_primary_signals(
     )
     closed_market_sec_warm = (
         cache_same_day
-        and cache_age_sec <= _PRIMARY_CLOSED_SEC_TTL_SEC
+        and 0 <= sec_cache_age_sec <= _PRIMARY_CLOSED_SEC_TTL_SEC
         and is_us_equity_and_futures_closed(ts_now)
     )
     routine_sec_warm = (
         cache_same_day
-        and cache_age_sec <= _PRIMARY_ROUTINE_SEC_TTL_SEC
+        and 0 <= sec_cache_age_sec <= _PRIMARY_ROUTINE_SEC_TTL_SEC
         and isinstance(cached_tracked_syms, set)
         and tracked_equity_syms.issubset(cached_tracked_syms)
         and bool(_PRIMARY_SIGNAL_CACHE.get("sec_filings") is not None)
@@ -2176,6 +2182,7 @@ async def fetch_primary_signals(
         _PRIMARY_SIGNAL_CACHE.update(
             {
                 "fetched_at_utc": preserved_ts,
+                "sec_fetched_at_utc": ts_now,
                 "today_et": today_et,
                 "tracked_equity_syms": set(tracked_equity_syms),
                 "sec_filings": list(sec_filings),

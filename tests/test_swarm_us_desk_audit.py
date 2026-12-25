@@ -43,6 +43,7 @@ from src.models.schemas import (
     QuoteItem,
     ReferenceRiskGuide,
     ResearchSetup,
+    WatchGate,
     SetupValuation,
     StateResponse,
 )
@@ -490,7 +491,31 @@ def test_p0_2_watch_gates_and_auditor_use_extended_price_and_resync_blindbox_sta
             uncertainty="估值消化",
         ),
     )
+    # Verify non-standard "OVERNIGHT" ahSession in NIGHT_SESSION suppresses stale pre-gap bracket (181.2 > accel 178.0)
+    # in BOTH _build_meta_watch_gates and audit_and_repair_state (whereas raw reg close 173.4 sits inside [168, 178]).
     assert _build_meta_watch_gates([ml_avgo], mkt_overnight) == []
+    stale_overnight_gates = [
+        WatchGate(symbol="AVGO", op="hold_above", level=168.0),
+        WatchGate(symbol="AVGO", op="break_above", level=178.0),
+    ]
+    overnight_state = _minimal_state(
+        mainlines=[ml_avgo],
+        setups=[],
+        stance="当前配置 0%（全仓现金机动观望，严守风控与财报盲盒纪律）",
+    )
+    overnight_state = overnight_state.model_copy(
+        update={"meta": overnight_state.meta.model_copy(update={"watch_gates": stale_overnight_gates})}
+    )
+    overnight_bundle = IngestionBundle(
+        fetched_at_utc=now_pre,
+        market=mkt_overnight,
+        news=SimpleNamespace(research_items=[], items=[], response=SimpleNamespace(count=0, items=[])),  # type: ignore[arg-type]
+        primary=PrimarySignals(fetched_at_utc=now_pre, sec_filings=[], macro_proxies=[], calendar_events=[]),
+    )
+    overnight_refined, _ = audit_and_repair_state(
+        overnight_state, overnight_bundle, engine_mode="deepseek", model_used="deepseek-chat"
+    )
+    assert overnight_refined.meta.watch_gates == []
     # Conversely, when night ahPrice (181.2) sits inside a recalibrated [175.0, 186.0] bracket while reg close (173.4) was < 175.0,
     # _build_meta_watch_gates uses ahPrice=181.2 and exports the active bracket!
     ml_avgo_recal = ml_avgo.model_copy(update={"flip": 175.0, "accel": 186.0})
@@ -627,17 +652,25 @@ def test_p0_3_sec_45m_routine_cache_holiday_scheduler_backoff_and_httpx_quiet(
 
     t1 = datetime(2026, 12, 18, 15, 0, tzinfo=timezone.utc)
     t2 = datetime(2026, 12, 18, 15, 15, tzinfo=timezone.utc)
+    t3 = datetime(2026, 12, 18, 15, 50, tzinfo=timezone.utc)
+    t4 = datetime(2026, 12, 18, 16, 5, tzinfo=timezone.utc)
     mkt1 = _make_snapshot({}, now_utc=t1, market_session="INTRADAY")
     mkt2 = _make_snapshot({}, now_utc=t2, market_session="INTRADAY")
+    mkt3 = _make_snapshot({}, now_utc=t3, market_session="INTRADAY")
+    mkt4 = _make_snapshot({}, now_utc=t4, market_session="INTRADAY")
 
-    async def _run_twice() -> None:
+    async def _run_sequence() -> None:
         await primary_sources.fetch_primary_signals(market=mkt1, now_utc=t1)
         await primary_sources.fetch_primary_signals(market=mkt2, now_utc=t2)
+        await primary_sources.fetch_primary_signals(market=mkt3, now_utc=t3)
+        await primary_sources.fetch_primary_signals(market=mkt4, now_utc=t4)
 
-    asyncio.run(_run_twice())
-    assert sec_calls["atom"] == 1
+    asyncio.run(_run_sequence())
+    # t1: full fetch (atom=1, fund=1); t2 (+15m): cached; t3 (+50m): SEC refreshes while slow fund stays cached (atom=2, fund=1);
+    # t4 (+65m, 15m after t3 SEC refresh): MUST reuse t3 SEC cache instead of thrashing every cycle until 120m!
+    assert sec_calls["atom"] == 2
     assert sec_calls["fund"] == 1
-    assert sec_calls["cik"] == len(primary_sources.SEC_TRACKED_CIKS) + len(primary_sources._SEC_EXTRA_FILING_CIKS)
+    assert sec_calls["cik"] == 2 * (len(primary_sources.SEC_TRACKED_CIKS) + len(primary_sources._SEC_EXTRA_FILING_CIKS))
 
 
 def test_p1_1_cnbc_last_time_msec_ahtsutc_and_holiday_post_mkt_hygiene() -> None:

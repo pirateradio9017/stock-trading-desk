@@ -260,12 +260,16 @@ def test_pipeline_fresher_fast_live_backfills_r5_r20_chg_and_active_symbols(
     fresher_cn = format_cn_timestamp(fresher_dt)
 
     # Simulate fast_live having written live.json 10s later with CNBC quotes missing r5/r20 and chg,
-    # and missing the final quote from bundle.live_response.quotes (which appears in state).
+    # one symbol whose live price moved away from the slow snapshot (>0.2% delta, must NOT inherit stale chg),
+    # and missing the first quote from bundle.live_response.quotes (which appears in state).
     dropped_sym = bundle.live_response.quotes[0].sym
-    fast_quotes = [
-        q.model_copy(update={"price": q.price, "chg": None, "r5": None, "r20": None, "source": "cnbc_batch"})
-        for q in bundle.live_response.quotes[1:]
-    ]
+    diverged_sym = bundle.live_response.quotes[2].sym
+    fast_quotes = []
+    for idx, q in enumerate(bundle.live_response.quotes[1:]):
+        adj_price = round(float(q.price) * 1.03, 2) if (idx == 1 and q.price is not None) else q.price
+        fast_quotes.append(
+            q.model_copy(update={"price": adj_price, "chg": None, "r5": None, "r20": None, "source": "cnbc_batch"})
+        )
     fast_live_on_disk = LiveResponse(
         updatedAt=fresher_cn,
         updatedAtEt="11-26 10:00 ET",
@@ -295,6 +299,8 @@ def test_pipeline_fresher_fast_live_backfills_r5_r20_chg_and_active_symbols(
     assert by_sym[sample_sym].r5 == 2.1
     assert by_sym[sample_sym].r20 == 6.4
     assert by_sym[sample_sym].chg is not None
+    assert by_sym[diverged_sym].r5 == 2.1
+    assert by_sym[diverged_sym].chg is None, "Diverged fresher fast_live price must NOT inherit stale slow-snapshot chg"
     assert dropped_sym in by_sym, "Missing active state symbol must be merged into fresher live.json"
 
 

@@ -1459,6 +1459,27 @@ _AUDIT_ML_BUCKET_PCT_RE = re.compile(r"(?<![A-Z0-9])(M[1-5])\s*[（(]\s*(\d+(?:\
 _AUDIT_INDEP_BUCKET_PCT_RE = re.compile(r"独立\s*[（(]\s*(\d+(?:\.\d+)?)\s*%\s*[）)]")
 
 
+def resolve_effective_watch_gate_price(q: Any, market_session: str) -> float | None:
+    """Resolve active-session live price for watch_gates (extended ahPrice in NIGHT/PRE/AFTER, else regular price)."""
+    if q is None:
+        return None
+    sess_u = str(market_session or "").strip().upper()
+    if sess_u in {"NIGHT_SESSION", "OVERNIGHT", "PRE_MARKET", "AFTER_HOURS"}:
+        q_ah_sess = str(getattr(q, "ahSession", None) or "").strip().upper()
+        ah_px = getattr(q, "ahPrice", None)
+        sess_ok = (
+            not q_ah_sess
+            or q_ah_sess == sess_u
+            or ({sess_u, q_ah_sess} <= {"NIGHT_SESSION", "OVERNIGHT"})
+        )
+        if sess_ok and ah_px is not None and math.isfinite(float(ah_px)) and float(ah_px) > 0:
+            return float(ah_px)
+    reg_px = getattr(q, "price", None)
+    if reg_px is not None and math.isfinite(float(reg_px)) and float(reg_px) > 0:
+        return float(reg_px)
+    return None
+
+
 def _resync_stance_after_auditor_setup_repair(setups: list[Any]) -> str:
     """Rebuild conserved meta.stance bucket summary when auditor safety nets mutate setup allocations."""
     ml_alloc: dict[str, int] = {f"M{i}": 0 for i in range(1, 6)}
@@ -2653,18 +2674,7 @@ def audit_and_repair_state(
             if not sym:
                 continue
             q_g = bundle.market.get_quote(sym)
-            px_g: float | None = None
-            if q_g is not None:
-                if (
-                    aud_sess in {"NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"}
-                    and str(getattr(q_g, "ahSession", None) or "").strip().upper() == aud_sess
-                    and q_g.ahPrice is not None
-                    and math.isfinite(float(q_g.ahPrice))
-                    and float(q_g.ahPrice) > 0
-                ):
-                    px_g = float(q_g.ahPrice)
-                elif q_g.price is not None and math.isfinite(float(q_g.price)) and float(q_g.price) > 0:
-                    px_g = float(q_g.price)
+            px_g = resolve_effective_watch_gate_price(q_g, aud_sess)
             if px_g is not None and not (0 < ml.flip < px_g < ml.accel):
                 continue
             if not (0 < ml.flip < ml.accel):

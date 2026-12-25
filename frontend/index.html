@@ -2318,11 +2318,13 @@
           if (milestone && (milestone.label || milestone.title || milestone.at_et || milestone.et_short || milestone.primary_gate_str || milestone.cash_open_str)) {
             const KIND_TITLE_CN = {
               NIGHT_OPEN: "23H夜盘开盘",
+              NIGHT_SESSION_OPEN: "23H夜盘开盘",
               OVERNIGHT_OPEN: "23H夜盘开盘",
               FUTURES_OPEN: "CME期指开盘",
               PREMARKET_OPEN: "美股盘前开启",
               PRE_MARKET_OPEN: "美股盘前开启",
               CASH_OPEN: "美股常规开盘",
+              CASH_CLOSE: "美股常规收盘",
               REGULAR_OPEN: "美股常规开盘",
             };
             const kindKey = String(milestone.kind || "").toUpperCase();
@@ -4522,23 +4524,8 @@
           const catalystTxt = humanizeCopy(row.catalyst_note || detailSummary || planText);
 
           // Stage 3: first-screen buy-zone band + live-reconciled execution status capsule + extended_price_risk_preview chase warning
-          const parseEntryZoneBounds = (ezStr) => {
-            const s = String(ezStr || "");
-            if (/等待|观望|盯|禁手|回避|暂不/.test(s)) return [null, null];
-            const mRng = s.match(/\$?(\d+(?:\.\d+)?)\s*[-–~至]\s*\$?(\d+(?:\.\d+)?)/);
-            if (mRng) {
-              const a = Number(mRng[1]), b = Number(mRng[2]);
-              if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) return [Math.min(a, b), Math.max(a, b)];
-            }
-            const single = s.match(/\$(\d+(?:\.\d+)?)/);
-            if (single) {
-              const v = Number(single[1]);
-              if (Number.isFinite(v) && v > 0) return [v, v];
-            }
-            return [null, null];
-          };
           const isWatchOnlyCard = fb.tier === "C" || row.category === "watch";
-          const [ezLow, ezHigh] = isCashParkCard || isAvoidCard || isWatchOnlyCard ? [null, null] : parseEntryZoneBounds(row.entry_zone);
+          const [ezLow, ezHigh] = isCashParkCard || isAvoidCard || isWatchOnlyCard ? [null, null] : parseSetupEntryZoneBounds(row.entry_zone);
           const hasBuyBand = Boolean(hasBracket && !isCashParkCard && ezLow !== null && ezHigh !== null && ezHigh >= ezLow && tgt > inv);
           let bzLeftPct = 0, bzWidthPct = 0;
           if (hasBuyBand) {

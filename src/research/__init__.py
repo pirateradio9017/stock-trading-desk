@@ -30,7 +30,12 @@ from src.research.analyst import (
     should_reuse_prev_llm_synthesis,
     synthesize_research_state,
 )
-from src.research.auditor import AuditCheck, AuditReport, audit_and_repair_state
+from src.research.auditor import (
+    AuditCheck,
+    AuditReport,
+    audit_and_repair_state,
+    resolve_effective_watch_gate_price,
+)
 from src.config import TZ_CN, TZ_ET
 from src.research.evolution import (
     EVAL_HORIZON_SESSIONS,
@@ -187,25 +192,7 @@ def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any)
     return out
 
 
-def _effective_watch_gate_quote_price(q: Any, market_session: str) -> float | None:
-    """Resolve active-session live price for watch_gates (extended ahPrice in NIGHT/PRE/AFTER, else regular price)."""
-    if q is None:
-        return None
-    sess_u = str(market_session or "").strip().upper()
-    if sess_u in {"NIGHT_SESSION", "OVERNIGHT", "PRE_MARKET", "AFTER_HOURS"}:
-        q_ah_sess = str(getattr(q, "ahSession", None) or "").strip().upper()
-        ah_px = getattr(q, "ahPrice", None)
-        sess_ok = (
-            not q_ah_sess
-            or q_ah_sess == sess_u
-            or ({sess_u, q_ah_sess} <= {"NIGHT_SESSION", "OVERNIGHT"})
-        )
-        if sess_ok and ah_px is not None and math.isfinite(float(ah_px)) and float(ah_px) > 0:
-            return float(ah_px)
-    reg_px = getattr(q, "price", None)
-    if reg_px is not None and math.isfinite(float(reg_px)) and float(reg_px) > 0:
-        return float(reg_px)
-    return None
+_effective_watch_gate_quote_price = resolve_effective_watch_gate_price
 
 
 def _build_meta_watch_gates(

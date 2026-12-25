@@ -625,6 +625,40 @@ async def run_pipeline(
 
     live_path = target_dir / "live.json"
     news_path = target_dir / "news.json"
+    def _backfill_fresher_live_quotes(
+        base_live: LiveResponse,
+        incoming_live: LiveResponse,
+    ) -> tuple[LiveResponse, bool]:
+        inc_map = {q.sym: q for q in incoming_live.quotes}
+        repaired_quotes = []
+        changed = False
+        for eq in base_live.quotes:
+            iq = inc_map.get(eq.sym)
+            if iq is None:
+                repaired_quotes.append(eq)
+                continue
+            q_upd: dict[str, Any] = {}
+            if eq.r5 is None and iq.r5 is not None:
+                q_upd["r5"] = iq.r5
+            if eq.r20 is None and iq.r20 is not None:
+                q_upd["r20"] = iq.r20
+            if (
+                eq.chg is None
+                and iq.chg is not None
+                and eq.price is not None
+                and iq.price is not None
+                and abs(eq.price - iq.price) <= max(0.02, iq.price * 0.002)
+            ):
+                q_upd["chg"] = iq.chg
+            if q_upd:
+                changed = True
+                repaired_quotes.append(eq.model_copy(update=q_upd))
+            else:
+                repaired_quotes.append(eq)
+        if changed:
+            return base_live.model_copy(update={"quotes": repaired_quotes}), True
+        return base_live, False
+
     with cross_process_write_lock(target_dir):
         # P1-5: Never regress fresher high-frequency fast_live disk quotes with a slower Yahoo snapshot,
         # while still backfilling daily r5/r20 (and missing regular chg at identical close) from the full snapshot.
@@ -642,36 +676,9 @@ async def run_pipeline(
                 if existing_dt is not None and incoming_dt is not None and existing_dt > incoming_dt:
                     should_write_live = False
                     existing_model = LiveResponse.model_validate(existing_raw)
-                    inc_by_sym = {q.sym: q for q in bundle.live_response.quotes}
-                    backfilled_quotes = []
-                    backfill_changed = False
-                    for eq in existing_model.quotes:
-                        iq = inc_by_sym.get(eq.sym)
-                        if iq is None:
-                            backfilled_quotes.append(eq)
-                            continue
-                        q_upd: dict[str, Any] = {}
-                        if eq.r5 is None and iq.r5 is not None:
-                            q_upd["r5"] = iq.r5
-                        if eq.r20 is None and iq.r20 is not None:
-                            q_upd["r20"] = iq.r20
-                        if (
-                            eq.chg is None
-                            and iq.chg is not None
-                            and eq.price is not None
-                            and iq.price is not None
-                            and abs(eq.price - iq.price) <= max(0.02, iq.price * 0.002)
-                        ):
-                            q_upd["chg"] = iq.chg
-                        if q_upd:
-                            backfill_changed = True
-                            backfilled_quotes.append(eq.model_copy(update=q_upd))
-                        else:
-                            backfilled_quotes.append(eq)
-                    if backfill_changed:
-                        merged_existing_live = existing_model.model_copy(update={"quotes": backfilled_quotes})
-                    else:
-                        merged_existing_live = existing_model
+                    merged_existing_live, _ = _backfill_fresher_live_quotes(
+                        existing_model, bundle.live_response
+                    )
             except Exception:
                 should_write_live = True
         if should_write_live:
@@ -726,25 +733,9 @@ async def run_pipeline(
         except Exception:
             base_live_for_active = bundle.live_response
 
-    inc_by_sym = {q.sym: q for q in bundle.live_response.quotes}
-    backfilled_live_changed = False
-    repaired_base_quotes = []
-    for q_base in base_live_for_active.quotes:
-        q_inc = inc_by_sym.get(q_base.sym)
-        if q_inc is not None:
-            q_upd: dict[str, Any] = {}
-            if q_base.r5 is None and q_inc.r5 is not None:
-                q_upd["r5"] = q_inc.r5
-            if q_base.r20 is None and q_inc.r20 is not None:
-                q_upd["r20"] = q_inc.r20
-            if q_base.chg is None and q_inc.chg is not None:
-                q_upd["chg"] = q_inc.chg
-            if q_upd:
-                q_base = q_base.model_copy(update=q_upd)
-                backfilled_live_changed = True
-        repaired_base_quotes.append(q_base)
-    if backfilled_live_changed:
-        base_live_for_active = base_live_for_active.model_copy(update={"quotes": repaired_base_quotes})
+    base_live_for_active, backfilled_live_changed = _backfill_fresher_live_quotes(
+        base_live_for_active, bundle.live_response
+    )
 
     existing_live_syms = {q.sym for q in base_live_for_active.quotes}
     added_live_quotes = []

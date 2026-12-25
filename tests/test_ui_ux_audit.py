@@ -232,6 +232,9 @@ def test_td_null_bottom_sorting_vix_zero_cap_and_escape_cleanup() -> None:
     script = _extract_inline_script()
     assert 'data-theme-sort=' in html
     assert 'ev.key === "Escape"' in script
+    assert 'NIGHT_SESSION_OPEN: "23H夜盘开盘"' in script
+    assert 'CASH_CLOSE: "美股常规收盘"' in script
+    assert "const parseEntryZoneBounds =" not in script
 
     node_probe = "\n".join(
         [
