@@ -295,6 +295,13 @@ def check_fail_closed_ci_and_hygiene() -> list[str]:
         if dep.is_file() and dep.suffix in {".sh", ".service"}:
             if b"\r\n" in dep.read_bytes():
                 violations.append(f"[CRLF] {dep.relative_to(REPO_ROOT).as_posix()} contains CRLF")
+    for extra_lf in (
+        REPO_ROOT / ".github" / "workflows" / "pipeline.yml",
+        REPO_ROOT / "worker" / "src" / "calendar_data.js",
+        REPO_ROOT / "worker" / "src" / "index.js",
+    ):
+        if extra_lf.is_file() and b"\r\n" in extra_lf.read_bytes():
+            violations.append(f"[CRLF] {extra_lf.relative_to(REPO_ROOT).as_posix()} contains CRLF")
     return violations
 
 

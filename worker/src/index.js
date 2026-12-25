@@ -89,7 +89,7 @@ const ROTATION_THEMES_EDGE = [
 ];
 
 const ROTATION_ETF_SYMS = new Set([
-  "SPY", "ITB", "XHB", "XLF", "KBE", "XLE", "XOP", "XLU", "GLD", "GDX", "XBI", "IBB",
+  "SPY", "ITB", "XHB", "XLF", "KBE", "XLE", "XOP", "XLU", "GLD", "GDX", "XBI", "IBB", "VXUS", "AGG", "BIL",
 ]);
 const ROTATION_SYMBOLS_EDGE = Array.from(
   new Set(["SPY", "KBE", "XOP", ...ROTATION_THEMES_EDGE.flatMap(([, syms]) => syms)])
@@ -99,14 +99,18 @@ const CNBC_SESSION_SYMBOLS = Array.from(
     ...ROTATION_SYMBOLS_EDGE,
     "QQQ", "TLT", "XLP", "SOXX", "SMH", "AAPL", "LMT", "HYG", "LQD", "GLD",
     "MU", "ANET", "GEV", "CEG", "SNOW", "CRM", "PLTR", "DHI", "RTX",
+    "SNPS", "KMI", "APP", "ADBE", "ORCL", "VXUS", "AGG", "BIL",
   ])
 );
 const CNBC_MACRO_MAP = [
   ["^GSPC", ".SPX"],
   ["^IXIC", ".IXIC"],
   ["^VIX", ".VIX"],
+  ["^VIX3M", ".VIX3M"],
   ["^MOVE", ".MOVE"],
   ["^TNX", "US10Y"],
+  ["^FVX", "US5Y"],
+  ["^IRX", "US3M"],
   ["BTC-USD", "BTC.CM="],
   ["GC=F", "@GC.1"],
   ["SI=F", "@SI.1"],
@@ -231,6 +235,20 @@ const LIVE_SYMBOLS = [
   ["CVX", "雪佛龙"],
   ["OXY", "西方石油"],
   ["LEN", "莱纳建筑"],
+  ["VRT", "Vertiv液冷电源"],
+  ["KBE", "银行 ETF"],
+  ["XOP", "油气勘探 ETF"],
+  ["SNPS", "新思科技"],
+  ["KMI", "金德摩根"],
+  ["APP", "AppLovin"],
+  ["ADBE", "Adobe"],
+  ["ORCL", "甲骨文"],
+  ["^FVX", "5Y 美债收益率"],
+  ["VXUS", "除美全球股票 ETF"],
+  ["AGG", "美国综合债 ETF"],
+  ["BIL", "1-3月短债现金 ETF"],
+  ["^VIX3M", "3M 隐含波动率 VIX3M"],
+  ["^IRX", "13周美债收益率"],
   ["ES=F", "标普500期货"],
   ["NQ=F", "纳指100期货"],
   ["^N225", "日经225"],
@@ -696,12 +714,14 @@ function getMarketCloseMinutesEt(year, month, day) {
   return EARLY_CLOSE_ET_DATES.has(formatEtIsoDate(year, month, day)) ? 13 * 60 : 16 * 60;
 }
 
-function isNyseHolidayEt(year, month, day) {
+function getNyseHolidayNameEt(year, month, day) {
   const d = new Date(Date.UTC(year, month - 1, day));
   const wd = d.getUTCDay();
-  if (wd === 0 || wd === 6) return false;
+  if (wd === 0 || wd === 6) return null;
   const iso = formatEtIsoDate(year, month, day);
-  if (EXTRA_HOLIDAY_ET_DATES.has(iso)) return true;
+  if (EXTRA_HOLIDAY_ET_DATES.has(iso)) {
+    return String(US_MARKET_CALENDAR?.extra_holidays?.[iso] || "NYSE Special Holiday");
+  }
   const observed = (m, dy) => {
     const dt = new Date(Date.UTC(year, m - 1, dy));
     if (dt.getUTCDay() === 6) dt.setUTCDate(dt.getUTCDate() - 1);
@@ -724,21 +744,25 @@ function isNyseHolidayEt(year, month, day) {
   const gfKey = `${goodFriday.getUTCFullYear()}-${goodFriday.getUTCMonth() + 1}-${goodFriday.getUTCDate()}`;
 
   const key = `${year}-${month}-${day}`;
-  const fixed = new Set([
-    observed(1, 1),
-    nthWeekday(1, 1, 3),
-    nthWeekday(2, 1, 3),
-    gfKey,
-    lastWeekday(5, 1),
-    observed(7, 4),
-    nthWeekday(9, 1, 1),
-    nthWeekday(11, 4, 4),
-    observed(12, 25),
+  const map = new Map([
+    [observed(1, 1), "New Year's Day"],
+    [nthWeekday(1, 1, 3), "Martin Luther King Jr. Day"],
+    [nthWeekday(2, 1, 3), "Washington's Birthday"],
+    [gfKey, "Good Friday"],
+    [lastWeekday(5, 1), "Memorial Day"],
+    [observed(7, 4), "Independence Day"],
+    [nthWeekday(9, 1, 1), "Labor Day"],
+    [nthWeekday(11, 4, 4), "Thanksgiving Day"],
+    [observed(12, 25), "Christmas Day"],
   ]);
   if (year >= 2022) {
-    fixed.add(observed(6, 19));
+    map.set(observed(6, 19), "Juneteenth National Independence Day");
   }
-  return fixed.has(key);
+  return map.get(key) || null;
+}
+
+function isNyseHolidayEt(year, month, day) {
+  return getNyseHolidayNameEt(year, month, day) !== null;
 }
 
 function is23hTradingActiveEt(etParts) {
@@ -1130,6 +1154,10 @@ function parseCnbcPrint(item, nowDate, session) {
     price = parsePosPriceVal(ext.last);
     change = parsePctChangeVal(ext.change_pct);
     stamp = parseIsoTimestamp(ext.last_time);
+    if (!stamp && ext.last_time_msec) {
+      const ms = Number(ext.last_time_msec);
+      if (Number.isFinite(ms) && ms > 1_000_000_000_000) stamp = new Date(ms);
+    }
     if (price !== null && regPx !== null) {
       if (price / regPx > 3.5 || price / regPx < 0.15) return null;
       if (change === null) change = ((price / regPx) - 1) * 100;
@@ -1142,6 +1170,10 @@ function parseCnbcPrint(item, nowDate, session) {
     price = parsePosPriceVal(ext.last);
     change = parsePctChangeVal(ext.change_pct);
     stamp = parseIsoTimestamp(ext.last_time);
+    if (!stamp && ext.last_time_msec) {
+      const ms = Number(ext.last_time_msec);
+      if (Number.isFinite(ms) && ms > 1_000_000_000_000) stamp = new Date(ms);
+    }
     if (price !== null && regPx !== null && (price / regPx > 3.5 || price / regPx < 0.15)) return null;
   } else if (session === "INTRADAY") {
     const mktStatus = String(item.curmktstatus || "").trim().toUpperCase();
@@ -1245,9 +1277,14 @@ function robustThemeChange(changes) {
     const sorted = [...nums].sort((a, b) => a - b);
     const mid = Math.floor(sorted.length / 2);
     const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-    const trimmed = nums.filter((v) => Math.abs(v - median) < 15.0);
-    if (trimmed.length >= 2) {
-      return trimmed.reduce((acc, v) => acc + v, 0) / trimmed.length;
+    const deviations = nums.map((v) => Math.abs(v - median));
+    const maxDev = Math.max(...deviations);
+    if (maxDev >= 15.0) {
+      const dropIdx = deviations.indexOf(maxDev);
+      const trimmed = nums.filter((_, idx) => idx !== dropIdx);
+      if (trimmed.length > 0) {
+        return trimmed.reduce((acc, v) => acc + v, 0) / trimmed.length;
+      }
     }
   }
   return nums.reduce((acc, v) => acc + v, 0) / nums.length;
@@ -1331,17 +1368,20 @@ function parseCnbcLiveQuote(item, canonicalSym, displayName, nowIso, isPreMarket
   const ext = item.ExtendedMktQuote;
   if (ext && typeof ext === "object" && effSession !== "INTRADAY") {
     const extType = String(ext.type || "").trim().toUpperCase();
-    // M6: Strict session isolation — NIGHT_SESSION, PRE_MARKET, and AFTER_HOURS/OFF_HOURS/HOLIDAY never mix.
+    // M6: Strict session isolation — NIGHT_SESSION, PRE_MARKET, and same-day AFTER_HOURS never mix (clear on HOLIDAY).
     const extAllowed = effSession === "NIGHT_SESSION"
       ? CNBC_NIGHT_MKT_TYPES.has(extType)
-      : (effSession === "PRE_MARKET" ? extType === "PRE_MKT" : extType === "POST_MKT");
+      : (effSession === "PRE_MARKET" ? extType === "PRE_MKT" : (effSession === "HOLIDAY" ? false : extType === "POST_MKT"));
     const mappedSession = effSession === "NIGHT_SESSION"
       ? "NIGHT_SESSION"
       : (effSession === "PRE_MARKET" ? "PRE_MARKET" : "AFTER_HOURS");
     if (extAllowed) {
       const ep = parsePosPriceVal(ext.last);
       const ec = parsePctChangeVal(ext.change_pct);
-      const extStamp = parseIsoTimestamp(ext.last_time);
+      let extStamp = parseIsoTimestamp(ext.last_time);
+      if (!extStamp && ext.last_time_msec && Number.isFinite(Number(ext.last_time_msec)) && Number(ext.last_time_msec) > 1_000_000_000_000) {
+        extStamp = new Date(Number(ext.last_time_msec));
+      }
       let extDateStr = null;
       if (extStamp) {
         extDateStr = mappedSession === "NIGHT_SESSION"
@@ -1353,11 +1393,14 @@ function parseCnbcLiveQuote(item, canonicalSym, displayName, nowIso, isPreMarket
       } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(ext.last_time || "").trim())) {
         extDateStr = String(ext.last_time).trim();
       }
+      const nowMsVal = new Date(nowIso).getTime();
       const dateOk = mappedSession === "PRE_MARKET"
         ? !(extDateStr && extDateStr !== nowEtDateStr)
         : (mappedSession === "NIGHT_SESSION"
           ? !(extDateStr && extDateStr !== getUsTradeDateEt(new Date(nowIso)))
-          : true);
+          : (extStamp
+              ? (nowMsVal - extStamp.getTime()) <= 16 * 3600_000
+              : !(extDateStr && extDateStr !== nowEtDateStr)));
       if (dateOk && ep !== null && ep / price >= 0.15 && ep / price <= 3.5) {
         const candChg = ec !== null ? ec : ((ep / price - 1) * 100);
         if (Math.abs(candChg) <= MAX_EXTENDED_ABS_CHG_PCT) {
@@ -2013,9 +2056,13 @@ async function fetchAndStoreLive(env, ctx, cacheKey, cachedSeed, checkKvFirst = 
       return q;
     }
     if (!isPreMarket) {
-      const clearStale = marketSession === "INTRADAY"
+      const nowEtDateCur = `${nowEtParts.year}-${nowEtParts.mm}-${nowEtParts.dd}`;
+      const stalePriorAh = q.ahSession === "AFTER_HOURS"
+        && marketSession === "OFF_HOURS"
+        && Boolean(q.ahTradeDate && q.ahTradeDate !== nowEtDateCur);
+      const clearStale = (marketSession === "INTRADAY" || marketSession === "HOLIDAY")
         ? (q.ahSession === "PRE_MARKET" || q.ahSession === "NIGHT_SESSION" || q.ahSession === "AFTER_HOURS")
-        : (q.ahSession === "PRE_MARKET" || q.ahSession === "NIGHT_SESSION");
+        : (q.ahSession === "PRE_MARKET" || q.ahSession === "NIGHT_SESSION" || stalePriorAh);
       if (clearStale) {
         return {
           ...q,
@@ -2220,8 +2267,8 @@ function countChineseChars(s) {
 }
 
 const US_RELEVANCE_RE = /(美股|纳指|标普|道指|华尔街|美股期货|纳指期货|标普期货|美联储|联储|鲍威尔|欧央行|日央行|植田|东京|美债|美元|日元|黄金|白银|原油|布伦特|英伟达|苹果|微软|谷歌|亚马逊|特斯拉|博通|美光|西部数据|希捷|迈威尔|台积电|海力士|三星电子|日经|台股|恒生科技|欧股|洛克希德|雷神|商业航天|光模块|半导体|芯片|算力|量子计算|后量子|网络安全|网安|零信任|派拓|飞塔|核电|电网|比特币|加密|关税|出口管制|出口禁令|商务部|参议院|听证|镓|锗|锑|稀土|301调查|通胀|通胀预期|非农|失业率|平均每小时工资|时薪|薪资|私营部门就业|劳动力参与率|密歇根|消费者信心|零售销售|耐用品|初请失业金|降息|加息|高盛|摩根|美银|富国|礼来|财报|并购|换股|摊薄|科技股|军工|(?<![a-z0-9])(wti|opec|fed|fomc|ecb|boj|nvidia|nvda|meta|avgo|amd|mu|micron|wdc|stx|mrvl|marvell|anet|arista|tsm|tsmc|asml|kospi|hbm|dram|ionq|rgti|rigetti|qbts|qubt|arqq|arqit|laes|sealsq|pqc|crwd|crowdstrike|panw|zscaler|cloudflare|ftnt|fortinet|sentinelone|okta|lmt|rtx|rklb|asts|ktos|vst|vistra|gev|vernova|ceg|oklo|smr|ccj|snow|snowflake|crm|salesforce|pltr|palantir|now|ddog|c3\.ai|netskope|ntsk|ai|btc|coinbase|mstr|cpi|pce|ppi|pmi|ism|adp|gdp|sec)(?![a-z0-9]))/i;
-const BOILERPLATE_TITLE_RE = /(^提醒[：:]\s*日内请重点关注|^华尔街见闻早餐|^[【\[]?(?:早间|午间|晚间|盘前|盘后|隔夜)?(?:要闻|财经|市场)?(?:汇总|早报|晚报|速览)[】\]]?$|^(?:北京|上海|深圳|广州|杭州|成都|重庆|江苏|浙江|广东|四川|工信部|国家发改委|证监会)[：:]|阿里云|华为昇腾|印发.*行动计划|商业遥感|太空算力|印度\d+年期国债|网络视听.*版权|行业自律公约|沪指|深成指|创业板指|北证50|两市成交额|A股三大股指|板块午后|涨停潮|高考|作弊|相亲|婚恋|景区|赏秋|旅游客流|票房|春晚|明星|综艺|足球|篮球|奥运|世界杯|羽毛球|象鼻|夹爪|宠物|气象台|天气预报|地震台网|台风预警|客服回应)/i;
-const GLOBAL_OVERRIDE_RE = /(美股|纳指|标普|美联储|英伟达|台积电|美光|苹果|特斯拉|比特币|原油|黄金|量子计算|后量子|网络安全|欧央行|日央行|东京|CPI|PCE|FOMC|OPEC)/i;
+const BOILERPLATE_TITLE_RE = /(^提醒[：:]\s*日内请重点关注|^华尔街见闻早餐|^[【\[]?(?:早间|午间|晚间|盘前|盘后|隔夜)?(?:要闻|财经|市场)?(?:汇总|早报|晚报|速览)[】\]]?$|^(?:北京|上海|深圳|广州|杭州|成都|重庆|江苏|浙江|广东|四川|工信部|国家发改委|证监会)[：:]|^工信部(?:NVDB)?|^国家(?:外汇管理局|计算机病毒|算力互联互通)|^商务部[：:].*吸收外资|^\*ST|^ST[A-Za-z\u4e00-\u9fff]|重整计划获法院裁定|港股IPO获中国证监会备案|境外发行上市及境内未上市股份|马来西亚总理|日本新政党|解散国会|音乐(?:生成大)?模型|短剧.*配乐|豆包工作|阿里云|华为昇腾|印发.*行动计划|商业遥感|太空算力|印度\d+年期国债|网络视听.*版权|行业自律公约|沪指|深成指|创业板指|北证50|两市成交额|A股三大股指|板块午后|涨停潮|高考|作弊|相亲|婚恋|景区|赏秋|旅游客流|票房|春晚|明星|综艺|足球|篮球|奥运|世界杯|羽毛球|象鼻|夹爪|宠物|气象台|天气预报|地震台网|台风预警|客服回应)/i;
+const GLOBAL_OVERRIDE_RE = /(美股|纳指|标普|美联储|英伟达|台积电|美光|苹果|特斯拉|比特币|原油|黄金|量子计算|后量子|网络安全|欧央行|日央行|东京|芯片法案|出口管制|CPI|PCE|FOMC|OPEC)/i;
 
 function classifyNewsTag(text) {
   const t = String(text || "");
@@ -2230,7 +2277,7 @@ function classifyNewsTag(text) {
   if (/(原油|布伦特|炼油|裂解价差|霍尔木兹|天然气|黄金|金矿|白银|铜矿|铜价|稀土|大宗商品|(?<![a-z0-9])(wti|opec|gdx)(?![a-z0-9]))/i.test(t)) return "能源大宗";
   if (/(电力|核电|小型模块化|铀矿|电网|数据中心|公用事业|燃气轮机|变压器|变电|(?<![a-z0-9])(iren|nebius|nbis|coreweave|crwv|vistra|vst|vernova|gev|constellation|ceg|oklo|nuscale|cameco|ccj)(?![a-z0-9]))/i.test(t)) return "电力基建";
   if (/(美联储|鲍威尔|欧央行|日央行|植田|降息|加息|通胀|通胀预期|非农|失业率|平均每小时工资|时薪|薪资|私营部门就业|制造业就业|劳动力参与率|密歇根|消费者信心|消费者预期|消费者现况|零售销售|耐用品|初请失业金|美债|国债收益率|收益率|日元|美元指数|按揭利率|新屋开工|成屋销售|(?<![a-z0-9])(fed|fomc|ecb|boj|cpi|pce|ppi|ism|pmi|adp|gdp|jpy)(?![a-z0-9]))/i.test(t)) return "宏观利率";
-  if (/(反垄断|关税|制裁|出口管制|出口禁令|商务部|参议院|国会|禁令|镓|锗|锑|301调查|并购|换股|股权摊薄|增发|裁决|听证|商业航天|导弹|防务|(?<![a-z0-9])(sec|8-k|425|c-span|lmt|rtx|rklb|asts|ktos)(?![a-z0-9]))/i.test(t)) return "并购监管";
+  if (/(反垄断|关税|制裁|出口管制|出口禁令|商务部|参议院|众议院|美国国会|国会听证|国会山|禁令|镓|锗|锑|301调查|并购|换股|股权摊薄|增发|裁决|听证|商业航天|导弹|防务|(?<![a-z0-9])(sec|8-k|425|c-span|lmt|rtx|rklb|asts|ktos)(?![a-z0-9]))/i.test(t)) return "并购监管";
   if (/(日经|东证|韩股|韩国股市|韩国央行|韩元|台股|台湾加权|欧股|欧洲股市|欧元区|德国dax|法国cac|英国富时|英国央行|港股|恒生科技|恒生|恒指|亚太股市|亚太|新兴市场|标普期货|标普500指数期货|纳指期货|纳斯达克期货|纳斯达克100指数期货|道指期货|美股期货|(?<![a-z0-9])kospi(?![a-z0-9]))/i.test(t)) return "全市场宏观";
   return "美股快讯";
 }
@@ -2451,9 +2498,141 @@ async function getNewsPayload(env, ctx, force) {
   return res.payload;
 }
 
+const WEEKDAY_CN_BY_NUM = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+function getNextUsTradingDayEt(year, month, day, strict = false) {
+  let cur = strict ? addCalendarDaysEt(year, month, day, 1) : { year, month, day };
+  for (let i = 0; i < 14; i++) {
+    if (isUsTradingDayEt(cur.year, cur.month, cur.day)) return cur;
+    cur = addCalendarDaysEt(cur.year, cur.month, cur.day, 1);
+  }
+  return cur;
+}
+
+function etWallToUtcDate(year, month, day, hour, minute) {
+  let utcMs = Date.UTC(year, month - 1, day, hour + 5, minute, 0);
+  const etCheck = getEtParts(new Date(utcMs));
+  const desiredWall = Date.UTC(year, month - 1, day, hour, minute, 0);
+  const actualWall = Date.UTC(etCheck.year, etCheck.month - 1, etCheck.day, etCheck.hour, etCheck.minute, 0);
+  utcMs += desiredWall - actualWall;
+  return new Date(utcMs);
+}
+
+function formatMilestoneEtCnPair(year, month, day, hour, minute) {
+  const utcDate = etWallToUtcDate(year, month, day, hour, minute);
+  const etWdNum = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const wdEt = WEEKDAY_CN_BY_NUM[etWdNum];
+  const cn = new Date(utcDate.getTime() + 8 * 3600_000);
+  const wdCn = WEEKDAY_CN_BY_NUM[cn.getUTCDay()];
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const etS = `${pad2(month)}-${pad2(day)} ${pad2(hour)}:${pad2(minute)} ET`;
+  const cnS = `北京${wdCn} ${pad2(cn.getUTCMonth() + 1)}-${pad2(cn.getUTCDate())} ${pad2(cn.getUTCHours())}:${pad2(cn.getUTCMinutes())}`;
+  return { utcDate, etS, cnS, wdEt };
+}
+
+function getNextUsMarketMilestone(now = new Date()) {
+  const et = getEtParts(now);
+  const sess = detectMarketSession(now).marketSession;
+  const mins = et.hour * 60 + et.minute;
+
+  if (sess === "PRE_MARKET") {
+    const p = formatMilestoneEtCnPair(et.year, et.month, et.day, 9, 30);
+    return {
+      kind: "cash_open",
+      trade_date: formatEtIsoDate(et.year, et.month, et.day),
+      et_iso: formatUtcIso(p.utcDate),
+      et_short: p.etS,
+      cn_short: p.cnS,
+      weekday_cn: p.wdEt,
+      primary_gate_str: `${p.etS} 美股常规盘开盘（${p.wdEt}，${p.cnS}）`,
+      cash_open_str: `${p.etS} 美股常规盘开盘（${p.wdEt}，${p.cnS}）`,
+    };
+  }
+  if (sess === "INTRADAY") {
+    const closeMin = getMarketCloseMinutesEt(et.year, et.month, et.day);
+    const ch = Math.floor(closeMin / 60);
+    const cm = closeMin % 60;
+    const p = formatMilestoneEtCnPair(et.year, et.month, et.day, ch, cm);
+    const lbl = ch === 13 ? "美股半日市提前收盘" : "美股常规盘收盘";
+    return {
+      kind: "cash_close",
+      trade_date: formatEtIsoDate(et.year, et.month, et.day),
+      et_iso: formatUtcIso(p.utcDate),
+      et_short: p.etS,
+      cn_short: p.cnS,
+      weekday_cn: p.wdEt,
+      primary_gate_str: `${p.etS} ${lbl}（${p.wdEt}，${p.cnS}）`,
+      cash_open_str: `${p.etS} ${lbl}（${p.wdEt}，${p.cnS}）`,
+    };
+  }
+  if (sess === "NIGHT_SESSION") {
+    const tdIso = getUsTradeDateEt(now);
+    const [ty, tm, td] = tdIso.split("-").map(Number);
+    const preP = formatMilestoneEtCnPair(ty, tm, td, 4, 0);
+    const openP = formatMilestoneEtCnPair(ty, tm, td, 9, 30);
+    return {
+      kind: "premarket_open",
+      trade_date: tdIso,
+      et_iso: formatUtcIso(preP.utcDate),
+      et_short: preP.etS,
+      cn_short: preP.cnS,
+      weekday_cn: preP.wdEt,
+      primary_gate_str: `${preP.etS} 美股盘前开启（${preP.wdEt}，${preP.cnS}）`,
+      cash_open_str: `${openP.etS} 美股常规盘开盘（${preP.wdEt}，${openP.cnS}）`,
+    };
+  }
+
+  const nextTd = isUsTradingDayEt(et.year, et.month, et.day) && mins < 4 * 60
+    ? { year: et.year, month: et.month, day: et.day }
+    : getNextUsTradingDayEt(et.year, et.month, et.day, true);
+  const nextTdIso = formatEtIsoDate(nextTd.year, nextTd.month, nextTd.day);
+  const preP = formatMilestoneEtCnPair(nextTd.year, nextTd.month, nextTd.day, 4, 0);
+  const openP = formatMilestoneEtCnPair(nextTd.year, nextTd.month, nextTd.day, 9, 30);
+
+  const nightDay = addCalendarDaysEt(nextTd.year, nextTd.month, nextTd.day, -1);
+  const nightP = formatMilestoneEtCnPair(nightDay.year, nightDay.month, nightDay.day, 21, 0);
+  let cmeNote = "";
+  if (!isCmeFuturesOpenEt(now)) {
+    const cmeP = formatMilestoneEtCnPair(nightDay.year, nightDay.month, nightDay.day, 18, 0);
+    if (cmeP.utcDate.getTime() > now.getTime() && isCmeFuturesOpenEt(cmeP.utcDate)) {
+      cmeNote = `；CME期指先于 ${cmeP.etS}（${cmeP.wdEt}，${cmeP.cnS}）开盘`;
+    }
+  }
+  const nightEtParts = { year: nightDay.year, month: nightDay.month, day: nightDay.day, hour: 21, minute: 0 };
+  if (nightP.utcDate.getTime() > now.getTime() && is23hTradingActiveEt(nightEtParts)) {
+    return {
+      kind: "night_session_open",
+      trade_date: nextTdIso,
+      et_iso: formatUtcIso(nightP.utcDate),
+      et_short: nightP.etS,
+      cn_short: nightP.cnS,
+      weekday_cn: nightP.wdEt,
+      premarket_str: `${preP.etS} 美股盘前开启（${openP.wdEt}，${preP.cnS}）`,
+      primary_gate_str: `${nightP.etS} 美股23H夜盘开启（${nightP.wdEt}，${nightP.cnS}${cmeNote}）`,
+      cash_open_str: `${openP.etS} 美股常规盘开盘（${openP.wdEt}，${openP.cnS}）`,
+    };
+  }
+  return {
+    kind: "premarket_open",
+    trade_date: nextTdIso,
+    et_iso: formatUtcIso(preP.utcDate),
+    et_short: preP.etS,
+    cn_short: preP.cnS,
+    weekday_cn: openP.wdEt,
+    premarket_str: `${preP.etS} 美股盘前开启（${openP.wdEt}，${preP.cnS}）`,
+    primary_gate_str: `${preP.etS} 美股盘前开启（${openP.wdEt}，${preP.cnS}${cmeNote}）`,
+    cash_open_str: `${openP.etS} 美股常规盘开盘（${openP.wdEt}，${openP.cnS}）`,
+  };
+}
+
 async function fetchAndCacheState(env, ctx, cacheKey) {
-  const state = await readCommittedKvJson(env, "state");
-  if (!state) return null;
+  const rawState = await readCommittedKvJson(env, "state");
+  if (!rawState) return null;
+  const now = new Date();
+  const sess = detectMarketSession(now).marketSession;
+  const state = (sess === "HOLIDAY" || sess === "OFF_HOURS") && typeof rawState === "object" && !rawState.next_market_milestone
+    ? { ...rawState, next_market_milestone: getNextUsMarketMilestone(now) }
+    : rawState;
   return putCachedPayload(cacheKey, "state", state, WORKER_CONFIG.STATE_EDGE_MAX_SEC, ctx);
 }
 
@@ -2520,11 +2699,47 @@ function isPostCloseRebalanceDue(stateObj, now = new Date()) {
   return { due: true, forceRebalance: nowMin >= closeMin + 60 };
 }
 
+const CME_FULL_CLOSE_HOLIDAYS = new Set(["New Year's Day", "Good Friday", "Christmas Day"]);
+
+function isCmeFuturesOpenEt(now = new Date()) {
+  const et = getEtParts(now);
+  const dt = new Date(Date.UTC(et.year, et.month - 1, et.day));
+  const wd = dt.getUTCDay(); // 0=Sun..6=Sat
+  const mins = et.hour * 60 + et.minute;
+  if (wd === 6) return false;
+  if (wd === 0) {
+    if (mins < 18 * 60) return false;
+    const next = addCalendarDaysEt(et.year, et.month, et.day, 1);
+    const nextHol = getNyseHolidayNameEt(next.year, next.month, next.day);
+    return nextHol !== "New Year's Day" && nextHol !== "Christmas Day";
+  }
+  if (wd === 5 && mins >= 17 * 60) return false;
+  if (mins >= 17 * 60 && mins < 18 * 60) return false;
+  if (mins >= 18 * 60) {
+    const next = addCalendarDaysEt(et.year, et.month, et.day, 1);
+    const nextHol = getNyseHolidayNameEt(next.year, next.month, next.day);
+    if (CME_FULL_CLOSE_HOLIDAYS.has(nextHol)) return false;
+  }
+  const hol = getNyseHolidayNameEt(et.year, et.month, et.day);
+  if (CME_FULL_CLOSE_HOLIDAYS.has(hol)) {
+    if (mins < 18 * 60) return false;
+    const next = addCalendarDaysEt(et.year, et.month, et.day, 1);
+    return isUsTradingDayEt(next.year, next.month, next.day);
+  }
+  if (hol !== null && mins >= 13 * 60 && mins < 18 * 60) return false;
+  return true;
+}
+
+function isUsEquityAndFuturesClosed(now = new Date()) {
+  const sess = detectMarketSession(now).marketSession;
+  return (sess === "OFF_HOURS" || sess === "HOLIDAY") && !isCmeFuturesOpenEt(now);
+}
+
 function isCrossMarketWindowDue(stateObj, now = new Date()) {
   const nowMs = now.getTime();
   const cn = new Date(nowMs + 8 * 3600_000);
   const wd = cn.getUTCDay();
-  if (wd === 0 || wd === 6) return { due: false, reason: "" };
+  if (wd === 0 || wd === 6 || isUsEquityAndFuturesClosed(now)) return { due: false, reason: "" };
   const cnMin = cn.getUTCHours() * 60 + cn.getUTCMinutes();
   let winStartMin = null;
   let winReason = "";
@@ -3254,7 +3469,9 @@ export default {
           const sym = (url.searchParams.get("sym") || "").trim().toUpperCase();
           if (sym) {
             const filtered = (live.quotes || []).filter((q) => String(q.sym).toUpperCase() === sym);
-            live = { ...live, count: filtered.length, quotes: filtered };
+            const slicedStaleCount = filtered.filter((q) => Boolean(q && q.isStale)).length;
+            const nextLive = { ...live, count: filtered.length, staleCount: slicedStaleCount, quotes: filtered };
+            live = nextLive;
             return jsonResponse(live, {
               status: 200,
               cacheControl: force ? "no-store" : CACHE_CONTROL_LIVE,
@@ -3280,6 +3497,23 @@ export default {
 
         if (path === "/api/state") {
           const stateRes = await resolveState(env, ctx, force, request.url);
+          if (proxyFallbackTag === "vps-fallback-edge" && !force) {
+            const kvAgeMs = stateRes.payload?.serverSyncedAt
+              ? parseCnTimestampAgeMs(stateRes.payload.serverSyncedAt)
+              : null;
+            const kvMissingOrAncient = !stateRes.payload || (kvAgeMs !== null && kvAgeMs > 24 * 3600 * 1000);
+            if (kvMissingOrAncient) {
+              const staleEdge = await matchVpsProxyEdgeCache(
+                request,
+                buildVpsProxyEdgeCacheKey(request.url),
+                buildSha,
+                { allowStaleMaxSec: 900 }
+              );
+              if (staleEdge) {
+                return staleEdge;
+              }
+            }
+          }
           if (!stateRes.payload) {
             return jsonResponse(
               { ok: false, error: "Research state not initialized in KV" },

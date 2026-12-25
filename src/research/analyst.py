@@ -425,6 +425,8 @@ def _quote_freshness_tag(
             return f"[停盘旧价 {q_et.strftime('%m-%d %H:%M ET')}｜美股未开盘，严禁当今日涨跌]"
         if decision.market_session == "PRE_MARKET" and is_prior_session:
             return f"[上日收盘 {q_et.strftime('%m-%d %H:%M ET')}｜常规盘未开，以盘前实时价为准]"
+        if decision.market_session == "INTRADAY" and not is_prior_session:
+            return f"[美股最新 {q_et.strftime('%m-%d')} 盘中实时]"
         return f"[美股最新 {q_et.strftime('%m-%d %H:%M ET')}]"
 
     q_cn = q_dt.astimezone(TZ_CN)
@@ -444,9 +446,11 @@ def _quote_freshness_tag(
             return f"[期指/宏观实时 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
         return f"[较旧报价 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
 
-    # APAC / EU equities (2330.TW / 000660.KS / ^N225 / ASML.AS) are closed on weekends.
+    # APAC / EU equities (2330.TW / 000660.KS / ^N225 / ASML.AS) are closed on weekends and during US INTRADAY.
     if not is_same_local_exchange_day(ts_utc_str, now_utc, sym):
         return f"[上日收盘 {q_cn.strftime('%m-%d %H:%M UTC+8')}｜海外现货当前非今日盘面]"
+    if decision.market_session == "INTRADAY":
+        return "[海外当日收盘｜美股盘中静态对照]"
     if age_hours <= 12.0 or q_cn.date() == now_cn.date():
         return f"[今日最新 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
     return f"[较旧报价 {q_cn.strftime('%m-%d %H:%M UTC+8')}]"
@@ -756,8 +760,8 @@ _PREFIX_CACHE_SECTION_RANK: dict[str, int] = {
     "10": 45,
     "4c": 60,
     "6": 68,
+    "5": 70,
     "4": 75,
-    "5": 85,
     "3": 95,
     "3b": 105,
     "4d": 108,
@@ -990,11 +994,16 @@ def build_research_context(
             rs_m_s = f"{float(rs_m):.1f}" if isinstance(rs_m, (int, float)) and math.isfinite(rs_m) else str(rs_m)
             rrg_note = f" RRG={rrg_q}({rs_r_s}/{rs_m_s})" if rrg_q else ""
             lines.append(f"  {row['as_of']} {row['name']}({','.join(row['members'][:4])}): {row['plain']} 20D{row['r20']:+.1f}%{rrg_note}")
+    from src.ingestion.primary_sources import build_macro_proxies as _build_settled_macro_proxies
+    from src.research.quant_signals import build_settled_daily_market_snapshot
+
+    settled_prompt_market = build_settled_daily_market_snapshot(market)
     pe_anomalies = collect_pe_jump_anomalies(market)
+    settled_pe_anomalies = collect_pe_jump_anomalies(settled_prompt_market)
     if prev_state is not None:
         lines.append("\n=== 2. 上一期主线骨架（防抖与连续叙事参考） ===")
         for m in prev_state.mainlines:
-            br = evaluate_mainline_breadth(m, market)
+            br = evaluate_mainline_breadth(m, settled_prompt_market)
             breadth_note = ""
             if br.total_count >= 1:
                 breadth_note = f" | 实测宽度={br.healthy_count}/{br.total_count}"
@@ -1008,16 +1017,17 @@ def build_research_context(
             m_chain_src = m.chain
             m_summary_src = m.summary
             m_watch_src = m.watch_points
-            if pe_anomalies:
+            if settled_pe_anomalies:
                 m_ctx_syms = {str(m.anchor_sym or "").strip().upper(), *{s.upper() for s in _extract_syms(m.stocks)}}
-                m_chain_src, _ = sanitize_pe_jump_anomaly_text(m_chain_src, pe_anomalies, context_symbols=m_ctx_syms)
-                m_summary_src, _ = sanitize_pe_jump_anomaly_text(m_summary_src, pe_anomalies, context_symbols=m_ctx_syms)
-                m_watch_src, _ = sanitize_pe_jump_anomaly_text(m_watch_src, pe_anomalies, context_symbols=m_ctx_syms)
+                m_chain_src, _ = sanitize_pe_jump_anomaly_text(m_chain_src, settled_pe_anomalies, context_symbols=m_ctx_syms)
+                m_summary_src, _ = sanitize_pe_jump_anomaly_text(m_summary_src, settled_pe_anomalies, context_symbols=m_ctx_syms)
+                m_watch_src, _ = sanitize_pe_jump_anomaly_text(m_watch_src, settled_pe_anomalies, context_symbols=m_ctx_syms)
+            c_lim, s_lim, w_lim = (95, 105, 75) if not decision.allow_structural_rebalance else (150, 180, 120)
             lines.append(
-                f"    链:{m_chain_src[:150]} | 论点:{m_summary_src[:180]} | 节点:{m_watch_src[:120]}"
+                f"    链:{m_chain_src[:c_lim]} | 论点:{m_summary_src[:s_lim]} | 节点:{m_watch_src[:w_lim]}"
             )
         lines.append("  上期候补: " + "; ".join(f"{c.id}:{c.name}({c.tier})" for c in prev_state.candidates))
-        for review in build_anchor_reviews(prev_state.mainlines, market, decision):
+        for review in build_anchor_reviews(prev_state.mainlines, settled_prompt_market, decision):
             lines.append(
                 f"  同主题换锚复核 {review.mainline}: {review.anchor_symbol} 5D {review.anchor_r5:+.2f}% | "
                 f"{review.candidate_symbol} 5D {review.candidate_r5:+.2f}% | "
@@ -1150,7 +1160,25 @@ def build_research_context(
     )[:52]
     sector_quotes = [market.get_quote(s) for s in all_eq_syms]
     sector_quotes_valid = [q for q in sector_quotes if q is not None and q.price is not None]
-    sector_quotes_valid.sort(key=lambda q: q.r20 if q.r20 is not None else -999.0, reverse=True)
+    if decision.market_session == "INTRADAY":
+        prev_anchor_set = {
+            str(m.anchor_sym or "").strip().upper()
+            for m in (prev_state.mainlines if prev_state else [])
+            if str(m.anchor_sym or "").strip()
+        } | {"SPY", "QQQ"}
+        settled_r20_map = {
+            sym_k.upper(): (sq.quote.r20 if (sq.quote and sq.quote.r20 is not None) else -999.0)
+            for sym_k, sq in settled_prompt_market.series_map.items()
+        }
+        sector_quotes_valid.sort(
+            key=lambda q: (
+                1 if q.sym.upper() in prev_anchor_set else 0,
+                -settled_r20_map.get(q.sym.upper(), q.r20 if q.r20 is not None else -999.0),
+                q.sym,
+            )
+        )
+    else:
+        sector_quotes_valid.sort(key=lambda q: q.r20 if q.r20 is not None else -999.0, reverse=True)
     # Factor out the dominant freshness tag once at header level so 50+ lines don't repeat the same 28-char timestamp
     fresh_tags_sec4 = [_quote_freshness_tag(q.sym, q.tsUtc, now_utc, decision) for q in sector_quotes_valid]
     dominant_fresh = ""
@@ -1197,19 +1225,16 @@ def build_research_context(
     )
     quant_priority_syms = tuple((*_STATIC_QUANT_CORE_SYMS, *dynamic_quant_extras))[:36]
     dyn_extra_tuple = tuple(quant_priority_syms[len(_STATIC_QUANT_CORE_SYMS) :])
-    is_intraday_brief = market.live.marketSession == "INTRADAY"
     raw_quant_lines = format_quant_briefing_lines(
         market,
         fred_metrics=bundle.primary.fred_metrics,
         symbols=_STATIC_QUANT_CORE_SYMS,
         fred_history=bundle.primary.fred_history,
         sec_fundamentals=bundle.primary.sec_fundamentals,
-        settled_daily_only=is_intraday_brief,
+        settled_daily_only=True,
     )
     lines.extend(raw_quant_lines)
-    dyn_4d_lines: list[str] = []
-    if is_intraday_brief:
-        dyn_4d_lines.extend(format_intraday_quant_overlay_lines(market, _STATIC_QUANT_CORE_SYMS))
+    dyn_4d_lines: list[str] = list(format_intraday_quant_overlay_lines(market, _STATIC_QUANT_CORE_SYMS))
     if dyn_extra_tuple:
         extra_raw = format_quant_briefing_lines(
             market,
@@ -1252,8 +1277,8 @@ def build_research_context(
             )
 
     lines.append("\n=== 6. 6x6 跨资产相关性矩阵与30D剪刀差 ===")
-    if len(market.corr_labels) == 6 and len(market.corr_matrix) == 6:
-        idx_map = {lbl: i for i, lbl in enumerate(market.corr_labels)}
+    if len(settled_prompt_market.corr_labels) == 6 and len(settled_prompt_market.corr_matrix) == 6:
+        idx_map = {lbl: i for i, lbl in enumerate(settled_prompt_market.corr_labels)}
         key_pairs = [
             ("SPY", "TLT"), ("SPY", "GLD"), ("SPY", "NVDA"),
             ("SPY", "BTC"), ("QQQ", "TLT"), ("NVDA", "BTC"), ("TLT", "GLD"),
@@ -1262,10 +1287,10 @@ def build_research_context(
         for a, b in key_pairs:
             if a in idx_map and b in idx_map:
                 ia, ib = idx_map[a], idx_map[b]
-                val = market.corr_matrix[ia][ib]
+                val = settled_prompt_market.corr_matrix[ia][ib]
                 sample_n = (
-                    market.corr_samples[ia][ib]
-                    if (market.corr_samples and ia < len(market.corr_samples) and ib < len(market.corr_samples[ia]))
+                    settled_prompt_market.corr_samples[ia][ib]
+                    if (settled_prompt_market.corr_samples and ia < len(settled_prompt_market.corr_samples) and ib < len(settled_prompt_market.corr_samples[ia]))
                     else None
                 )
                 if sample_n is not None and sample_n < 8:
@@ -1273,16 +1298,29 @@ def build_research_context(
                 else:
                     pair_strs.append(f"{a}-{b}={val:+.2f}")
         lines.append("  20D相关系数: " + ", ".join(pair_strs))
-    if market.linkage_trend.series:
+    if settled_prompt_market.linkage_trend.series:
         tail_vals = [
             f"{s.label}={s.values[-1]:+.2f}%"
-            for s in market.linkage_trend.series
+            for s in settled_prompt_market.linkage_trend.series
             if s.values
         ]
         lines.append("  30D累计涨跌剪刀差（仅以下资产具30D序列，未列资产如比特币请严格标注20日而非30D）: " + ", ".join(tail_vals))
 
     lines.append("\n=== 7. 五维宏观代理基准与 FRED L1 官方数据（实测定量） ===")
-    for p in bundle.primary.macro_proxies:
+    prompt_macro_proxies = bundle.primary.macro_proxies
+    if len(bundle.primary.macro_proxies) == 5 and settled_prompt_market.series_map:
+        trade_anchor_dt = datetime(
+            *(get_us_trade_date(now_utc).timetuple()[:3]),
+            12,
+            0,
+            tzinfo=TZ_ET,
+        ).astimezone(timezone.utc)
+        prompt_macro_proxies = _build_settled_macro_proxies(
+            settled_prompt_market,
+            trade_anchor_dt,
+            fred_metrics=bundle.primary.fred_metrics,
+        )
+    for p in prompt_macro_proxies:
         # Strip duplicate 24/7 BTC & 21h DXY live spot suffix here (already printed in Sec 3) to preserve prefix cache.
         static_feature = _SEC7_LIVE_SPOT_TAIL_RE.sub("", p.feature or "")
         lines.append(f"  [{p.chain_id}] {p.title}: score={p.score}, state={p.state}, wind={p.wind} | {static_feature}")
@@ -1327,7 +1365,7 @@ def build_research_context(
         lines.append(f"  {ev.day} {ev.time} | {ev.title} [{ev.tag}] — {ev.desc[:90]}")
 
     lines.append("\n=== 11. VERIFIED_URLS（source_url 须原样复制自本表或第8/9节所附链接） ===")
-    for label, url in _collect_briefing_urls(bundle, priority_syms=quant_priority_syms):
+    for label, url in _collect_briefing_urls(bundle, priority_syms=_STATIC_QUANT_CORE_SYMS):
         lines.append(f"  - {label}: {url}")
 
     if prev_state is not None and (prev_state.setups or prev_state.mainlines):
@@ -1396,6 +1434,22 @@ def build_research_context(
             lines.append("  0%观察主线进攻盯盘焦点（M1–M3，禁误写为建议配置骨架或已持仓）: " + "；".join(offensive_ml_watch))
         if defensive_ml_watch:
             lines.append("  0%事件/防守观察主线（盲盒/规避期禁写“主线进攻盯盘”，仅作事件与防守位观察）: " + "；".join(defensive_ml_watch))
+        from src.research import load_scout_us_bridge
+
+        scout_bridge_items = load_scout_us_bridge(now_utc=now_utc)
+        if scout_bridge_items:
+            bridge_bits = []
+            for sb in scout_bridge_items[:5]:
+                b_sym = str(sb.get("symbol") or "")
+                b_tier = str(sb.get("conviction_tier") or "")
+                b_qg = f"SEC={sb['quality_grade']}" if sb.get("quality_grade") else ""
+                b_pe = f"PE={float(sb['forward_pe']):.1f}x" if isinstance(sb.get("forward_pe"), (int, float)) else ""
+                meta_s = "·".join(x for x in (b_tier, b_qg, b_pe) if x)
+                bridge_bits.append(f"{b_sym}({meta_s})" if meta_s else b_sym)
+            lines.append(
+                "  跨台筛选台(Scout Desk)美股高信念观察池（严格 0% 观察参考，不得绕过本台主线与量价否决门禁）: "
+                + "、".join(bridge_bits)
+            )
 
     return _order_briefing_for_prefix_cache(
         "\n".join(lines),
@@ -1655,8 +1709,8 @@ def build_deterministic_draft(
         {
             "key": "commodities_hedge",
             "title": "大宗通胀、能源与地缘防御链",
-            "anchor": "GC=F",
-            "syms": ["GC=F", "XLE", "LMT", "BZ=F"],
+            "anchor": "XLE",
+            "syms": ["XLE", "GLD", "LMT", "XOM"],
             "kws": ("黄金", "白银", "原油", "通胀", "关税", "gold", "oil", "tariff"),
             "fallback_url": "https://fred.stlouisfed.org/series/BAMLH0A0HYM2",
             "chain_up": "地缘扰动与通胀黏性反复 | 避险买盘与大宗补库推升黄金及油气 | 能源与贵金属板块形成组合对冲",
@@ -1883,13 +1937,20 @@ def build_deterministic_draft(
         ("光通信与高速互联链", key_to_mid.get("ai_compute", "M1"), ["LITE", "COHR", "MRVL"], "光模块与高速互连是 AI 集群扩容的高弹性分支，波动显著大于芯片主干。", "LITE、COHR 与 MRVL 同步放量收复 5D 均线且单周转正 >= 4% 升级观察；持续破位则淘汰。"),
         ("欧洲半导体设备与亚太晶圆链", key_to_mid.get("ai_compute", "M1"), ["ASML", "SOXX"], "ASML 与台湾加权/韩国 KOSPI 构成美股开盘前的半导体领先温度计。", "ASML 与 SOXX 5D 同步转正并伴随亚太晶圆链走强时强化跟踪。"),
         ("高收益信用债与金融流动性", key_to_mid.get("defensive_rates", "M1"), ["HYG", "XLF"], "追踪企业信用利差与金融股表现，提前识别风险偏好拐点或信用收紧信号。", "HYG 相对 LQD 5D 走强 >= +0.5% 且 XLF 企稳时上调风偏预期。"),
-        ("能源与工业金属周期链", key_to_mid.get("commodities_hedge", "M5"), ["XLE", "HG=F", "BZ=F"], "原油与工业铜同步反映地缘溢价与全球制造业景气预期。", "布油与铜价 5D 同步走强 >= 3% 叠加 ISM PMI 改善时准备升级。"),
+        ("能源与工业金属周期链", key_to_mid.get("commodities_hedge", "M5"), ["XLE", "XOM", "GLD"], "原油与贵金属能源股同步反映地缘溢价与全球制造业景气预期。", "能源与资源股 5D 同步走强 >= 3% 叠加 ISM PMI 改善时准备升级。"),
         ("算力租赁高 Beta 反弹观察", key_to_mid.get("power_neocloud", "M3"), ["CRWV", "NBIS", "IREN"], "前期深调的新云基建标的具备极高弹性，但在 VIX 高位期易受融资担忧压制。", "须待 VIX 回落至 20 下方且篮子连续 3 日放量企稳，否则维持弱化/淘汰监控。"),
     ]
+    det_ranks_by_sym: dict[str, str] = {}
+    for b_row in ranked_baskets(market):
+        q_lbl = str(b_row.get("rrg_quadrant") or "").upper()
+        if q_lbl:
+            for m_sym in b_row.get("members") or ():
+                det_ranks_by_sym.setdefault(str(m_sym).upper(), q_lbl)
     candidates: list[_DraftCandidate] = []
     for idx, (name, linked_to, syms, plain, rule) in enumerate(cand_specs, start=1):
         _, r5, r20 = _basket_stats(market, syms)
-        if r5 >= 1.0 and r20 >= 2.0:
+        lead_rrg = next((det_ranks_by_sym[s.upper()] for s in syms if s.upper() in det_ranks_by_sym), "")
+        if r5 >= 2.5 and r20 >= 6.0 and lead_rrg != "LAGGING":
             tier: CandidateTier = "upgrade"
         elif r5 <= -5.0 or r20 <= -15.0:
             tier = "demote"
@@ -2079,10 +2140,23 @@ def _build_static_deepseek_prefix_block() -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
+    glossary_syms = tuple(
+        dict.fromkeys(
+            (
+                *_STATIC_QUANT_CORE_SYMS,
+                "VST", "GEV", "CEG", "SNOW", "CRM", "PLTR", "NOW", "AAPL", "MSFT",
+                "GLD", "GDX", "XOM", "XLF", "JPM", "DHI", "XHB", "RTX", "STX",
+            )
+        )
+    )
+    core_name_glossary = " ".join(
+        f"{sym}={SYMBOL_NAME_MAP.get(sym, sym)}" for sym in glossary_syms
+    )
     return (
         "\n【6维自审门禁(静态契约)】①方向与时段一致；②价格/PE/链接100%出自实测；③flip<现价<accel；"
         "④M1..M5按score降序且每条必含title；⑤setup_picks正权重和=meta.portfolio_pct；⑥零内部枚举与零实盘持仓措辞。\n"
         f"【固定主题元数据字典】{theme_dict_json}\n"
+        f"【核心标的规范简称字典】{core_name_glossary}\n"
         f"【必填字段示例】{json_skeleton_hint}\n"
     )
 
@@ -3420,6 +3494,8 @@ def draft_to_state_response(
         chain_txt = dm.chain
         watch_txt = dm.watch_points
         reasoning_kwargs = dm.reasoning.model_dump() if (anchor == dm.anchor_sym and dm.reasoning) else {}
+        plain_txt = dm.plain
+        summary_txt = dm.summary
         if a_price is not None:
             accel, flip, repaired = resolve_tactical_ruler(
                 a_price,
@@ -3433,6 +3509,8 @@ def draft_to_state_response(
                 action_txt = sync_directional_ruler_text(action_txt, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
                 chain_txt = sync_directional_ruler_text(chain_txt, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
                 watch_txt = sync_directional_ruler_text(watch_txt, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
+                plain_txt = sync_directional_ruler_text(plain_txt, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
+                summary_txt = sync_directional_ruler_text(summary_txt, raw_accel, raw_flip, accel, flip, quant_profile=anchor_profile)
                 for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):
                     rv = reasoning_kwargs.get(rf_name)
                     if isinstance(rv, str) and rv:
@@ -3469,8 +3547,8 @@ def draft_to_state_response(
                 ruler_as_of=ruler_as_of,
                 ruler_source=ruler_source,
                 spark=[round(float(x), 2) for x in spark],
-                plain=dm.plain,
-                summary=dm.summary,
+                plain=plain_txt,
+                summary=summary_txt,
                 watch_points=watch_txt,
                 source_url=dm.source_url,
                 reasoning=MainlineReasoning(
@@ -4553,6 +4631,8 @@ def _build_reused_synthesis_output(
                 upd["action"] = sync_directional_ruler_text(m.action, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
                 upd["chain"] = sync_directional_ruler_text(m.chain, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
                 upd["watch_points"] = sync_directional_ruler_text(m.watch_points, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
+                upd["plain"] = sync_directional_ruler_text(m.plain, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
+                upd["summary"] = sync_directional_ruler_text(m.summary, m.accel, m.flip, new_a, new_f, quant_profile=anchor_profile)
                 if m.reasoning is not None:
                     rsn_upd: dict[str, Any] = {}
                     for rf_name in ("hypothesis", "confirmation", "invalidation", "uncertainty"):

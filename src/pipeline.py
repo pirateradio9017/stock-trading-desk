@@ -27,6 +27,8 @@ from src.research import ResearchResult, load_previous_state, run_research_cycle
 from src.storage import atomic_write_json_file, cross_process_write_lock
 
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 DEFAULT_CF_KV_NAMESPACE_ID = "abc99f1cc4ae4314a085daa5d0006076"
 RELEASE_MANIFEST_KEY = "release_manifest"
@@ -624,23 +626,58 @@ async def run_pipeline(
     live_path = target_dir / "live.json"
     news_path = target_dir / "news.json"
     with cross_process_write_lock(target_dir):
-        # P1-5: Never regress fresher high-frequency fast_live disk quotes with a slower Yahoo snapshot.
+        # P1-5: Never regress fresher high-frequency fast_live disk quotes with a slower Yahoo snapshot,
+        # while still backfilling daily r5/r20 (and missing regular chg at identical close) from the full snapshot.
         should_write_live = True
+        merged_existing_live: LiveResponse | None = None
         if live_path.is_file():
             try:
-                existing_live = json.loads(live_path.read_text(encoding="utf-8"))
+                existing_raw = json.loads(live_path.read_text(encoding="utf-8"))
                 existing_dt = parse_cn_timestamp_utc(
-                    existing_live.get("batchUpdatedAt") or existing_live.get("updatedAt")
+                    existing_raw.get("batchUpdatedAt") or existing_raw.get("updatedAt")
                 )
                 incoming_dt = parse_cn_timestamp_utc(
                     bundle.live_response.batchUpdatedAt or bundle.live_response.updatedAt
                 )
                 if existing_dt is not None and incoming_dt is not None and existing_dt > incoming_dt:
                     should_write_live = False
+                    existing_model = LiveResponse.model_validate(existing_raw)
+                    inc_by_sym = {q.sym: q for q in bundle.live_response.quotes}
+                    backfilled_quotes = []
+                    backfill_changed = False
+                    for eq in existing_model.quotes:
+                        iq = inc_by_sym.get(eq.sym)
+                        if iq is None:
+                            backfilled_quotes.append(eq)
+                            continue
+                        q_upd: dict[str, Any] = {}
+                        if eq.r5 is None and iq.r5 is not None:
+                            q_upd["r5"] = iq.r5
+                        if eq.r20 is None and iq.r20 is not None:
+                            q_upd["r20"] = iq.r20
+                        if (
+                            eq.chg is None
+                            and iq.chg is not None
+                            and eq.price is not None
+                            and iq.price is not None
+                            and abs(eq.price - iq.price) <= max(0.02, iq.price * 0.002)
+                        ):
+                            q_upd["chg"] = iq.chg
+                        if q_upd:
+                            backfill_changed = True
+                            backfilled_quotes.append(eq.model_copy(update=q_upd))
+                        else:
+                            backfilled_quotes.append(eq)
+                    if backfill_changed:
+                        merged_existing_live = existing_model.model_copy(update={"quotes": backfilled_quotes})
+                    else:
+                        merged_existing_live = existing_model
             except Exception:
                 should_write_live = True
         if should_write_live:
             live_path = atomic_write_json(live_path, bundle.live_response)
+        elif merged_existing_live is not None:
+            live_path = atomic_write_json(live_path, merged_existing_live)
         news_path = atomic_write_json(news_path, bundle.news_response)
 
     try:
@@ -673,8 +710,48 @@ async def run_pipeline(
 
     state_path = research.saved_path or (target_dir / "state.json")
     # Ensure every symbol present in final setups/mainlines/candidates is covered by live.json
-    existing_live_syms = {q.sym for q in bundle.live_response.quotes}
+    # without clobbering a fresher fast_live disk snapshot.
+    base_live_for_active = bundle.live_response
+    if live_path.is_file():
+        try:
+            disk_live_raw = json.loads(live_path.read_text(encoding="utf-8"))
+            disk_dt = parse_cn_timestamp_utc(
+                disk_live_raw.get("batchUpdatedAt") or disk_live_raw.get("updatedAt")
+            )
+            inc_dt = parse_cn_timestamp_utc(
+                bundle.live_response.batchUpdatedAt or bundle.live_response.updatedAt
+            )
+            if disk_dt is not None and inc_dt is not None and disk_dt > inc_dt:
+                base_live_for_active = LiveResponse.model_validate(disk_live_raw)
+        except Exception:
+            base_live_for_active = bundle.live_response
+
+    inc_by_sym = {q.sym: q for q in bundle.live_response.quotes}
+    backfilled_live_changed = False
+    repaired_base_quotes = []
+    for q_base in base_live_for_active.quotes:
+        q_inc = inc_by_sym.get(q_base.sym)
+        if q_inc is not None:
+            q_upd: dict[str, Any] = {}
+            if q_base.r5 is None and q_inc.r5 is not None:
+                q_upd["r5"] = q_inc.r5
+            if q_base.r20 is None and q_inc.r20 is not None:
+                q_upd["r20"] = q_inc.r20
+            if q_base.chg is None and q_inc.chg is not None:
+                q_upd["chg"] = q_inc.chg
+            if q_upd:
+                q_base = q_base.model_copy(update=q_upd)
+                backfilled_live_changed = True
+        repaired_base_quotes.append(q_base)
+    if backfilled_live_changed:
+        base_live_for_active = base_live_for_active.model_copy(update={"quotes": repaired_base_quotes})
+
+    existing_live_syms = {q.sym for q in base_live_for_active.quotes}
     added_live_quotes = []
+    for q_inc in bundle.live_response.quotes:
+        if q_inc.sym not in existing_live_syms:
+            added_live_quotes.append(q_inc)
+            existing_live_syms.add(q_inc.sym)
     for sym_act in extract_active_state_symbols(research.state):
         if sym_act in existing_live_syms:
             continue
@@ -682,13 +759,17 @@ async def run_pipeline(
         if ser_act is not None and ser_act.quote is not None:
             added_live_quotes.append(ser_act.quote)
             existing_live_syms.add(sym_act)
-    if added_live_quotes:
-        merged_quotes = [*bundle.live_response.quotes, *added_live_quotes]
+    if added_live_quotes or backfilled_live_changed:
+        merged_quotes = [*base_live_for_active.quotes, *added_live_quotes]
+        ref_utc = (
+            parse_cn_timestamp_utc(base_live_for_active.batchUpdatedAt or base_live_for_active.updatedAt)
+            or bundle.fetched_at_utc
+        )
         updated_live = annotate_live_quote_freshness(
-            bundle.live_response.model_copy(
+            base_live_for_active.model_copy(
                 update={"count": len(merged_quotes), "quotes": merged_quotes}
             ),
-            bundle.fetched_at_utc,
+            ref_utc,
         )
         bundle.market.live = updated_live
         if "live_response" in getattr(bundle, "__dict__", {}):
@@ -781,6 +862,8 @@ def main(argv: list[str] | None = None) -> int:
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     summary = asyncio.run(
         run_pipeline(
             data_dir=args.data_dir,

@@ -97,12 +97,17 @@
     .btn:disabled { opacity: .55; cursor: wait; }
 
     /* Sticky 5-Tab Segmented Navigation */
+    body::before {
+      content: ""; position: fixed; top: 0; left: 0; right: 0;
+      height: max(13px, env(safe-area-inset-top));
+      background: var(--bg); z-index: 9; pointer-events: none;
+    }
     .nav {
       position: sticky; top: max(12px, env(safe-area-inset-top)); z-index: 10;
       display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px;
       background: var(--card); border: 1px solid rgba(30,35,32,.08);
       border-radius: 999px; padding: 5px; margin: 14px 0 14px;
-      box-shadow: 0 2px 10px rgba(30,35,32,.04);
+      box-shadow: 0 2px 10px rgba(30,35,32,.05);
     }
     .tab-btn {
       min-height: 40px; touch-action: manipulation; appearance: none; border: 0; background: transparent; color: var(--muted);
@@ -430,6 +435,10 @@
       background: var(--sage-bg); color: var(--sage); border-color: rgba(46,111,94,.28);
     }
     .ticker-strip { display: flex; flex-wrap: nowrap; gap: 8px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+    .ticker-strip.has-overflow-right:not(.is-expanded) {
+      -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 36px), transparent 100%);
+      mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 36px), transparent 100%);
+    }
     .ticker-strip::-webkit-scrollbar { display: none; }
     .ticker-strip.is-expanded { flex-wrap: wrap; overflow-x: visible; padding-bottom: 0; }
     .ticker-item {
@@ -970,13 +979,13 @@
     }
     #setupCategories .f-btn { flex: 0 0 auto; white-space: nowrap; padding: 4px 10px; font-size: 11.5px; }
     .setup-quick-nav {
-      position: sticky; top: calc(max(12px, env(safe-area-inset-top)) + 48px); z-index: 9;
+      position: sticky; top: calc(max(12px, env(safe-area-inset-top)) + 56px); z-index: 9;
       display: flex; flex-direction: column; gap: 0;
       margin: 0 0 12px; padding: 7px 10px; border-radius: 14px;
-      background: rgba(250, 249, 245, 0.94);
+      background: rgba(250, 249, 245, 0.97);
       -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
       border: 1px solid rgba(30, 35, 32, 0.10);
-      box-shadow: 0 4px 14px rgba(30, 35, 32, 0.07);
+      box-shadow: 0 -10px 0 6px var(--bg), 0 4px 14px rgba(30, 35, 32, 0.07);
       min-width: 0; max-width: 100%;
     }
     .setup-quick-nav[hidden] { display: none; }
@@ -1220,10 +1229,10 @@
       .hero-grid { gap: 8px; }
       .sk-val { font-size: 15px; }
       .sk-val-rr { font-size: 14px; line-height: 18.75px; }
-      .setup-top { gap: 6px; flex-wrap: wrap; }
-      .setup-title-wrap { gap: 6px; flex-wrap: wrap; }
+      .setup-top { gap: 6px; flex-wrap: nowrap; align-items: flex-start; }
+      .setup-title-wrap { gap: 5px 6px; flex-wrap: wrap; flex: 1 1 0%; min-width: 0; }
       .setup-ml-tag { font-size: 10.5px; padding: 2px 6px; }
-      .setup-pos-pill { font-size: 11px; padding: 2.5px 8.5px; }
+      .setup-pos-pill { font-size: 11px; padding: 2.5px 8.5px; align-self: flex-start; }
       .setup-quick-nav { padding: 6px 6px; border-radius: 12px; }
       .sqn-bar { gap: 4px; }
       .sqn-btn { padding: 4px 6.5px; font-size: 11px; gap: 3px; }
@@ -1232,6 +1241,7 @@
       .sqn-lbl-short { display: inline; }
       .sqn-drawer-row { flex-direction: column; gap: 4px; }
       .sqn-lbl { padding-top: 0; }
+      .sqn-btn.sqn-ml { padding: 3.5px 6.5px; font-size: 10.8px; gap: 3px; }
       .setup-card { padding: 15px 14px; }
       .ticker-strip.is-expanded { gap: 6px; }
       .ticker-strip.is-expanded .ticker-item { padding: 6px 9px; gap: 5px; font-size: 11.5px; }
@@ -2113,8 +2123,21 @@
             if (strippedRest) {
               const tz = normTz(tzRaw, rest);
               const hmNorm = hm ? hm.split(":").map(pad2).join(":") : "";
-              time = `${tag}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
               const dayOffset = tag.startsWith("今") ? 0 : tag.startsWith("明") ? 1 : null;
+              const anchor = dayOffset !== null ? stateAnchorDate(tz, new Date()) : null;
+              const nowRef = tz === "ET" ? (() => {
+                const [nyY, nyMo, nyD] = nyParts(new Date()).date.split("-").map(Number);
+                return { year: nyY, month: nyMo, day: nyD };
+              })() : cnParts(new Date());
+              const isStaleAnchor = Boolean(anchor && (anchor.year !== nowRef.year || anchor.month !== nowRef.month || anchor.day !== nowRef.day));
+              if (dayOffset !== null && isStaleAnchor) {
+                const dt = new Date(Date.UTC(anchor.year, anchor.month - 1, anchor.day + dayOffset));
+                const mm = pad2(dt.getUTCMonth() + 1);
+                const dd = pad2(dt.getUTCDate());
+                time = `${mm}-${dd}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
+              } else {
+                time = `${tag}${hmNorm ? " " + hmNorm + (tz === "ET" ? " ET" : "") : ""}`;
+              }
               if (dayOffset !== null) {
                 meta = {
                   kind: "relDay",
@@ -2190,6 +2213,12 @@
             if (month === 1 && refMo === 12) year = refY + 1;
             else if (month === 12 && refMo === 1) year = refY - 1;
           }
+        } else if (meta.kind === "relDay") {
+          const base = stateAnchorDate(meta.tz || "CN", now);
+          const shifted = new Date(Date.UTC(base.year, base.month - 1, base.day + meta.dayOffset));
+          year = shifted.getUTCFullYear();
+          month = shifted.getUTCMonth() + 1;
+          day = shifted.getUTCDate();
         } else {
           return item;
         }
@@ -2209,7 +2238,7 @@
             return {
               ...item,
               time: `${pad2(fm)}-${pad2(fd)}${hmPart}`,
-              meta: { ...meta, year: fy, month: fm, day: fd },
+              meta: { ...meta, kind: "date", year: fy, month: fm, day: fd },
             };
           }
         }
@@ -2279,7 +2308,53 @@
         const items = splitNextGate(rawGate || "").map(g => resolveGateItemCalendar(g, now));
         const enriched = items.map(g => ({ ...g, rel: computeGateRel(g, now) }));
         const nextIdx = enriched.findIndex(g => g.rel?.tone !== "past");
-        const activeIdx = nextIdx >= 0 ? nextIdx : 0;
+        const sessNow = String(STORE.live?.marketSession || "").toUpperCase();
+        const allExpired = enriched.length > 0 && nextIdx < 0;
+        const milestone = STORE.state?.next_market_milestone || null;
+        if ((allExpired || !enriched.length) && (milestone || isMarketClosedBackoffSession(sessNow, now.getTime()))) {
+          let mTime = "";
+          let mTitle = "美股下一常规开盘";
+          let mDetail = "";
+          if (milestone && (milestone.label || milestone.title || milestone.at_et || milestone.et_short || milestone.primary_gate_str || milestone.cash_open_str)) {
+            const KIND_TITLE_CN = {
+              NIGHT_OPEN: "23H夜盘开盘",
+              OVERNIGHT_OPEN: "23H夜盘开盘",
+              FUTURES_OPEN: "CME期指开盘",
+              PREMARKET_OPEN: "美股盘前开启",
+              PRE_MARKET_OPEN: "美股盘前开启",
+              CASH_OPEN: "美股常规开盘",
+              REGULAR_OPEN: "美股常规开盘",
+            };
+            const kindKey = String(milestone.kind || "").toUpperCase();
+            mTime = String(milestone.et_short || milestone.at_et || milestone.time || "").trim();
+            mTitle = humanizeCopy(milestone.title || milestone.label || KIND_TITLE_CN[kindKey] || "美股下一交易窗口").trim();
+            const rawDetail = milestone.detail || [
+              milestone.primary_gate_str,
+              milestone.cash_open_str,
+              !milestone.primary_gate_str && milestone.cn_short ? `北京时间 ${milestone.cn_short}` : "",
+            ].filter(Boolean).join(" · ");
+            mDetail = humanizeCopy(rawDetail).trim();
+          } else {
+            const nyNow = nyParts(now);
+            const reopenIso = nextNyseSession(nyNow.date, !isNyseSession(nyNow.date) || nyNow.minutes >= 9 * 60 + 30);
+            const [ry, rm, rd] = reopenIso.split("-").map(Number);
+            const reopenUtcMs = etToUtcMs(ry, rm, rd, 9, 30);
+            const cnOpen = cnParts(new Date(reopenUtcMs));
+            const pad2 = n => String(n).padStart(2, "0");
+            const sessHint = sessNow === "HOLIDAY" ? "节假日休市中" : "当前休市中";
+            mTime = `${pad2(rm)}-${pad2(rd)} 09:30 ET`;
+            mDetail = `${sessHint}，北京时间 ${pad2(cnOpen.month)}-${pad2(cnOpen.day)} ${pad2(cnOpen.hour)}:${pad2(cnOpen.minute)} 开盘（快照日程均已过窗）`;
+          }
+          enriched.unshift({
+            time: mTime,
+            title: mTitle,
+            detail: mDetail,
+            meta: null,
+            rel: { text: "下一开盘", tone: "upcoming" },
+          });
+        }
+        const effNextIdx = enriched.findIndex(g => g.rel?.tone !== "past");
+        const activeIdx = effNextIdx >= 0 ? effNextIdx : 0;
 
         const bodyHtml = enriched.length
           ? `<div class="gate-timeline${enriched.length === 1 ? " is-single" : ""}">${enriched.map((g, idx) => {
@@ -2533,25 +2608,28 @@
         const promptTok = numOrNull(realUsage?.prompt_tokens);
         const hitRatio = numOrNull(realUsage?.cache_hit_ratio) ?? (hitTok !== null && promptTok && promptTok > 0 ? hitTok / promptTok : null);
         const cacheRatioTxt = hitRatio !== null ? `前缀命中 ${Math.round(hitRatio * 100)}%` : "";
+        const rawEngine = String(realUsage?.engine || usage?.engine || realUsage?.model || usage?.model || "").toLowerCase();
+        const engineName = rawEngine.includes("gemini") ? "Gemini" : "DeepSeek";
+        const engineShort = engineName === "DeepSeek" ? "DS" : engineName;
         let chipText = "";
         let chipTone = "";
         let detailText = "";
         if (h?.pipelineRunning) {
-          chipText = h.fastEventMode ? "事件快研推演中" : "DeepSeek推演中";
+          chipText = h.fastEventMode ? "事件快研推演中" : `${engineName}推演中`;
           chipTone = "mid";
           detailText = "后台正在执行新一轮大模型因果推演与六维自审。";
         } else if (isFpCache) {
           chipText = `指纹缓存复用${gateHits > 0 ? " · " + gateHits + "次" : ""}`;
           chipTone = "ok";
-          detailText = `核心行情与事件指纹未超阈值，直接复用已审研报缓存（0 额外 DeepSeek 消耗${cacheRatioTxt ? " · 上轮" + cacheRatioTxt : ""}）。`;
+          detailText = `核心行情与事件指纹未超阈值，直接复用已审研报缓存（0 额外 ${engineName} 消耗${cacheRatioTxt ? " · 上轮" + cacheRatioTxt : ""}）。`;
         } else if (isQuietSkip) {
           chipText = `静默守恒${quietSkips > 0 ? " · 省" + quietSkips + "轮" : ""}`;
           chipTone = "";
           detailText = `闭市/平稳期启用静默守恒保护（已累计跳过 ${Math.max(1, quietSkips)} 轮冗余重算，保护 API 额度${cacheRatioTxt ? " · 上轮" + cacheRatioTxt : ""}）。`;
         } else if (cacheRatioTxt) {
-          chipText = `DS ${cacheRatioTxt}`;
+          chipText = `${engineShort} ${cacheRatioTxt}`;
           chipTone = hitRatio >= 0.4 ? "ok" : "";
-          detailText = `本轮 DeepSeek 推理${cacheRatioTxt}${promptTok ? `（输入 ${promptTok} tokens）` : ""}。`;
+          detailText = `本轮 ${engineName} 推理${cacheRatioTxt}${promptTok ? `（输入 ${promptTok} tokens）` : ""}。`;
         } else if (ageMin !== null && ageMin <= 45) {
           chipText = `新近生成 (${ageMin}m)`;
           chipTone = "ok";
@@ -2884,6 +2962,16 @@
               bar.style.width = Math.max(15, Math.min(95, (p - 35000) / 85000 * 100)).toFixed(1) + "%";
             }
           }
+          if (sym === "^VIX") {
+            const noteEl = node.querySelector(".kpi-note");
+            const vixNoteRaw = STORE.state?.meta?.vix_note || "波动率监控";
+            const vixNoteNumM = String(vixNoteRaw).match(/VIX[^0-9]{0,6}(\d+(?:\.\d+)?)/i);
+            const curVixP = q ? numOrNull(q.price) : null;
+            const vixNoteDisplay = (curVixP !== null && vixNoteNumM && Math.abs(Number(vixNoteNumM[1]) - curVixP) >= 1.5)
+              ? `快照点评：${vixNoteRaw}`
+              : vixNoteRaw;
+            if (noteEl) noteEl.textContent = humanizeCopy(vixNoteDisplay);
+          }
         });
         const gateBox = document.getElementById("heroGateBox");
         if (gateBox && STORE.state?.meta) {
@@ -2979,7 +3067,22 @@
         const el = document.getElementById("quoteRibbon");
         const btn = document.getElementById("toggleQuoteRibbon");
         const expanded = Boolean(STORE.quoteRibbonExpanded);
-        if (el) el.classList.toggle("is-expanded", expanded);
+        if (el) {
+          el.classList.toggle("is-expanded", expanded);
+          const checkFade = () => {
+            el.classList.toggle("has-overflow-right", !expanded && (el.scrollWidth - el.clientWidth - el.scrollLeft) > 6);
+          };
+          requestAnimationFrame(checkFade);
+          if (!el._fadeBound) {
+            el._fadeBound = true;
+            el.addEventListener("scroll", () => {
+              el.classList.toggle("has-overflow-right", !STORE.quoteRibbonExpanded && (el.scrollWidth - el.clientWidth - el.scrollLeft) > 6);
+            }, { passive: true });
+            window.addEventListener("resize", () => {
+              el.classList.toggle("has-overflow-right", !STORE.quoteRibbonExpanded && (el.scrollWidth - el.clientWidth - el.scrollLeft) > 6);
+            }, { passive: true });
+          }
+        }
         if (!btn) return;
         const n = Number(count || 0);
         btn.hidden = n <= 0;
@@ -3648,13 +3751,84 @@
           || ["BIL", "SGOV", "SHV", "USFR", "TBIL"].includes(String(r.symbol || "").toUpperCase());
       }
 
-      function isSetupActionable(r) {
+      const SETUP_EXEC_STATUS_MAP = {
+        IN_ENTRY_ZONE: ["ok", "买区内可执行"],
+        ABOVE_ENTRY_ZONE_WAIT: ["mid", "偏离买区·勿追"],
+        BELOW_BUY_ZONE_ABOVE_STOP: ["mid", "买区下沿·贴止损"],
+        STOP_BREACHED: ["warn", "跌破防守位"],
+        STOP_BREACHED_INVALIDATED: ["warn", "破位失效"],
+        VETO_AVOID: ["warn", "风控否决·规避"],
+        CASH_PARK_ACTIVE: ["", "现金压舱"],
+      };
+
+      function parseSetupEntryZoneBounds(ezStr) {
+        const s = String(ezStr || "");
+        if (/等待|观望|盯|禁手|回避|暂不/.test(s)) return [null, null];
+        const mRng = s.match(/\$?(\d+(?:\.\d+)?)\s*[-–~至]\s*\$?(\d+(?:\.\d+)?)/);
+        if (mRng) {
+          const a = Number(mRng[1]), b = Number(mRng[2]);
+          if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) return [Math.min(a, b), Math.max(a, b)];
+        }
+        const single = s.match(/\$(\d+(?:\.\d+)?)/);
+        if (single) {
+          const v = Number(single[1]);
+          if (Number.isFinite(v) && v > 0) return [v, v];
+        }
+        return [null, null];
+      }
+
+      function resolveEffectiveSetupExecStatus(row, qm = null) {
+        if (!row) return "";
+        if (isSetupCashPark(row)) return "CASH_PARK_ACTIVE";
+        if (
+          row.category === "avoid"
+          || row.conviction_tier === "D"
+          || row.technicals?.ice_veto
+          || row.execution_status === "VETO_AVOID"
+        ) {
+          return "VETO_AVOID";
+        }
+        const map = (qm && typeof qm === "object" && !Array.isArray(qm))
+          ? qm
+          : (typeof quoteMap === "function" ? quoteMap() : null);
+        const q = map ? map[row.symbol] : null;
+        const eff = (q && typeof effectiveQuoteDisplay === "function") ? effectiveQuoteDisplay(q) : null;
+        const lp = (eff && numOrNull(eff.price) !== null) ? eff.price : numOrNull(row.last_price);
+        const inv = numOrNull(row.invalidation_price);
+        const liveSess = (typeof STORE !== "undefined" && STORE?.live?.marketSession) ? STORE.live.marketSession : "OFF_HOURS";
+        if (inv !== null && lp !== null && lp < inv) {
+          return (eff?.isNight || eff?.isPre) ? "STOP_BREACHED_INVALIDATED" : "STOP_BREACHED";
+        }
+        if (
+          inv !== null
+          && liveSess === "AFTER_HOURS"
+          && q
+          && q.ahSession === "AFTER_HOURS"
+          && numOrNull(q.ahPrice) !== null
+          && numOrNull(q.ahPrice) < inv
+        ) {
+          return "STOP_BREACHED_INVALIDATED";
+        }
+        const [ezLow, ezHigh] = parseSetupEntryZoneBounds(row.entry_zone);
+        if (ezHigh !== null && lp !== null && lp > ezHigh * 1.005) {
+          return "ABOVE_ENTRY_ZONE_WAIT";
+        }
+        if (ezLow !== null && inv !== null && lp !== null && lp >= inv && lp < ezLow * 0.998) {
+          return "BELOW_BUY_ZONE_ABOVE_STOP";
+        }
+        if (ezLow !== null && ezHigh !== null && lp !== null && lp >= ezLow * 0.998 && lp <= ezHigh * 1.005) {
+          return "IN_ENTRY_ZONE";
+        }
+        return row.execution_status || "";
+      }
+
+      function isSetupActionable(r, qm = null) {
         if (!r) return false;
         if (r.conviction_tier !== "A" && r.conviction_tier !== "B") return false;
         if ((numOrNull(r.position_pct) || 0) <= 0) return false;
         if (r.category === "avoid" || r.technicals?.ice_veto || isSetupCashPark(r)) return false;
         if (r.risk_guide && r.risk_guide.eligible === false) return false;
-        const st = r.execution_status || "";
+        const st = resolveEffectiveSetupExecStatus(r, qm);
         if (
           st === "ABOVE_ENTRY_ZONE_WAIT"
           || st === "STOP_BREACHED"
@@ -3670,6 +3844,7 @@
         if (!r) return false;
         if (r.category === "avoid" || r.conviction_tier === "D" || r.execution_status === "VETO_AVOID") return false;
         if (isSetupCashPark(r)) return false;
+        if ((numOrNull(r.position_pct) || 0) > 0) return false;
         return r.category === "watch" || r.conviction_tier === "C" || (numOrNull(r.position_pct) || 0) === 0;
       }
 
@@ -3966,9 +4141,13 @@
           }];
         });
 
+        const isMobilePlot = (plotEl.clientWidth || window.innerWidth) < 480;
+        const toolbarTitleTxt = mode === "conviction"
+          ? (isMobilePlot ? "信任度 × 52周回撤全景（含ETF）" : "真金白银信任度 (0–100) × 52周回撤全景图（含ETF全标的）")
+          : (isMobilePlot ? "远期 PE × 52周回撤散点" : "远期市盈率 (PE) × 52周回撤估值散点图");
         const toolbarHtml = `
           <div class="plot-toolbar">
-            <span style="font-size:12px;font-weight:700;color:var(--ink);">${mode === "conviction" ? "真金白银信任度 (0–100) × 52周回撤全景图（含ETF全标的）" : "远期市盈率 (PE) × 52周回撤估值散点图"}</span>
+            <span style="font-size:12px;font-weight:700;color:var(--ink);">${toolbarTitleTxt}</span>
             <div class="f-row">
               <button type="button" class="f-btn ${mode === "conviction" ? "active" : ""}" data-plot-mode="conviction" style="padding:3px 10px;font-size:11px;">信任度全景</button>
               <button type="button" class="f-btn ${mode === "pe" ? "active" : ""}" data-plot-mode="pe" style="padding:3px 10px;font-size:11px;">PE估值视图</button>
@@ -4034,7 +4213,8 @@
               <text x="${x.toFixed(1)}" y="${H - B + 15}" text-anchor="middle" font-size="10" fill="#666F69" font-family="var(--mono)">-${xv}%</text>`;
           }
 
-          const dotR = isNarrow ? 8.5 : 9.5;
+          const dotR = isNarrow ? 8.0 : 9.5;
+          const lblFontPx = isNarrow ? 9.6 : 10.8;
           const placed = [];
           const coords = pts.map(p => ({
             ...p,
@@ -4042,33 +4222,50 @@
             cy: Math.max(T + dotR + 2, Math.min(H - B - dotR - 2, gy(p.y))),
           }));
           const dots = coords.map((p, i) => {
-            const estW = p.sym.length * 6.8 + 4;
+            const estW = p.sym.length * (isNarrow ? 6.0 : 6.8) + 4;
             const cands = [
-              { x: p.cx + dotR + 4, y: p.cy + 4, anchor: "start", bx: p.cx + dotR + 4 },
-              { x: p.cx - dotR - 4, y: p.cy + 4, anchor: "end", bx: p.cx - dotR - 4 - estW },
-              { x: p.cx, y: p.cy - dotR - 5, anchor: "middle", bx: p.cx - estW / 2 },
-              { x: p.cx, y: p.cy + dotR + 13, anchor: "middle", bx: p.cx - estW / 2 },
-              { x: p.cx + dotR + 3, y: p.cy - dotR - 3, anchor: "start", bx: p.cx + dotR + 3 },
-              { x: p.cx + dotR + 3, y: p.cy + dotR + 11, anchor: "start", bx: p.cx + dotR + 3 },
-              { x: p.cx - dotR - 3, y: p.cy - dotR - 3, anchor: "end", bx: p.cx - dotR - 3 - estW },
-              { x: p.cx - dotR - 3, y: p.cy + dotR + 11, anchor: "end", bx: p.cx - dotR - 3 - estW },
+              { x: p.cx + dotR + 4, y: p.cy + 3.5, anchor: "start", bx: p.cx + dotR + 4 },
+              { x: p.cx - dotR - 4, y: p.cy + 3.5, anchor: "end", bx: p.cx - dotR - 4 - estW },
+              { x: p.cx, y: p.cy - dotR - 5.5, anchor: "middle", bx: p.cx - estW / 2 },
+              { x: p.cx, y: p.cy + dotR + 12.5, anchor: "middle", bx: p.cx - estW / 2 },
+              { x: p.cx + dotR + 4, y: p.cy - dotR - 4.5, anchor: "start", bx: p.cx + dotR + 4 },
+              { x: p.cx + dotR + 4, y: p.cy + dotR + 12, anchor: "start", bx: p.cx + dotR + 4 },
+              { x: p.cx - dotR - 4, y: p.cy - dotR - 4.5, anchor: "end", bx: p.cx - dotR - 4 - estW },
+              { x: p.cx - dotR - 4, y: p.cy + dotR + 12, anchor: "end", bx: p.cx - dotR - 4 - estW },
+              { x: p.cx, y: p.cy - dotR - 15, anchor: "middle", bx: p.cx - estW / 2 },
+              { x: p.cx, y: p.cy + dotR + 23, anchor: "middle", bx: p.cx - estW / 2 },
+              { x: p.cx + dotR + 11, y: p.cy - dotR - 10, anchor: "start", bx: p.cx + dotR + 11 },
+              { x: p.cx - dotR - 11, y: p.cy - dotR - 10, anchor: "end", bx: p.cx - dotR - 11 - estW },
+              { x: p.cx + dotR + 11, y: p.cy + dotR + 19, anchor: "start", bx: p.cx + dotR + 11 },
+              { x: p.cx - dotR - 11, y: p.cy + dotR + 19, anchor: "end", bx: p.cx - dotR - 11 - estW },
+              { x: p.cx + dotR + 16, y: p.cy + 3.5, anchor: "start", bx: p.cx + dotR + 16 },
+              { x: p.cx - dotR - 16, y: p.cy + 3.5, anchor: "end", bx: p.cx - dotR - 16 - estW },
             ];
             let chosen = cands[0];
             let bestPen = Infinity;
+            const leftHdrW = isNarrow ? 116 : 168;
+            const rightHdrW = isNarrow ? 84 : 118;
             cands.forEach((c, ci) => {
-              let pen = ci * 1.5;
-              if (c.bx < L + 2 || (c.bx + estW) > W - R - 2 || c.y < T + 18 || c.y > H - B - 6) pen += 600;
+              let pen = ci * 1.2;
+              const rx0 = c.bx, rx1 = c.bx + estW;
+              const ry0 = c.y - lblFontPx + 1, ry1 = c.y + 1.5;
+              if (rx0 < L + 1 || rx1 > W - R - 1 || ry0 < T + 2 || ry1 > H - B - 3) pen += 2200;
+              if (ry0 < T + 18 && (rx0 < L + leftHdrW || rx1 > W - R - rightHdrW)) pen += 950;
+              if (ry1 > H - B - 16 && rx0 < L + (isNarrow ? 132 : 185)) pen += 650;
               for (let j = 0; j < coords.length; j++) {
                 if (j === i) continue;
                 const o = coords[j];
-                const dx = Math.max(0, Math.max(c.bx - o.cx, o.cx - (c.bx + estW)));
-                const dy = Math.abs((c.y - 4) - o.cy);
-                if (dx < dotR + 3 && dy < dotR + 6) pen += 180;
+                const ddx = o.cx < rx0 ? (rx0 - o.cx) : (o.cx > rx1 ? (o.cx - rx1) : 0);
+                const ddy = o.cy < ry0 ? (ry0 - o.cy) : (o.cy > ry1 ? (o.cy - ry1) : 0);
+                const dist = Math.hypot(ddx, ddy);
+                if (dist < dotR + 2.6) {
+                  pen += 1350 + (dotR + 2.6 - dist) * 140;
+                }
               }
               for (const q of placed) {
-                const ox = Math.max(0, Math.min(c.bx + estW, q.bx + q.w) - Math.max(c.bx, q.bx) + 3);
-                const oy = Math.max(0, 12 - Math.abs(c.y - q.y));
-                if (ox > 0 && oy > 0) pen += ox * oy * 6;
+                const ox = Math.max(0, Math.min(rx1, q.bx + q.w) - Math.max(rx0, q.bx) + 3);
+                const oy = Math.max(0, (lblFontPx + 3.5) - Math.abs(c.y - q.y));
+                if (ox > 0 && oy > 0) pen += 420 + ox * oy * 20;
               }
               if (pen < bestPen) { bestPen = pen; chosen = c; }
             });
@@ -4077,8 +4274,8 @@
             return `<g data-setup-focus="${p.idx}" style="cursor:pointer">
               <title>#${p.rank} ${esc(p.sym)} ${esc(p.name)} · ${tipMetric} · 回撤 -${p.x.toFixed(1)}%</title>
               <circle cx="${p.cx.toFixed(1)}" cy="${p.cy.toFixed(1)}" r="${dotR}" fill="${p.color}" stroke="#fff" stroke-width="2"/>
-              <text x="${p.cx.toFixed(1)}" y="${(p.cy + 3.5).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="9.5" font-weight="700" font-family="var(--mono)">${p.rank}</text>
-              <text x="${chosen.x.toFixed(1)}" y="${chosen.y.toFixed(1)}" text-anchor="${chosen.anchor}" fill="#1E2320" font-size="10.8" font-weight="700" font-family="var(--mono)" stroke="#ffffff" stroke-width="2.5" paint-order="stroke">${esc(p.sym)}</text>
+              <text x="${p.cx.toFixed(1)}" y="${(p.cy + 3.5).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="${isNarrow ? "9" : "9.5"}" font-weight="700" font-family="var(--mono)">${p.rank}</text>
+              <text x="${chosen.x.toFixed(1)}" y="${chosen.y.toFixed(1)}" text-anchor="${chosen.anchor}" fill="#1E2320" font-size="${lblFontPx}" font-weight="700" font-family="var(--mono)" stroke="#ffffff" stroke-width="2.5" paint-order="stroke">${esc(p.sym)}</text>
             </g>`;
           }).join("");
 
@@ -4284,7 +4481,7 @@
             (ahSess === "PRE_MARKET" && liveSess !== "PRE_MARKET") ||
             (ahSess === "NIGHT_SESSION" && liveSess !== "NIGHT_SESSION") ||
             (ahSess === "AFTER_HOURS" && (liveSess === "PRE_MARKET" || liveSess === "NIGHT_SESSION"));
-          const liveBreach = Boolean(inv !== null && lp !== null && lp < inv && (isNightDisp || isPre || liveSess === "INTRADAY"));
+          const liveBreach = Boolean(inv !== null && lp !== null && lp < inv);
           const showExtSub = !ahSessionMismatch && (
             (isNightDisp && ahChgVal !== null) ||
             (isPre && ahChgVal !== null) ||
@@ -4301,7 +4498,7 @@
             ahSessLabel = "盘后参考";
           }
           const ahTip = [ahSessLabel, ahDateDisp ? `交易日 ${ahDateDisp}` : "", ahTsDisp, ahSrcDisp].filter(Boolean).join(" · ");
-          const breachHtml = liveBreach ? `<span class="setup-ah-breach">⚠ 跌破防守位</span>` : "";
+          const breachHtml = liveBreach ? `<span class="setup-ah-breach">⚠ 跌破防守位（现价 &lt; ${esc(fmtPrice(row.symbol, inv))}）</span>` : "";
           let ahInnerHtml = "";
           if (showExtSub) {
             if (isNightDisp || isPre) {
@@ -4324,7 +4521,7 @@
           const rrColor = isCashParkCard ? "var(--slate)" : isAvoidCard ? "var(--terra)" : (rrRatioDisp !== null && rrRatioDisp >= 1.5 ? "var(--sage)" : "var(--ink)");
           const catalystTxt = humanizeCopy(row.catalyst_note || detailSummary || planText);
 
-          // Stage 3: first-screen buy-zone band + execution status capsule + extended_price_risk_preview chase warning
+          // Stage 3: first-screen buy-zone band + live-reconciled execution status capsule + extended_price_risk_preview chase warning
           const parseEntryZoneBounds = (ezStr) => {
             const s = String(ezStr || "");
             if (/等待|观望|盯|禁手|回避|暂不/.test(s)) return [null, null];
@@ -4350,19 +4547,11 @@
             bzLeftPct = rawL;
             bzWidthPct = Math.min(98 - bzLeftPct, Math.max(3.5, rawR - rawL));
           }
-          const execStatusMap = {
-            IN_ENTRY_ZONE: ["ok", "买区内可执行"],
-            ABOVE_ENTRY_ZONE_WAIT: ["mid", "偏离买区·勿追"],
-            BELOW_BUY_ZONE_ABOVE_STOP: ["mid", "买区下沿·贴止损"],
-            STOP_BREACHED: ["warn", "跌破防守位"],
-            STOP_BREACHED_INVALIDATED: ["warn", "破位失效"],
-            VETO_AVOID: ["warn", "风控否决·规避"],
-            CASH_PARK_ACTIVE: ["", "现金压舱"],
-          };
-          const execMeta = row.execution_status ? (execStatusMap[row.execution_status] || null) : null;
+          const effExecStatus = resolveEffectiveSetupExecStatus(row, qm);
+          const execMeta = effExecStatus ? (SETUP_EXEC_STATUS_MAP[effExecStatus] || null) : null;
           const execPillHtml = execMeta
             ? `<span class="q-chip setup-exec-pill ${execMeta[0]}" data-setup-exec title="执行态：${esc(execMeta[1])}">${esc(execMeta[1])}</span>`
-            : "";
+            : `<span class="q-chip setup-exec-pill" data-setup-exec hidden></span>`;
 
           const extRisk = row.extended_price_risk_preview && typeof row.extended_price_risk_preview === "object"
             ? row.extended_price_risk_preview
@@ -4430,6 +4619,17 @@
                 <div class="sk-col">
                   <span class="sk-lbl">${isCashParkCard ? "轨道属性" : "盈亏比"}</span>
                   <strong class="sk-val sk-val-rr" style="color:${rrColor};">${isCashParkCard ? "现金压舱" : (rrRatioDisp !== null ? "1:" + rrRatioDisp.toFixed(2) : "--")}</strong>
+                  ${(() => {
+                    if (isCashParkCard || rrRatioDisp === null) return "";
+                    const basePx = numOrNull(row.last_price);
+                    if (tgt !== null && lp !== null && lp >= tgt * 0.995) {
+                      return `<span class="sk-sub" style="color:var(--ochre);" title="快照盈亏比按 ${basePx !== null ? fmtPrice(row.symbol, basePx) : "基准价"} 测算，现价已触达/接近目标位">已近目标</span>`;
+                    }
+                    if (basePx !== null && lp !== null && basePx > 0 && Math.abs((lp - basePx) / basePx) >= 0.03) {
+                      return `<span class="sk-sub" title="盈亏比按快照基准价 ${fmtPrice(row.symbol, basePx)} 测算">快照口径</span>`;
+                    }
+                    return "";
+                  })()}
                 </div>
               </div>
               ${ahSubHtml}
@@ -4548,9 +4748,21 @@
             }
           }
           const ahEl = card.querySelector("[data-setup-ah]");
+          const setupRow = (STORE.state?.setups || []).find(r => r && r.symbol === sym) || null;
+          const execEl = card.querySelector("[data-setup-exec]");
+          if (execEl && setupRow) {
+            const nextExec = resolveEffectiveSetupExecStatus(setupRow, qm);
+            const nextMeta = nextExec ? (SETUP_EXEC_STATUS_MAP[nextExec] || null) : null;
+            if (nextMeta) {
+              execEl.hidden = false;
+              execEl.className = `q-chip setup-exec-pill ${nextMeta[0]}`.trim();
+              execEl.textContent = nextMeta[1];
+              execEl.title = `执行态：${nextMeta[1]}`;
+            }
+          }
           if (ahEl && q) {
-            const liveBreach = Number.isFinite(inv) && eff.price < inv && (eff.isNight || eff.isPre || liveSess === "INTRADAY");
-            const breachHtml = liveBreach ? `<span class="setup-ah-breach">⚠ 跌破防守位</span>` : "";
+            const liveBreach = Number.isFinite(inv) && eff.price < inv;
+            const breachHtml = liveBreach ? `<span class="setup-ah-breach">⚠ 跌破防守位（现价 &lt; ${esc(fmtPrice(sym, inv))}）</span>` : "";
             const ahP = numOrNull(q.ahPrice);
             const ahC = numOrNull(q.ahChg);
             const ahSess = q.ahSession || null;
@@ -4593,6 +4805,14 @@
             }
           }
         });
+        updateHeroQuickJump();
+        const allRows = Array.isArray(STORE.state?.setups) ? STORE.state.setups : [];
+        const byMl = STORE.mainlineFilter ? allRows.filter(r => r.mainline === STORE.mainlineFilter) : allRows;
+        const liveActionableCnt = byMl.filter(r => isSetupActionable(r, qm)).length;
+        const qActCntEl = document.querySelector('#setupQuickBar [data-setup-view="actionable"] .sqn-cnt');
+        if (qActCntEl) qActCntEl.textContent = String(liveActionableCnt);
+        const catActBtn = document.querySelector('#setupCategories [data-setup-category="actionable"]');
+        if (catActBtn) catActBtn.textContent = `${SETUP_CAT_LABELS.actionable} ${liveActionableCnt}`;
       }
 
       /* Tab 2: Candidates & Rotation */
@@ -5624,6 +5844,8 @@
       const lastAttemptAt = { state: 0, live: 0, news: 0, health: 0 };
       const errStreak = { state: 0, live: 0, news: 0, health: 0 };
       const staleRetryTimer = { state: null, live: null };
+      const staleRetryCount = { state: 0, live: 0 };
+      const MAX_STALE_FOLLOWUPS = 2;
       const reqVer = { state: 0, live: 0, news: 0, health: 0 };
       const etagCache = { state: "", live: "", news: "" };
       let cacheSaveTimer = null;
@@ -5710,10 +5932,15 @@
 
       function scheduleStaleFollowup(key, fn) {
         if (staleRetryTimer[key]) return;
+        const sess = STORE.live?.marketSession || "";
+        if (isMarketClosedBackoffSession(sess, Date.now())) return;
+        if ((staleRetryCount[key] || 0) >= MAX_STALE_FOLLOWUPS) return;
+        staleRetryCount[key] = (staleRetryCount[key] || 0) + 1;
+        const delayMs = 3500 * staleRetryCount[key];
         staleRetryTimer[key] = setTimeout(() => {
           staleRetryTimer[key] = null;
-          if (!document.hidden) fn(false);
-        }, 3500);
+          if (!document.hidden && !isMarketClosedBackoffSession(STORE.live?.marketSession || "", Date.now())) fn(false);
+        }, delayMs);
       }
 
       function markPollSuccess(key) {
@@ -5757,6 +5984,7 @@
           markPollSuccess("state");
           scheduleSaveCache(); applyState();
           if (/STALE|FALLBACK/i.test(r.cacheStatus || "")) scheduleStaleFollowup("state", fetchState);
+          else staleRetryCount.state = 0;
         } catch (e) {
           if (inFlight.state) return;
           markPollFailure("state");
@@ -5782,6 +6010,7 @@
           scheduleSaveCache(); renderQuoteRibbon();
           if (STORE.state) { patchHeroKpis(); patchMainlinesLive(); patchSetupsLive(); renderSessionRotation(); patchCandidatesLive(); }
           if (/STALE|FALLBACK/i.test(r.cacheStatus || "")) scheduleStaleFollowup("live", fetchLive);
+          else staleRetryCount.live = 0;
         } catch (e) {
           if (inFlight.live) return;
           markPollFailure("live");
@@ -5897,7 +6126,8 @@
       const SWIPE_MIN_DX_PX = 60;
       const SWIPE_DIR_RATIO = 1.5;
       const SWIPE_MAX_DURATION_MS = 600;
-      const SWIPE_BLOCKED_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "A", "BUTTON"]);
+      const SWIPE_BLOCKED_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "A", "BUTTON", "SUMMARY", "SVG"]);
+      const SWIPE_BLOCKED_SELECTOR = "#setupPlot, .chart-box, .table-scroll, .ticker-strip, .sqn-bar, .sqn-drawer, .f-row, [data-no-swipe], [role='region']";
 
       function shouldIgnoreSwipeStart(startX, viewportWidth, touchesLength) {
         if (touchesLength !== 1) return true;
@@ -5907,6 +6137,7 @@
 
       function isSwipeBlockedTarget(target, boundaryEl, getStyleFn = (typeof getComputedStyle === "function" ? getComputedStyle : null)) {
         let el = target && target.nodeType === 3 ? target.parentElement : target;
+        if (el && typeof el.closest === "function" && el.closest(SWIPE_BLOCKED_SELECTOR)) return true;
         const docBody = typeof document !== "undefined" ? document.body : null;
         const docEl = typeof document !== "undefined" ? document.documentElement : null;
         while (el && el !== boundaryEl && el !== docBody && el !== docEl) {
@@ -6332,11 +6563,11 @@
         if (now - lastResumeAt < 3000) return;
         lastResumeAt = now;
         const sess = STORE.live?.marketSession || "";
-        const closedResumeMin = isMarketClosedBackoffSession(sess, now) ? 60000 : 0;
-        if (isPollDue("live", Math.max(6000, closedResumeMin), now)) fetchLive(false);
-        if (isPollDue("state", Math.max(12000, closedResumeMin), now)) fetchState(false);
-        if (isPollDue("news", Math.max(15000, closedResumeMin), now)) fetchNews(false);
-        if (isPollDue("health", Math.max(10000, closedResumeMin), now)) fetchHealth();
+        const closedBackoff = isMarketClosedBackoffSession(sess, now);
+        if (isPollDue("live", closedBackoff ? 240000 : 6000, now)) fetchLive(false);
+        if (isPollDue("state", closedBackoff ? 300000 : 12000, now)) fetchState(false);
+        if (isPollDue("news", closedBackoff ? (STORE.activeTab === "news" ? 120000 : 300000) : 15000, now)) fetchNews(false);
+        if (isPollDue("health", closedBackoff ? 180000 : 10000, now)) fetchHealth();
       }
       document.addEventListener("visibilitychange", () => {
         if (document.hidden && cacheSaveTimer) scheduleSaveCache(true);

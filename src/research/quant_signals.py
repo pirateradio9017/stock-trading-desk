@@ -84,6 +84,8 @@ class SymbolQuantProfile:
     macd_dea: float | None = None
     macd_hist: float | None = None
     macd_state: Literal["bull", "bear", "neutral"] | None = None
+    macd_hist_improving: bool = False
+    bottom_volume_ignition: bool = False
     atr14: float | None = None
     atr_pct: float | None = None
     atr_ratio: float | None = None
@@ -724,6 +726,9 @@ def compute_symbol_quant_profile(
                 profile.macd_state = "bear"
             else:
                 profile.macd_state = "neutral"
+            prev_hist = _finite(hist_s.iloc[-2]) if len(hist_s) >= 2 else None
+            if prev_hist is not None and hist_v > prev_hist:
+                profile.macd_hist_improving = True
 
     # 3. ATR(14) & ATR ratio (short 14d vs baseline 40d or available >= 20d)
     prev_close = close.shift(1)
@@ -1012,8 +1017,43 @@ def compute_symbol_quant_profile(
     ):
         profile.fly_chase_wait = True
 
+    # ★美股底部强势放量 (investment-os Sec 4): low-base volume ignition reclaiming BBI with MACD(5,15,5) repair & 5D RS > SPY
+    is_us_equity_or_etf = series.spec.category.startswith("equity_") or series.spec.category.endswith("etf")
+    if (
+        is_us_equity_or_etf
+        and not is_cash_like_etf(sym, series.spec.category)
+        and not is_crypto_observation_only(sym, series.spec.category)
+        and not profile.ice_veto
+        and profile.above_bbi is True
+        and profile.vol_ratio is not None
+        and profile.vol_ratio >= 1.45
+        and (profile.macd_state == "bull" or profile.macd_hist_improving)
+        and not profile.fly_overheat
+        and not profile.fly_cmf_div
+    ):
+        hi_ref = (
+            float(series.high_52w)
+            if (series.high_52w is not None and math.isfinite(series.high_52w) and series.high_52w > 0)
+            else float(close.iloc[-min(n, 120) :].max())
+        )
+        dd_pct = ((1.0 - last_close / hi_ref) * 100.0) if hi_ref > 0 else 0.0
+        low_base_ok = dd_pct >= 18.0 or (
+            dd_pct >= 15.0 and profile.bb_pct_120 is not None and profile.bb_pct_120 <= 0.45
+        )
+        r5_sym = ((last_close / float(close.iloc[-6]) - 1.0) * 100.0) if n >= 6 and float(close.iloc[-6]) > 0 else None
+        r5_bench: float | None = None
+        if bench_series is not None and len(bench_series.closes) >= 6:
+            bc = [float(x) for x in bench_series.closes[-6:] if x is not None and math.isfinite(x) and x > 0]
+            if len(bc) == 6:
+                r5_bench = (bc[-1] / bc[0] - 1.0) * 100.0
+        rs_5d_ok = (r5_sym > r5_bench) if (r5_sym is not None and r5_bench is not None) else bool(r5_sym is not None and r5_sym > 0.5)
+        if low_base_ok and rs_5d_ok:
+            profile.bottom_volume_ignition = True
+
     # Calibrated Playbook Tags & Institutional Action Summary
     tags: list[str] = []
+    if profile.bottom_volume_ignition:
+        tags.append("★底部强势放量")
     if profile.liquidity_sweep_bull and not profile.ice_veto:
         tags.append("P4:Spring扫损")
     if profile.vcp_squeeze and not profile.ice_veto:
@@ -1341,10 +1381,15 @@ def sync_directional_ruler_text(
             return f"{m.group(1)}{m.group(2)}{ns_a}{keep}"
 
         out = re.sub(
-            rf"(突破|站上|站稳|上破|攻|破|冲击)(\s*\$?)(?:{pat_a})(?!\d){suffix_pat}",
+            rf"(突破|站上|站稳|上破|攻|破|冲击|观察|锚定)(\s*\$?)(?:{pat_a})(?!\d){suffix_pat}",
             _rep_a,
             out,
             flags=re.IGNORECASE,
+        )
+        out = re.sub(
+            rf"(?<!POC\s)(?<!POC)(?<!AVWAP\s)(?<!AVWAP)(?<!BBI\s)(?<!BBI)(\$)(\s*)(?:{pat_a})(?!\d){suffix_pat}",
+            _rep_a,
+            out,
         )
     if old_f is not None and new_f is not None and math.isfinite(old_f) and math.isfinite(new_f) and abs(float(old_f) - float(new_f)) >= 0.05:
         os_f, ns_f = f"{float(old_f):.2f}", f"{float(new_f):.2f}"
@@ -1356,10 +1401,15 @@ def sync_directional_ruler_text(
             return f"{m.group(1)}{m.group(2)}{ns_f}{keep}"
 
         out = re.sub(
-            rf"(守住?|跌破|失守|防守)(\s*\$?)(?:{pat_f})(?!\d){suffix_pat}",
+            rf"(守住?|跌破|失守|防守|死守)(\s*\$?)(?:{pat_f})(?!\d){suffix_pat}",
             _rep_f,
             out,
             flags=re.IGNORECASE,
+        )
+        out = re.sub(
+            rf"(?<!POC\s)(?<!POC)(?<!AVWAP\s)(?<!AVWAP)(?<!BBI\s)(?<!BBI)(\$)(\s*)(?:{pat_f})(?!\d){suffix_pat}",
+            _rep_f,
+            out,
         )
     if quant_profile is not None or peer_profiles:
         out = strip_mismatched_indicator_price_tags(out, quant_profile, peer_profiles=peer_profiles)
@@ -1938,46 +1988,161 @@ def _settled_daily_series(s: Any, today_et_iso: str) -> Any:
     dates = list(getattr(s, "dates", None) or ())
     closes = list(getattr(s, "closes", None) or ())
     n = len(closes)
-    if n >= 26 and len(dates) == n and str(dates[-1])[:10] == today_et_iso:
-        from dataclasses import replace as _dc_replace
+    from dataclasses import replace as _dc_replace
 
+    if n >= 26 and len(dates) == n and str(dates[-1])[:10] == today_et_iso:
         def _trim(seq: list[float]) -> list[float]:
             return seq[:-1] if len(seq) == n else seq
 
-        q_settled = (
-            s.quote.model_copy(update={"price": float(closes[-2]), "chg": None})
-            if getattr(s, "quote", None) is not None
-            else None
+        rem_closes = closes[:-1]
+        rem_dates = dates[:-1]
+    else:
+        rem_closes = closes
+        rem_dates = dates
+
+    m_len = len(rem_closes)
+    q_orig = getattr(s, "quote", None)
+    if q_orig is not None and m_len >= 1:
+        c_last = float(rem_closes[-1])
+        c_prev = float(rem_closes[-2]) if m_len >= 2 else None
+        c_r5 = float(rem_closes[-6]) if m_len >= 6 else None
+        c_r20 = float(rem_closes[-21]) if m_len >= 21 else None
+        chg_1d = round(((c_last / c_prev) - 1.0) * 100.0, 2) if (c_prev and c_prev > 0) else q_orig.chg
+        r5_v = round(((c_last / c_r5) - 1.0) * 100.0, 2) if (c_r5 and c_r5 > 0) else q_orig.r5
+        r20_v = round(((c_last / c_r20) - 1.0) * 100.0, 2) if (c_r20 and c_r20 > 0) else q_orig.r20
+        settled_d = str(rem_dates[-1])[:10] if rem_dates else q_orig.tsUtc
+        q_settled = q_orig.model_copy(
+            update={
+                "price": c_last,
+                "chg": chg_1d,
+                "r5": r5_v,
+                "r20": r20_v,
+                "ahPrice": None,
+                "ahChg": None,
+                "ahSession": None,
+                "ahTradeDate": None,
+                "ahSource": None,
+                "ahTsUtc": None,
+                "tsUtc": settled_d,
+            }
         )
+    elif q_orig is not None:
+        q_settled = q_orig.model_copy(
+            update={
+                "ahPrice": None,
+                "ahChg": None,
+                "ahSession": None,
+                "ahTradeDate": None,
+                "ahSource": None,
+                "ahTsUtc": None,
+            }
+        )
+    else:
+        q_settled = None
+
+    if m_len != n:
+        def _trim_bar(seq: list[float]) -> list[float]:
+            return seq[:-1] if len(seq) == n else seq
+
         return _dc_replace(
             s,
-            dates=dates[:-1],
-            closes=closes[:-1],
-            opens=_trim(list(getattr(s, "opens", None) or ())),
-            highs=_trim(list(getattr(s, "highs", None) or ())),
-            lows=_trim(list(getattr(s, "lows", None) or ())),
-            volumes=_trim(list(getattr(s, "volumes", None) or ())),
-            adj_closes=_trim(list(getattr(s, "adj_closes", None) or ())),
+            dates=rem_dates,
+            closes=rem_closes,
+            opens=_trim_bar(list(getattr(s, "opens", None) or ())),
+            highs=_trim_bar(list(getattr(s, "highs", None) or ())),
+            lows=_trim_bar(list(getattr(s, "lows", None) or ())),
+            volumes=_trim_bar(list(getattr(s, "volumes", None) or ())),
+            adj_closes=_trim_bar(list(getattr(s, "adj_closes", None) or ())),
             quote=q_settled,
         )
+    if q_settled is not q_orig:
+        return _dc_replace(s, quote=q_settled)
     return s
+
+
+def build_settled_daily_market_snapshot(market: MarketSnapshot) -> MarketSnapshot:
+    """Build a settled prior-close MarketSnapshot view so daily prompt sections stay 100% prefix-cached all day."""
+    from dataclasses import replace as _dc_replace
+    from src.config import get_us_trade_date
+    from src.ingestion.market_data import _build_corr_matrix_with_samples, _build_linkage_trend
+
+    trade_day_iso = get_us_trade_date(market.fetched_at_utc).isoformat()
+    today_et_iso = market.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
+    trim_iso = today_et_iso if str(getattr(market.live, "marketSession", "") or "") == "INTRADAY" else trade_day_iso
+
+    settled_smap: dict[str, Any] = {}
+    any_trimmed = False
+    for sym, ser in (market.series_map or {}).items():
+        s_set = _settled_daily_series(ser, trim_iso)
+        if len(getattr(s_set, "closes", ()) or ()) != len(getattr(ser, "closes", ()) or ()):
+            any_trimmed = True
+        settled_smap[sym] = s_set
+
+    settled_quotes = []
+    for q in market.live.quotes:
+        s_set = settled_smap.get(q.sym)
+        if s_set is not None and getattr(s_set, "quote", None) is not None:
+            settled_quotes.append(s_set.quote)
+        else:
+            settled_quotes.append(
+                q.model_copy(
+                    update={
+                        "ahPrice": None,
+                        "ahChg": None,
+                        "ahSession": None,
+                        "ahTradeDate": None,
+                        "ahSource": None,
+                        "ahTsUtc": None,
+                    }
+                )
+            )
+    settled_live = market.live.model_copy(
+        update={
+            "marketSession": "OFF_HOURS",
+            "session_rotation": None,
+            "quotes": settled_quotes,
+            "count": len(settled_quotes),
+        }
+    )
+    corr_mat = market.corr_matrix
+    corr_smp = market.corr_samples
+    link_tr = market.linkage_trend
+    if any_trimmed and settled_smap:
+        corr_mat, corr_smp = _build_corr_matrix_with_samples(settled_smap)
+        link_tr = _build_linkage_trend(settled_smap, market.fetched_at_utc)
+
+    snap = _dc_replace(
+        market,
+        live=settled_live,
+        series_map=settled_smap,
+        corr_matrix=corr_mat,
+        corr_samples=corr_smp,
+        linkage_trend=link_tr,
+    )
+    if hasattr(snap, "_quote_index"):
+        object.__setattr__(snap, "_quote_index", {q.sym: q for q in settled_quotes})
+    return snap
 
 
 def format_intraday_quant_overlay_lines(
     market: MarketSnapshot,
     symbols: tuple[str, ...],
 ) -> list[str]:
-    """Emit compact live intraday gate deltas for Section 4d so Section 4b stays 100% prefix-cached all session."""
+    """Emit compact live intraday/extended gate deltas for Section 4d so Section 4b stays 100% prefix-cached all day."""
+    sess_now = str(getattr(market.live, "marketSession", "") or "").upper()
+    is_intraday = sess_now == "INTRADAY"
     today_et_iso = market.fetched_at_utc.astimezone(TZ_ET).date().isoformat()
+    trim_iso = today_et_iso if is_intraday else "__NO_TRIM__"
     bench_live = market.series_map.get("SPY")
-    bench_settled = _settled_daily_series(bench_live, today_et_iso) if bench_live is not None else None
+    bench_settled = _settled_daily_series(bench_live, trim_iso) if bench_live is not None else None
+    gate_lbl = "盘中实时门控" if is_intraday else "实时量价门控"
     out: list[str] = []
     for sym in symbols:
         s = market.series_map.get(sym)
         if not s or not s.quote or s.quote.price is None:
             continue
-        p_live = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc, bench_series=bench_live)
-        s_settled = _settled_daily_series(s, today_et_iso)
+        p_live = compute_symbol_quant_profile(s, now_utc=market.fetched_at_utc if is_intraday else None, bench_series=bench_live)
+        s_settled = _settled_daily_series(s, trim_iso)
         p_settled = compute_symbol_quant_profile(s_settled, now_utc=None, bench_series=bench_settled)
         bits: list[str] = []
         if s.quote.chg is not None and math.isfinite(s.quote.chg):
@@ -1989,21 +2154,35 @@ def format_intraday_quant_overlay_lines(
             elif chg_v >= 6.5:
                 bits.append(f"1D={chg_v:+.2f}%[单日急涨·防追高]")
         if (
-            p_live.above_bbi is not None
-            and p_settled.above_bbi is not None
-            and p_live.above_bbi != p_settled.above_bbi
-            and p_live.bbi is not None
+            not is_intraday
+            and sess_now in {"NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"}
+            and str(getattr(s.quote, "ahSession", "") or "").upper() == sess_now
+            and s.quote.ahChg is not None
+            and math.isfinite(s.quote.ahChg)
         ):
-            bits.append(f"盘中BBI翻转={'站上' if p_live.above_bbi else '跌破'}{p_live.bbi}")
-        if p_live.vol_ratio is not None and (p_live.vol_ratio >= 1.25 or p_live.vol_ratio <= 0.65):
-            v_suf = "(推算)" if p_live.vol_projected else ""
-            bits.append(f"盘中量比{p_live.vol_ratio:.2f}x{v_suf}")
-        if p_live.ice_veto:
-            bits.append(f"【盘中量价否决: {'；'.join(p_live.ice_veto_reasons)}】")
-        if (p_live.fly_overheat or p_live.fly_cmf_div) and not (p_settled.fly_overheat or p_settled.fly_cmf_div):
-            bits.append(f"盘中放飞过热(Z{p_live.zscore35 or 0:+.1f}/CMF{p_live.cmf20 or 0:+.2f})")
+            ah_c = float(s.quote.ahChg)
+            ext_cn = {"NIGHT_SESSION": "23H夜盘", "PRE_MARKET": "盘前", "AFTER_HOURS": "盘后"}[sess_now]
+            if ah_c <= -3.0:
+                bits.append(f"{ext_cn}={ah_c:+.2f}%[扩展盘急挫·防跳空破位]")
+            elif ah_c >= 5.0:
+                bits.append(f"{ext_cn}={ah_c:+.2f}%[扩展盘急拉·忌盲追]")
+        if is_intraday:
+            if (
+                p_live.above_bbi is not None
+                and p_settled.above_bbi is not None
+                and p_live.above_bbi != p_settled.above_bbi
+                and p_live.bbi is not None
+            ):
+                bits.append(f"盘中BBI翻转={'站上' if p_live.above_bbi else '跌破'}{p_live.bbi}")
+            if p_live.vol_ratio is not None and (p_live.vol_ratio >= 1.25 or p_live.vol_ratio <= 0.65):
+                v_suf = "(推算)" if p_live.vol_projected else ""
+                bits.append(f"盘中量比{p_live.vol_ratio:.2f}x{v_suf}")
+            if p_live.ice_veto:
+                bits.append(f"【盘中量价否决: {'；'.join(p_live.ice_veto_reasons)}】")
+            if (p_live.fly_overheat or p_live.fly_cmf_div) and not (p_settled.fly_overheat or p_settled.fly_cmf_div):
+                bits.append(f"盘中放飞过热(Z{p_live.zscore35 or 0:+.1f}/CMF{p_live.cmf20 or 0:+.2f})")
         if bits:
-            out.append(f"  {sym}(盘中实时门控): {' '.join(bits)}")
+            out.append(f"  {sym}({gate_lbl}): {' '.join(bits)}")
     return out
 
 
@@ -2074,6 +2253,8 @@ def format_quant_briefing_lines(
             parts.append("VCP")
         if p.pocket_pivot:
             parts.append("口袋支点")
+        if p.bottom_volume_ignition:
+            parts.append("★底部强势放量")
         if p.fly_overheat or p.fly_cmf_div:
             parts.append(f"放飞过热(Z{p.zscore35 or 0:+.1f}/CMF{p.cmf20 or 0:+.2f})")
         if p.avwap_low60 is not None or p.poc_90d is not None:
@@ -2114,7 +2295,8 @@ def format_quant_briefing_lines(
         if parts:
             lines.append(f"  {sym}: {' '.join(parts)}")
 
-    macro_env = evaluate_macro_environment(market, fred_metrics=fred_metrics)
+    eff_macro_market = build_settled_daily_market_snapshot(market) if settled_daily_only else market
+    macro_env = evaluate_macro_environment(eff_macro_market, fred_metrics=fred_metrics)
     lines.extend([
         "\n=== 4c. 量化宏观风控环境与JdK RRG板块轮动 ===",
         f"  宏观风控环境: {macro_env.label}",
@@ -2134,13 +2316,13 @@ def format_quant_briefing_lines(
             format_macro_regime_prompt_lines,
         )
 
-        m_reg = build_macro_regime_signals(market, fred_metrics=fred_metrics, fred_history=fred_history)
+        m_reg = build_macro_regime_signals(eff_macro_market, fred_metrics=fred_metrics, fred_history=fred_history)
         lines.extend(format_macro_regime_prompt_lines(m_reg))
     except Exception:
         pass
 
     # Sector RRG relative rotation summary
-    rrg_map = compute_theme_rrg_map(market)
+    rrg_map = compute_theme_rrg_map(eff_macro_market)
     if rrg_map:
         rrg_parts = [
             f"{name}:{_RRG_ZH_MAP.get(info['quadrant'], info['quadrant'])}(RS={info['rs_ratio']:.1f}/Mom={info['rs_momentum']:.1f})"

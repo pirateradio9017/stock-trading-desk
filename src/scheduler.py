@@ -132,11 +132,13 @@ class SchedulerConfig:
     live_active_sec: float = 6.0
     live_night_sec: float = 12.0
     live_idle_sec: float = 90.0
+    live_holiday_sec: float = 600.0
     live_event_sec: float = 6.0
     live_persist_sec: float = 30.0
     news_active_sec: float = 30.0
     news_night_sec: float = 45.0
     news_idle_sec: float = 180.0
+    news_holiday_sec: float = 600.0
     news_event_sec: float = 12.0
     research_active_min: int = 15
     research_after_hours_min: int = 60
@@ -162,11 +164,13 @@ class SchedulerConfig:
             live_active_sec=_env_float("DESK_LIVE_ACTIVE_SEC", 6.0, minimum=5.0),
             live_night_sec=_env_float("DESK_LIVE_NIGHT_SEC", 12.0, minimum=8.0),
             live_idle_sec=_env_float("DESK_LIVE_IDLE_SEC", 90.0, minimum=15.0),
+            live_holiday_sec=_env_float("DESK_LIVE_HOLIDAY_SEC", 600.0, minimum=60.0),
             live_event_sec=_env_float("DESK_LIVE_EVENT_SEC", 6.0, minimum=5.0),
             live_persist_sec=_env_float("DESK_LIVE_PERSIST_SEC", 30.0, minimum=10.0),
             news_active_sec=_env_float("DESK_NEWS_ACTIVE_SEC", 30.0, minimum=20.0),
             news_night_sec=_env_float("DESK_NEWS_NIGHT_SEC", 45.0, minimum=20.0),
             news_idle_sec=_env_float("DESK_NEWS_IDLE_SEC", 180.0, minimum=30.0),
+            news_holiday_sec=_env_float("DESK_NEWS_HOLIDAY_SEC", 600.0, minimum=60.0),
             news_event_sec=_env_float("DESK_NEWS_EVENT_SEC", 12.0, minimum=8.0),
             research_active_min=_env_int("DESK_RESEARCH_ACTIVE_MIN", 15, minimum=5),
             research_after_hours_min=_env_int("DESK_RESEARCH_AFTER_HOURS_MIN", 60, minimum=15),
@@ -998,17 +1002,34 @@ class DeskScheduler:
                 logger.warning("Background live refresh error: %s", exc)
 
             ev_win = self._is_event_pulse_active()
-            session = get_market_session()
-            if ev_win.in_pulse_window:
-                delay = self.config.live_event_sec
-            elif session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
-                delay = self.config.live_active_sec
-            elif session == "NIGHT_SESSION":
-                delay = self.config.live_night_sec
-            else:
-                delay = self.config.live_idle_sec
+            now_dt = datetime.now(timezone.utc)
+            delay = self._live_sleep_seconds(now_dt, in_pulse_window=ev_win.in_pulse_window)
             if await self._sleep_or_stop(max(1.0, delay - (loop.time() - now_mono))):
                 break
+
+    def _live_sleep_seconds(self, now_dt: datetime, *, in_pulse_window: bool = False) -> float:
+        session = get_market_session(now_dt)
+        if in_pulse_window:
+            return self.config.live_event_sec
+        if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+            return self.config.live_active_sec
+        if session == "NIGHT_SESSION":
+            return self.config.live_night_sec
+        if session == "HOLIDAY" or is_us_equity_and_futures_closed(now_dt):
+            return self.config.live_holiday_sec
+        return self.config.live_idle_sec
+
+    def _news_sleep_seconds(self, now_dt: datetime, *, in_pulse_window: bool = False) -> float:
+        session = get_market_session(now_dt)
+        if in_pulse_window:
+            return self.config.news_event_sec
+        if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
+            return self.config.news_active_sec
+        if session == "NIGHT_SESSION":
+            return self.config.news_night_sec
+        if session == "HOLIDAY" or is_us_equity_and_futures_closed(now_dt):
+            return self.config.news_holiday_sec
+        return self.config.news_idle_sec
 
     async def _news_loop(self) -> None:
         # Stagger slightly behind live warm-up on boot.
@@ -1024,15 +1045,8 @@ class DeskScheduler:
                 logger.warning("Background news refresh error: %s", exc)
 
             ev_win = self._is_event_pulse_active()
-            session = get_market_session()
-            if ev_win.in_pulse_window:
-                delay = self.config.news_event_sec
-            elif session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
-                delay = self.config.news_active_sec
-            elif session == "NIGHT_SESSION":
-                delay = self.config.news_night_sec
-            else:
-                delay = self.config.news_idle_sec
+            now_dt = datetime.now(timezone.utc)
+            delay = self._news_sleep_seconds(now_dt, in_pulse_window=ev_win.in_pulse_window)
             if await self._sleep_or_stop(delay):
                 break
 

@@ -31,6 +31,7 @@ from src.config import (
     TZ_CN,
     get_market_close,
     get_us_holiday_name,
+    is_us_equity_and_futures_closed,
     is_us_trading_day,
     load_settings,
 )
@@ -1995,6 +1996,14 @@ def build_holiday_safe_calendar(
 
 _PRIMARY_SIGNAL_CACHE: dict[str, Any] = {}
 _PRIMARY_CACHE_MAX_AGE_SEC = 6 * 3600
+_PRIMARY_SLOW_DATA_TTL_SEC = 2 * 3600
+_PRIMARY_CLOSED_SEC_TTL_SEC = 2 * 3600
+_PRIMARY_ROUTINE_SEC_TTL_SEC = 45 * 60
+
+
+def reset_primary_signal_cache() -> None:
+    """Clear in-memory L1 primary signals cache (used by unit tests)."""
+    _PRIMARY_SIGNAL_CACHE.clear()
 
 
 async def fetch_primary_signals(
@@ -2018,13 +2027,34 @@ async def fetch_primary_signals(
     tracked_equity_syms = _collect_tracked_equity_symbols(market)
 
     cache_ts = _PRIMARY_SIGNAL_CACHE.get("fetched_at_utc")
-    cache_warm = (
-        isinstance(cache_ts, datetime)
-        and 0 <= (ts_now - cache_ts).total_seconds() <= _PRIMARY_CACHE_MAX_AGE_SEC
-        and _PRIMARY_SIGNAL_CACHE.get("today_et") == today_et
+    cache_age_sec = (
+        (ts_now - cache_ts).total_seconds()
+        if isinstance(cache_ts, datetime)
+        else float("inf")
+    )
+    cache_same_day = _PRIMARY_SIGNAL_CACHE.get("today_et") == today_et and cache_age_sec >= 0
+    cache_warm = cache_same_day and cache_age_sec <= _PRIMARY_CACHE_MAX_AGE_SEC
+    cached_tracked_syms = _PRIMARY_SIGNAL_CACHE.get("tracked_equity_syms")
+    slow_data_warm = (
+        cache_same_day
+        and cache_age_sec <= _PRIMARY_SLOW_DATA_TTL_SEC
+        and isinstance(cached_tracked_syms, set)
+        and tracked_equity_syms.issubset(cached_tracked_syms)
+    )
+    closed_market_sec_warm = (
+        cache_same_day
+        and cache_age_sec <= _PRIMARY_CLOSED_SEC_TTL_SEC
+        and is_us_equity_and_futures_closed(ts_now)
+    )
+    routine_sec_warm = (
+        cache_same_day
+        and cache_age_sec <= _PRIMARY_ROUTINE_SEC_TTL_SEC
+        and isinstance(cached_tracked_syms, set)
+        and tracked_equity_syms.issubset(cached_tracked_syms)
+        and bool(_PRIMARY_SIGNAL_CACHE.get("sec_filings") is not None)
     )
 
-    if fast_event_mode and cache_warm:
+    if (fast_event_mode and cache_warm) or (not fast_event_mode and slow_data_warm and (closed_market_sec_warm or routine_sec_warm)):
         sec_filings = list(_PRIMARY_SIGNAL_CACHE.get("sec_filings") or [])
         edgar_stream = list(_PRIMARY_SIGNAL_CACHE.get("edgar_stream") or [])
         fred_metrics = dict(_PRIMARY_SIGNAL_CACHE.get("fred_metrics") or {})
@@ -2080,59 +2110,74 @@ async def fetch_primary_signals(
                 for sym, cik in tracked_filing_ciks.items()
             ]
             atom_task = asyncio.create_task(_fetch_edgar_current_atom(client))
-            fred_task = asyncio.create_task(_fetch_fred_metrics_with_history(client, as_of_date=today_et))
-            cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
-            earn_task = asyncio.create_task(
-                _fetch_upcoming_tracked_earnings(None, today_et, tracked_equity_syms)
-            )
-            xbrl_task = asyncio.create_task(
-                fetch_sec_quality_fundamentals(
-                    client,
-                    sem,
-                    as_of_date=today_et,
-                    req_timeout_sec=req_budget,
+            if slow_data_warm:
+                fred_metrics = dict(_PRIMARY_SIGNAL_CACHE.get("fred_metrics") or {})
+                fred_history = dict(_PRIMARY_SIGNAL_CACHE.get("fred_history") or {})
+                live_macro_events = list(_PRIMARY_SIGNAL_CACHE.get("live_macro_events") or [])
+                upcoming_earnings = list(_PRIMARY_SIGNAL_CACHE.get("upcoming_earnings") or [])
+                sec_fundamentals = dict(_PRIMARY_SIGNAL_CACHE.get("sec_fundamentals") or {})
+                sec_batches = await asyncio.gather(*sec_tasks)
+                try:
+                    edgar_stream = await asyncio.wait_for(atom_task, timeout=10.0)
+                except asyncio.TimeoutError:
+                    logger.debug("SEC current Atom stream timed out; continuing with CIK filings")
+                    edgar_stream = []
+            else:
+                fred_task = asyncio.create_task(_fetch_fred_metrics_with_history(client, as_of_date=today_et))
+                cal_task = asyncio.create_task(_fetch_live_usd_macro_calendar(client, today_et))
+                earn_task = asyncio.create_task(
+                    _fetch_upcoming_tracked_earnings(None, today_et, tracked_equity_syms)
                 )
-            )
-            sec_batches = await asyncio.gather(*sec_tasks)
-            try:
-                edgar_stream = await asyncio.wait_for(atom_task, timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.debug("SEC current Atom stream timed out; continuing with CIK filings")
-                edgar_stream = []
-            try:
-                fred_metrics, fred_history = await asyncio.wait_for(fred_task, timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.debug("FRED metrics timed out; falling back to market proxies")
-                fred_metrics = {}
-                fred_history = {}
-            try:
-                live_macro_events = await asyncio.wait_for(cal_task, timeout=7.0)
-            except asyncio.TimeoutError:
-                logger.debug("Live macro calendar timed out; falling back to static verified schedule")
-                live_macro_events = []
-            try:
-                nasdaq_earnings = await asyncio.wait_for(earn_task, timeout=3.5)
-            except Exception:
-                logger.debug("Upcoming tracked earnings calendar timed out; falling back to Yahoo SSR earnings")
-                nasdaq_earnings = []
-            yahoo_earnings = _build_yahoo_fallback_earnings_events(market, today_et)
-            upcoming_earnings = _merge_earnings_events(nasdaq_earnings, yahoo_earnings)
-            try:
-                sec_fundamentals = await asyncio.wait_for(xbrl_task, timeout=12.0)
-            except asyncio.TimeoutError:
-                logger.debug("SEC XBRL fundamentals timed out; continuing without L1 quality metrics")
-                sec_fundamentals = {}
+                xbrl_task = asyncio.create_task(
+                    fetch_sec_quality_fundamentals(
+                        client,
+                        sem,
+                        as_of_date=today_et,
+                        req_timeout_sec=req_budget,
+                    )
+                )
+                sec_batches = await asyncio.gather(*sec_tasks)
+                try:
+                    edgar_stream = await asyncio.wait_for(atom_task, timeout=10.0)
+                except asyncio.TimeoutError:
+                    logger.debug("SEC current Atom stream timed out; continuing with CIK filings")
+                    edgar_stream = []
+                try:
+                    fred_metrics, fred_history = await asyncio.wait_for(fred_task, timeout=10.0)
+                except asyncio.TimeoutError:
+                    logger.debug("FRED metrics timed out; falling back to market proxies")
+                    fred_metrics = {}
+                    fred_history = {}
+                try:
+                    live_macro_events = await asyncio.wait_for(cal_task, timeout=7.0)
+                except asyncio.TimeoutError:
+                    logger.debug("Live macro calendar timed out; falling back to static verified schedule")
+                    live_macro_events = []
+                try:
+                    nasdaq_earnings = await asyncio.wait_for(earn_task, timeout=3.5)
+                except Exception:
+                    logger.debug("Upcoming tracked earnings calendar timed out; falling back to Yahoo SSR earnings")
+                    nasdaq_earnings = []
+                yahoo_earnings = _build_yahoo_fallback_earnings_events(market, today_et)
+                upcoming_earnings = _merge_earnings_events(nasdaq_earnings, yahoo_earnings)
+                try:
+                    sec_fundamentals = await asyncio.wait_for(xbrl_task, timeout=12.0)
+                except asyncio.TimeoutError:
+                    logger.debug("SEC XBRL fundamentals timed out; continuing without L1 quality metrics")
+                    sec_fundamentals = {}
 
         sec_filings = sorted(
             [f for batch in sec_batches for f in batch],
             key=lambda f: f.filing_date,
             reverse=True,
         )
+        preserved_ts = cache_ts if (slow_data_warm and isinstance(cache_ts, datetime)) else ts_now
         _PRIMARY_SIGNAL_CACHE.clear()
         _PRIMARY_SIGNAL_CACHE.update(
             {
-                "fetched_at_utc": ts_now,
+                "fetched_at_utc": preserved_ts,
                 "today_et": today_et,
+                "tracked_equity_syms": set(tracked_equity_syms),
                 "sec_filings": list(sec_filings),
                 "edgar_stream": list(edgar_stream),
                 "fred_metrics": dict(fred_metrics),

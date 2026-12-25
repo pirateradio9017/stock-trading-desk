@@ -141,7 +141,7 @@ def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any)
         if was_rep and new_a is not None and new_f is not None:
             upd["accel"] = new_a
             upd["flip"] = new_f
-            for field_name in ("action", "chain", "watch_points"):
+            for field_name in ("action", "chain", "watch_points", "plain", "summary"):
                 val = getattr(m, field_name)
                 nv = sync_directional_ruler_text(
                     val,
@@ -187,6 +187,27 @@ def _clamp_mainlines_tactical_rulers(mainlines: list[MainlineItem], market: Any)
     return out
 
 
+def _effective_watch_gate_quote_price(q: Any, market_session: str) -> float | None:
+    """Resolve active-session live price for watch_gates (extended ahPrice in NIGHT/PRE/AFTER, else regular price)."""
+    if q is None:
+        return None
+    sess_u = str(market_session or "").strip().upper()
+    if sess_u in {"NIGHT_SESSION", "OVERNIGHT", "PRE_MARKET", "AFTER_HOURS"}:
+        q_ah_sess = str(getattr(q, "ahSession", None) or "").strip().upper()
+        ah_px = getattr(q, "ahPrice", None)
+        sess_ok = (
+            not q_ah_sess
+            or q_ah_sess == sess_u
+            or ({sess_u, q_ah_sess} <= {"NIGHT_SESSION", "OVERNIGHT"})
+        )
+        if sess_ok and ah_px is not None and math.isfinite(float(ah_px)) and float(ah_px) > 0:
+            return float(ah_px)
+    reg_px = getattr(q, "price", None)
+    if reg_px is not None and math.isfinite(float(reg_px)) and float(reg_px) > 0:
+        return float(reg_px)
+    return None
+
+
 def _build_meta_watch_gates(
     mainlines: list[MainlineItem],
     market: Any,
@@ -194,6 +215,8 @@ def _build_meta_watch_gates(
     """Extract structured M1-M5 live price gates for co-located Stock Scout Desk bridge (Contract C-05)."""
     gates: list[WatchGate] = []
     seen: set[tuple[str, str]] = set()
+    live_obj = getattr(market, "live", None)
+    mkt_sess = str(getattr(live_obj, "marketSession", "") or "").strip().upper()
     for m in mainlines[:5]:
         if m.ruler_status != "anchored" or m.flip is None or m.accel is None:
             continue
@@ -201,7 +224,7 @@ def _build_meta_watch_gates(
         if not sym:
             continue
         q = market.get_quote(sym) if hasattr(market, "get_quote") else None
-        px = float(q.price) if (q and q.price is not None and q.price > 0) else None
+        px = _effective_watch_gate_quote_price(q, mkt_sess)
         if px is not None and not (0 < m.flip < px < m.accel):
             continue
         if not (0 < m.flip < m.accel):
@@ -218,6 +241,9 @@ def _build_meta_watch_gates(
 
 
 DEFAULT_SCOUT_US_BRIDGE_PATH = Path("/opt/stock-scout-desk/data/scout_us_bridge.json")
+LOCAL_SCOUT_US_BRIDGE_FALLBACK_PATH = (
+    Path(__file__).resolve().parents[3] / "stock-scout-desk" / "data" / "scout_us_bridge.json"
+)
 DEFAULT_SCOUT_US_BRIDGE_MAX_AGE_HOURS = 30.0
 
 
@@ -244,8 +270,15 @@ def load_scout_us_bridge(
         if not math.isfinite(eff_max_age_hours) or eff_max_age_hours <= 0.0:
             eff_max_age_hours = DEFAULT_SCOUT_US_BRIDGE_MAX_AGE_HOURS
 
-    raw_path = os.getenv("DESK_SCOUT_BRIDGE_PATH", "").strip()
-    bridge_path = Path(raw_path) if raw_path else DEFAULT_SCOUT_US_BRIDGE_PATH
+    raw_path = (os.getenv("DESK_SCOUT_BRIDGE_PATH") or os.getenv("SCOUT_US_BRIDGE_PATH") or "").strip()
+    if raw_path:
+        bridge_path = Path(raw_path)
+    else:
+        bridge_path = (
+            DEFAULT_SCOUT_US_BRIDGE_PATH
+            if DEFAULT_SCOUT_US_BRIDGE_PATH.is_file()
+            else LOCAL_SCOUT_US_BRIDGE_FALLBACK_PATH
+        )
     if not bridge_path.is_file():
         return []
     try:
@@ -253,7 +286,7 @@ def load_scout_us_bridge(
         payload = _json.loads(bridge_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             return []
-        gen_raw = str(payload.get("generated_at") or "").strip()
+        gen_raw = str(payload.get("generated_at") or payload.get("generated_at_utc") or "").strip()
         event_ts: float | None = None
         if gen_raw:
             try:
@@ -302,6 +335,9 @@ def load_scout_us_bridge(
                 "roe_pct",
                 "fcf_to_assets_pct",
                 "rev_yoy_pct",
+                "conviction_tier",
+                "conviction_score",
+                "pod_id",
             ):
                 if item.get(opt_k) is not None:
                     row_hint[opt_k] = item[opt_k]
@@ -1337,6 +1373,9 @@ async def run_research_cycle(
         candidates=candidates,
     )
     eff_setup_hints = merged_hints or None
+    merged_initial_cal = list(evolved.calendar or []) + [
+        ev for ev in (bundle.primary.calendar_events or []) if ev not in (evolved.calendar or [])
+    ]
     initial_setups = build_setups(
         evolved.mainlines,
         bundle.market,
@@ -1346,7 +1385,7 @@ async def run_research_cycle(
         candidates=candidates,
         llm_setup_hints=eff_setup_hints,  # type: ignore[arg-type]
         target_portfolio_pct=synthesis.portfolio_pct,
-        calendar_events=list(evolved.calendar or []) or list(bundle.primary.calendar_events or []),
+        calendar_events=merged_initial_cal,
     )
     reconciled_mls = _reconcile_mainline_actions_with_setups(evolved.mainlines, initial_setups)
     if reconciled_mls != evolved.mainlines:
@@ -1413,6 +1452,9 @@ async def run_research_cycle(
         or audited_state.candidates != evolved.candidates
     )
     if need_setup_rebuild:
+        merged_rebuilt_cal = list(audited_state.calendar or []) + [
+            ev for ev in (bundle.primary.calendar_events or []) if ev not in (audited_state.calendar or [])
+        ]
         rebuilt_setups = build_setups(
             audited_state.mainlines,
             bundle.market,
@@ -1422,7 +1464,7 @@ async def run_research_cycle(
             candidates=audited_state.candidates,
             llm_setup_hints=eff_setup_hints,  # type: ignore[arg-type]
             target_portfolio_pct=synthesis.portfolio_pct,
-            calendar_events=list(audited_state.calendar or []) or list(bundle.primary.calendar_events or []),
+            calendar_events=merged_rebuilt_cal,
         )
         rebuilt_mls = _reconcile_mainline_actions_with_setups(audited_state.mainlines, rebuilt_setups)
         if rebuilt_mls != audited_state.mainlines:

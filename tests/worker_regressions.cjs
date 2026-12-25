@@ -2137,8 +2137,8 @@ process.on('beforeExit', () => {
       assert.equal(ordCtx.isSetupZeroWatch({ mainline: 'M4', mainline_binding_status: 'BOUND', category: 'avoid', position_pct: 0 }), false);
 
       assert.ok(
-        tdHtml.includes('position: sticky; top: calc(max(12px, env(safe-area-inset-top)) + 48px); z-index: 9;'),
-        'Expected sticky positioning on #setupQuickNav below main sticky nav'
+        tdHtml.includes('position: sticky; top: calc(max(12px, env(safe-area-inset-top)) + 56px); z-index: 9;'),
+        'Expected sticky positioning on #setupQuickNav below main sticky nav without 2px overlap'
       );
       assert.ok(
         tdHtml.includes('display: flex; flex-wrap: nowrap; align-items: center; gap: 5px;'),
@@ -2179,10 +2179,12 @@ process.on('beforeExit', () => {
 
       // Horizontal scroll container & interactive element guards
       const mainBoundary = { tagName: 'MAIN', scrollWidth: 390, clientWidth: 390, parentElement: null };
-      for (const tag of ['INPUT', 'TEXTAREA', 'SELECT', 'A', 'BUTTON']) {
+      for (const tag of ['INPUT', 'TEXTAREA', 'SELECT', 'A', 'BUTTON', 'SUMMARY', 'SVG']) {
         const node = { tagName: tag, scrollWidth: 100, clientWidth: 100, parentElement: mainBoundary };
         assert.equal(swipeCtx.isSwipeBlockedTarget(node, mainBoundary, () => ({ overflowX: 'visible' })), true, `Interactive tag ${tag} must block swipe`);
       }
+      const plotChild = { tagName: 'G', scrollWidth: 80, clientWidth: 80, parentElement: mainBoundary, closest: (sel) => (sel.includes('#setupPlot') ? {} : null) };
+      assert.equal(swipeCtx.isSwipeBlockedTarget(plotChild, mainBoundary, () => ({ overflowX: 'visible' })), true, 'Element inside #setupPlot/chart/table must block swipe');
       const btnParent = { tagName: 'BUTTON', scrollWidth: 100, clientWidth: 100, parentElement: mainBoundary };
       const spanInBtn = { tagName: 'SPAN', scrollWidth: 40, clientWidth: 40, parentElement: btnParent };
       assert.equal(swipeCtx.isSwipeBlockedTarget(spanInBtn, mainBoundary, () => ({ overflowX: 'visible' })), true, 'Descendant of BUTTON must block swipe');
@@ -2301,6 +2303,175 @@ process.on('beforeExit', () => {
       || tdSpaJsRaw.match(/export\s+default\s+("[\s\S]*");\s*$/);
     assert.ok(tdSpaJsMatch, 'Expected INDEX_HTML JSON string in automation/worker/src/spa_html.js');
     assert.equal(JSON.parse(tdSpaJsMatch[1]), tdHtml, 'automation/worker/src/spa_html.js must match frontend/index.html byte-for-byte');
+
+    // 11. Track-5 Audit Regressions: CNBC last_time_msec ahTsUtc + HOLIDAY POST_MKT hygiene + vps-stale-edge LKG + live setup exec status
+    {
+      const parseCnbcLiveFn = vm.runInContext('parseCnbcLiveQuote', ctx);
+      const parseCnbcPrintFn = vm.runInContext('parseCnbcPrint', ctx);
+      const ahMs = Date.parse('2026-12-24T19:10:00Z'); // 14:10 ET early-close after-hours
+      const cnbcAh = parseCnbcLiveFn(
+        {
+          symbol: 'TSM',
+          code: 0,
+          last: '348.11',
+          change_pct: '-0.45%',
+          curmktstatus: 'POST_MKT',
+          last_time: '2026-12-24',
+          last_time_msec: String(Date.parse('2026-12-24T18:00:00Z')),
+          ExtendedMktQuote: {
+            type: 'POST_MKT',
+            last: '347.80',
+            change_pct: '-0.09%',
+            last_time: '2026-12-24',
+            last_time_msec: String(ahMs),
+          },
+        },
+        'TSM',
+        '台积电',
+        '2026-12-24T19:15:00Z',
+        'AFTER_HOURS'
+      );
+      assert.ok(cnbcAh, 'Expected valid CNBC AFTER_HOURS quote');
+      assert.equal(cnbcAh.ahPrice, 347.8);
+      assert.equal(cnbcAh.ahTsUtc, '2026-12-24T19:10:00Z', 'ext.last_time_msec must populate real UTC ahTsUtc');
+
+      // On Christmas HOLIDAY (2026-12-25), stale Dec 24 POST_MKT must be cleared
+      const cnbcHoliday = parseCnbcLiveFn(
+        {
+          symbol: 'TSM',
+          code: 0,
+          last: '348.11',
+          change_pct: '-0.45%',
+          curmktstatus: 'POST_MKT',
+          last_time: '2026-12-24',
+          ExtendedMktQuote: {
+            type: 'POST_MKT',
+            last: '347.80',
+            change_pct: '-0.09%',
+            last_time: '2026-12-24',
+            last_time_msec: String(ahMs),
+          },
+        },
+        'TSM',
+        '台积电',
+        '2026-12-25T15:00:00Z',
+        'HOLIDAY'
+      );
+      assert.ok(cnbcHoliday, 'Expected valid regular quote on HOLIDAY');
+      assert.equal(cnbcHoliday.ahPrice, null, 'Stale POST_MKT ahPrice must be cleared on HOLIDAY');
+      assert.equal(cnbcHoliday.ahSession, null);
+
+      const preMs = Date.parse('2026-12-24T13:15:00Z'); // 08:15 ET pre-market
+      const cnbcPrePrint = parseCnbcPrintFn(
+        {
+          symbol: 'AVGO',
+          last: '175.00',
+          curmktstatus: 'PRE_MKT',
+          ExtendedMktQuote: {
+            type: 'PRE_MKT',
+            last: '178.50',
+            change_pct: '+2.00%',
+            last_time: '2026-12-24',
+            last_time_msec: String(preMs),
+          },
+        },
+        new Date('2026-12-24T13:20:00Z'),
+        'PRE_MARKET'
+      );
+      assert.ok(cnbcPrePrint && cnbcPrePrint.trade_utc === '2026-12-24T13:15:00Z', 'parseCnbcPrint must fall back to ext.last_time_msec');
+
+      // vps-stale-edge LKG fallback when DESK_STATE KV is bound but missing or >24h ancient
+      vm.runInContext('resetWorkerCaches()', ctx);
+      mockCache.store.clear();
+      const lkgStateBody = {
+        serverSyncedAt: '2026/12/25 18:00:00 UTC+8',
+        meta: { headline: 'LKG edge cached state' },
+        mainlines: [],
+        candidates: [],
+      };
+      ctx.fetch = async () => new Response(JSON.stringify(lkgStateBody), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+      const staleEdgeEnv = {
+        VPS_ORIGIN_URL: 'https://vps.example.com',
+        VPS_ORIGIN_SECRET: 'sec-lkg',
+        WORKER_BUILD_SHA: 'sha-lkg-1',
+        DESK_STATE: {
+          async get(k) {
+            if (k === 'state') {
+              return { serverSyncedAt: '2026/12/01 08:00:00 UTC+8', meta: { headline: 'Ancient KV state' } };
+            }
+            return null;
+          },
+          async put() {},
+        },
+      };
+      const warmResp = await ctx.worker.fetch(new Request('https://desk.example.com/api/state'), staleEdgeEnv, null);
+      assert.equal(warmResp.status, 200);
+      assert.equal(warmResp.headers.get('x-desk-proxy'), 'vps-origin');
+      // Age the edge cache entry past fresh TTL (30s) but within 900s stale LKG window
+      for (const [k, entry] of mockCache.store.entries()) {
+        const h = new Headers(entry.headers);
+        h.set('X-Edge-Cached-At', String(Date.now() - 120_000));
+        mockCache.store.set(k, new Response(await entry.clone().text(), { status: entry.status, headers: h }));
+      }
+      ctx.fetch = async () => new Response(JSON.stringify({ ok: false, error: '502 restart' }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const lkgResp = await ctx.worker.fetch(new Request('https://desk.example.com/api/state'), staleEdgeEnv, null);
+      assert.equal(lkgResp.status, 200);
+      assert.equal(lkgResp.headers.get('x-desk-proxy'), 'vps-stale-edge', 'Must serve <15m vps-stale-edge over >24h ancient KV state');
+      const lkgJson = await lkgResp.json();
+      assert.equal(lkgJson.meta.headline, 'LKG edge cached state');
+
+      // Frontend live setup execution status & 0%-only watch filter checks
+      const mExec = tdHtml.match(/function isSetupCashPark\(r\) \{[\s\S]*?function isSetupWatchCard\(r\) \{[\s\S]*?\n      \}/);
+      assert.ok(mExec, 'Expected resolveEffectiveSetupExecStatus & isSetupWatchCard block in frontend/index.html');
+      const execVm = vm.createContext({
+        Number,
+        String,
+        Boolean,
+        Math,
+        Array,
+        STORE: { live: { marketSession: 'HOLIDAY' } },
+        numOrNull: (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null),
+        quoteMap: () => ({
+          TSM: { sym: 'TSM', price: 348.11 },
+          ANET: { sym: 'ANET', price: 234.54 },
+          AVGO: { sym: 'AVGO', price: 176.2 },
+        }),
+        effectiveQuoteDisplay: (q) => (q ? { price: q.price, isNight: false, isPre: false } : null),
+      });
+      vm.runInContext(mExec[0], execVm);
+      const tsmSetup = {
+        symbol: 'TSM',
+        conviction_tier: 'A',
+        position_pct: 12,
+        category: 'leader',
+        invalidation_price: 351.59,
+        entry_zone: '$356.00~$364.00',
+        execution_status: 'IN_ENTRY_ZONE',
+      };
+      assert.equal(execVm.resolveEffectiveSetupExecStatus(tsmSetup), 'STOP_BREACHED', 'TSM $348.11 < $351.59 must flag STOP_BREACHED on HOLIDAY/OFF_HOURS');
+      assert.equal(execVm.isSetupActionable(tsmSetup), false, 'Breached setup must drop out of actionable filter');
+
+      const anetSetup = {
+        symbol: 'ANET',
+        conviction_tier: 'A',
+        position_pct: 12,
+        category: 'leader',
+        invalidation_price: 184.0,
+        entry_zone: '$195.90~$198.88',
+        execution_status: 'IN_ENTRY_ZONE',
+      };
+      assert.equal(execVm.resolveEffectiveSetupExecStatus(anetSetup), 'ABOVE_ENTRY_ZONE_WAIT', 'ANET $234.54 > $198.88 must flag ABOVE_ENTRY_ZONE_WAIT');
+      assert.equal(execVm.isSetupActionable(anetSetup), false, 'Extended runner above buy zone must not be marked actionable');
+      assert.equal([tsmSetup, anetSetup].filter(execVm.isSetupActionable).length, 0, 'Array.prototype.filter(isSetupActionable) must ignore numeric index arg and use quoteMap()');
+      assert.equal(execVm.isSetupWatchCard({ symbol: 'XLE', position_pct: 10, category: 'watch', conviction_tier: 'C' }), false, 'Allocated >0% card must never count as 0% watch');
+      assert.equal(execVm.isSetupWatchCard({ symbol: 'CEG', position_pct: 0, category: 'watch', conviction_tier: 'C' }), true);
+    }
   }
 
   testsCompleted = true;

@@ -25,6 +25,7 @@ from src.config import (
     PROJECT_ROOT,
     format_utc_iso,
     get_market_session,
+    get_next_us_market_milestone,
     load_settings,
     normalize_cohr_payload,
     reset_build_sha_cache,
@@ -44,6 +45,8 @@ from src.scheduler import (
 )
 
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 class ServerHealthResponse(HealthResponse):
@@ -205,7 +208,8 @@ def _file_mtime_utc_iso(path: Path) -> str | None:
 
 
 def _serialize_model(model: Any) -> bytes:
-    payload = normalize_cohr_payload(model.model_dump(mode="json"))
+    raw = model.model_dump(mode="json") if hasattr(model, "model_dump") else model
+    payload = normalize_cohr_payload(raw)
     return json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
@@ -957,6 +961,7 @@ async def api_state(
     force: str | None = Query(default=None),
 ) -> Response:
     is_forced = _is_force(force)
+    data_dir = _data_dir()
     state_path = _state_file_path()
     if is_forced:
         _HOT_CACHE.pop("state", None)
@@ -966,13 +971,42 @@ async def api_state(
             status_code=503,
             detail={"ok": False, "error": "Research state not initialized yet; run pipeline first"},
         )
+    eff_cache_control = "no-store" if is_forced else "no-cache, must-revalidate"
+    eff_cache_status = "FORCE-DISK" if is_forced else cache_status
+
+    live_entry, _ = _get_hot_or_disk(
+        "live",
+        data_dir / "live.json",
+        LiveResponse,
+        allow_mem_newer_than_disk=True,
+    )
+    if live_entry is not None:
+        live_sess = live_entry.model.marketSession
+        ref_utc = parse_cn_timestamp_utc(live_entry.model.updatedAt) or datetime.now(timezone.utc)
+    else:
+        ref_utc = datetime.now(timezone.utc)
+        live_sess = get_market_session(ref_utc)
+
+    if live_sess in ("HOLIDAY", "OFF_HOURS"):
+        now_utc = datetime.now(timezone.utc)
+        milestone_ref = now_utc if get_market_session(now_utc) in ("HOLIDAY", "OFF_HOURS") else ref_utc
+        payload_dict = entry.model.model_dump(mode="json")
+        payload_dict["next_market_milestone"] = get_next_us_market_milestone(milestone_ref)
+        return _json_response(
+            payload_dict,
+            request=request,
+            etag_prefix="state",
+            cache_control=eff_cache_control,
+            cache_status=eff_cache_status,
+        )
+
     return _json_response(
         entry.model,
         request=request,
         etag=None if is_forced else entry.etag,
         pre_serialized=entry.body,
-        cache_control="no-store" if is_forced else "no-cache, must-revalidate",
-        cache_status="FORCE-DISK" if is_forced else cache_status,
+        cache_control=eff_cache_control,
+        cache_status=eff_cache_status,
     )
 
 
@@ -1064,6 +1098,8 @@ def main() -> None:
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     uvicorn.run(
         "src.server:app",
         host=settings.host,

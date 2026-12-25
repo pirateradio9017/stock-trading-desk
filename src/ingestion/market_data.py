@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import math
 import re
 import threading
+import time as _time_mod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -28,6 +30,7 @@ from src.config import (
     FEED_SOURCES,
     HTTP_USER_AGENT,
     MACRO_REGIME_EXTRA_SYMBOLS,
+    QUANT_MACRO_SYMBOLS,
     SCISSOR_SERIES,
     SYMBOL_NAME_MAP,
     SYMBOL_SPEC_MAP,
@@ -42,6 +45,7 @@ from src.config import (
     get_us_trade_date,
     is_bond_hedge_etf,
     is_cash_like_etf,
+    is_us_equity_and_futures_closed,
     is_us_trading_day,
 )
 from src.ingestion.session_rotation import (
@@ -743,6 +747,22 @@ def _parse_equity_valuation(html: str, source_url: str, market_date: date) -> Eq
                 )
     finally:
         soup.decompose()
+    m_td_pe = re.search(
+        r"<td[^>]*>\s*Forward\s+P/E(?:\s*<[^>]+>|\s*\([^)]*\))*\s*</td>\s*<td[^>]*>\s*([0-9,]+(?:\.[0-9]+)?)\s*</td>",
+        html,
+        flags=re.IGNORECASE,
+    )
+    if m_td_pe:
+        td_cur = _finite_or_none(m_td_pe.group(1).replace(",", ""))
+        if td_cur is not None and td_cur > 0:
+            return EquityValuation(
+                td_cur,
+                (),
+                source_url,
+                earnings_day=earnings_day,
+                earnings_session=earnings_session,
+                is_earnings_estimate=is_earnings_estimate,
+            )
     if earnings_day:
         return EquityValuation(
             None,
@@ -755,6 +775,19 @@ def _parse_equity_valuation(html: str, source_url: str, market_date: date) -> Eq
     return None
 
 
+_EQUITY_VALUATION_CACHE: dict[tuple[str, str], tuple[float, EquityValuation | None]] = {}
+_EQUITY_VALUATION_ACTIVE_TTL_SEC = 4 * 3600.0
+_EQUITY_VALUATION_CLOSED_TTL_SEC = 12 * 3600.0
+_EQUITY_VALUATION_MISS_TTL_SEC = 900.0
+_CLOSED_15M_EXT_CACHE: dict[tuple[str, str, float], tuple[float | None, float | None, str | None]] = {}
+
+
+def reset_market_data_caches() -> None:
+    """Clear in-memory valuation and closed-session 15m post-market caches (used by unit tests)."""
+    _EQUITY_VALUATION_CACHE.clear()
+    _CLOSED_15M_EXT_CACHE.clear()
+
+
 async def _fetch_equity_valuations(
     client: httpx.AsyncClient,
     market_date: date,
@@ -763,8 +796,23 @@ async def _fetch_equity_valuations(
 ) -> dict[str, EquityValuation]:
     sem = asyncio.Semaphore(6)
     val_timeout = httpx.Timeout(connect=3.0, read=5.0, write=4.0, pool=4.0)
+    date_key = market_date.isoformat()
+    hit_ttl = (
+        _EQUITY_VALUATION_ACTIVE_TTL_SEC
+        if is_us_trading_day(market_date)
+        else _EQUITY_VALUATION_CLOSED_TTL_SEC
+    )
 
     async def fetch(spec: SymbolSpec) -> tuple[str, EquityValuation | None]:
+        cache_key = (date_key, spec.sym)
+        now_mono = _time_mod.monotonic()
+        cached = _EQUITY_VALUATION_CACHE.get(cache_key)
+        if cached is not None:
+            cached_at, cached_val = cached
+            ttl = hit_ttl if cached_val is not None else _EQUITY_VALUATION_MISS_TTL_SEC
+            if 0.0 <= (now_mono - cached_at) <= ttl:
+                return spec.sym, cached_val
+
         url = f"https://finance.yahoo.com/quote/{url_quote(spec.sym, safe='')}/key-statistics/"
         try:
             async with sem:
@@ -777,6 +825,7 @@ async def _fetch_equity_valuations(
                     timeout=7.0,
                 )
             try:
+                status_code = result.status_code
                 result.raise_for_status()
                 final_host = result.url.host
                 final_path = result.url.path.rstrip("/")
@@ -784,8 +833,19 @@ async def _fetch_equity_valuations(
             finally:
                 await result.aclose()
             if final_host != "finance.yahoo.com" or final_path != httpx.URL(url).path.rstrip("/"):
+                _EQUITY_VALUATION_CACHE[cache_key] = (_time_mod.monotonic(), None)
                 return spec.sym, None
-            return spec.sym, _parse_equity_valuation(html_text, url, market_date)
+            parsed = _parse_equity_valuation(html_text, url, market_date)
+            _EQUITY_VALUATION_CACHE[cache_key] = (_time_mod.monotonic(), parsed)
+            if len(_EQUITY_VALUATION_CACHE) > 256:
+                oldest_key = next(iter(_EQUITY_VALUATION_CACHE))
+                _EQUITY_VALUATION_CACHE.pop(oldest_key, None)
+            return spec.sym, parsed
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                _EQUITY_VALUATION_CACHE[cache_key] = (_time_mod.monotonic(), None)
+            logger.debug("Forward P/E unavailable for %s: %s", spec.sym, exc)
+            return spec.sym, None
         except Exception as exc:
             logger.debug("Forward P/E unavailable for %s: %s", spec.sym, exc)
             return spec.sym, None
@@ -797,7 +857,10 @@ async def _fetch_equity_valuations(
     ]
     if not equities:
         return {}
+    prior_cache_size = len(_EQUITY_VALUATION_CACHE)
     results = await asyncio.gather(*(fetch(spec) for spec in equities))
+    if len(_EQUITY_VALUATION_CACHE) > prior_cache_size:
+        gc.collect()
     return {sym: valuation for sym, valuation in results if valuation is not None}
 
 
@@ -1179,7 +1242,11 @@ async def fetch_market_snapshot(
     ) as client:
         session_task = asyncio.create_task(fetch_session_snapshot(ts_now, market_session))
         valuations_task = asyncio.create_task(_fetch_equity_valuations(client, ts_now.astimezone(TZ_ET).date()))
-        screener_task = asyncio.create_task(_fetch_screeners(client)) if include_screener else None
+        screener_task = (
+            asyncio.create_task(_fetch_screeners(client))
+            if (include_screener and not is_us_equity_and_futures_closed(ts_now))
+            else None
+        )
         tasks = [
             _fetch_single_symbol(
                 client,
@@ -1296,6 +1363,7 @@ async def fetch_market_snapshot(
                 *AUXILIARY_BENCHMARK_SYMBOLS,
                 *ECOSYSTEM_SYMBOLS,
                 *MACRO_REGIME_EXTRA_SYMBOLS,
+                *QUANT_MACRO_SYMBOLS,
                 *THEMATIC_BASKET_SYMBOLS,
             )
         )
@@ -1645,6 +1713,58 @@ async def _enrich_intraday_15m_paths(
     url_tpl = FEED_SOURCES["yahoo_v8"].url
     ext_notes: dict[str, str] = {}
     ov_paths: dict[str, str] = {}
+    is_closed_cash_session = market_session in ("OFF_HOURS", "HOLIDAY") and target_syms is None
+
+    def _apply_ah_backfill(sym: str, s: SymbolSeries, ah_px: float | None, ah_chg: float | None) -> None:
+        if ah_px is not None and s.quote is not None and s.quote.ahPrice is None and market_session != "NIGHT_SESSION":
+            inferred_sess: Literal["PRE_MARKET", "AFTER_HOURS"] = (
+                "PRE_MARKET" if market_session == "PRE_MARKET" else "AFTER_HOURS"
+            )
+            inferred_trade_date = (
+                now_utc.astimezone(TZ_ET).date().isoformat()
+                if inferred_sess == "PRE_MARKET"
+                else (s.dates[-1] if s.dates else now_utc.astimezone(TZ_ET).date().isoformat())
+            )
+            series_map[sym] = SymbolSeries(
+                spec=s.spec,
+                dates=s.dates,
+                closes=s.closes,
+                quote=s.quote.model_copy(
+                    update={
+                        "ahPrice": ah_px,
+                        "ahChg": ah_chg,
+                        "ahSession": inferred_sess,
+                        "ahTradeDate": inferred_trade_date,
+                        "ahSource": "yahoo_15m",
+                        "ahTsUtc": format_utc_iso(now_utc),
+                    }
+                ),
+                high_52w=s.high_52w,
+                opens=s.opens,
+                highs=s.highs,
+                lows=s.lows,
+                volumes=s.volumes,
+                adj_closes=s.adj_closes,
+            )
+
+    remaining_targets: list[str] = []
+    for sym in targets:
+        s = series_map.get(sym)
+        if s is None or s.quote is None or s.quote.price is None:
+            continue
+        is_fut_or_crypto = sym.upper().endswith(("=F", "-USD"))
+        if is_closed_cash_session and not is_fut_or_crypto and s.dates:
+            ck = (sym, str(s.dates[-1])[:10], round(float(s.quote.price), 4))
+            if ck in _CLOSED_15M_EXT_CACHE:
+                c_px, c_chg, c_note = _CLOSED_15M_EXT_CACHE[ck]
+                if c_note:
+                    ext_notes[sym] = c_note
+                _apply_ah_backfill(sym, s, c_px, c_chg)
+                continue
+        remaining_targets.append(sym)
+
+    if not remaining_targets:
+        return ext_notes, ov_paths
 
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(connect=3.0, read=5.0, write=4.0, pool=4.0),
@@ -1679,41 +1799,17 @@ async def _enrich_intraday_15m_paths(
                         ext_notes[sym] = ext_note
                     if path_note:
                         ov_paths[sym] = path_note
-                    if ah_px is not None and s.quote.ahPrice is None and market_session != "NIGHT_SESSION":
-                        inferred_sess: Literal["PRE_MARKET", "AFTER_HOURS"] = (
-                            "PRE_MARKET" if market_session == "PRE_MARKET" else "AFTER_HOURS"
-                        )
-                        inferred_trade_date = (
-                            now_utc.astimezone(TZ_ET).date().isoformat()
-                            if inferred_sess == "PRE_MARKET"
-                            else (s.dates[-1] if s.dates else now_utc.astimezone(TZ_ET).date().isoformat())
-                        )
-                        series_map[sym] = SymbolSeries(
-                            spec=s.spec,
-                            dates=s.dates,
-                            closes=s.closes,
-                            quote=s.quote.model_copy(
-                                update={
-                                    "ahPrice": ah_px,
-                                    "ahChg": ah_chg,
-                                    "ahSession": inferred_sess,
-                                    "ahTradeDate": inferred_trade_date,
-                                    "ahSource": "yahoo_15m",
-                                    "ahTsUtc": format_utc_iso(now_utc),
-                                }
-                            ),
-                            high_52w=s.high_52w,
-                            opens=s.opens,
-                            highs=s.highs,
-                            lows=s.lows,
-                            volumes=s.volumes,
-                            adj_closes=s.adj_closes,
-                        )
+                    if is_closed_cash_session and not sym.upper().endswith(("=F", "-USD")) and s.dates:
+                        ck = (sym, str(s.dates[-1])[:10], round(float(s.quote.price), 4))
+                        _CLOSED_15M_EXT_CACHE[ck] = (ah_px, ah_chg, ext_note)
+                        if len(_CLOSED_15M_EXT_CACHE) > 256:
+                            _CLOSED_15M_EXT_CACHE.pop(next(iter(_CLOSED_15M_EXT_CACHE)), None)
+                    _apply_ah_backfill(sym, s, ah_px, ah_chg)
                 except Exception as exc:
                     logger.debug("15m extended path fetch skipped for %s: %s", sym, exc)
 
         try:
-            await asyncio.wait_for(asyncio.gather(*(_one(sym) for sym in targets)), timeout=timeout_sec + 1.5)
+            await asyncio.wait_for(asyncio.gather(*(_one(sym) for sym in remaining_targets)), timeout=timeout_sec + 1.5)
         except asyncio.TimeoutError:
             logger.debug("15m extended path batch timed out; keeping partial results")
 

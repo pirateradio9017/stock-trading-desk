@@ -21,6 +21,7 @@ from src.config import (
     FEED_SOURCES,
     HTTP_USER_AGENT,
     MACRO_REGIME_EXTRA_SYMBOLS,
+    QUANT_MACRO_SYMBOLS,
     ROTATION_THEMES,
     SYMBOL_NAME_MAP,
     SYMBOL_SPEC_MAP,
@@ -55,8 +56,11 @@ CNBC_MACRO_MAP: tuple[tuple[str, str], ...] = (
     ("^GSPC", ".SPX"),
     ("^IXIC", ".IXIC"),
     ("^VIX", ".VIX"),
+    ("^VIX3M", ".VIX3M"),
     ("^MOVE", ".MOVE"),
     ("^TNX", "US10Y"),
+    ("^FVX", "US5Y"),
+    ("^IRX", "US3M"),
     ("BTC-USD", "BTC.CM="),
     ("GC=F", "@GC.1"),
     ("SI=F", "@SI.1"),
@@ -109,6 +113,7 @@ def _ordered_live_specs() -> list[SymbolSpec]:
         *AUXILIARY_BENCHMARK_SYMBOLS,
         *ECOSYSTEM_SYMBOLS,
         *MACRO_REGIME_EXTRA_SYMBOLS,
+        *QUANT_MACRO_SYMBOLS,
         *THEMATIC_BASKET_SYMBOLS,
     ):
         if spec.sym not in seen:
@@ -302,13 +307,16 @@ def parse_cnbc_live_quote(
     ext = item.get("ExtendedMktQuote")
     if isinstance(ext, dict) and eff_session != "INTRADAY":
         ext_type = str(ext.get("type") or "").strip().upper()
-        # Strict session matching (M6): isolate NIGHT_SESSION, PRE_MARKET, and AFTER_HOURS/OFF_HOURS/HOLIDAY.
+        # Strict session matching (M6): isolate NIGHT_SESSION, PRE_MARKET, and same-day AFTER_HOURS (clear on HOLIDAY).
         if eff_session == "NIGHT_SESSION":
             ext_allowed = ext_type in CNBC_NIGHT_MKT_TYPES
             mapped_session = "NIGHT_SESSION"
         elif eff_session == "PRE_MARKET":
             ext_allowed = ext_type == "PRE_MKT"
             mapped_session = "PRE_MARKET"
+        elif eff_session == "HOLIDAY":
+            ext_allowed = False
+            mapped_session = "AFTER_HOURS"
         else:
             ext_allowed = ext_type == "POST_MKT"
             mapped_session = "AFTER_HOURS"
@@ -318,6 +326,13 @@ def parse_cnbc_live_quote(
             raw_ec = str(ext.get("change_pct") or "").replace("%", "").replace(",", "").strip().upper()
             ec = 0.0 if raw_ec == "UNCH" else _clean_float(raw_ec)
             ext_dt = _parse_iso_ts(ext.get("last_time"))
+            if ext_dt is None and ext.get("last_time_msec"):
+                try:
+                    ext_ms = float(ext["last_time_msec"])
+                    if math.isfinite(ext_ms) and ext_ms > 1_000_000_000_000:
+                        ext_dt = datetime.fromtimestamp(ext_ms / 1000.0, tz=timezone.utc)
+                except (TypeError, ValueError, OSError, OverflowError):
+                    ext_dt = None
             ext_trade_date: str | None = None
             if ext_dt is not None:
                 if ext_dt > now + timedelta(seconds=30):
@@ -336,12 +351,17 @@ def parse_cnbc_live_quote(
                     except ValueError:
                         ext_trade_date = None
 
-            # Reject stale prior-day extended quote during live PRE_MARKET or NIGHT_SESSION
+            # Reject stale prior-day extended quote during PRE_MARKET, NIGHT_SESSION, or multi-day OFF_HOURS/weekend
             date_ok = True
             if mapped_session == "PRE_MARKET" and ext_trade_date is not None and ext_trade_date != now_et_date:
                 date_ok = False
             elif mapped_session == "NIGHT_SESSION" and ext_trade_date is not None and ext_trade_date != get_us_trade_date(now).isoformat():
                 date_ok = False
+            elif mapped_session == "AFTER_HOURS":
+                if ext_dt is not None and (now - ext_dt) > timedelta(hours=16):
+                    date_ok = False
+                elif ext_dt is None and ext_trade_date is not None and ext_trade_date != now_et_date:
+                    date_ok = False
 
             if date_ok and ep is not None and ep > 0 and 0.15 <= (ep / price) <= 3.5:
                 cand_chg = ec if ec is not None else ((ep / price) - 1.0) * 100.0
@@ -811,13 +831,19 @@ async def fetch_fast_live(
                 )
             return q
         if not is_premarket:
-            # Clear stale prior-session extended fields when transitioning out of NIGHT_SESSION/PRE_MARKET.
+            # Clear stale prior-session extended fields when transitioning out of NIGHT_SESSION/PRE_MARKET or onto HOLIDAY/multi-day OFF_HOURS.
+            now_et_day_iso = ts_now.astimezone(TZ_ET).date().isoformat()
             clear_sessions = (
                 ("PRE_MARKET", "NIGHT_SESSION", "AFTER_HOURS")
-                if market_session == "INTRADAY"
+                if market_session in ("INTRADAY", "HOLIDAY")
                 else ("PRE_MARKET", "NIGHT_SESSION")
             )
-            if q.ahSession in clear_sessions:
+            stale_prior_ah = (
+                q.ahSession == "AFTER_HOURS"
+                and market_session == "OFF_HOURS"
+                and bool(q.ahTradeDate and q.ahTradeDate != now_et_day_iso)
+            )
+            if q.ahSession in clear_sessions or stale_prior_ah:
                 return q.model_copy(
                     update={
                         "ahPrice": None,

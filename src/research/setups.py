@@ -1015,6 +1015,12 @@ def _watch_category(
                     return "spec", f"站上 BBI（{sig_txt}），但日均波幅 ATR {quant_profile.atr_pct:.1f}% 极高，归入高波观察档控仓。"
                 return "leader", f"站稳 BBI 多头结构（{sig_txt}），属右侧强势领跑标的{overheat_warn}。"
 
+        if getattr(quant_profile, "bottom_volume_ignition", False) and (drawdown is not None and drawdown >= 15.0):
+            return (
+                "dip",
+                "底部放量突破站上 BBI（MACD(5,15,5) 动能修复、量比显著放大且 5D 相对大盘转强），属 ★美股底部强势放量 右侧启动观察标的。",
+            )
+
     if ice_veto:
         return "watch", f"触发量价否决（{ice_reason}），跟踪能否重新放量站稳关键均线。"
     return "watch", "跟踪主线内相对强弱和关键突破确认位。"
@@ -1337,6 +1343,8 @@ def _compute_conviction(
         if quant_profile.vcp_squeeze and clean_piv_p3:
             v_pts += 4
         if quant_profile.pocket_pivot and clean_piv_p3:
+            v_pts += 4
+        if getattr(quant_profile, "bottom_volume_ignition", False):
             v_pts += 4
         if quant_profile.ud_vol_ratio50 is not None:
             if quant_profile.ud_vol_ratio50 >= 1.25:
@@ -2518,6 +2526,48 @@ def _setup(
         if conv_score < prev_score:
             cap_reasons.append("大盘弱势无放量/支点领跑封顶(≤59)")
 
+    # RRG LAGGING rotation discipline: cap sector/thematic ETFs (e.g. XLE) and non-decoupled leaders
+    # in LAGGING RRG quadrants to Tier C (0% watch), exempting pure bond/gold/cash tail-hedges and
+    # individual equities showing strong idiosyncratic residual alpha (resid_ir60 >= 1.0 or bottom_volume_ignition).
+    is_pure_tail_hedge = (
+        is_cash_like_etf(sym, series.spec.category)
+        or is_bond_hedge_etf(sym, series.spec.category)
+        or sym in {"TLT", "GLD", "SHY", "IEF", "AGG"}
+    )
+    is_sector_etf_in_lagging = (not series.spec.category.startswith("equity_")) and not is_pure_tail_hedge
+    has_idiosyncratic_decoupling = bool(
+        quant_profile is not None
+        and not quant_profile.ice_veto
+        and quant_profile.above_bbi is True
+        and (
+            (quant_profile.resid_ir60 is not None and quant_profile.resid_ir60 >= 1.0)
+            or getattr(quant_profile, "bottom_volume_ignition", False)
+        )
+    )
+    if (
+        has_price
+        and rrg_quadrant == "LAGGING"
+        and category != "avoid"
+        and conv_tier in ("A", "B")
+        and (is_sector_etf_in_lagging or (category == "leader" and not has_idiosyncratic_decoupling))
+    ):
+        prev_score = conv_score
+        conv_score = min(conv_score, 58)
+        conv_tier = "C"
+        conv_label = _CONVICTION_TIER_LABELS["C"]
+        if "RRG落后象限观察封顶(≤58)" not in cap_reasons and conv_score <= prev_score:
+            cap_reasons.append("RRG落后象限观察封顶(≤58)")
+        if risk_guide is not None and risk_guide.eligible:
+            risk_guide = risk_guide.model_copy(
+                update={
+                    "eligible": False,
+                    "risk_cap_notional_pct": 0.0,
+                    "allocated_notional_pct": 0.0,
+                    "suggested_notional_pct": 0.0,
+                    "implied_risk_pct": 0.0,
+                }
+            )
+
     # Non-overridable single-day sharp-drop / chase hard gates (mirrors Stock Scout Desk safety rules)
     if has_price and (sharp_drop_gated or single_day_chase_gated) and (conv_tier in ("A", "B") or conv_score > 58):
         prev_score = conv_score
@@ -3056,7 +3106,7 @@ def _allocate_portfolio_positions(
         total_budget = (
             0
             if macro_budget_pct <= 0
-            else max(30, min(80, int(round(macro_budget_pct * 0.85))))
+            else min(int(macro_budget_pct), max(20, min(80, int(round(macro_budget_pct * 0.85)))))
         )
     else:
         total_budget = max(0, min(100, int(target_portfolio_pct)))
@@ -3272,9 +3322,17 @@ def _allocate_portfolio_positions(
                 else:
                     final_catalyst_note = f"本批实配 {pct}%（{rr_str}），按计划跟踪 {it.entry_zone}。"
 
+        eff_cat = it.category
+        eff_cat_label = it.category_label
+        if pct > 0 and it.category == "watch":
+            eff_cat = "dip" if (it.drawdown_52w_pct or 0.0) >= 12.0 else "leader"
+            eff_cat_label = _resolve_category_label(eff_cat, it.drawdown_52w_pct, None)
+
         out.append(
             it.model_copy(
                 update={
+                    "category": eff_cat,
+                    "category_label": eff_cat_label,
                     "position_pct": float(pct),
                     "position_label": pos_label,
                     "position_tone": tone,

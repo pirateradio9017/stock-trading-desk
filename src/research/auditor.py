@@ -1459,6 +1459,33 @@ _AUDIT_ML_BUCKET_PCT_RE = re.compile(r"(?<![A-Z0-9])(M[1-5])\s*[（(]\s*(\d+(?:\
 _AUDIT_INDEP_BUCKET_PCT_RE = re.compile(r"独立\s*[（(]\s*(\d+(?:\.\d+)?)\s*%\s*[）)]")
 
 
+def _resync_stance_after_auditor_setup_repair(setups: list[Any]) -> str:
+    """Rebuild conserved meta.stance bucket summary when auditor safety nets mutate setup allocations."""
+    ml_alloc: dict[str, int] = {f"M{i}": 0 for i in range(1, 6)}
+    indep_alloc = 0
+    holdings: list[str] = []
+    for s in setups:
+        pct = int(round(float(getattr(s, "position_pct", 0.0) or 0.0)))
+        if pct <= 0:
+            continue
+        sym = str(getattr(s, "symbol", "") or "").strip().upper()
+        ml_id = str(getattr(s, "mainline", "") or "").strip().upper()
+        if ml_id in ml_alloc:
+            ml_alloc[ml_id] += pct
+        else:
+            indep_alloc += pct
+        if sym:
+            holdings.append(f"{sym} {pct}%")
+    total_alloc = sum(ml_alloc.values()) + indep_alloc
+    if total_alloc <= 0:
+        return "当前配置 0%（全仓现金机动观望，严守风控与财报盲盒纪律）"
+    buckets = [f"{mid}({pct}%)" for mid, pct in ml_alloc.items() if pct > 0]
+    if indep_alloc > 0:
+        buckets.append(f"独立({indep_alloc}%)")
+    detail = f"：{' / '.join(holdings)}" if holdings else ""
+    return f"当前配置 {total_alloc}%（{' + '.join(buckets)}{detail}），其余现金机动并严守止损与盲盒纪律。"
+
+
 def audit_stance_allocation_conservation(stance: str, setups: list[Any]) -> tuple[bool, list[str]]:
     """Verify meta.stance mainline + independent bucket percentages conserve total setup allocation."""
     ml_alloc: dict[str, int] = {f"M{i}": 0 for i in range(1, 6)}
@@ -1914,7 +1941,7 @@ def audit_and_repair_state(
             if was_repaired and rep_accel is not None and rep_flip is not None:
                 updates["accel"] = rep_accel
                 updates["flip"] = rep_flip
-                for txt_field in ("action", "chain", "watch_points"):
+                for txt_field in ("action", "chain", "watch_points", "plain", "summary"):
                     cur_txt = str(updates.get(txt_field, getattr(m, txt_field, "")) or "")
                     if cur_txt:
                         new_txt = sync_directional_ruler_text(cur_txt, raw_accel, raw_flip, rep_accel, rep_flip, quant_profile=anchor_prof)
@@ -1978,7 +2005,7 @@ def audit_and_repair_state(
                     updates["ruler_status"] = "stale_unverified"
                     updates["ruler_as_of"] = q.tsUtc
                     updates["ruler_source"] = f"过时报价未核验（{q_fresh_reason}）"
-                    for txt_field in ("action", "chain", "watch_points"):
+                    for txt_field in ("action", "chain", "watch_points", "plain", "summary"):
                         cur_txt = str(updates.get(txt_field, getattr(m, txt_field, "")) or "")
                         if cur_txt:
                             new_txt = sync_directional_ruler_text(cur_txt, raw_accel, raw_flip, rep_a_stale, rep_f_stale)
@@ -2618,6 +2645,7 @@ def audit_and_repair_state(
     if ruler_repaired or state.meta.watch_gates:
         synced_gates: list[WatchGate] = []
         seen_gates: set[tuple[str, str]] = set()
+        aud_sess = str(getattr(bundle.market.live, "marketSession", "") or "").strip().upper()
         for ml in repaired_mainlines[:5]:
             if ml.ruler_status != "anchored" or ml.flip is None or ml.accel is None:
                 continue
@@ -2625,7 +2653,18 @@ def audit_and_repair_state(
             if not sym:
                 continue
             q_g = bundle.market.get_quote(sym)
-            px_g = float(q_g.price) if (q_g and q_g.price is not None and q_g.price > 0) else None
+            px_g: float | None = None
+            if q_g is not None:
+                if (
+                    aud_sess in {"NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"}
+                    and str(getattr(q_g, "ahSession", None) or "").strip().upper() == aud_sess
+                    and q_g.ahPrice is not None
+                    and math.isfinite(float(q_g.ahPrice))
+                    and float(q_g.ahPrice) > 0
+                ):
+                    px_g = float(q_g.ahPrice)
+                elif q_g.price is not None and math.isfinite(float(q_g.price)) and float(q_g.price) > 0:
+                    px_g = float(q_g.price)
             if px_g is not None and not (0 < ml.flip < px_g < ml.accel):
                 continue
             if not (0 < ml.flip < ml.accel):
@@ -2772,6 +2811,18 @@ def audit_and_repair_state(
                     repairs.append(f"setup.{sym_u}: 所属板块({aud_demoted_map[sym_u]})列降级席，审计兜底防补跌封顶(≤65)")
 
         repaired_setups.append(st.model_copy(update=st_upd) if st_upd else st)
+
+    auditor_mutated_alloc_buckets = len(repaired_setups) == len(state.setups) and any(
+        int(round(float(orig.position_pct or 0.0))) != int(round(float(rep.position_pct or 0.0)))
+        or str(orig.mainline or "").strip().upper() != str(rep.mainline or "").strip().upper()
+        for orig, rep in zip(state.setups, repaired_setups)
+    )
+    if auditor_mutated_alloc_buckets:
+        cur_stance_txt = str(meta_updates.get("stance", state.meta.stance) or "")
+        ok_pre, _ = audit_stance_allocation_conservation(cur_stance_txt, repaired_setups)
+        if not ok_pre:
+            meta_updates["stance"] = _resync_stance_after_auditor_setup_repair(repaired_setups)
+            repairs.append("meta.stance: 审计风控改写个股仓位后自动重同步主线/独立仓位守恒汇总")
 
     repaired_state = state.model_copy(
         update={

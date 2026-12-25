@@ -133,6 +133,13 @@ def parse_cnbc_print(item, now, session):
         price = _clean_pos_price(ext.get("last"))
         change = _parse_pct_change(ext.get("change_pct"))
         stamp = _parse_iso_ts(ext.get("last_time"))
+        if stamp is None and ext.get("last_time_msec"):
+            try:
+                ms = float(ext["last_time_msec"])
+                if math.isfinite(ms) and ms > 1_000_000_000_000:
+                    stamp = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+            except (TypeError, ValueError, OSError, OverflowError):
+                stamp = None
         if price is not None and reg_px is not None:
             if price / reg_px > 3.5 or price / reg_px < 0.15:
                 return None
@@ -148,6 +155,13 @@ def parse_cnbc_print(item, now, session):
         price = _clean_pos_price(ext.get("last"))
         change = _parse_pct_change(ext.get("change_pct"))
         stamp = _parse_iso_ts(ext.get("last_time"))
+        if stamp is None and ext.get("last_time_msec"):
+            try:
+                ms = float(ext["last_time_msec"])
+                if math.isfinite(ms) and ms > 1_000_000_000_000:
+                    stamp = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+            except (TypeError, ValueError, OSError, OverflowError):
+                stamp = None
         if price is not None and reg_px is not None and (price / reg_px > 3.5 or price / reg_px < 0.15):
             return None
     elif session == "INTRADAY":

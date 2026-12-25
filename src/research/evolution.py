@@ -659,6 +659,45 @@ def _annotate_mainline_continuation_overlaps(entries: list[dict[str, Any]]) -> l
     return out
 
 
+def _resolve_pre_open_benchmark_anchor(
+    market: MarketSnapshot,
+    recorded_date: str,
+    *,
+    required_symbol: str | None = None,
+    as_of_utc: datetime | None = None,
+    prefer_bar1_open: bool = False,
+) -> tuple[str | None, str | None, float | None, str]:
+    """Resolve causal pre-Bar-1 benchmark anchor for PRE_MARKET / NIGHT_SESSION calls (`first_tradable_date == recorded_date`)."""
+    smap = getattr(market, "series_map", None) or {}
+    cand_syms = (required_symbol,) if required_symbol else ("SPY", "^GSPC")
+    for cand_sym in cand_syms:
+        if not cand_sym:
+            continue
+        b_ser = smap.get(cand_sym)
+        if b_ser is None or not b_ser.dates:
+            continue
+        if prefer_bar1_open and len(b_ser.opens) == len(b_ser.closes):
+            for d, op_val in zip(b_ser.dates, b_ser.opens):
+                if d == recorded_date and op_val is not None and math.isfinite(op_val) and float(op_val) > 0:
+                    if as_of_utc is None or _is_bar_completed(d, b_ser, as_of_utc):
+                        return cand_sym, recorded_date, float(op_val), "bar1_open"
+        prior_best_d: str | None = None
+        prior_best_px: float | None = None
+        for d, cl_val in zip(b_ser.dates, b_ser.closes):
+            if d < recorded_date and cl_val is not None and math.isfinite(cl_val) and float(cl_val) > 0:
+                if as_of_utc is None or _is_bar_completed(d, b_ser, as_of_utc):
+                    prior_best_d = d
+                    prior_best_px = float(cl_val)
+        if prior_best_d is not None and prior_best_px is not None:
+            return cand_sym, prior_best_d, prior_best_px, "prior_close"
+        if not prefer_bar1_open and len(b_ser.opens) == len(b_ser.closes):
+            for d, op_val in zip(b_ser.dates, b_ser.opens):
+                if d == recorded_date and op_val is not None and math.isfinite(op_val) and float(op_val) > 0:
+                    if as_of_utc is None or _is_bar_completed(d, b_ser, as_of_utc):
+                        return cand_sym, recorded_date, float(op_val), "bar1_open"
+    return required_symbol, None, None, "missing"
+
+
 def _extract_entries_from_state(
     state: StateResponse,
     market: MarketSnapshot,
@@ -717,6 +756,8 @@ def _extract_entries_from_state(
 
         is_veto = m.action_tone == "terra" or has_ml_ice_veto
         ml_spec_cat = ser.spec.category if ser is not None else ""
+        if is_crypto_observation_only(sym, ml_spec_cat) or is_cash_like_etf(sym, ml_spec_cat):
+            continue
         pb_key = (
             "ice_veto_guard"
             if is_veto
@@ -741,6 +782,16 @@ def _extract_entries_from_state(
             else ("PRE_MARKET" if ml_is_same_day_pre else (ml_live_sess or "REGULAR"))
         )
         ml_entry_bench_px = bench_px
+        ml_entry_bench_date = bench_date
+        ml_bench_basis = "regular_close"
+        if ml_is_premarket:
+            _, pre_bd, pre_bpx, pre_basis = _resolve_pre_open_benchmark_anchor(
+                market, recorded_date, required_symbol=bench_sym
+            )
+            if pre_bpx is not None and pre_bpx > 0:
+                ml_entry_bench_px = pre_bpx
+                ml_entry_bench_date = pre_bd
+                ml_bench_basis = pre_basis
         ml_stop_px = (
             round(float(m.flip), 4)
             if (m.ruler_status == "anchored" and m.flip is not None and m.flip > 0)
@@ -778,6 +829,9 @@ def _extract_entries_from_state(
                     and q_ml_bench.ahPrice > 0
                 ):
                     ml_entry_bench_px = float(q_ml_bench.ahPrice)
+                    if ml_is_premarket:
+                        ml_entry_bench_date = recorded_date
+                        ml_bench_basis = "extended_pre_open"
         out.append(
             {
                 "call_id": signal_key,
@@ -801,7 +855,8 @@ def _extract_entries_from_state(
                 "is_allocated_setup": False,
                 "entry_price": round(float(px), 4),
                 "benchmark_symbol": bench_sym,
-                "benchmark_entry_date": bench_date,
+                "benchmark_entry_date": ml_entry_bench_date,
+                "benchmark_entry_basis": ml_bench_basis,
                 "benchmark_entry_price": round(float(ml_entry_bench_px), 4) if ml_entry_bench_px else None,
                 "spy_entry_price": round(float(ml_entry_bench_px), 4) if (ml_entry_bench_px and bench_sym == "SPY") else None,
                 "stop_price": ml_stop_px,
@@ -844,6 +899,16 @@ def _extract_entries_from_state(
             # instead of yesterday's unreachable regular close, skip already-triggered post-gap phantom calls,
             # and keep benchmark entry aligned with extended quote when available.
             entry_bench_px = bench_px
+            entry_bench_date = bench_date
+            entry_bench_basis = "regular_close"
+            if is_premarket_pub:
+                _, pre_s_bd, pre_s_bpx, pre_s_basis = _resolve_pre_open_benchmark_anchor(
+                    market, recorded_date, required_symbol=bench_sym
+                )
+                if pre_s_bpx is not None and pre_s_bpx > 0:
+                    entry_bench_px = pre_s_bpx
+                    entry_bench_date = pre_s_bd
+                    entry_bench_basis = pre_s_basis
             if is_premarket_pub or live_sess_now in {"PRE_MARKET", "NIGHT_SESSION"}:
                 q_ext = market.get_quote(sym)
                 ext_px = (
@@ -869,6 +934,9 @@ def _extract_entries_from_state(
                         and q_bench.ahPrice > 0
                     ):
                         entry_bench_px = float(q_bench.ahPrice)
+                        if is_premarket_pub:
+                            entry_bench_date = recorded_date
+                            entry_bench_basis = "extended_pre_open"
             bz_low, bz_high = _parse_setup_buy_zone_bounds(
                 s.entry_zone,
                 above_bbi=(s.technicals.above_bbi if s.technicals is not None else None),
@@ -912,7 +980,8 @@ def _extract_entries_from_state(
                     "is_allocated_setup": pos_pct > 0,
                     "entry_price": round(float(px), 4),
                     "benchmark_symbol": bench_sym,
-                    "benchmark_entry_date": bench_date,
+                    "benchmark_entry_date": entry_bench_date,
+                    "benchmark_entry_basis": entry_bench_basis,
                     "benchmark_entry_price": round(float(entry_bench_px), 4) if entry_bench_px else None,
                     "spy_entry_price": round(float(entry_bench_px), 4) if (entry_bench_px and bench_sym == "SPY") else None,
                     "stop_price": s.invalidation_price,
@@ -927,6 +996,54 @@ def _extract_entries_from_state(
             )
         elif ice_v or s.category == "avoid" or s.conviction_tier == "D":
             signal_key = f"{recorded_date}:setup:{sym}"
+            v_pub_utc = market.fetched_at_utc.astimezone(timezone.utc)
+            v_pub_et = v_pub_utc.astimezone(TZ_ET)
+            v_live_sess = str(getattr(market.live, "marketSession", "") or "")
+            v_is_same_day_pre = (
+                v_pub_et.date().isoformat() == recorded_date
+                and (v_pub_et.hour * 60 + v_pub_et.minute) < (9 * 60 + 30)
+            )
+            v_is_premarket = _is_pre_open_for_recorded_date(v_pub_et, recorded_date, v_live_sess)
+            v_sig_sess = (
+                "NIGHT_SESSION"
+                if v_live_sess == "NIGHT_SESSION"
+                else ("PRE_MARKET" if v_is_same_day_pre else (v_live_sess or "REGULAR"))
+            )
+            v_bench_px = bench_px
+            v_bench_date = bench_date
+            v_bench_basis = "regular_close"
+            if v_is_premarket:
+                _, pre_v_bd, pre_v_bpx, pre_v_basis = _resolve_pre_open_benchmark_anchor(
+                    market, recorded_date, required_symbol=bench_sym
+                )
+                if pre_v_bpx is not None and pre_v_bpx > 0:
+                    v_bench_px = pre_v_bpx
+                    v_bench_date = pre_v_bd
+                    v_bench_basis = pre_v_basis
+            if v_is_premarket or v_live_sess in {"PRE_MARKET", "NIGHT_SESSION"}:
+                q_v_ext = market.get_quote(sym)
+                v_ext_px = (
+                    float(s.ah_price)
+                    if (s.ah_price is not None and math.isfinite(s.ah_price) and s.ah_price > 0)
+                    else (
+                        float(q_v_ext.ahPrice)
+                        if (q_v_ext and q_v_ext.ahPrice is not None and math.isfinite(q_v_ext.ahPrice) and q_v_ext.ahPrice > 0)
+                        else None
+                    )
+                )
+                if v_ext_px is not None:
+                    px = v_ext_px
+                    q_v_bench = market.get_quote(bench_sym) if bench_sym else None
+                    if (
+                        q_v_bench is not None
+                        and q_v_bench.ahPrice is not None
+                        and math.isfinite(q_v_bench.ahPrice)
+                        and q_v_bench.ahPrice > 0
+                    ):
+                        v_bench_px = float(q_v_bench.ahPrice)
+                        if v_is_premarket:
+                            v_bench_date = recorded_date
+                            v_bench_basis = "extended_pre_open"
             out.append(
                 {
                     "call_id": f"{recorded_date}:setup_veto:{sym}",
@@ -936,6 +1053,9 @@ def _extract_entries_from_state(
                     "scoring_role": "primary_first_call",
                     "rules_version": EVOLUTION_RULES_VERSION,
                     "recorded_date": recorded_date,
+                    "published_at_utc": v_pub_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "signal_session": v_sig_sess,
+                    "first_tradable_date": recorded_date if v_is_premarket else None,
                     "kind": "setup_veto",
                     "playbook_key": "ice_veto_guard",
                     "symbol": sym,
@@ -947,9 +1067,10 @@ def _extract_entries_from_state(
                     "is_allocated_setup": False,
                     "entry_price": round(float(px), 4),
                     "benchmark_symbol": bench_sym,
-                    "benchmark_entry_date": bench_date,
-                    "benchmark_entry_price": round(float(bench_px), 4) if bench_px else None,
-                    "spy_entry_price": round(float(bench_px), 4) if (bench_px and bench_sym == "SPY") else None,
+                    "benchmark_entry_date": v_bench_date,
+                    "benchmark_entry_basis": v_bench_basis,
+                    "benchmark_entry_price": round(float(v_bench_px), 4) if v_bench_px else None,
+                    "spy_entry_price": round(float(v_bench_px), 4) if (v_bench_px and bench_sym == "SPY") else None,
                     "stop_price": None,
                     "target_price": None,
                     "status": "open",
@@ -1561,13 +1682,56 @@ def _grade_single_entry(
         fixed_horizon_close = round(fh_close, 4)
         fixed_horizon_return_pct = round((fh_close / float(entry_px) - 1.0) * 100.0, 2)
 
-    # Strict same-series AND exact start/end trading-date benchmark lookup (H5 + v2.1 exact-date guard)
+    # Strict same-series AND causal horizon-matched benchmark lookup (H5 + v2.4 pre-open 3-session parity)
     bench_sym: str | None = entry.get("benchmark_symbol")
     bench_entry_px: float | None = entry.get("benchmark_entry_price")
     bench_entry_date: str | None = entry.get("benchmark_entry_date")
+    bench_entry_basis: str = str(entry.get("benchmark_entry_basis") or "")
+    is_pre_open_call = str(entry.get("first_tradable_date") or "") == rec_date
     benchmark_missing_dates: list[str] = []
 
-    if bench_sym:
+    if is_pre_open_call:
+        pre_anchor_preserved = (
+            bench_sym is not None
+            and bench_entry_px is not None
+            and bench_entry_px > 0
+            and (
+                bench_entry_basis in {"extended_pre_open", "prior_close", "bar1_open"}
+                or (bench_entry_date is not None and bench_entry_date < rec_date)
+            )
+        )
+        if pre_anchor_preserved:
+            if bench_entry_date is None:
+                bench_entry_date = rec_date
+        else:
+            b_sym_pre, pre_ed, pre_epx, pre_basis = _resolve_pre_open_benchmark_anchor(
+                market,
+                rec_date,
+                required_symbol=bench_sym,
+                as_of_utc=market.fetched_at_utc,
+                prefer_bar1_open=True,
+            )
+            if pre_epx is not None and pre_epx > 0 and pre_ed is not None:
+                bench_sym = b_sym_pre or bench_sym
+                bench_entry_date = pre_ed
+                bench_entry_px = pre_epx
+                bench_entry_basis = pre_basis
+            elif bench_entry_px is not None and bench_entry_px > 0 and bench_sym:
+                # Legacy pre-open entry carrying extended benchmark quote without basis tag: preserve if different from Bar-1 close
+                _, exact_ed, exact_epx = _resolve_benchmark_close(
+                    market, rec_date, required_symbol=bench_sym, as_of_utc=market.fetched_at_utc, exact_date=True
+                )
+                bench_entry_date = rec_date
+                bench_entry_basis = "extended_pre_open" if (exact_epx is None or abs(float(bench_entry_px) - exact_epx) > 1e-6) else "regular_close"
+            else:
+                b_sym_fb, exact_ed, exact_epx = _resolve_benchmark_close(
+                    market, rec_date, required_symbol=bench_sym, as_of_utc=market.fetched_at_utc, exact_date=True
+                )
+                bench_sym = b_sym_fb or bench_sym
+                bench_entry_date = exact_ed
+                bench_entry_px = exact_epx
+                bench_entry_basis = "regular_close"
+    elif bench_sym:
         if bench_entry_px is None or bench_entry_px <= 0 or (bench_entry_date is not None and bench_entry_date != rec_date):
             _, exact_ed, exact_epx = _resolve_benchmark_close(
                 market, rec_date, required_symbol=bench_sym, as_of_utc=market.fetched_at_utc, exact_date=True
@@ -1594,7 +1758,12 @@ def _grade_single_entry(
             market, rec_date, as_of_utc=market.fetched_at_utc, exact_date=True
         )
 
-    if bench_entry_date != rec_date or bench_entry_px is None or bench_entry_px <= 0:
+    bench_entry_date_ok = (
+        bool(bench_entry_date and bench_entry_date <= rec_date)
+        if is_pre_open_call
+        else (bench_entry_date == rec_date)
+    )
+    if not bench_entry_date_ok or bench_entry_px is None or bench_entry_px <= 0:
         benchmark_missing_dates.append(rec_date)
         bench_entry_date = None
         bench_entry_px = None
@@ -1615,7 +1784,8 @@ def _grade_single_entry(
 
     if (
         bench_sym
-        and bench_entry_date == rec_date
+        and bench_entry_date is not None
+        and bench_entry_date_ok
         and bench_exit_date == eval_date
         and bench_entry_px is not None
         and bench_entry_px > 0
@@ -1655,6 +1825,7 @@ def _grade_single_entry(
             resolved_bzh = parsed_hi
             if resolved_bzl is None:
                 resolved_bzl = parsed_lo
+    disc_excess_pct: float | None = None
     if kind == "setup_long" and resolved_bzh is not None and resolved_bzh > 0 and window_idx:
         disc_status, disc_entry_px, disc_exit_px, disc_ret_pct, disc_outcome = _simulate_disciplined_limit_track(
             ser,
@@ -1665,6 +1836,16 @@ def _grade_single_entry(
             has_op=has_op,
             has_hl=has_hl,
         )
+        if (
+            disc_status == "FILLED_IN_ZONE"
+            and disc_ret_pct is not None
+            and bench_entry_px is not None
+            and bench_entry_px > 0
+            and bench_exit_px is not None
+            and bench_exit_px > 0
+        ):
+            disc_bench_ret = (bench_exit_px / float(bench_entry_px) - 1.0) * 100.0
+            disc_excess_pct = round(disc_ret_pct - disc_bench_ret, 2)
 
     updated = dict(entry)
     if kind == "setup_long" and horizon_tgt_px is not None:
@@ -1694,6 +1875,7 @@ def _grade_single_entry(
             "disciplined_entry_price": round(disc_entry_px, 4) if disc_entry_px is not None else None,
             "disciplined_exit_price": disc_exit_px,
             "disciplined_return_pct": disc_ret_pct,
+            "disciplined_excess_vs_spy_pct": disc_excess_pct,
             "disciplined_outcome": disc_outcome,
             "fixed_horizon_date": fixed_horizon_date,
             "fixed_horizon_close": fixed_horizon_close,
@@ -1702,6 +1884,7 @@ def _grade_single_entry(
             "benchmark_missing_dates": benchmark_missing_dates,
             "benchmark_symbol": bench_sym,
             "benchmark_entry_date": bench_entry_date,
+            "benchmark_entry_basis": bench_entry_basis or None,
             "benchmark_entry_price": round(float(bench_entry_px), 4) if bench_entry_px else None,
             "benchmark_exit_date": bench_exit_date,
             "benchmark_exit_price": round(float(bench_exit_px), 4) if bench_exit_px else None,
@@ -2301,12 +2484,29 @@ def _compute_calibrations_and_summary(
     skipped_above_zone_count = sum(
         1 for e in live_setup_only if e.get("disciplined_execution_status") == "SKIPPED_ABOVE_ZONE"
     )
+    def _resolve_disc_excess(e: dict[str, Any]) -> float | None:
+        raw_dx = e.get("disciplined_excess_vs_spy_pct")
+        if isinstance(raw_dx, (int, float)) and math.isfinite(raw_dx):
+            return round(float(raw_dx), 2)
+        d_ret = e.get("disciplined_return_pct")
+        if not (isinstance(d_ret, (int, float)) and math.isfinite(d_ret)):
+            return None
+        b0 = e.get("benchmark_entry_price")
+        b1 = e.get("benchmark_exit_price")
+        if isinstance(b0, (int, float)) and isinstance(b1, (int, float)) and float(b0) > 0 and float(b1) > 0:
+            return round(float(d_ret) - ((float(b1) / float(b0) - 1.0) * 100.0), 2)
+        m_ret = e.get("return_pct")
+        m_ex = e.get("excess_vs_spy_pct")
+        if isinstance(m_ret, (int, float)) and isinstance(m_ex, (int, float)):
+            return round(float(d_ret) - (float(m_ret) - float(m_ex)), 2)
+        return None
+
     disc_filled_entries = [
         {
             **e,
             "outcome": e["disciplined_outcome"],
             "return_pct": e["disciplined_return_pct"],
-            "excess_vs_spy_pct": None,
+            "excess_vs_spy_pct": _resolve_disc_excess(e),
             "next_open_return_pct": None,
         }
         for e in live_setup_only
@@ -2378,12 +2578,30 @@ def _compute_calibrations_and_summary(
             avg_ret = round(
                 sum(float(e.get("return_pct") or 0.0) * w for e, w in bucket) / sum(w for _, w in bucket), 2
             )
-            avoided = round(-avg_ret, 2)
+            veto_ex_vals = [
+                (-float(e["excess_vs_spy_pct"]), w)
+                for e, w in bucket
+                if e.get("excess_vs_spy_pct") is not None
+            ]
+            veto_avg_ex = (
+                round(sum(v * w for v, w in veto_ex_vals) / sum(w for _, w in veto_ex_vals), 2)
+                if veto_ex_vals
+                else None
+            )
             veto_gated = n_raw < MIN_CALIBRATION_SAMPLES
             veto_eff_w = 0.0 if veto_gated else round(min(1.0, n_raw / float(FULL_CALIBRATION_SAMPLES)), 4)
+            if avg_ret <= 0:
+                ret_clause = f"否决后标的平均 {avg_ret:+.2f}%（均规避回撤 {abs(avg_ret):.2f}%）"
+            else:
+                ex_clause = (
+                    f"，相对基准仍规避跑输 +{veto_avg_ex:.2f}pp"
+                    if (veto_avg_ex is not None and veto_avg_ex > 0)
+                    else (f"，期间跑赢基准 {abs(veto_avg_ex):.2f}pp" if veto_avg_ex is not None else "")
+                )
+                ret_clause = f"否决后标的绝对均值 {avg_ret:+.2f}%（防守踏空 {avg_ret:.2f}%{ex_clause}）"
             note = (
                 f"成功排雷率 {save_rate:.0f}%（实盘N={n_live_pb}/回放N={n_replay_pb}）· "
-                f"否决后标的平均 {avg_ret:+.2f}%（维持一票否决硬门控）"
+                f"{ret_clause}（维持一票否决硬门控）"
             )
             calibrations.append(
                 PlaybookCalibration(
@@ -2394,10 +2612,8 @@ def _compute_calibrations_and_summary(
                     replay_samples=n_replay_pb,
                     win_rate_pct=save_rate,
                     avg_return_pct=avg_ret,
-                    avg_excess_pct=avoided,
-                    benchmark_matched_samples=sum(
-                        1 for e, _ in bucket if e.get("excess_vs_spy_pct") is not None
-                    ),
+                    avg_excess_pct=veto_avg_ex,
+                    benchmark_matched_samples=len(veto_ex_vals),
                     score_adj=0,
                     sample_gated=veto_gated,
                     effective_weight=veto_eff_w,
@@ -2512,7 +2728,11 @@ def _compute_calibrations_and_summary(
 
     veto_cal = next((c for c in calibrations if c.key == "ice_veto_guard"), None)
     veto_save_rate = veto_cal.win_rate_pct if veto_cal else None
-    veto_avoided = veto_cal.avg_excess_pct if veto_cal else None
+    veto_avoided = (
+        round(-float(veto_cal.avg_return_pct), 2)
+        if (veto_cal and veto_cal.avg_return_pct is not None)
+        else None
+    )
 
     long_cals = [c for c in calibrations if c.key != "ice_veto_guard" and c.samples >= 2 and c.win_rate_pct is not None]
     long_cals_sorted = sorted(

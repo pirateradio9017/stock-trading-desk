@@ -1231,6 +1231,8 @@ def resolve_research_schedule(
         return ScheduleSlotDecision(True, False, session, window, "baseline_2h")
 
     if sched == SCHEDULE_CROSS_MARKET_CRON:
+        if is_us_equity_and_futures_closed(now_utc):
+            return ScheduleSlotDecision(False, False, session, window, "holiday_closed_skip")
         return ScheduleSlotDecision(True, False, session, window, "cross_market_close_open")
 
     if sched == SCHEDULE_REBALANCE_CRON:

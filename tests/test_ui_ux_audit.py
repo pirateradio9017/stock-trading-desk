@@ -81,6 +81,15 @@ def test_frontend_polling_visibility_and_tab_contracts() -> None:
     assert "STORE.tab" not in script, "Regression: broken STORE.tab reference must be STORE.activeTab"
     assert 'if (STORE.activeTab !== "chains") switchTab("chains");' in script
     assert "if (document.hidden) return;" in script
+    assert "MAX_STALE_FOLLOWUPS" in script, "Expected capped stale-cache followup retries"
+    assert "closedBackoff ? 240000" in script, "Expected closed-market backoff inside onResume()"
+    assert "patchHeroKpis" in script and "vixNoteDisplay" in _extract_js_fn(script, "patchHeroKpis")
+    assert "const engineName = rawEngine.includes(\"gemini\")" in script, "Expected dynamic engine label instead of hardcoded DeepSeek"
+    assert "const isStaleAnchor" in _extract_js_fn(script, "splitNextGate"), "Expected stale anchor date replacement for 今晚/今日 labels"
+    gate_fn = _extract_js_fn(script, "buildNextGateInnerHtml")
+    assert "milestone.et_short" in gate_fn and "milestone.primary_gate_str" in gate_fn and "milestone.cash_open_str" in gate_fn, (
+        "Expected buildNextGateInnerHtml to consume get_next_us_market_milestone() schema keys"
+    )
 
     node_probe = "\n".join(
         [
@@ -170,6 +179,12 @@ STORE.health = { llmUsage: { fp_cache_reused: false, gate_hit_count: 4, prompt_t
 const paidTele = resolveEngineTelemetryMeta();
 if (paidTele.chipText.includes("指纹缓存复用") || paidTele.detailText.includes("0 额外 DeepSeek 消耗") || paidTele.chipText !== "DS 前缀命中 70%") {
   throw new Error("Paid DeepSeek run mislabeled as fp_cache: " + JSON.stringify(paidTele));
+}
+// Gemini engine must label as Gemini, not DeepSeek
+STORE.health = { llmUsage: { engine: "gemini", model: "gemini-3.8-flash", fp_cache_reused: false, prompt_tokens: 4000, cached_tokens: 2000 } };
+const gemTele = resolveEngineTelemetryMeta();
+if (!gemTele.chipText.startsWith("Gemini ") || !gemTele.detailText.includes("Gemini")) {
+  throw new Error("Gemini engine mislabeled: " + JSON.stringify(gemTele));
 }
 console.log("UX_CONTRACT_OK");
 """,
