@@ -419,6 +419,7 @@ def test_directional_ruler_repair_syncs_plain_and_summary_and_extended_watch_gat
         update={
             "price": 298.75,
             "ahPrice": 320.60,
+            "ahTsUtc": now_utc.isoformat(),
             "ahChg": 7.32,
             "ahSession": "AFTER_HOURS",
             "ahTradeDate": "2026-12-18",

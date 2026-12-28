@@ -458,7 +458,9 @@ def test_p0_2_watch_gates_and_auditor_use_extended_price_and_resync_blindbox_sta
     )
     # Verify non-standard "OVERNIGHT" ahSession in NIGHT_SESSION suppresses stale pre-gap bracket (181.2 > accel 178.0)
     q_avgo_overnight = QuoteItem.model_construct(
-        **{**q_avgo.model_dump(), "ahSession": "OVERNIGHT"}
+        # This alias test requires a live print. The original five-minute-old
+        # sample is outside the now shared 18-second extended-session window.
+        **{**q_avgo.model_dump(), "ahSession": "OVERNIGHT", "ahTsUtc": now_pre.isoformat()}
     )
     mkt_overnight = _make_snapshot(
         {"AVGO": _build_ohlcv_series("AVGO", dates, closes_avgo, quote=q_avgo_overnight)},

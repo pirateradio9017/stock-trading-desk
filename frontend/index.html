@@ -1785,7 +1785,7 @@
         if (!STORE.live?.quotes?.length && STORE.state) {
           for (const s of (STORE.state.setups || [])) {
             if (s?.symbol && numOrNull(s.last_price) !== null) {
-              m[s.symbol] = { sym: s.symbol, name: normalizeCohrCnName(s.name || ASSET_CN[s.symbol] || s.symbol), price: s.last_price, chg: null, tsUtc: s.as_of || "" };
+              m[s.symbol] = { sym: s.symbol, fromResearchSnapshot: true, name: normalizeCohrCnName(s.name || ASSET_CN[s.symbol] || s.symbol), price: s.last_price, chg: null, tsUtc: s.as_of || "" };
             }
           }
           for (const mc of (STORE.state.macro || [])) {
@@ -2725,9 +2725,8 @@
           if (!sym || level === null || level <= 0) continue;
           const q = qm[sym];
           if (!q) continue;
-          const eff = typeof effectiveQuoteDisplay === "function" ? effectiveQuoteDisplay(q) : null;
-          const px = eff && numOrNull(eff.price) !== null ? eff.price : numOrNull(q.price);
-          if (px === null || px <= 0) continue;
+          const px = watchGatePrice(q, STORE.live?.marketSession);
+          if (px === null) continue;
           const distPct = ((px - level) / level) * 100;
           const absDistPct = Math.abs(distPct);
           const lvlTxt = level >= 1000 ? level.toFixed(0) : (level < 10 ? level.toFixed(3) : level.toFixed(2));
@@ -3753,7 +3752,39 @@
           || ["BIL", "SGOV", "SHV", "USFR", "TBIL"].includes(String(r.symbol || "").toUpperCase());
       }
 
+      // Match the bridge's event-time rules. A refreshed file cannot renew an old print.
+      function watchGatePrice(q, session, now = Date.now()) {
+        if (!q || q.fromResearchSnapshot || q.stale || q.isStale || q.tradingHalted) return null;
+        const norm = s => s === "OVERNIGHT" ? "NIGHT_SESSION" : s;
+        const sess = norm(session);
+        const extended = ["PRE_MARKET", "AFTER_HOURS", "NIGHT_SESSION"].includes(sess);
+        let price = numOrNull(q.price);
+        let stamp = q.tsUtc || q.fetchedAtUtc;
+        if (extended && ["ahPrice", "ahSession", "ahTsUtc", "tsUtc", "fetchedAtUtc"].some(k => k in q)) {
+          if (norm(q.ahSession) !== sess) return null;
+          price = numOrNull(q.ahPrice);
+          stamp = q.ahTsUtc;
+          if (!stamp) {
+            if (!q.fetchedAtUtc || !q.ahTradeDate) return null;
+            const et = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+              timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23"
+            }).formatToParts(now).map(p => [p.type, p.value]));
+            const tradeDay = new Date(Date.UTC(+et.year, +et.month - 1, +et.day + (+et.hour >= 21 ? 1 : 0)));
+            if (q.ahTradeDate !== tradeDay.toISOString().slice(0, 10)) return null;
+            stamp = q.fetchedAtUtc;
+          }
+        } else if (sess && !extended && !["REGULAR", "INTRADAY"].includes(sess)) {
+          return null;
+        }
+        if (stamp != null) {
+          const age = now - Date.parse(stamp);
+          if (!Number.isFinite(age) || age < -30000 || age > (extended ? 18000 : 1800000)) return null;
+        }
+        return price !== null && price > 0 ? price : null;
+      }
+
       const SETUP_EXEC_STATUS_MAP = {
+        QUOTE_PENDING: ["mid", "报价待核验"],
         IN_ENTRY_ZONE: ["ok", "买区内可执行"],
         ABOVE_ENTRY_ZONE_WAIT: ["mid", "偏离买区·勿追"],
         BELOW_BUY_ZONE_ABOVE_STOP: ["mid", "买区下沿·贴止损"],
@@ -3779,6 +3810,16 @@
         return [null, null];
       }
 
+      function setupQuoteDisplay(q) {
+        const eff = effectiveQuoteDisplay(q);
+        const sess = STORE.live?.marketSession;
+        if (!eff || !["AFTER_HOURS", "PRE_MARKET", "NIGHT_SESSION", "OVERNIGHT"].includes(sess)) return eff;
+        const price = watchGatePrice(q, sess);
+        if (price === null) return null;
+        const isPre = sess === "PRE_MARKET", isNight = sess === "NIGHT_SESSION" || sess === "OVERNIGHT";
+        return { ...eff, price, isPre, isNight, extTag: isPre ? "盘前" : (isNight ? "夜盘" : "盘后") };
+      }
+
       function resolveEffectiveSetupExecStatus(row, qm = null) {
         if (!row) return "";
         if (isSetupCashPark(row)) return "CASH_PARK_ACTIVE";
@@ -3794,31 +3835,19 @@
           ? qm
           : (typeof quoteMap === "function" ? quoteMap() : null);
         const q = map ? map[row.symbol] : null;
-        const eff = (q && typeof effectiveQuoteDisplay === "function") ? effectiveQuoteDisplay(q) : null;
-        const lp = (eff && numOrNull(eff.price) !== null) ? eff.price : numOrNull(row.last_price);
+        const sess = STORE.live?.marketSession;
+        const active = ["INTRADAY", "REGULAR", "PRE_MARKET", "NIGHT_SESSION", "OVERNIGHT", "AFTER_HOURS"].includes(sess);
+        const lp = active ? watchGatePrice(q, sess) : (numOrNull(q?.price) ?? numOrNull(row.last_price));
+        if ((active && lp === null) || q?.isStale || q?.stale) return "QUOTE_PENDING";
         const inv = numOrNull(row.invalidation_price);
-        const liveSess = (typeof STORE !== "undefined" && STORE?.live?.marketSession) ? STORE.live.marketSession : "OFF_HOURS";
-        if (inv !== null && lp !== null && lp < inv) {
-          return (eff?.isNight || eff?.isPre) ? "STOP_BREACHED_INVALIDATED" : "STOP_BREACHED";
-        }
-        if (
-          inv !== null
-          && liveSess === "AFTER_HOURS"
-          && q
-          && q.ahSession === "AFTER_HOURS"
-          && numOrNull(q.ahPrice) !== null
-          && numOrNull(q.ahPrice) < inv
-        ) {
-          return "STOP_BREACHED_INVALIDATED";
+        const eps = 1e-9;
+        if (inv !== null && lp !== null && lp <= inv + eps) {
+          return active && !["REGULAR", "INTRADAY"].includes(sess) ? "STOP_BREACHED_INVALIDATED" : "STOP_BREACHED";
         }
         const [ezLow, ezHigh] = parseSetupEntryZoneBounds(row.entry_zone);
-        if (ezHigh !== null && lp !== null && lp > ezHigh * 1.005) {
-          return "ABOVE_ENTRY_ZONE_WAIT";
-        }
-        if (ezLow !== null && inv !== null && lp !== null && lp >= inv && lp < ezLow * 0.998) {
-          return "BELOW_BUY_ZONE_ABOVE_STOP";
-        }
-        if (ezLow !== null && ezHigh !== null && lp !== null && lp >= ezLow * 0.998 && lp <= ezHigh * 1.005) {
+        if (lp !== null && ezLow !== null && ezHigh !== null) {
+          if (lp > ezHigh + eps) return "ABOVE_ENTRY_ZONE_WAIT";
+          if (lp < ezLow - eps) return "BELOW_BUY_ZONE_ABOVE_STOP";
           return "IN_ENTRY_ZONE";
         }
         return row.execution_status || "";
@@ -3830,16 +3859,7 @@
         if ((numOrNull(r.position_pct) || 0) <= 0) return false;
         if (r.category === "avoid" || r.technicals?.ice_veto || isSetupCashPark(r)) return false;
         if (r.risk_guide && r.risk_guide.eligible === false) return false;
-        const st = resolveEffectiveSetupExecStatus(r, qm);
-        if (
-          st === "ABOVE_ENTRY_ZONE_WAIT"
-          || st === "STOP_BREACHED"
-          || st === "STOP_BREACHED_INVALIDATED"
-          || st === "VETO_AVOID"
-        ) {
-          return false;
-        }
-        return true;
+        return resolveEffectiveSetupExecStatus(r, qm) === "IN_ENTRY_ZONE";
       }
 
       function isSetupWatchCard(r) {
@@ -4316,7 +4336,7 @@
           const netRr = numOrNull(row.risk_guide?.net_reward_risk);
           const rawRr = numOrNull(row.reward_risk);
           const dispRr = netRr ?? rawRr;
-          const eff = effectiveQuoteDisplay(qm[row.symbol]);
+          const eff = setupQuoteDisplay(qm[row.symbol]);
           const lp = (eff && numOrNull(eff.price) !== null) ? eff.price : numOrNull(row.last_price);
           const extTag = (eff && numOrNull(eff.price) !== null) ? (eff.extTag || "") : "";
           const isNightDisp = Boolean(eff && eff.isNight && numOrNull(eff.price) !== null);
@@ -4474,7 +4494,7 @@
             const pMap = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(dObj).map(p => [p.type, p.value]));
             return `${pMap.month}/${pMap.day} ${pMap.hour === "24" ? "00" : pMap.hour}:${pMap.minute} 美东`;
           };
-          const primaryTs = (isNightDisp || isPre)
+          const primaryTs = (isNightDisp || isPre || extTag === "盘后")
             ? (ahTsDisp || qLive?.tsUtc || row.as_of)
             : (qLive?.tsUtc || row.as_of);
           const asOfEtTxt = formatEtSub(primaryTs, isNightDisp ? "23H夜盘实时" : (isPre ? "盘前实时" : "实盘快照"));
@@ -4483,8 +4503,9 @@
             (ahSess === "PRE_MARKET" && liveSess !== "PRE_MARKET") ||
             (ahSess === "NIGHT_SESSION" && liveSess !== "NIGHT_SESSION") ||
             (ahSess === "AFTER_HOURS" && (liveSess === "PRE_MARKET" || liveSess === "NIGHT_SESSION"));
-          const liveBreach = Boolean(inv !== null && lp !== null && lp < inv);
-          const showExtSub = !ahSessionMismatch && (
+          const effExecStatus = resolveEffectiveSetupExecStatus(row, qm);
+          const liveBreach = ["STOP_BREACHED", "STOP_BREACHED_INVALIDATED"].includes(effExecStatus);
+          const showExtSub = effExecStatus !== "QUOTE_PENDING" && !ahSessionMismatch && (
             (isNightDisp && ahChgVal !== null) ||
             (isPre && ahChgVal !== null) ||
             (ahPx !== null && lp !== null && Math.abs(ahPx - lp) >= 0.01)
@@ -4534,7 +4555,6 @@
             bzLeftPct = rawL;
             bzWidthPct = Math.min(98 - bzLeftPct, Math.max(3.5, rawR - rawL));
           }
-          const effExecStatus = resolveEffectiveSetupExecStatus(row, qm);
           const execMeta = effExecStatus ? (SETUP_EXEC_STATUS_MAP[effExecStatus] || null) : null;
           const execPillHtml = execMeta
             ? `<span class="q-chip setup-exec-pill ${execMeta[0]}" data-setup-exec title="执行态：${esc(execMeta[1])}">${esc(execMeta[1])}</span>`
@@ -4545,7 +4565,8 @@
             : null;
           let extRiskHtml = "";
           let extRiskIsBreach = false;
-          if (extRisk && (!ahSessionMismatch || extRisk.status === "STOP_BREACHED_INVALIDATED")) {
+          if (extRisk && effExecStatus !== "QUOTE_PENDING" && !ahSessionMismatch
+              && (extRisk.status !== "STOP_BREACHED_INVALIDATED" || liveBreach)) {
             extRiskIsBreach = extRisk.status === "STOP_BREACHED_INVALIDATED";
             const extSessCn = extRisk.session === "NIGHT_SESSION" ? "夜盘" : (extRisk.session === "PRE_MARKET" ? "盘前" : (extRisk.session === "AFTER_HOURS" ? "盘后" : "扩展盘"));
             const gapVal = numOrNull(extRisk.ext_gap_pct);
@@ -4694,7 +4715,32 @@
         document.querySelectorAll(".setup-card[data-setup-sym]").forEach(card => {
           const sym = card.getAttribute("data-setup-sym");
           const q = qm[sym];
-          const eff = effectiveQuoteDisplay(q);
+          const eff = setupQuoteDisplay(q);
+          const setupRow = (STORE.state?.setups || []).find(r => r && r.symbol === sym) || null;
+          const nextExec = setupRow ? resolveEffectiveSetupExecStatus(setupRow, qm) : "";
+          const execEl = card.querySelector("[data-setup-exec]");
+          const nextMeta = SETUP_EXEC_STATUS_MAP[nextExec];
+          if (execEl && nextMeta) {
+            execEl.hidden = false;
+            execEl.className = "q-chip setup-exec-pill " + nextMeta[0];
+            execEl.textContent = nextMeta[1];
+            execEl.title = "执行态：" + nextMeta[1];
+          }
+          if (setupRow && (STORE.setupView === "actionable" || STORE.setupCategory === "actionable")) {
+            card.hidden = !isSetupActionable(setupRow, qm);
+          } else if (card.hidden) {
+            card.hidden = false;
+          }
+          if (nextExec === "QUOTE_PENDING") {
+            const pending = card.querySelector("[data-setup-ah]");
+            if (pending) {
+              pending.hidden = false;
+              pending.textContent = "等待有效报价";
+            }
+            const risk = card.querySelector("[data-setup-ext-risk]");
+            if (risk) risk.hidden = true;
+            return;
+          }
           if (!eff || numOrNull(eff.price) === null) return;
           const pxValStr = fmtPrice(sym, eff.price);
           const curEl = card.querySelector(".setup-cur-px");
@@ -4725,7 +4771,7 @@
           }
           const asOfEl = card.querySelector("[data-setup-asof]");
           if (asOfEl && q) {
-            const tsIso = (eff.isNight || eff.isPre) ? (q.ahTsUtc || q.tsUtc) : q.tsUtc;
+            const tsIso = eff.extTag ? (q.ahTsUtc || q.fetchedAtUtc) : q.tsUtc;
             if (tsIso) {
               const dObj = new Date(tsIso);
               if (!Number.isNaN(dObj.getTime())) {
@@ -4735,20 +4781,8 @@
             }
           }
           const ahEl = card.querySelector("[data-setup-ah]");
-          const setupRow = (STORE.state?.setups || []).find(r => r && r.symbol === sym) || null;
-          const execEl = card.querySelector("[data-setup-exec]");
-          if (execEl && setupRow) {
-            const nextExec = resolveEffectiveSetupExecStatus(setupRow, qm);
-            const nextMeta = nextExec ? (SETUP_EXEC_STATUS_MAP[nextExec] || null) : null;
-            if (nextMeta) {
-              execEl.hidden = false;
-              execEl.className = `q-chip setup-exec-pill ${nextMeta[0]}`.trim();
-              execEl.textContent = nextMeta[1];
-              execEl.title = `执行态：${nextMeta[1]}`;
-            }
-          }
           if (ahEl && q) {
-            const liveBreach = Number.isFinite(inv) && eff.price < inv;
+            const liveBreach = nextExec === "STOP_BREACHED" || (nextExec === "STOP_BREACHED_INVALIDATED" && liveSess !== "AFTER_HOURS");
             const ahP = numOrNull(q.ahPrice);
             const ahC = numOrNull(q.ahChg);
             const ahSess = q.ahSession || null;
@@ -4757,14 +4791,7 @@
               (ahSess === "PRE_MARKET" && liveSess !== "PRE_MARKET") ||
               (ahSess === "NIGHT_SESSION" && liveSess !== "NIGHT_SESSION") ||
               (ahSess === "AFTER_HOURS" && (liveSess === "PRE_MARKET" || liveSess === "NIGHT_SESSION"));
-            const isAhBreach = Boolean(
-              !mismatch &&
-              liveSess === "AFTER_HOURS" &&
-              ahSess === "AFTER_HOURS" &&
-              ahP !== null &&
-              Number.isFinite(inv) &&
-              ahP < inv
-            );
+            const isAhBreach = Boolean(liveSess === "AFTER_HOURS" && nextExec === "STOP_BREACHED_INVALIDATED");
             const breachHtml = liveBreach
               ? `<span class="setup-ah-breach">⚠ 跌破防守位（现价 &lt; ${esc(fmtPrice(sym, inv))}）</span>`
               : (isAhBreach ? `<span class="setup-ah-breach">⚠ 盘后破位失效（盘后价 &lt; ${esc(fmtPrice(sym, inv))}）</span>` : "");
@@ -4800,21 +4827,24 @@
                 extRiskEl.className = "setup-ext-risk-banner";
                 extRiskEl.hidden = false;
                 extRiskEl.innerHTML = `<strong>⚠ ${esc(extSessCn)}追高预警：</strong>跳空 +${gapPct.toFixed(2)}% · 追价止损距 ${stopDistPct.toFixed(1)}% · 追价R/R 1:${chaseRr.toFixed(2)}`;
-              } else if (liveSess === "INTRADAY") {
+              } else {
                 extRiskEl.hidden = true;
               }
             }
-          }
-          if (setupRow && (STORE.setupView === "actionable" || STORE.setupCategory === "actionable")) {
-            card.hidden = !isSetupActionable(setupRow, qm);
-          } else if (card.hidden) {
-            card.hidden = false;
           }
         });
         updateHeroQuickJump();
         const allRows = Array.isArray(STORE.state?.setups) ? STORE.state.setups : [];
         const byMl = STORE.mainlineFilter ? allRows.filter(r => r.mainline === STORE.mainlineFilter) : allRows;
-        const liveActionableCnt = byMl.filter(r => isSetupActionable(r, qm)).length;
+        const activeRows = byMl.filter(r => isSetupActionable(r, qm));
+        const liveActionableCnt = activeRows.length;
+        if (STORE.setupView === "actionable" || STORE.setupCategory === "actionable") {
+          const shown = new Set(Array.from(document.querySelectorAll("#setupCards .setup-card[data-setup-sym]"), el => el.dataset.setupSym));
+          if (shown.size !== liveActionableCnt || activeRows.some(row => !shown.has(row.symbol))) {
+            renderSetupRadar();
+            return;
+          }
+        }
         const qActCntEl = document.querySelector('#setupQuickBar [data-setup-view="actionable"] .sqn-cnt');
         if (qActCntEl) qActCntEl.textContent = String(liveActionableCnt);
         const catActBtn = document.querySelector('#setupCategories [data-setup-category="actionable"]');
@@ -6005,6 +6035,7 @@
         try {
           const r = await fetchJson("live", "/api/live", force, force ? 15000 : 14500);
           if (r.notModified) {
+            if (STORE.state) { renderHeroWatchGates(); patchSetupsLive(); }
             STORE.liveSource = "network"; STORE.liveErr = "";
             markPollSuccess("live");
             return;
@@ -6021,6 +6052,7 @@
           if (inFlight.live) return;
           markPollFailure("live");
           STORE.liveErr = "行情同步失败";
+          if (STORE.state) { renderHeroWatchGates(); patchSetupsLive(); }
           renderQuoteRibbon();
         } finally { STORE.liveBusy = Boolean(inFlight.live); updateSyncPill(); }
       }

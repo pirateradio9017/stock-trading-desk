@@ -211,8 +211,8 @@ def _build_meta_watch_gates(
         if not sym:
             continue
         q = market.get_quote(sym) if hasattr(market, "get_quote") else None
-        px = _effective_watch_gate_quote_price(q, mkt_sess)
-        if px is not None and not (0 < m.flip < px < m.accel):
+        px = _effective_watch_gate_quote_price(q, mkt_sess, market.fetched_at_utc)
+        if px is not None and not (0 < m.flip <= px < m.accel):
             continue
         if not (0 < m.flip < m.accel):
             continue

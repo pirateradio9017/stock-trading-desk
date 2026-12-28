@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import math
 import re
 from dataclasses import dataclass, field
@@ -16,6 +16,7 @@ from src.config import (
     SYMBOL_SPEC_MAP,
     TZ_ET,
     get_next_us_market_milestone,
+    get_us_trade_date,
     is_us_trading_day,
     is_us_weekend_closed,
 )
@@ -1459,25 +1460,38 @@ _AUDIT_ML_BUCKET_PCT_RE = re.compile(r"(?<![A-Z0-9])(M[1-5])\s*[（(]\s*(\d+(?:\
 _AUDIT_INDEP_BUCKET_PCT_RE = re.compile(r"独立\s*[（(]\s*(\d+(?:\.\d+)?)\s*%\s*[）)]")
 
 
-def resolve_effective_watch_gate_price(q: Any, market_session: str) -> float | None:
-    """Resolve active-session live price for watch_gates (extended ahPrice in NIGHT/PRE/AFTER, else regular price)."""
-    if q is None:
+def resolve_effective_watch_gate_price(q: Any, market_session: str, now: datetime) -> float | None:
+    """Check the anchor against the quote event time, never the later publication time."""
+    if q is None or any(getattr(q, flag, False) for flag in ("stale", "isStale", "tradingHalted")):
         return None
-    sess_u = str(market_session or "").strip().upper()
-    if sess_u in {"NIGHT_SESSION", "OVERNIGHT", "PRE_MARKET", "AFTER_HOURS"}:
-        q_ah_sess = str(getattr(q, "ahSession", None) or "").strip().upper()
-        ah_px = getattr(q, "ahPrice", None)
-        sess_ok = (
-            not q_ah_sess
-            or q_ah_sess == sess_u
-            or ({sess_u, q_ah_sess} <= {"NIGHT_SESSION", "OVERNIGHT"})
-        )
-        if sess_ok and ah_px is not None and math.isfinite(float(ah_px)) and float(ah_px) > 0:
-            return float(ah_px)
-    reg_px = getattr(q, "price", None)
-    if reg_px is not None and math.isfinite(float(reg_px)) and float(reg_px) > 0:
-        return float(reg_px)
-    return None
+    session = market_session.upper().replace("OVERNIGHT", "NIGHT_SESSION")
+    extended = session in {"NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS"}
+    if extended:
+        if str(getattr(q, "ahSession", "")).upper().replace("OVERNIGHT", "NIGHT_SESSION") != session:
+            return None
+        price = getattr(q, "ahPrice", None)
+        stamp = getattr(q, "ahTsUtc", None)
+        if not stamp:
+            trade_day = get_us_trade_date(now)
+            if getattr(q, "ahTradeDate", None) != trade_day.isoformat():
+                return None
+            stamp = getattr(q, "fetchedAtUtc", None)
+    elif session in {"REGULAR", "INTRADAY"}:
+        price = getattr(q, "price", None)
+        stamp = getattr(q, "tsUtc", None) or getattr(q, "fetchedAtUtc", None)
+    else:
+        return None
+    if not stamp or isinstance(price, bool) or not isinstance(price, (float, int)):
+        return None
+    try:
+        dt = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if not -30 <= (now - dt).total_seconds() <= (18 if extended else 1800):
+        return None
+    return float(price) if math.isfinite(price) and price > 0 else None
 
 
 def _resync_stance_after_auditor_setup_repair(setups: list[Any]) -> str:
@@ -2674,8 +2688,8 @@ def audit_and_repair_state(
             if not sym:
                 continue
             q_g = bundle.market.get_quote(sym)
-            px_g = resolve_effective_watch_gate_price(q_g, aud_sess)
-            if px_g is not None and not (0 < ml.flip < px_g < ml.accel):
+            px_g = resolve_effective_watch_gate_price(q_g, aud_sess, bundle.market.fetched_at_utc)
+            if px_g is not None and not (0 < ml.flip <= px_g < ml.accel):
                 continue
             if not (0 < ml.flip < ml.accel):
                 continue
