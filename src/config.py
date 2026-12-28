@@ -612,7 +612,8 @@ TZ_CN = ZoneInfo("Asia/Shanghai")
 TZ_UTC = timezone.utc
 
 SESSION_WINDOWS_ET: dict[str, tuple[time, time] | time] = {
-    "NIGHT_SESSION": (time(21, 0), time(4, 0)),
+    "NIGHT_SESSION": (time(21, 0), time(3, 55)),
+    "TRANSITION_PAUSE": (time(3, 55), time(4, 0)),
     "PRE_MARKET": (time(4, 0), time(9, 30)),
     "INTRADAY": (time(9, 30), time(15, 30)),
     "MARKET_CLOSE": time(16, 0),
@@ -1062,11 +1063,7 @@ def is_overnight_capture_window(dt: datetime | None = None) -> bool:
     d = et.date()
     t = et.time()
     if et >= NIGHT_SESSION_23H_EFFECTIVE_ET:
-        if t >= time(21, 0) and is_us_trading_day(d + timedelta(days=1)):
-            return True
-        if t < time(4, 0) and is_us_trading_day(d):
-            return True
-        return False
+        return get_market_session(now_utc) == "NIGHT_SESSION"
     # Pre-23/5 ATS overnight window (Sun-Thu 20:00-04:00 ET ahead of a US trading day)
     if t >= time(20, 0) and is_us_trading_day(d + timedelta(days=1)):
         return True
@@ -1077,7 +1074,7 @@ def is_overnight_capture_window(dt: datetime | None = None) -> bool:
 
 def get_market_session(
     dt: datetime | None = None,
-) -> Literal["NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "OFF_HOURS", "HOLIDAY"]:
+) -> Literal["NIGHT_SESSION", "TRANSITION_PAUSE", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "OFF_HOURS", "HOLIDAY"]:
     """Classify an instant into the live US market session in America/New_York (with 23/5 Night Session).
 
     Naive ``datetime`` inputs are interpreted as UTC; ``None`` uses the current UTC time.
@@ -1094,7 +1091,9 @@ def get_market_session(
         if t < time(4, 0):
             if is_us_market_holiday(d):
                 return "HOLIDAY"
-            return "NIGHT_SESSION" if is_us_trading_day(d) else "OFF_HOURS"
+            if not is_us_trading_day(d):
+                return "OFF_HOURS"
+            return "TRANSITION_PAUSE" if t >= time(3, 55) else "NIGHT_SESSION"
 
     if is_us_market_holiday(d):
         return "HOLIDAY"
@@ -1184,7 +1183,7 @@ class ScheduleSlotDecision:
 
     run: bool
     catchup_rebalance: bool
-    session: Literal["NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "OFF_HOURS", "HOLIDAY"]
+    session: Literal["NIGHT_SESSION", "TRANSITION_PAUSE", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "OFF_HOURS", "HOLIDAY"]
     window: Literal[
         "HOLIDAY_LOCK",
         "INTRADAY_LOCK",

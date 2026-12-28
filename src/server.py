@@ -36,7 +36,7 @@ from src.ingestion.market_data import fetch_market_snapshot
 from src.ingestion.news_aggregator import fetch_aggregated_news
 from src.models.schemas import HealthResponse, LiveResponse, NewsResponse, StateResponse
 from src.pipeline import atomic_write_json, run_pipeline
-from src.storage import resolve_committed_artifact_path
+from src.storage import InvalidBatchError, resolve_committed_artifact_path
 from src.scheduler import (
     DeskScheduler,
     SchedulerConfig,
@@ -60,6 +60,7 @@ class ServerHealthResponse(HealthResponse):
     runtimeMode: str = "local"
     schedulerEnabled: bool = False
     pipelineRunning: bool = False
+    breakingReceipts: dict[str, str] | None = None
     fastEventMode: bool = False
     eventPulseActive: bool = False
     eventPulseLabel: str | None = None
@@ -180,9 +181,13 @@ def _data_dir() -> Path:
     return load_settings().data_dir
 
 
-def _state_file_path(data_dir: Path | None = None) -> Path:
+def _state_file_path(data_dir: Path | None = None) -> Path | None:
     base = data_dir or _data_dir()
-    return resolve_committed_artifact_path(base / "state.json", "state")
+    try:
+        return resolve_committed_artifact_path(base / "state.json", "state")
+    except InvalidBatchError as exc:
+        logger.warning("State batch unavailable: %s", exc)
+        return None
 
 
 def _is_force(val: str | None) -> bool:
@@ -246,12 +251,15 @@ def _read_json_model(path: Path, model_cls: type[TModel]) -> TModel | None:
 
 def _get_hot_or_disk(
     key: str,
-    path: Path,
+    path: Path | None,
     model_cls: type[TModel],
     *,
     allow_mem_newer_than_disk: bool = False,
 ) -> tuple[_HotEntry | None, str]:
     """Load validated model from hot RAM cache or disk, auto-invalidating on file changes."""
+    if path is None:
+        _HOT_CACHE.pop(key, None)
+        return None, "BATCH_MISMATCH"
     data_dir = path.parent
     disk_sig = _file_sig(path)
     existing = _HOT_CACHE.get(key)
@@ -836,7 +844,7 @@ async def api_health(
             state_updated = format_utc_iso(synced_dt)
             state_age_min = max(0, int(round((now_utc - synced_dt).total_seconds() / 60.0)))
     if state_updated is None:
-        state_updated = _file_mtime_utc_iso(state_path)
+        state_updated = _file_mtime_utc_iso(state_path) if state_path else None
 
     live_updated_at: str | None = live_obj.updatedAt if live_obj is not None else None
     live_age_sec: int | None = None
@@ -903,6 +911,7 @@ async def api_health(
         lastPipelineReason=tele["lastPipelineReason"],  # type: ignore[arg-type]
         lastPipelineError=tele["lastPipelineError"],  # type: ignore[arg-type]
         quietSkipsCount=int(tele.get("quietSkipsCount", 0) or 0),
+        breakingReceipts=tele.get("breakingReceipts") or {},
         llmUsage=llm_usage_meta,
         build_sha=_resolve_build_sha(),
         spa_sha256=_resolve_spa_sha256(),
@@ -963,6 +972,8 @@ async def api_state(
     is_forced = _is_force(force)
     data_dir = _data_dir()
     state_path = _state_file_path()
+    if state_path is None:
+        raise HTTPException(status_code=503, detail={"ok": False, "error": "BATCH_MISMATCH"})
     if is_forced:
         _HOT_CACHE.pop("state", None)
     entry, cache_status = _get_hot_or_disk("state", state_path, StateResponse)

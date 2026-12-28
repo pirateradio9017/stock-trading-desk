@@ -26,6 +26,8 @@ _SAFE_BATCH_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 def _sanitize_batch_id(batch_id: str) -> str:
     cleaned = _SAFE_BATCH_RE.sub("_", (batch_id or "").strip())
+    if cleaned in {".", ".."}:
+        raise ValueError("invalid batch identifier")
     return cleaned[:96] or f"batch-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
 
 
@@ -160,6 +162,10 @@ def read_current_batch_pointer(data_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+class InvalidBatchError(ValueError):
+    """A commit pointer exists, but does not identify a complete local pair."""
+
+
 def resolve_committed_artifact_path(default_path: Path, kind: str) -> Path:
     """Resolve the active committed batch artifact path if `current_batch.json` is valid.
 
@@ -172,21 +178,24 @@ def resolve_committed_artifact_path(default_path: Path, kind: str) -> Path:
     data_dir = default_path.parent
     ptr = read_current_batch_pointer(data_dir)
     if ptr is None:
+        if (data_dir / CURRENT_BATCH_FILENAME).exists():
+            raise InvalidBatchError("invalid batch pointer")
         return default_path
-    state_p = data_dir / str(ptr["state_relpath"])
-    ledger_p = data_dir / str(ptr["ledger_relpath"])
-    if not (state_p.is_file() and ledger_p.is_file()):
-        return default_path
-    target = state_p if kind == "state" else ledger_p
-    # If an external caller manually overwrote the top-level file with newer content (e.g., manual repair or test),
-    # prefer the top-level file only when its mtime is strictly newer than the pointer by >1s.
-    try:
-        ptr_mtime = (data_dir / CURRENT_BATCH_FILENAME).stat().st_mtime
-        if default_path.is_file() and default_path.stat().st_mtime > ptr_mtime + 1.0:
-            return default_path
-    except OSError:
-        pass
-    return target
+    batch = ptr["batch_id"]
+    revision = ptr.get("revision", "")
+    if (not re.fullmatch(r"[A-Za-z0-9._-]{1,96}", batch) or batch in {".", ".."}
+            or not isinstance(revision, str) or not re.fullmatch(r"(?:-[0-9a-f]{12})?", revision)):
+        raise InvalidBatchError("invalid batch identifier")
+    folder = data_dir / BATCHES_DIRNAME / (batch + revision)
+    state_p, ledger_p = folder / "state.json", folder / "evolution_ledger.json"
+    if not folder.resolve().is_relative_to(data_dir.resolve()):
+        raise InvalidBatchError("invalid batch folder")
+    for key, path in (("state_relpath", state_p), ("ledger_relpath", ledger_p)):
+        if ptr[key] != f"batches/{folder.name}/{path.name}" or path.is_symlink() or not path.is_file():
+            raise InvalidBatchError("incomplete batch")
+    # Compatibility files may be rewritten after the pointer flips. Their mtime
+    # cannot establish which snapshot was committed.
+    return state_p if kind == "state" else ledger_p
 
 
 def _prune_stale_tmp_files(directory: Path, *, max_age_sec: float = 3600.0) -> None:
@@ -271,7 +280,14 @@ def commit_research_batch(
 
     with cross_process_write_lock(data_dir):
         batch_dir = data_dir / BATCHES_DIRNAME / safe_id
-        batch_dir.mkdir(parents=True, exist_ok=True)
+        # Reprocessing the same research timestamp cannot mutate an already visible pair.
+        if batch_dir.exists():
+            manifest["revision"] = "-" + uuid.uuid4().hex[:12]
+            batch_dir = batch_dir.with_name(safe_id + manifest["revision"])
+            for field in ("state_relpath", "ledger_relpath"):
+                manifest[field] = manifest[field].replace(rel_dir + "/", f"batches/{batch_dir.name}/")
+            manifest_json = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False)
+        batch_dir.mkdir(parents=True, exist_ok=False)
         # Stage ledger first, then state & manifest inside isolated batch directory.
         atomic_write_text(batch_dir / "evolution_ledger.json", ledger_json)
         if _fail_after_stage_hook is not None:
@@ -286,7 +302,7 @@ def commit_research_batch(
         atomic_write_text(data_dir / "state.json", state_json)
         atomic_write_text(data_dir / "evolution_ledger.json", ledger_json)
 
-        _prune_old_batches(data_dir, active_batch_id=safe_id, keep_batches=keep_batches)
+        _prune_old_batches(data_dir, active_batch_id=batch_dir.name, keep_batches=keep_batches)
 
     return manifest
 
@@ -323,91 +339,68 @@ def _open_cross_desk_lock_fd(lpath: Path) -> int:
         return os.open(str(lpath), os.O_RDONLY)
 
 
-def _close_cross_desk_lock_fd(fd: int | None, acquired: bool) -> None:
-    if fd is None:
-        return
-    if acquired:
-        try:
-            import fcntl  # type: ignore[import-not-found]
+def _scan_locks(lock_file: str | Path | None, deadline: float, interval: float) -> Iterator[float]:
+    """Yield remaining wait slices. Keep both OS locks until the caller closes this iterator."""
+    import tempfile
 
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+    scan = _resolve_cross_desk_lock_path(lock_file)
+    deployment = os.environ.get("STOCK_VPS_DEPLOY_LOCK", "").strip()
+    production = os.name != "nt" and (Path("/opt/stock-trading-desk").is_dir()
+                                      or Path("/opt/stock-scout-desk").is_dir())
+    if not production and scan == DEFAULT_CROSS_DESK_LOCK_PATH:
+        scan = Path(tempfile.gettempdir()) / "stock-vps-lock" / "heavy-scan.lock"
+    deploy = Path(deployment) if deployment else Path("/var/lock/stock-vps-serial-deploy.lock")
+    handles: list[int] = []
     try:
-        os.close(fd)
-    except OSError:
-        pass
+        # Lock the scan file first so queued scans cannot starve a deploy.
+        for path in [scan] + ([deploy] if deployment or production else []):
+            fd = _open_cross_desk_lock_fd(path) if path == scan else os.open(path, os.O_RDONLY)
+            handles.append(fd)
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except (BlockingIOError, PermissionError):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("cross-desk heavy scan or deployment is busy") from None
+                    yield min(remaining, max(0.01, interval))
+        yield 0.0
+    finally:
+        for fd in reversed(handles):
+            os.close(fd)
 
 
 @contextmanager
 def cross_desk_heavy_scan_lock(
-    lock_file: str | Path | None = None,
-    *,
-    timeout_sec: float = 45.0,
-    poll_interval_sec: float = 0.25,
+    lock_file: str | Path | None = None, *, timeout_sec: float = 45.0, poll_interval_sec: float = 0.25,
 ) -> Iterator[bool]:
-    """Synchronous best-effort cross-desk heavy-scan stagger lock for 1.6 GiB co-located VPS."""
-    if os.name == "nt":
-        yield True
-        return
-    lpath = _resolve_cross_desk_lock_path(lock_file)
-    fd: int | None = None
-    acquired = False
+    waits = _scan_locks(lock_file, time.monotonic() + timeout_sec, poll_interval_sec)
     try:
-        import fcntl  # type: ignore[import-not-found]
-
-        fd = _open_cross_desk_lock_fd(lpath)
-        deadline = time.monotonic() + max(0.5, float(timeout_sec))
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
+        for delay in waits:
+            if not delay:
                 break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    logger.warning("Cross-desk heavy scan lock %s busy after %.1fs; proceeding", lpath, timeout_sec)
-                    break
-                time.sleep(poll_interval_sec)
-    except Exception as exc:
-        logger.warning("Cross-desk heavy scan lock %s unavailable (%s); proceeding", lpath, exc)
-    try:
-        yield acquired
+            time.sleep(delay)
+        yield True
     finally:
-        _close_cross_desk_lock_fd(fd, acquired)
+        waits.close()
 
 
 @asynccontextmanager
 async def async_cross_desk_heavy_scan_lock(
-    lock_file: str | Path | None = None,
-    *,
-    timeout_sec: float = 45.0,
-    poll_interval_sec: float = 0.25,
+    lock_file: str | Path | None = None, *, timeout_sec: float = 45.0, poll_interval_sec: float = 0.25,
 ) -> AsyncIterator[bool]:
-    """Async non-blocking cross-desk stagger lock so FastAPI event loop never stalls while waiting."""
-    if os.name == "nt":
-        yield True
-        return
-    lpath = _resolve_cross_desk_lock_path(lock_file)
-    fd: int | None = None
-    acquired = False
+    waits = _scan_locks(lock_file, time.monotonic() + timeout_sec, poll_interval_sec)
     try:
-        import fcntl  # type: ignore[import-not-found]
-
-        fd = _open_cross_desk_lock_fd(lpath)
-        deadline = time.monotonic() + max(0.5, float(timeout_sec))
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
+        for delay in waits:
+            if not delay:
                 break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    logger.warning("Cross-desk heavy scan lock %s busy after %.1fs; proceeding", lpath, timeout_sec)
-                    break
-                await asyncio.sleep(poll_interval_sec)
-    except Exception as exc:
-        logger.warning("Cross-desk heavy scan lock %s unavailable (%s); proceeding", lpath, exc)
-    try:
-        yield acquired
+            await asyncio.sleep(delay)
+        yield True
     finally:
-        _close_cross_desk_lock_fd(fd, acquired)
+        waits.close()

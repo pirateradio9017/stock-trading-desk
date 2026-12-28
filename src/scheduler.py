@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import re
@@ -208,6 +209,7 @@ class ResearchRuntimeStatus:
     last_benchmarks: dict[str, float] = field(default_factory=dict)
     benchmarks_seeded_only: bool = False
     handled_breaking_ids: list[str] = field(default_factory=list)
+    breaking_receipts: dict[str, str] = field(default_factory=dict)
     quiet_skips: int = 0
     last_quiet_skip_log_at: datetime | None = None
 
@@ -223,6 +225,7 @@ class ResearchScheduleDecision:
     state_age_min: int | None = None
     fast_event_mode: bool = False
     event_context: str = ""
+    breaking_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -452,15 +455,16 @@ def _detect_breaking_wire_trigger(
     synced_utc: datetime | None,
     status: ResearchRuntimeStatus,
     now_utc: datetime,
-) -> tuple[bool, str]:
+) -> tuple[tuple[str, ...], str]:
     """Detect unhandled high-impact breaking US/macro news published in the last 12 minutes."""
     if news is None or not news.items:
-        return False, ""
+        return (), ""
     us_closed = is_us_equity_and_futures_closed(now_utc)
     handled = set(status.handled_breaking_ids)
     hits: list[str] = []
+    ids: list[str] = []
     for item in news.items[:15]:
-        if item.event_id in handled:
+        if not item.event_id or item.event_id in handled or item.event_id in ids:
             continue
         if not _is_breaking_wire_item(item, us_markets_closed=us_closed):
             continue
@@ -472,12 +476,13 @@ def _detect_breaking_wire_trigger(
             continue
         if synced_utc is not None and pub_utc < synced_utc - timedelta(seconds=59):
             continue
+        ids.append(item.event_id)
         hits.append(item.title)
         if len(hits) >= 3:
             break
     if not hits:
-        return False, ""
-    return True, "；".join(hits)
+        return (), ""
+    return tuple(ids), "；".join(hits)
 
 
 _QUIET_EXTRA_BENCHMARKS: frozenset[str] = frozenset({"BTC-USD"})
@@ -721,6 +726,7 @@ def evaluate_research_due(
                     state_age_min=state_age_min,
                     fast_event_mode=True,
                     event_context="重磅突发快讯: " + breaking_ctx,
+                    breaking_ids=breaking_ok,
                 )
 
     # Priority 3 (Event Pulse): Incremental cross-asset delta shock (10Y yield >=6bp, NQ >=1.1%, VIX >=8%, etc.).
@@ -875,21 +881,33 @@ class DeskScheduler:
                 self.status.last_benchmarks = snap
                 self.status.benchmarks_seeded_only = True
 
-    def _record_handled_breaking(self) -> None:
-        if self._load_news_cb is None:
+    def _record_breaking(self, ids: tuple[str, ...], phase: str) -> None:
+        receipts = self.status.breaking_receipts
+        for key in ids:
+            receipts.pop(key, None)
+            receipts[key] = phase
+        while len(receipts) > 40:
+            receipts.pop(next(iter(receipts)))
+        if phase == "completed":
+            self.status.handled_breaking_ids = list(dict.fromkeys(
+                [*self.status.handled_breaking_ids, *ids]))[-200:]
+
+    def _observe_breaking(self, decision, news, state, now_utc) -> None:
+        # Only the exact events admitted by the scheduling decision can be queued.
+        receipts = self.status.breaking_receipts
+        for key in list(receipts):
+            if receipts[key] in {"cooldown", "queued"}:
+                del receipts[key]
+        if decision.breaking_ids:
+            self._record_breaking(decision.breaking_ids, "queued")
             return
-        news = self._load_news_cb()
-        if news is None or not news.items:
-            return
-        seen = list(self.status.handled_breaking_ids)
-        seen_set = set(seen)
-        for it in news.items[:25]:
-            if _is_breaking_wire_item(it) and it.event_id not in seen_set:
-                seen.append(it.event_id)
-                seen_set.add(it.event_id)
-        if len(seen) > 200:
-            seen = seen[-200:]
-        self.status.handled_breaking_ids = seen
+        synced = parse_cn_timestamp_utc(state.serverSyncedAt) if state is not None else None
+        ids, _ = _detect_breaking_wire_trigger(news, synced, self.status, now_utc)
+        last = self.status.last_started_at
+        if ids and (decision.reason == "failure_backoff"
+                    or (last and 0 <= (now_utc - last).total_seconds() < self.config.research_breaking_cooldown_min * 60)
+                    or (synced and 0 <= (now_utc - synced).total_seconds() < self.config.research_event_cooldown_min * 60)):
+            self._record_breaking(ids, "cooldown")
 
     def _is_event_pulse_active(self, now_utc: datetime | None = None) -> MacroEventWindow:
         ts = now_utc or datetime.now(timezone.utc)
@@ -912,6 +930,7 @@ class DeskScheduler:
             live=live,
             news=news,
         )
+        self._observe_breaking(decision, news, state, now_utc)
         if decision.should_run and decision.fast_event_mode:
             self._research_wake_event.set()
 
@@ -987,8 +1006,10 @@ class DeskScheduler:
         while not self._stop_event.is_set():
             now_mono = loop.time()
             try:
+                session = get_market_session(datetime.now(timezone.utc))
                 should_persist = (
-                    self._last_live_persist_mono == 0.0
+                    session in {"PRE_MARKET", "AFTER_HOURS", "NIGHT_SESSION", "TRANSITION_PAUSE"}
+                    or self._last_live_persist_mono == 0.0
                     or (now_mono - self._last_live_persist_mono) >= self.config.live_persist_sec
                 )
                 await self._refresh_live_cb(should_persist)
@@ -1010,11 +1031,13 @@ class DeskScheduler:
     def _live_sleep_seconds(self, now_dt: datetime, *, in_pulse_window: bool = False) -> float:
         session = get_market_session(now_dt)
         if in_pulse_window:
-            return self.config.live_event_sec
+            return min(12.0, self.config.live_event_sec) if session in {
+                "NIGHT_SESSION", "PRE_MARKET", "AFTER_HOURS", "TRANSITION_PAUSE"
+            } else self.config.live_event_sec
         if session in {"PRE_MARKET", "INTRADAY", "AFTER_HOURS"}:
-            return self.config.live_active_sec
-        if session == "NIGHT_SESSION":
-            return self.config.live_night_sec
+            return min(12.0, self.config.live_active_sec) if session != "INTRADAY" else self.config.live_active_sec
+        if session in {"NIGHT_SESSION", "TRANSITION_PAUSE"}:
+            return min(12.0, self.config.live_night_sec)
         if session == "HOLIDAY" or is_us_equity_and_futures_closed(now_dt):
             return self.config.live_holiday_sec
         return self.config.live_idle_sec
@@ -1058,6 +1081,7 @@ class DeskScheduler:
         catchup_rebalance: bool = False,
         fast_event_mode: bool = False,
         event_context: str = "",
+        breaking_ids: tuple[str, ...] = (),
     ) -> bool:
         """Run one serialized research cycle and update runtime telemetry."""
         if self._research_lock.locked():
@@ -1065,6 +1089,7 @@ class DeskScheduler:
         async with self._research_lock:
             now_start = datetime.now(timezone.utc)
             self.status.running = True
+            self._record_breaking(breaking_ids, "running")
             self.status.fast_event_active = bool(fast_event_mode)
             self.status.last_started_at = now_start
             self.status.last_reason = reason
@@ -1076,16 +1101,15 @@ class DeskScheduler:
                 catchup_rebalance,
             )
             try:
+                # Decide callback compatibility before execution. A TypeError raised inside
+                # research must not cause a second paid request or an unrelated success receipt.
+                args = (reason, force_rebalance, catchup_rebalance)
+                options = {"fast_event_mode": fast_event_mode, "event_context": event_context}
                 try:
-                    summary = await self._run_research_cb(
-                        reason,
-                        force_rebalance,
-                        catchup_rebalance,
-                        fast_event_mode=fast_event_mode,
-                        event_context=event_context,
-                    )
+                    inspect.signature(self._run_research_cb).bind(*args, **options)
                 except TypeError:
-                    summary = await self._run_research_cb(reason, force_rebalance, catchup_rebalance)
+                    options = {}
+                summary = await self._run_research_cb(*args, **options)
                 now_done = datetime.now(timezone.utc)
                 self.status.last_finished_at = now_done
                 self.status.last_success_at = now_done
@@ -1098,7 +1122,7 @@ class DeskScheduler:
                     if snap:
                         self.status.last_benchmarks = snap
                         self.status.benchmarks_seeded_only = False
-                self._record_handled_breaking()
+                self._record_breaking(breaking_ids, "completed")
                 logger.info(
                     "Background research succeeded (reason=%s, fast_event=%s, mode=%s, model=%s, audit=%s/%s)",
                     reason,
@@ -1110,8 +1134,10 @@ class DeskScheduler:
                 )
                 return True
             except asyncio.CancelledError:
+                self._record_breaking(breaking_ids, "failed")
                 raise
             except Exception as exc:
+                self._record_breaking(breaking_ids, "failed")
                 now_fail = datetime.now(timezone.utc)
                 self.status.last_finished_at = now_fail
                 self.status.last_status = "error"
@@ -1173,6 +1199,7 @@ class DeskScheduler:
                     live=live,
                     news=news,
                 )
+                self._observe_breaking(decision, news, state, now_utc)
                 if decision.should_run:
                     await self.execute_research_once(
                         reason=decision.reason,
@@ -1180,6 +1207,7 @@ class DeskScheduler:
                         catchup_rebalance=decision.catchup_rebalance,
                         fast_event_mode=decision.fast_event_mode,
                         event_context=decision.event_context,
+                        breaking_ids=decision.breaking_ids,
                     )
                 elif decision.reason == "idle_no_material_delta":
                     last_log = self.status.last_quiet_skip_log_at
@@ -1205,6 +1233,7 @@ class DeskScheduler:
         return {
             "schedulerEnabled": bool(self.config.enabled),
             "pipelineRunning": bool(st.running),
+            "breakingReceipts": dict(st.breaking_receipts),
             "fastEventMode": bool(st.fast_event_active),
             "eventPulseActive": bool(ev_win.in_pulse_window),
             "eventPulseLabel": ev_win.active_label or None,

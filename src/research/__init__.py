@@ -234,6 +234,31 @@ LOCAL_SCOUT_US_BRIDGE_FALLBACK_PATH = (
 DEFAULT_SCOUT_US_BRIDGE_MAX_AGE_HOURS = 30.0
 
 
+def _bridge_blocked(row: dict) -> bool:
+    """Explicit vetoes override scores, tiers and conflicting positive signals."""
+    veto = row.get("veto") or {}
+    plan = row.get("trade_plan") or {}
+    ext = row.get("extended_guard") or {}
+    if not all(isinstance(value, dict) for value in (veto, plan, ext)):
+        return True
+    if any(veto.get(k) or row.get(k) for k in ("ice_veto", "hard_veto", "blacklist_veto")):
+        return True
+    if str(row.get("category", "")).lower() == "avoid" or str(row.get("conviction_tier", "")).upper() == "D":
+        return True
+    if str(ext.get("code", "")).upper() in {"EXT_GAP_BELOW_STOP", "EXT_TRADING_HALTED", "EXT_CLOCK_SKEW_QUARANTINE"}:
+        return True
+    blocked = {"NO_BUY", "AVOID_EXIT", "HOLD_TRIM", "STOP_BREACHED", "STOP_BREACHED_INVALIDATED", "VETO_AVOID"}
+    if any(str(obj.get(k) or "").strip().upper() in blocked
+           for obj in (row, plan) for k in ("action", "action_state", "execution_status")):
+        return True
+    try:
+        price = float(plan.get("price") or row.get("price") or row.get("last_price") or 0)
+        stop = float(plan.get("stop_loss") or row.get("stop_loss") or row.get("invalidation_price") or 0)
+        return not (math.isfinite(price) and math.isfinite(stop)) or 0 < price <= stop
+    except (ValueError, TypeError, OverflowError):
+        return True
+
+
 def load_scout_us_bridge(
     *,
     max_age_hours: float | None = None,
@@ -284,7 +309,9 @@ def load_scout_us_bridge(
                 event_ts = dt_gen.astimezone(timezone.utc).timestamp()
             except ValueError:
                 event_ts = None
-        basis_ts = event_ts if event_ts is not None else bridge_path.stat().st_mtime
+        if event_ts is None or not re.search(r"[T ]\d{2}:\d{2}", gen_raw):
+            return []
+        basis_ts = event_ts
         delta_sec = ref_now.timestamp() - basis_ts
         if delta_sec < -300.0 or (delta_sec / 3600.0) > eff_max_age_hours:
             return []
@@ -294,11 +321,13 @@ def load_scout_us_bridge(
         cap = max(1, min(8, int(max_picks)))
         valid: list[dict[str, object]] = []
         seen: set[str] = set()
+        disallowed = {str(it.get("symbol") or "").strip().upper() for it in picks
+                      if isinstance(it, dict) and _bridge_blocked(it)}
         for item in picks:
             if not isinstance(item, dict):
                 continue
             sym = str(item.get("symbol") or "").strip().upper()
-            if not re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym) or sym in seen:
+            if not re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z]{1,2})?", sym) or sym in seen or sym in disallowed:
                 continue
             seen.add(sym)
             row_hint: dict[str, object] = {

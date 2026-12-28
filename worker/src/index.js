@@ -828,7 +828,7 @@ function detectMarketSession(date = new Date()) {
         return { marketSession: "HOLIDAY", updatedAtEt: etShort, calendarVerified };
       }
       return {
-        marketSession: isUsTradingDayEt(et.year, et.month, et.day) ? "NIGHT_SESSION" : "OFF_HOURS",
+        marketSession: isUsTradingDayEt(et.year, et.month, et.day) ? (mins >= 235 ? "TRANSITION_PAUSE" : "NIGHT_SESSION") : "OFF_HOURS",
         updatedAtEt: etShort,
         calendarVerified,
       };

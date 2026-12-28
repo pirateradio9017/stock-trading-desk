@@ -1389,7 +1389,10 @@ process.on('beforeExit', () => {
     assert.equal(ctx.detectMarketSession(new Date('2026-12-07T01:30:00Z')).marketSession, 'OFF_HOURS'); // Sun 20:30 ET pre-launch
     assert.equal(ctx.detectMarketSession(new Date('2026-12-07T02:00:00Z')).marketSession, 'NIGHT_SESSION'); // Sun 21:00 ET launch
     assert.equal(ctx.getUsTradeDateEt(new Date('2026-12-07T02:00:00Z')), '2026-12-07');
-    assert.equal(ctx.detectMarketSession(new Date('2026-12-07T08:58:00Z')).marketSession, 'NIGHT_SESSION'); // Mon 03:58 ET
+    for (const [hm, expected] of [['08:54','NIGHT_SESSION'],['08:55','TRANSITION_PAUSE'],
+      ['08:58','TRANSITION_PAUSE'],['08:59','TRANSITION_PAUSE'],['09:00','PRE_MARKET']]) {
+      assert.equal(ctx.detectMarketSession(new Date('2026-12-07T'+hm+':00Z')).marketSession, expected);
+    }
     assert.equal(ctx.detectMarketSession(new Date('2026-12-07T09:00:00Z')).marketSession, 'PRE_MARKET'); // Mon 04:00 ET
     assert.equal(ctx.detectMarketSession(new Date('2026-12-08T01:30:00Z')).marketSession, 'OFF_HOURS'); // Mon 20:30 ET daily pause
     assert.equal(ctx.detectMarketSession(new Date('2026-12-08T02:00:00Z')).marketSession, 'NIGHT_SESSION'); // Mon 21:00 ET
@@ -1967,9 +1970,10 @@ process.on('beforeExit', () => {
         STORE: {
           state: {
             setups: [
-              { symbol: 'TLT', execution_status: 'IN_ENTRY_ZONE', position_pct: 9 },
+              { symbol: 'TLT', conviction_tier: 'A', execution_status: 'IN_ENTRY_ZONE', position_pct: 9 },
               { symbol: 'COHR', execution_status: 'ABOVE_ENTRY_ZONE_WAIT', position_pct: 6 },
-              { symbol: 'ORCL', execution_status: 'IN_ENTRY_ZONE', position_pct: 5 },
+              { symbol: 'ORCL', conviction_tier: 'B', execution_status: 'IN_ENTRY_ZONE', position_pct: 5 },
+              { symbol: 'APP', conviction_tier: 'A', execution_status: 'IN_ENTRY_ZONE', position_pct: 0 },
             ],
           },
         },
@@ -2445,6 +2449,24 @@ process.on('beforeExit', () => {
         effectiveQuoteDisplay: (q) => (q ? { price: q.price, isNight: false, isPre: false } : null),
       });
       vm.runInContext(mExec[0], execVm);
+      const zero = {symbol:'TSM', conviction_tier:'A', position_pct:0, category:'leader',
+                    invalidation_price:330, entry_zone:'$340.00~$360.00', execution_status:'IN_ENTRY_ZONE'};
+      assert.equal(execVm.resolveEffectiveSetupExecStatus(zero), 'OBSERVE_IN_ZONE');
+      assert.equal(execVm.resolveEffectiveSetupExecStatus({...zero, entry_zone:''}), 'OBSERVE_IN_ZONE');
+      assert.equal(execVm.resolveEffectiveSetupExecStatus({...zero, position_pct:2}), 'IN_ENTRY_ZONE');
+      assert.equal(execVm.resolveEffectiveSetupExecStatus({...zero, invalidation_price:350}), 'STOP_BREACHED');
+      const banner = {};
+      const ctxPulse = vm.createContext({document:{getElementById:()=>banner},
+        STORE:{health:{pipelineRunning:true,breakingReceipts:{other:'completed'}}},
+        pickRecentBreakingItems:()=>[{item:{event_id:'news',title:'wire'},imp:3}],
+        getClientEventPulseState:()=>({}),esc:String,fmtHtml:String});
+      vm.runInContext(tdHtml.match(/function renderBreakingPulseBanner\(\) \{[\s\S]*?\n      \}/)[0], ctxPulse);
+      for (const [phase, label] of [[undefined,'暂无调度回执'],['queued','已排队'],['cooldown','等待冷却'],
+                                    ['running','研判执行中'],['completed','研判已完成'],['failed','研判未完成']]) {
+        ctxPulse.STORE.health.breakingReceipts.news = phase;
+        ctxPulse.renderBreakingPulseBanner();
+        assert.ok(banner.innerHTML.includes(label), label);
+      }
       const tsmSetup = {
         symbol: 'TSM',
         conviction_tier: 'A',

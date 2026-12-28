@@ -18,7 +18,7 @@ from pydantic import (
 )
 
 Tone = Literal["sage", "terra", "ochre", "slate"]
-MarketSession = Literal["OFF_HOURS", "NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "HOLIDAY"]
+MarketSession = Literal["OFF_HOURS", "TRANSITION_PAUSE", "NIGHT_SESSION", "PRE_MARKET", "INTRADAY", "AFTER_HOURS", "HOLIDAY"]
 CandidateTier = Literal["upgrade", "watch", "demote"]
 MacroChainId = Literal["rate", "credit", "sentiment", "compute", "semi_demand"]
 

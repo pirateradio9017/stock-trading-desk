@@ -67,12 +67,12 @@ def test_23h_market_session_and_trade_date_boundaries() -> None:
     assert get_us_trade_date(launch).isoformat() == "2026-12-07"
     assert is_daily_clearing_pause(launch) is False
 
-    # Cross-midnight continuation & 03:55-04:00 ET transition pause stay NIGHT_SESSION
+    # Night trading ends at the 03:55 ET transition pause.
     midnight_plus = _et(2026, 12, 7, 0, 15)
     assert get_market_session(midnight_plus) == "NIGHT_SESSION"
     assert get_us_trade_date(midnight_plus).isoformat() == "2026-12-07"
     transition = _et(2026, 12, 7, 3, 58)
-    assert get_market_session(transition) == "NIGHT_SESSION"
+    assert get_market_session(transition) == "TRANSITION_PAUSE"
 
     # Handoff to PRE_MARKET at 04:00 ET
     pre_open = _et(2026, 12, 7, 4, 0)

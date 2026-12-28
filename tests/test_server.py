@@ -245,8 +245,13 @@ def test_tier5_adversarial_server_and_worker_parity(tmp_path: Path, monkeypatch:
             assert r_n.status_code == 200
             assert 1 <= r_n.json()["count"] <= 50
 
-        # Corrupted state.json returns clean 503 JSON
+        # A broken legacy mirror must not override the committed pair.
         (tmp_path / "state.json").write_text("{bad json", encoding="utf-8")
+        assert client.get("/api/state").status_code == 200
+        from src.storage import resolve_committed_artifact_path
+        active = resolve_committed_artifact_path(tmp_path / "state.json", "state")
+        assert active.parent.parent == tmp_path / "batches"
+        active.write_text("{bad json", encoding="utf-8")
         r_corrupt = client.get("/api/state")
         assert r_corrupt.status_code == 503
         assert "application/json" in r_corrupt.headers.get("content-type", "")

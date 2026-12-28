@@ -1831,6 +1831,7 @@
         if ((s === "OFF_HOURS" || s === "CLOSED") && isUsWeekendClosedNow()) return "周末闭市";
         return {
           NIGHT_SESSION: "23H夜盘",
+          TRANSITION_PAUSE: "夜盘交接暂停",
           OVERNIGHT: "23H夜盘",
           PRE_MARKET: "盘前",
           INTRADAY: "盘中",
@@ -1845,6 +1846,7 @@
         }[s] || "已同步";
       }
       function sessionStageLabel(s) {
+        if (s === "TRANSITION_PAUSE") return "夜盘交接暂停";
         if (s === "NIGHT_SESSION") return "夜盘";
         if (s === "PRE_MARKET") return "盘前";
         return "盘中";
@@ -2505,8 +2507,8 @@
         const pipelineRunning = Boolean(h?.pipelineRunning);
         const pulseActive = Boolean(h?.eventPulseActive || clientPulse.active);
         const pulseLabel = h?.eventPulseLabel || clientPulse.label || "";
-        const syncedMs = parseCnDateMs(STORE.state?.serverSyncedAt);
-        const hasNewerThanState = breaking.length > 0 && (!Number.isFinite(syncedMs) || breaking[0].pubMs >= syncedMs - 59000);
+        const eventId = breaking[0]?.item?.event_id;
+        const phase = eventId ? h?.breakingReceipts?.[eventId] : null;
 
         if (!breaking.length && !pulseActive && !(pipelineRunning && h?.fastEventMode)) {
           el.hidden = true;
@@ -2519,10 +2521,13 @@
         el.className = "pulse-banner" + (standby ? " is-standby" : "");
 
         let statusHtml = `<button type="button" class="pulse-link-btn" data-jump-news>查看全部快讯 →</button>`;
-        if (pipelineRunning) {
-          statusHtml = `<span class="pill tone-ochre"><span class="sync-dot busy"></span>AI 正在实时推理解读…</span>`;
-        } else if (hasNewerThanState) {
-          statusHtml = `<span class="pill tone-terra"><span class="sync-dot busy"></span>已捕获新数据 · 自动触发深研</span>`;
+        if (breaking.length) {
+          const label = ({ cooldown: "本条快讯 · 等待冷却", queued: "本条快讯 · 已排队",
+            running: "本条快讯 · 研判执行中", completed: "本条快讯 · 研判已完成",
+            failed: "本条快讯 · 研判未完成" })[phase] || "发现新快讯 · 暂无调度回执";
+          statusHtml = '<span class="pill tone-ochre">' + label + "</span>";
+        } else if (pipelineRunning) {
+          statusHtml = '<span class="pill tone-ochre">后台研判执行中</span>';
         }
 
         const headTitle = standby
@@ -3786,6 +3791,7 @@
       const SETUP_EXEC_STATUS_MAP = {
         QUOTE_PENDING: ["mid", "报价待核验"],
         IN_ENTRY_ZONE: ["ok", "买区内可执行"],
+        OBSERVE_IN_ZONE: ["mid", "进入买区 · 仅观察"],
         ABOVE_ENTRY_ZONE_WAIT: ["mid", "偏离买区·勿追"],
         BELOW_BUY_ZONE_ABOVE_STOP: ["mid", "买区下沿·贴止损"],
         STOP_BREACHED: ["warn", "跌破防守位"],
@@ -3837,6 +3843,7 @@
         const q = map ? map[row.symbol] : null;
         const sess = STORE.live?.marketSession;
         const active = ["INTRADAY", "REGULAR", "PRE_MARKET", "NIGHT_SESSION", "OVERNIGHT", "AFTER_HOURS"].includes(sess);
+        if (sess === "TRANSITION_PAUSE") return "QUOTE_PENDING";
         const lp = active ? watchGatePrice(q, sess) : (numOrNull(q?.price) ?? numOrNull(row.last_price));
         if ((active && lp === null) || q?.isStale || q?.stale) return "QUOTE_PENDING";
         const inv = numOrNull(row.invalidation_price);
@@ -3848,7 +3855,10 @@
         if (lp !== null && ezLow !== null && ezHigh !== null) {
           if (lp > ezHigh + eps) return "ABOVE_ENTRY_ZONE_WAIT";
           if (lp < ezLow - eps) return "BELOW_BUY_ZONE_ABOVE_STOP";
-          return "IN_ENTRY_ZONE";
+          return (numOrNull(row.position_pct) || 0) > 0 ? "IN_ENTRY_ZONE" : "OBSERVE_IN_ZONE";
+        }
+        if (row.execution_status === "IN_ENTRY_ZONE" && !((numOrNull(row.position_pct) || 0) > 0)) {
+          return "OBSERVE_IN_ZONE";
         }
         return row.execution_status || "";
       }
@@ -5399,7 +5409,8 @@
           const liveSetups = (typeof STORE !== "undefined" && Array.isArray(STORE?.state?.setups))
             ? STORE.state.setups
             : [];
-          const inZoneLiveCnt = liveSetups.filter(s => s && s.execution_status === "IN_ENTRY_ZONE").length;
+          const inZoneLiveCnt = liveSetups.filter(s => s && (typeof isSetupActionable === "function"
+            ? isSetupActionable(s) : Number(s.position_pct) > 0 && s.execution_status === "IN_ENTRY_ZONE")).length;
           const chaseWaitLiveCnt = liveSetups.filter(s => s && s.execution_status === "ABOVE_ENTRY_ZONE_WAIT").length;
           const liveQueueText = (inZoneLiveCnt > 0 || chaseWaitLiveCnt > 0)
             ? `当期买区内 ${inZoneLiveCnt} 笔 · 偏离勿追 ${chaseWaitLiveCnt} 笔`
@@ -6095,7 +6106,11 @@
             fetchState(false);
           }
         } catch (_) {
-          if (!inFlight.health) markPollFailure("health");
+          if (!inFlight.health) {
+            markPollFailure("health");
+            if (STORE.health) STORE.health.breakingReceipts = {};
+            renderBreakingPulseBanner();
+          }
         }
       }
 
