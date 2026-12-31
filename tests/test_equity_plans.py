@@ -54,6 +54,9 @@ def test_no_entry_during_sync_fault(fault):
         feed["plans"]["APP"]["levels"]["stop_loss"] = float("nan")
     row = project_state(native, feed, now=80)["setups"][0]
     assert row["execution_status"] == "QUOTE_PENDING" and row["position_pct"] == 0
+    assert row["conviction_score"] is None and row["invalidation_price"] is None
+    assert row["target_price"] is None and not row["risk_guide"]["eligible"]
+    assert row["entry_zone"] == "" and row["reward_risk"] is None
 
 
 def test_reference_limit_cannot_increase_portfolio():

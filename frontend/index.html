@@ -3474,6 +3474,15 @@
             }).join("")}</div>` : "";
 
           const anchor = (m.anchor_sym || "").trim();
+          const setup = anchor && STORE.state?.setups?.find(s => s.symbol === anchor);
+          const plan = setup?.shared_plan;
+          const levels = plan?.levels;
+          const anchorPlan = plan ? [
+            `${anchor} 个股计划 · ${plan.tier}级 ${plan.score}分`,
+            levels.ideal_buy_low && levels.ideal_buy_high && `买区 ${fmtPrice(anchor, levels.ideal_buy_low)}–${fmtPrice(anchor, levels.ideal_buy_high)}`,
+            levels.stop_loss && `止损 ${fmtPrice(anchor, levels.stop_loss)}`,
+            levels.breakout_trigger && `突破 ${fmtPrice(anchor, levels.breakout_trigger)}`,
+          ].filter(Boolean).join(" · ") : (setup?.plan_pending ? `${anchor} 个股计划待同步` : "");
           const pairs = parseStocks(m.stocks);
           const tagsHtml = pairs.map(({ sym, name }) => {
             const qObj = qm[sym];
@@ -3587,7 +3596,7 @@
                 <div style="min-width:0;flex:1 1 auto;">
                   <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
                     <button type="button" class="m-title" data-mainline-filter="${esc(m.id)}">${esc(m.id)} · ${fmtHtml(m.title)}</button>
-                    <span class="mono muted" style="font-size:11.5px;">${esc(m.score)}分</span>
+                    <span class="mono muted" style="font-size:11.5px;">主线 ${esc(m.score)}分</span>
                     ${m.thesis_version > 1 ? `<span class="q-chip" title="${esc("论点版本生效日：" + (m.thesis_effective_at || m.first_seen))}">v${esc(m.thesis_version)}</span>` : ""}
                     ${verifyChipsHtml}
                     ${vetoBadge}
@@ -3595,8 +3604,8 @@
                   </div>
                   ${statusSub ? `<div class="m-meta">${esc(statusSub)}</div>` : ""}
                 </div>
-                <span class="pill ${toneCls(m.action_tone)}">${m.anchor_sym && STORE.state?.setups?.some(s => s.symbol === m.anchor_sym && (s.shared_plan || s.plan_pending))
-                  ? "主线观察 · 个股以剧本为准" : fmtHtml(m.action)}</span>
+                <span class="pill ${toneCls(m.action_tone)}">${anchorPlan
+                  ? "板块观察 · 个股见下方计划" : fmtHtml(m.action)}</span>
               </div>
               ${verdict ? `<div class="m-verdict">${esc(verdict)}</div>` : ""}
               <div class="stock-row">
@@ -3605,9 +3614,10 @@
                   ${rulerHtml}
                 </div>
               </div>
+              ${anchorPlan ? `<div class="m-meta" title="主线确认价用于判断板块走势，个股采用双台统一计划">${esc(anchorPlan)}</div>` : ""}
               ${visibleChainHtml}
               <div class="m-watch">
-                <div><strong>盯盘节点：</strong>${esc(watchTxt)}</div>
+                <div><strong>主线观察条件</strong>　${esc(watchTxt)}</div>
                 ${src ? `<span style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex-shrink:0;"><a class="src-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer">一手源 ↗</a>${citeChipHtml}</span>` : ""}
               </div>
               ${l3Blocks.length ? `<details class="quiet" data-ml="${esc(m.id)}" style="margin-top:7px;">
@@ -3887,6 +3897,7 @@
       }
 
       function fallbackConviction(row) {
+        if (row.plan_pending) return { score: null, tier: "pending" };
         if (numOrNull(row.conviction_score) !== null) {
           return { score: row.conviction_score, tier: row.conviction_tier || "C" };
         }
@@ -4161,6 +4172,7 @@
         const plotEl = document.getElementById("setupPlot");
         const mode = STORE.setupPlotMode;
         const pts = visible.flatMap((row, idx) => {
+          if (row.plan_pending) return [];
           const dd = numOrNull(row.drawdown_52w_pct) ?? 0;
           const fb = fallbackConviction(row);
           if (mode === "pe") {
@@ -4558,7 +4570,11 @@
           const rrRatioDisp = isCashParkCard ? null : (numOrNull(row.reward_risk) ?? dispRr);
           const isAvoidCard = fb.tier === "D" || row.category === "avoid" || posPct === 0 && posTone === "terra";
           const rrColor = isCashParkCard ? "var(--slate)" : isAvoidCard ? "var(--terra)" : (rrRatioDisp !== null && rrRatioDisp >= 1.5 ? "var(--sage)" : "var(--ink)");
-          const catalystTxt = row.shared_plan ? (row.catalyst_note || "双台统一计划") : humanizeCopy(row.catalyst_note || detailSummary || planText);
+          const cashReference = isCashParkCard && row.shared_plan
+            ? ["统一计划参考值", row.entry_zone && `买区 ${row.entry_zone}`, inv && `止损 ${fmtPrice(row.symbol, inv)}`,
+               tgt && `T1 ${fmtPrice(row.symbol, tgt)}`, row.catalyst_note].filter(Boolean).join(" · ")
+            : "";
+          const catalystTxt = cashReference || (row.shared_plan ? (row.catalyst_note || "双台统一计划") : humanizeCopy(row.catalyst_note || detailSummary || planText));
 
           // Stage 3: first-screen buy-zone band + live-reconciled execution status capsule + extended_price_risk_preview chase warning
           const isWatchOnlyCard = fb.tier === "C" || row.category === "watch";
@@ -4674,12 +4690,12 @@
               </div>` : (isCashParkCard ? `<div class="muted" style="font-size:11.5px;padding:6px 8px;border-radius:8px;background:rgba(30,35,32,.04);">现金流动性压舱轨道 · 不适用股票波段止盈/止损与盈亏比模型</div>` : "")}
               ${catalystTxt ? `<div class="setup-catalyst">${esc(catalystTxt)}</div>` : ""}
               <details class="quiet" data-sym="${esc(row.symbol)}" style="padding-top:4px;border-top:1px solid rgba(30,35,32,.06);">
-                <summary>五维信任分 (${fb.tier}级 ${fb.score}分)${capSummaryPill} · SEC财报与风控纪律</summary>
+                <summary>${row.plan_pending ? "个股评分与买卖点待同步" : `五维信任分 (${fb.tier}级 ${fb.score}分)${capSummaryPill}`} · SEC财报与风控纪律</summary>
                 <div class="setup-detail-body">
                   ${capBannerHtml}
                   ${pillarHtml}
                   ${row.shared_plan ? `<div class="muted" style="font-size:11px">双台统一计划 · ${esc(row.shared_plan.trade_date)} · ${esc(row.shared_plan.id)}</div>` : ""}
-                  ${planText && planText !== catalystTxt ? `<div class="action-plan-box ${planCls}">${esc(planText)}</div>` : ""}
+                  ${!cashReference && planText && planText !== catalystTxt ? `<div class="action-plan-box ${planCls}">${esc(planText)}</div>` : ""}
                   ${fullChips}
                 </div>
               </details>

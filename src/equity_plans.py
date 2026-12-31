@@ -55,7 +55,14 @@ def project_state(data, feed, now=None):
             row.update(plan_pending=True, position_pct=0, position_label="计划待核验 (0%)",
                        execution_status="QUOTE_PENDING", position_tone="ochre",
                        action_plan="等待双台同步", catalyst_note="等待双台同步",
-                       entry_zone="", extended_price_risk_preview=None)
+                       entry_zone="", extended_price_risk_preview=None, shared_plan=None,
+                       conviction_score=None, conviction_tier=None, raw_conviction_score=None,
+                       pillars=None, cap_reasons=[], conviction_label="计划待核验",
+                       target_price=None, target_2=None, invalidation_price=None, breakout_trigger=None,
+                       chase_limit=None, reward_risk=None, scenario_note="", summary="等待双台同步")
+            if row.get("risk_guide"):
+                row["risk_guide"].update(eligible=False, allocated_notional_pct=0, suggested_notional_pct=0,
+                                         net_reward_risk=None, note="等待双台同步")
             continue
         ids.append([sym, p["id"]])
         lv = p["levels"]
