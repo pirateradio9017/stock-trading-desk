@@ -3368,7 +3368,7 @@
         if (t.smc_structure) {
           const smcMap = {
             BULL_HH_HL: ["ok", "多头结构"],
-            BULL_BOS: ["ok", "突破确认"],
+            BULL_BOS: ["ok", "结构突破确认"],
             BULL_CHOCH: ["ok", "多头反转"],
             BEAR_LH_LL: ["warn", "空头结构"],
             BEAR_BOS: ["warn", "破位警示"],
@@ -3522,7 +3522,7 @@
             if (rState) {
               miniRulerHtml = `<span class="ml-mini-ruler tone-${rState.toneR}${rState.isClamped ? " is-clamped" : ""}" data-ml-ruler-sym="${esc(anchor)}" data-ml-accel="${Number(m.accel)}" data-ml-flip="${Number(m.flip)}" title="主线迷你标尺 · ${esc(anchor)} 现价 ${esc(fmtPrice(anchor, anchorPx))}（${rState.posTxt}）"><span class="ml-ruler-bar"><span class="ml-ruler-pin" style="left:${rState.pctR.toFixed(1)}%;"></span></span></span>`;
             }
-            rulerHtml = `<span${aTip ? ` title="${esc(aTip)}"` : ""}>确认 <strong>${esc(fmtLvl(m.accel))}</strong> · 证伪 <strong>${esc(fmtLvl(m.flip))}</strong>${miniRulerHtml}</span>`;
+            rulerHtml = `<span${aTip ? ` title="${esc(aTip)}"` : ""}>主线确认 <strong>${esc(fmtLvl(m.accel))}</strong> · 证伪 <strong>${esc(fmtLvl(m.flip))}</strong>${miniRulerHtml}</span>`;
           }
           const verifyChipsHtml = extractVerificationChips(m);
           const r = m.reasoning;
@@ -3595,7 +3595,8 @@
                   </div>
                   ${statusSub ? `<div class="m-meta">${esc(statusSub)}</div>` : ""}
                 </div>
-                <span class="pill ${toneCls(m.action_tone)}">${fmtHtml(m.action)}</span>
+                <span class="pill ${toneCls(m.action_tone)}">${m.anchor_sym && STORE.state?.setups?.some(s => s.symbol === m.anchor_sym && (s.shared_plan || s.plan_pending))
+                  ? "主线观察 · 个股以剧本为准" : fmtHtml(m.action)}</span>
               </div>
               ${verdict ? `<div class="m-verdict">${esc(verdict)}</div>` : ""}
               <div class="stock-row">
@@ -3790,10 +3791,11 @@
 
       const SETUP_EXEC_STATUS_MAP = {
         QUOTE_PENDING: ["mid", "报价待核验"],
-        IN_ENTRY_ZONE: ["ok", "买区内可执行"],
+        PLAN_REFERENCE: ["mid", "非交易时段 · 仅观察"],
+        IN_ENTRY_ZONE: ["ok", "已入买区·分批击球"],
         OBSERVE_IN_ZONE: ["mid", "进入买区 · 仅观察"],
         ABOVE_ENTRY_ZONE_WAIT: ["mid", "偏离买区·勿追"],
-        BELOW_BUY_ZONE_ABOVE_STOP: ["mid", "买区下沿·贴止损"],
+        BELOW_BUY_ZONE_ABOVE_STOP: ["mid", "跌破买区·守止损观察"],
         STOP_BREACHED: ["warn", "跌破防守位"],
         STOP_BREACHED_INVALIDATED: ["warn", "破位失效"],
         VETO_AVOID: ["warn", "风控否决·规避"],
@@ -3828,6 +3830,7 @@
 
       function resolveEffectiveSetupExecStatus(row, qm = null) {
         if (!row) return "";
+        if (row.plan_pending) return "QUOTE_PENDING";
         if (isSetupCashPark(row)) return "CASH_PARK_ACTIVE";
         if (
           row.category === "avoid"
@@ -3851,7 +3854,10 @@
         if (inv !== null && lp !== null && lp <= inv + eps) {
           return active && !["REGULAR", "INTRADAY"].includes(sess) ? "STOP_BREACHED_INVALIDATED" : "STOP_BREACHED";
         }
-        const [ezLow, ezHigh] = parseSetupEntryZoneBounds(row.entry_zone);
+        if (row.shared_plan && !["REGULAR", "INTRADAY"].includes(sess)) return "PLAN_REFERENCE";
+        const [ezLow, ezHigh] = row.shared_plan
+          ? [row.shared_plan.levels.ideal_buy_low, row.shared_plan.levels.ideal_buy_high]
+          : parseSetupEntryZoneBounds(row.entry_zone);
         if (lp !== null && ezLow !== null && ezHigh !== null) {
           if (lp > ezHigh + eps) return "ABOVE_ENTRY_ZONE_WAIT";
           if (lp < ezLow - eps) return "BELOW_BUY_ZONE_ABOVE_STOP";
@@ -4552,11 +4558,13 @@
           const rrRatioDisp = isCashParkCard ? null : (numOrNull(row.reward_risk) ?? dispRr);
           const isAvoidCard = fb.tier === "D" || row.category === "avoid" || posPct === 0 && posTone === "terra";
           const rrColor = isCashParkCard ? "var(--slate)" : isAvoidCard ? "var(--terra)" : (rrRatioDisp !== null && rrRatioDisp >= 1.5 ? "var(--sage)" : "var(--ink)");
-          const catalystTxt = humanizeCopy(row.catalyst_note || detailSummary || planText);
+          const catalystTxt = row.shared_plan ? (row.catalyst_note || "双台统一计划") : humanizeCopy(row.catalyst_note || detailSummary || planText);
 
           // Stage 3: first-screen buy-zone band + live-reconciled execution status capsule + extended_price_risk_preview chase warning
           const isWatchOnlyCard = fb.tier === "C" || row.category === "watch";
-          const [ezLow, ezHigh] = isCashParkCard || isAvoidCard || isWatchOnlyCard ? [null, null] : parseSetupEntryZoneBounds(row.entry_zone);
+          const [ezLow, ezHigh] = row.shared_plan
+            ? [row.shared_plan.levels.ideal_buy_low, row.shared_plan.levels.ideal_buy_high]
+            : (isCashParkCard || isAvoidCard || isWatchOnlyCard ? [null, null] : parseSetupEntryZoneBounds(row.entry_zone));
           const hasBuyBand = Boolean(hasBracket && !isCashParkCard && ezLow !== null && ezHigh !== null && ezHigh >= ezLow && tgt > inv);
           let bzLeftPct = 0, bzWidthPct = 0;
           if (hasBuyBand) {
@@ -4656,7 +4664,7 @@
                 <div class="ladder-labels">
                   <span>止损 <strong style="color:var(--terra);">${esc(fmtPrice(row.symbol, inv))}</strong></span>
                   <strong style="color:var(--ink);">现价 <span class="setup-ladder-px">${esc(pxValStr)}</span></strong>
-                  <span>目标 <strong style="color:var(--sage);">${esc(fmtPrice(row.symbol, tgt))}</strong></span>
+                  <span>${row.shared_plan ? "T1" : "目标"} <strong style="color:var(--sage);">${esc(fmtPrice(row.symbol, tgt))}</strong></span>
                 </div>
                 <div class="ladder-track" style="--pin:${pinPct.toFixed(1)}%;">
                   ${hasBuyBand ? `<div class="ladder-buy-band" style="left:${bzLeftPct.toFixed(1)}%;width:${bzWidthPct.toFixed(1)}%;" title="首屏理想买区 ${esc(fmtPrice(row.symbol, ezLow))}~${esc(fmtPrice(row.symbol, ezHigh))}"></div>` : ""}
@@ -4670,6 +4678,7 @@
                 <div class="setup-detail-body">
                   ${capBannerHtml}
                   ${pillarHtml}
+                  ${row.shared_plan ? `<div class="muted" style="font-size:11px">双台统一计划 · ${esc(row.shared_plan.trade_date)} · ${esc(row.shared_plan.id)}</div>` : ""}
                   ${planText && planText !== catalystTxt ? `<div class="action-plan-box ${planCls}">${esc(planText)}</div>` : ""}
                   ${fullChips}
                 </div>
@@ -6022,7 +6031,8 @@
           }
           if (r.skip) return;
           if (!r.data?.meta || !Array.isArray(r.data.mainlines)) throw new Error("数据格式异常");
-          if (!force && STORE.state && r.data?.serverSyncedAt && r.data.serverSyncedAt === STORE.state.serverSyncedAt) {
+          if (!force && STORE.state && r.data?.serverSyncedAt && r.data.serverSyncedAt === STORE.state.serverSyncedAt
+              && r.data.plan_revision === STORE.state.plan_revision) {
             STORE.stateSource = "network"; STORE.stateErr = "";
             markPollSuccess("state");
             return;

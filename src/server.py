@@ -31,6 +31,7 @@ from src.config import (
     reset_build_sha_cache,
     resolve_build_sha,
 )
+from src.equity_plans import project_state, read_feed
 from src.ingestion.fast_live import extract_active_state_symbols, fetch_fast_live
 from src.ingestion.market_data import fetch_market_snapshot
 from src.ingestion.news_aggregator import fetch_aggregated_news
@@ -998,11 +999,15 @@ async def api_state(
         ref_utc = datetime.now(timezone.utc)
         live_sess = get_market_session(ref_utc)
 
-    if live_sess in ("HOLIDAY", "OFF_HOURS"):
-        now_utc = datetime.now(timezone.utc)
-        milestone_ref = now_utc if get_market_session(now_utc) in ("HOLIDAY", "OFF_HOURS") else ref_utc
+    feed = read_feed()
+    if feed is not None or live_sess in ("HOLIDAY", "OFF_HOURS"):
         payload_dict = entry.model.model_dump(mode="json")
-        payload_dict["next_market_milestone"] = get_next_us_market_milestone(milestone_ref)
+        if feed is not None:
+            project_state(payload_dict, feed)
+        if live_sess in ("HOLIDAY", "OFF_HOURS"):
+            now_utc = datetime.now(timezone.utc)
+            milestone_ref = now_utc if get_market_session(now_utc) in ("HOLIDAY", "OFF_HOURS") else ref_utc
+            payload_dict["next_market_milestone"] = get_next_us_market_milestone(milestone_ref)
         return _json_response(
             payload_dict,
             request=request,
