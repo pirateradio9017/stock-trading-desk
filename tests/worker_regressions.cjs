@@ -2455,6 +2455,21 @@ process.on('beforeExit', () => {
       assert.equal(execVm.resolveEffectiveSetupExecStatus({...zero, entry_zone:''}), 'OBSERVE_IN_ZONE');
       assert.equal(execVm.resolveEffectiveSetupExecStatus({...zero, position_pct:2}), 'IN_ENTRY_ZONE');
       assert.equal(execVm.resolveEffectiveSetupExecStatus({...zero, invalidation_price:350}), 'STOP_BREACHED');
+      execVm.STORE.live.marketSession = 'INTRADAY';
+      const review = { ...zero, position_pct: 2, entry_until: Date.now()/1000 + 80,
+        shared_plan: { entry: {status: 'READY', kind:'BUY_NOW'},
+          levels: {ideal_buy_low:340,ideal_buy_high:360,breakout_trigger:361,chase_limit:370,target_1:380} } };
+      const quote = {TSM:{price:350,tsUtc:new Date().toISOString()}};
+      assert.equal(execVm.isSetupActionable(review, quote), true);
+      assert.equal(execVm.isSetupActionable({...review,entry_until:0}, quote), false);
+      assert.equal(execVm.isSetupActionable(review,{TSM:{price:350}}), false);
+      quote.TSM.price=362;
+      assert.equal(execVm.isSetupActionable(review, quote), false);
+      review.shared_plan.entry.kind='BUY_BREAKOUT';
+      assert.equal(execVm.isSetupActionable(review, quote), true);
+      quote.TSM.price=370;
+      assert.equal(execVm.isSetupActionable(review, quote), false);
+      execVm.STORE.live.marketSession = 'HOLIDAY';
       const banner = {};
       const ctxPulse = vm.createContext({document:{getElementById:()=>banner},
         STORE:{health:{pipelineRunning:true,breakingReceipts:{other:'completed'}}},

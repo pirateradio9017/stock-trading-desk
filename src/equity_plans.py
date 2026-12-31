@@ -64,7 +64,15 @@ def project_state(data, feed, now=None):
                 row["risk_guide"].update(eligible=False, allocated_notional_pct=0, suggested_notional_pct=0,
                                          net_reward_risk=None, note="等待双台同步")
             continue
-        ids.append([sym, p["id"]])
+        entry = p.get("entry")
+        deadline = None
+        if "entry" in p:
+            entry = entry if isinstance(entry, dict) else {}
+            start, end = entry.get("checked_at"), entry.get("valid_until")
+            valid = (type(start) in (int, float) and type(end) in (int, float)
+                     and start <= stamp + 1 and start <= now < end <= start + 90)
+            deadline = min(end, stamp + 75) if valid else 0
+        ids.append([sym, p["id"], p.get("ceiling_pct"), entry, deadline])
         lv = p["levels"]
         low, high, stop, first, second, trigger, limit = [lv.get(k) for k in LEVELS]
         zone = f"{_money(low)}–{_money(high)}" if low and high else ""
@@ -73,6 +81,17 @@ def project_state(data, feed, now=None):
                 or p["tier"] not in ("A", "B") or p.get("veto")
                 or (row.get("risk_guide") or {}).get("eligible") is False):
             cap = 0
+        if deadline is not None:
+            row["entry_until"] = deadline
+            if (not deadline or entry.get("status") != "READY"
+                    or entry.get("kind") not in ("BUY_NOW", "BUY_BREAKOUT")
+                    or row.get("execution_status") in ("VETO_AVOID", "STOP_BREACHED", "STOP_BREACHED_INVALIDATED")
+                    or row.get("category") == "avoid" or row.get("observation_only")
+                    or (row.get("technicals") or {}).get("ice_veto")):
+                cap = 0
+                p = dict(p, ceiling_pct=0)
+                if not deadline and entry.get("status") != "BLOCKED":
+                    p["entry"] = dict(status="PENDING", valid_until=0, reason="盘中复核待更新")
         raw = p.get("raw_score")
         caps = ["统一计划风控限制"] if raw is not None and raw > p["score"] else []
         title = "统一计划" if cap else "统一计划 · 仅观察"
@@ -89,7 +108,7 @@ def project_state(data, feed, now=None):
                    pillars=p["pillars"] or None, entry_zone=zone or ("等待结构确认" if not native else row.get("entry_zone", "")),
                    invalidation_price=stop, target_price=first, target_2=second,
                    breakout_trigger=trigger, chase_limit=limit, scenario_basis="双台统一计划",
-                   position_pct=cap, position_label=f"参考配置 ({cap:g}%)" if cap else "观察 (0%)",
+                   position_pct=cap, position_label=f"计划上限 {cap:g}%" if cap else "观察 (0%)",
                    position_tone="sage" if cap else "slate", reward_risk=p.get("rr"),
                    extended_price_risk_preview=None, action_plan=summary, catalyst_note=summary,
                    execution_status="VETO_AVOID" if p.get("veto") else "OBSERVE_IN_ZONE")

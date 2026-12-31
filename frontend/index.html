@@ -3803,6 +3803,8 @@
         QUOTE_PENDING: ["mid", "报价待核验"],
         PLAN_REFERENCE: ["mid", "非交易时段 · 仅观察"],
         IN_ENTRY_ZONE: ["ok", "已入买区·分批击球"],
+        BREAKOUT_ACTION: ["ok", "突破已确认"],
+        REVIEW_BLOCKED: ["warn", "风控受限"],
         OBSERVE_IN_ZONE: ["mid", "进入买区 · 仅观察"],
         ABOVE_ENTRY_ZONE_WAIT: ["mid", "偏离买区·勿追"],
         BELOW_BUY_ZONE_ABOVE_STOP: ["mid", "跌破买区·守止损观察"],
@@ -3868,6 +3870,21 @@
         const [ezLow, ezHigh] = row.shared_plan
           ? [row.shared_plan.levels.ideal_buy_low, row.shared_plan.levels.ideal_buy_high]
           : parseSetupEntryZoneBounds(row.entry_zone);
+        const entry = row.shared_plan?.entry;
+        if (entry) {
+          if (entry.status === "BLOCKED") return "REVIEW_BLOCKED";
+          const age = Date.now() - Date.parse(q?.tsUtc || q?.fetchedAtUtc);
+          if (entry.status === "PENDING" || !(Date.now() < row.entry_until * 1000)
+              || !(age >= 0 && age < 90000)) return "QUOTE_PENDING";
+          const lv = row.shared_plan.levels;
+          if (lv.chase_limit && lp >= lv.chase_limit) return "REVIEW_BLOCKED";
+          if (entry.kind === "BUY_BREAKOUT") {
+            return entry.status === "READY" && row.position_pct > 0 && lv.breakout_trigger > ezHigh
+              && lp >= lv.breakout_trigger && lp < lv.chase_limit && lp < lv.target_1
+              ? "BREAKOUT_ACTION" : "OBSERVE_IN_ZONE";
+          }
+          if (entry.status === "READY" && entry.kind !== "BUY_NOW") return "QUOTE_PENDING";
+        }
         if (lp !== null && ezLow !== null && ezHigh !== null) {
           if (lp > ezHigh + eps) return "ABOVE_ENTRY_ZONE_WAIT";
           if (lp < ezLow - eps) return "BELOW_BUY_ZONE_ABOVE_STOP";
@@ -3885,7 +3902,7 @@
         if ((numOrNull(r.position_pct) || 0) <= 0) return false;
         if (r.category === "avoid" || r.technicals?.ice_veto || isSetupCashPark(r)) return false;
         if (r.risk_guide && r.risk_guide.eligible === false) return false;
-        return resolveEffectiveSetupExecStatus(r, qm) === "IN_ENTRY_ZONE";
+        return ["IN_ENTRY_ZONE", "BREAKOUT_ACTION"].includes(resolveEffectiveSetupExecStatus(r, qm));
       }
 
       function isSetupWatchCard(r) {
@@ -4033,8 +4050,16 @@
         }
       }
 
+      function reviewedSetups() {
+        const rows = Array.isArray(STORE.state?.setups) ? STORE.state.setups : [];
+        const qm = quoteMap();
+        return rows.map(r => r.shared_plan?.entry && r.position_pct > 0 && !isSetupActionable(r, qm)
+          ? { ...r, position_pct: 0, position_label: "观察 (0%)", position_tone: "slate" } : r);
+      }
+
       function renderSetupRadar() {
-        const allRows = Array.isArray(STORE.state?.setups) ? STORE.state.setups : [];
+        const allRows = reviewedSetups();
+        STORE.reviewedSymbols = allRows.filter(r => r.shared_plan?.entry && r.position_pct > 0).map(r => r.symbol).join(",");
         const ml = (STORE.state?.mainlines || []).find(r => r.id === STORE.mainlineFilter);
         const byMl = STORE.mainlineFilter ? allRows.filter(r => r.mainline === STORE.mainlineFilter) : allRows;
 
@@ -4497,11 +4522,13 @@
           const mlMapObj = Object.fromEntries((STORE.state?.mainlines || []).map(m => [m.id, `${m.id} ${m.title}`]));
           const mlTagTxt = row.mainline_title || mlMapObj[row.mainline] || row.mainline || "";
           const mlShortTag = formatSetupMainlineShortTag(row, mlTagTxt);
-          const posPct = numOrNull(row.position_pct) ?? 0;
+          const effExecStatus = resolveEffectiveSetupExecStatus(row, qm);
+          const suspended = row.shared_plan?.entry && !isSetupActionable(row, qm);
+          const posPct = suspended ? 0 : numOrNull(row.position_pct) ?? 0;
           const isBlindboxCard = String(row.position_label || "").includes("财报盲盒")
             || capReasons.some(r => String(r || "").includes("财报盲盒"));
-          const posTone = row.position_tone || (isBlindboxCard ? "ochre" : (posPct >= 10 ? "sage" : posPct > 0 ? "ochre" : (fb.tier === "D" || row.category === "avoid" ? "terra" : "slate")));
-          const posLabel = row.position_label || (isBlindboxCard ? "0% 财报盲盒禁开新仓" : (posPct > 0 ? `${row.category_label || "配置"} (${posPct}%)` : (fb.tier === "D" ? "0% 规避 / 严禁接刀" : "场外观望 (0%)")));
+          const posTone = suspended ? "slate" : row.position_tone || (isBlindboxCard ? "ochre" : (posPct >= 10 ? "sage" : posPct > 0 ? "ochre" : (fb.tier === "D" || row.category === "avoid" ? "terra" : "slate")));
+          const posLabel = suspended ? "观察 (0%)" : row.position_label || (isBlindboxCard ? "0% 财报盲盒禁开新仓" : (posPct > 0 ? `${row.category_label || "配置"} (${posPct}%)` : (fb.tier === "D" ? "0% 规避 / 严禁接刀" : "场外观望 (0%)")));
           const valScore = numOrNull(row.valuation_score);
           const valTag = humanizeCopy(row.valuation_tag || (pe !== null ? `远期 PE ${pe.toFixed(1)}x${disc !== null ? ` · 较历史中位${disc >= 0 ? "折价 " + disc.toFixed(0) : "溢价 " + Math.abs(disc).toFixed(0)}%` : ""}` : (row.category_label || "")));
           const valSubtitle = valTag ? `${valTag}${valScore !== null ? ` · 估值分 ${Math.round(valScore)}` : ""}` : "";
@@ -4531,7 +4558,6 @@
             (ahSess === "PRE_MARKET" && liveSess !== "PRE_MARKET") ||
             (ahSess === "NIGHT_SESSION" && liveSess !== "NIGHT_SESSION") ||
             (ahSess === "AFTER_HOURS" && (liveSess === "PRE_MARKET" || liveSess === "NIGHT_SESSION"));
-          const effExecStatus = resolveEffectiveSetupExecStatus(row, qm);
           const liveBreach = ["STOP_BREACHED", "STOP_BREACHED_INVALIDATED"].includes(effExecStatus);
           const showExtSub = effExecStatus !== "QUOTE_PENDING" && !ahSessionMismatch && (
             (isNightDisp && ahChgVal !== null) ||
@@ -4567,7 +4593,7 @@
           const ahSubHtml = `<div class="setup-ah-line" data-setup-ah title="${esc(ahTip)}"${ahInnerHtml ? "" : " hidden"}>${ahInnerHtml}</div>`;
 
           const isCashParkCard = row.execution_status === "CASH_PARK_ACTIVE" || ["BIL", "SGOV", "SHV", "USFR", "TBIL"].includes(String(row.symbol || "").toUpperCase());
-          const rrRatioDisp = isCashParkCard ? null : (numOrNull(row.reward_risk) ?? dispRr);
+          const rrRatioDisp = isCashParkCard ? null : row.shared_plan ? numOrNull(row.reward_risk) : (numOrNull(row.reward_risk) ?? dispRr);
           const isAvoidCard = fb.tier === "D" || row.category === "avoid" || posPct === 0 && posTone === "terra";
           const rrColor = isCashParkCard ? "var(--slate)" : isAvoidCard ? "var(--terra)" : (rrRatioDisp !== null && rrRatioDisp >= 1.5 ? "var(--sage)" : "var(--ink)");
           const cashReference = isCashParkCard && row.shared_plan
@@ -4659,10 +4685,10 @@
                   <strong class="sk-val" style="color:var(--terra);">${dd !== null ? "-" + Math.abs(dd).toFixed(1) + "%" : "--"}</strong>
                 </div>
                 <div class="sk-col">
-                  <span class="sk-lbl">${isCashParkCard ? "轨道属性" : "盈亏比"}</span>
-                  <strong class="sk-val sk-val-rr" style="color:${rrColor};">${isCashParkCard ? "现金压舱" : (rrRatioDisp !== null ? "1:" + rrRatioDisp.toFixed(2) : "--")}</strong>
+                  <span class="sk-lbl">${isCashParkCard ? "轨道属性" : row.shared_plan ? "计划毛赔率" : "盈亏比"}</span>
+                  <strong class="sk-val sk-val-rr" style="color:${rrColor};">${isCashParkCard ? "现金压舱" : (rrRatioDisp !== null ? (row.shared_plan ? rrRatioDisp.toFixed(2) + "x" : "1:" + rrRatioDisp.toFixed(2)) : "--")}</strong>
                   ${(() => {
-                    if (isCashParkCard || rrRatioDisp === null) return "";
+                    if (isCashParkCard || rrRatioDisp === null || row.shared_plan) return "";
                     const basePx = numOrNull(row.last_price);
                     if (tgt !== null && lp !== null && lp >= tgt * 0.995) {
                       return `<span class="sk-sub" style="color:var(--ochre);" title="快照盈亏比按 ${basePx !== null ? fmtPrice(row.symbol, basePx) : "基准价"} 测算，现价已触达/接近目标位">已近目标</span>`;
@@ -4746,6 +4772,13 @@
 
       function patchSetupsLive() {
         const qm = quoteMap();
+        const reviewed = (STORE.state?.setups || []).filter(r => r.shared_plan?.entry && isSetupActionable(r, qm))
+          .map(r => r.symbol).join(",");
+        if (reviewed !== (STORE.reviewedSymbols || "")) {
+          renderSetupRadar();
+          updateHeroQuickJump();
+          return;
+        }
         const liveSess = STORE.live?.marketSession || "OFF_HOURS";
         document.querySelectorAll(".setup-card[data-setup-sym]").forEach(card => {
           const sym = card.getAttribute("data-setup-sym");
@@ -4755,6 +4788,12 @@
           const nextExec = setupRow ? resolveEffectiveSetupExecStatus(setupRow, qm) : "";
           const execEl = card.querySelector("[data-setup-exec]");
           const nextMeta = SETUP_EXEC_STATUS_MAP[nextExec];
+          const pos = card.querySelector(".setup-pos-pill");
+          if (pos && setupRow?.shared_plan?.entry) {
+            const active = isSetupActionable(setupRow, qm);
+            pos.textContent = active ? setupRow.position_label : "观察 (0%)";
+            pos.className = "pill setup-pos-pill " + toneCls(active ? setupRow.position_tone : "slate");
+          }
           if (execEl && nextMeta) {
             execEl.hidden = false;
             execEl.className = "q-chip setup-exec-pill " + nextMeta[0];
@@ -6598,6 +6637,9 @@
         if (document.hidden) return;
         const now = Date.now();
         const sess = STORE.live?.marketSession || "";
+        if (STORE.state?.setups?.some(r => r.entry_until && r.position_pct > 0)) {
+          patchSetupsLive();
+        }
         const clientPulse = getClientEventPulseState(now);
         const pulseMode = Boolean(
           STORE.health?.eventPulseActive

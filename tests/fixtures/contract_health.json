@@ -13,6 +13,7 @@
   "runtimeMode": "local",
   "schedulerEnabled": false,
   "pipelineRunning": false,
+  "breakingReceipts": {},
   "fastEventMode": false,
   "eventPulseActive": false,
   "eventPulseLabel": null,
@@ -30,5 +31,5 @@
     "total_tokens": 0
   },
   "build_sha": "contract-fixture",
-  "spa_sha256": "2e0527ab04870f08"
+  "spa_sha256": "4fc91bd900ccda04"
 }

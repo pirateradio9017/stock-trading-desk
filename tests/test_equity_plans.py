@@ -67,3 +67,28 @@ def test_reference_limit_cannot_increase_portfolio():
         native["setups"][0]["position_pct"] = limit
         r = project_state(deepcopy(native), feed, now=30)["setups"][0]
         assert r["position_pct"] == limit
+
+def test_review_clock_cannot_be_renewed_by_republishing():
+    native, feed = example()
+    p = feed["plans"]["APP"]
+    p.update(tier="A", score=81, source="top_picks", ceiling_pct=5,
+             entry=dict(status="READY", checked_at=10, valid_until=100, kind="BUY_NOW"))
+    ready = project_state(deepcopy(native), feed, now=30)
+    assert ready["setups"][0]["position_pct"] == 3
+    assert ready["setups"][0]["entry_until"] == 95
+    feed["at"] = 98
+    assert project_state(deepcopy(native), feed, now=99)["setups"][0]["position_pct"] == 3
+    expired = project_state(deepcopy(native), feed, now=100)
+    row = expired["setups"][0]
+    assert row["position_pct"] == row["shared_plan"]["ceiling_pct"] == 0
+    assert row["entry_zone"] == "$476.28–$486.98" and row["shared_plan"]["entry"]["status"] == "PENDING"
+    assert p["entry"]["status"] == "READY"
+    assert expired["plan_revision"] != ready["plan_revision"]
+    for change in (dict(status="WAIT"), dict(status="BLOCKED"), dict(kind="NO_BUY"),
+                   dict(checked_at=101), dict(valid_until=101), dict(valid_until="bad")):
+        original = p["entry"]
+        p["entry"] = dict(original, **change)
+        blocked = project_state(deepcopy(native), feed, now=99)
+        assert blocked["setups"][0]["position_pct"] == 0
+        assert not blocked["setups"][0]["risk_guide"]["eligible"]
+        p["entry"] = original
